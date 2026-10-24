@@ -75,13 +75,19 @@ type tolerantBrotliReader struct {
 	reader *brotli.Reader
 }
 
+// brotliExcessiveInputMessage pins the unexported error from
+// github.com/andybalholm/brotli v1.2.7 (`reader.go: errExcessiveInput`). It is
+// returned when a stream ends with bytes left over in the same read.
+// TestBrotliExcessiveInputMessage fails if a dependency upgrade renames it.
+const brotliExcessiveInputMessage = "brotli: excessive input"
+
 func (reader *tolerantBrotliReader) Read(buffer []byte) (int, error) {
 	count, err := reader.reader.Read(buffer)
 	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return count, io.EOF
 	}
-	// brotli.errExcessiveInput is unexported; Go has no sentinel to match.
-	if err != nil && err.Error() == "brotli: excessive input" {
+	// The sentinel is unexported, so the pinned message is the only signal.
+	if err != nil && err.Error() == brotliExcessiveInputMessage {
 		return count, io.EOF
 	}
 	return count, err
