@@ -827,6 +827,7 @@ func TestGzipBodyErrors(t *testing.T) {
 type contentEncodingFixture struct {
 	Name     string `json:"name"`
 	Encoding string `json:"encoding"`
+	Status   int    `json:"status"`
 	Body     string `json:"body"`
 	Text     string `json:"text"`
 	IsError  bool   `json:"isError"`
@@ -878,6 +879,9 @@ func TestContentEncodingFixtures(t *testing.T) {
 			installFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("content-type", "application/json")
 				w.Header().Set("content-encoding", testCase.Encoding)
+				if testCase.Status != 0 {
+					w.WriteHeader(testCase.Status)
+				}
 				_, _ = w.Write(bodies[index])
 			}))
 			result := run(t, map[string]string{}, map[string]any{
@@ -905,6 +909,9 @@ func TestContentEncodingZstdKnownGap(t *testing.T) {
 			installFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("content-type", "application/json")
 				w.Header().Set("content-encoding", testCase.Encoding)
+				if testCase.Status != 0 {
+					w.WriteHeader(testCase.Status)
+				}
 				_, _ = w.Write(bodies[index])
 			}))
 			result := run(t, map[string]string{}, map[string]any{

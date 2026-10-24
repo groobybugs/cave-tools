@@ -811,6 +811,9 @@ func TestParityContentEncodingFixtures(t *testing.T) {
 			transport := installFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("content-type", "application/json")
 				w.Header().Set("content-encoding", testCase.Encoding)
+				if testCase.Status != 0 {
+					w.WriteHeader(testCase.Status)
+				}
 				_, _ = w.Write(bodies[index])
 			}))
 			args := map[string]any{"query": "abc", "provider": "exa", "timeout": float64(5)}
@@ -837,6 +840,9 @@ func TestParityZstdKnownGap(t *testing.T) {
 			transport := installFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("content-type", "application/json")
 				w.Header().Set("content-encoding", testCase.Encoding)
+				if testCase.Status != 0 {
+					w.WriteHeader(testCase.Status)
+				}
 				_, _ = w.Write(bodies[index])
 			}))
 			args := map[string]any{"query": "abc", "provider": "exa", "timeout": float64(5)}

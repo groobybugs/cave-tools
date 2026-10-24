@@ -245,6 +245,63 @@
       "body": "eJzLSM3JyVdIKgIADgEDCWp1bms=",
       "text": "hello br",
       "isError": false
+    },
+    {
+      "name": "br br",
+      "encoding": "br, br",
+      "body": "iwWAiwOAaGVsbG8gYnIDAw==",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "uppercase BR",
+      "encoding": "BR",
+      "body": "iwOAaGVsbG8gYnID",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "gzip;q=1",
+      "encoding": "gzip;q=1",
+      "body": "H4sIAAAAAAAAA8tIzcnJV0gqAgDI6p4uCAAAAA==",
+      "text": "\u001f�\b\u0000\u0000\u0000\u0000\u0000\u0000\u0003�H���WH*\u0002\u0000��.\b\u0000\u0000\u0000",
+      "isError": false
+    },
+    {
+      "name": "whitespace-only header",
+      "encoding": "   ",
+      "body": "H4sIAAAAAAAAA8tIzcnJV0gqAgDI6p4uCAAAAA==",
+      "text": "\u001f�\b\u0000\u0000\u0000\u0000\u0000\u0000\u0003�H���WH*\u0002\u0000��.\b\u0000\u0000\u0000",
+      "isError": false
+    },
+    {
+      "name": "five with unknown",
+      "encoding": "gzip, gzip, gzip, gzip, foo",
+      "body": "H4sIAAAAAAAAA8tIzcnJV0gqAgDI6p4uCAAAAA==",
+      "text": "\u001f�\b\u0000\u0000\u0000\u0000\u0000\u0000\u0003�H���WH*\u0002\u0000��.\b\u0000\u0000\u0000",
+      "isError": false
+    },
+    {
+      "name": "six unknown",
+      "encoding": "foo, foo, foo, foo, foo, foo",
+      "body": "aGVsbG8gYnI=",
+      "text": "Unable to fetch http://fixture.invalid/40: fetch failed",
+      "isError": true
+    },
+    {
+      "name": "corrupt zstd",
+      "encoding": "zstd",
+      "body": "bm90IHpzdGQgYXQgYWxs",
+      "text": "Unable to fetch http://fixture.invalid/41: terminated",
+      "isError": true
+    },
+    {
+      "name": "204 with encoding",
+      "encoding": "gzip",
+      "status": 204,
+      "body": "",
+      "text": "",
+      "isError": false
     }
   ],
   "knownGaps": [

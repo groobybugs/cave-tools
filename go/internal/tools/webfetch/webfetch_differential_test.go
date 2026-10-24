@@ -758,6 +758,7 @@ func TestURLUserInfoCredentials(t *testing.T) {
 type contentEncodingFixture struct {
 	Name     string `json:"name"`
 	Encoding string `json:"encoding"`
+	Status   int    `json:"status"`
 	Body     string `json:"body"`
 	Text     string `json:"text"`
 	IsError  bool   `json:"isError"`
@@ -810,6 +811,9 @@ func serveContentEncodingFixtures(t *testing.T, cases []contentEncodingFixture, 
 		}
 		w.Header().Set("content-type", "text/plain")
 		w.Header().Set("content-encoding", cases[index].Encoding)
+		if cases[index].Status != 0 {
+			w.WriteHeader(cases[index].Status)
+		}
 		_, _ = w.Write(bodies[index])
 	}))
 	t.Cleanup(server.Close)
