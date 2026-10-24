@@ -841,8 +841,8 @@ func TestContentEncodingFixtures(t *testing.T) {
 }
 
 // TestContentEncodingZstdKnownGap pins the remaining transport gap: Node 24
-// undici decodes Zstandard, Go has no zstd decoder and passes the bytes
-// through. See known-gaps.md.
+// undici decodes Zstandard, Go cannot, so Go fails the body as "terminated"
+// rather than returning compressed bytes as text. See known-gaps.md.
 func TestContentEncodingZstdKnownGap(t *testing.T) {
 	gaps := loadContentEncodingFixtures(t, "knownGaps")
 	bodies := encodeFixtureBodies(t, gaps)
@@ -853,11 +853,15 @@ func TestContentEncodingZstdKnownGap(t *testing.T) {
 				"url":    server.URL + "/" + strconv.Itoa(index),
 				"format": "text",
 			})
-			if result.IsError {
-				t.Fatalf("isError: %s", resultText(t, result))
+			if !result.IsError {
+				t.Fatalf("go did not fail on undecodable zstd: %s", resultText(t, result))
 			}
-			if got := resultText(t, result); got == testCase.Text {
-				t.Fatalf("Go decoded Zstandard; update known-gaps.md and this test")
+			want := "Unable to fetch " + server.URL + "/" + strconv.Itoa(index) + ": terminated"
+			if got := resultText(t, result); got != want {
+				t.Fatalf("text = %q, want %q", got, want)
+			}
+			if testCase.Text == want {
+				t.Fatalf("fixture text equals the Go error; the gap may have closed")
 			}
 		})
 	}

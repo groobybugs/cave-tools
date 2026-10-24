@@ -44,7 +44,7 @@ func ContentEncodings(header http.Header) ([]string, error) {
 	codings := make([]string, 0, len(tokens))
 	for _, token := range tokens {
 		switch coding := strings.ToLower(strings.TrimSpace(token)); coding {
-		case "gzip", "x-gzip", "deflate", "br":
+		case "gzip", "x-gzip", "deflate", "br", "zstd":
 			codings = append(codings, coding)
 		default:
 			return nil, nil
@@ -147,9 +147,37 @@ func decodeLayer(body io.Reader, encoding string) (io.Reader, func(), error) {
 		return &tolerantReader{reader: reader}, func() { _ = reader.Close() }, nil
 	case "br":
 		return &tolerantBrotliReader{reader: brotli.NewReader(body)}, func() {}, nil
+	case "zstd":
+		// Node 24 undici decodes zstd; Go has no zstd decoder (no dependency
+		// was approved). Returning the compressed bytes as text would be
+		// garbage, so fail the read as "terminated" - the same error undici
+		// reports for a corrupt zstd stream. An empty body stays empty, which
+		// also matches undici. See known-gaps.md for the remaining difference.
+		return &zstdUnsupportedReader{body: body}, func() {}, nil
 	default:
 		return body, func() {}, nil
 	}
+}
+
+// zstdUnsupportedReader fails on the first byte of a body Go cannot decode.
+// Waiting for a byte (instead of failing at construction) keeps an empty body
+// empty and preserves the transport's own timeout error. The failure is sticky
+// because callers may probe the reader and retry the read.
+type zstdUnsupportedReader struct {
+	body   io.Reader
+	failed bool
+}
+
+func (reader *zstdUnsupportedReader) Read(buffer []byte) (int, error) {
+	if reader.failed {
+		return 0, ErrTerminated
+	}
+	count, err := reader.body.Read(buffer)
+	if count > 0 {
+		reader.failed = true
+		return 0, ErrTerminated
+	}
+	return 0, err
 }
 
 // isGzipHeader recognizes the gzip magic bytes (RFC 1952).

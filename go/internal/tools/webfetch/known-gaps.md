@@ -30,20 +30,50 @@ regardless of what the request advertised.
 - **Truncated streams** return the decompressed prefix without an error, as
   Node's streaming decoders do. Empty `gzip`, `deflate` and `br` bodies return
   an empty body.
+- **Corrupt zstd** fails as `terminated`, exactly like undici (see the
+  Zstandard section below).
 
 Fixtures captured from the TypeScript handlers live in
-`go/internal/tools/{webfetch,websearch}/testdata/content-encoding.json` and are
-replayed by `TestContentEncodingFixtures` and the parity-tagged
-`TestParityContentEncodingFixtures` / `TestParityBrotli` tests.
+`go/internal/tools/{webfetch,websearch}/testdata/content-encoding.json`. They
+are reproducible: `scripts/gen-content-encoding-fixtures.mjs` regenerates both
+files from the `dist/` handlers. A tool-independent corpus for the shared
+decoder lives in `go/internal/httpdecode/testdata/content-encoding.json` and is
+replayed by the package tests plus the parity-tagged differential test, which
+runs the same bodies through live undici `fetch`.
 
-## Remaining gap: Zstandard (`Content-Encoding: zstd`)
+## Remaining gap: valid Zstandard bodies (`Content-Encoding: zstd`)
 
 Node 24's undici decodes `zstd` (plain and stacked with the codings above). Go
 has no zstd decoder in the standard library and a zstd dependency was not
-approved, so a `zstd` response body passes through undecoded. This is visible
-only for a forced `zstd` header (it is not advertised), and it is pinned by
-`TestParityZstdKnownGap` plus `TestContentEncodingZstdKnownGap`. No zstd parity
-is claimed.
+approved.
+
+Go therefore recognizes `zstd` as a coding that it cannot decode and fails the
+body read as `terminated` instead of returning compressed bytes as text. That
+makes the *error* cases byte-for-byte identical to TypeScript:
+
+- a corrupt zstd stream (both report `terminated`);
+- an empty zstd body (both return an empty body);
+- a `zstd` stack whose other layers already fail (e.g. `gzip, zstd` with a
+  non-zstd body) still reports the same `terminated` error.
+
+The **only** remaining difference is a non-empty body that undici can actually
+decode: for a valid zstd frame (including a truncated frame that yields a
+prefix), TS returns the decoded text while Go reports
+`Unable to fetch <url>: terminated` (webfetch) or
+`Unable to search the web for <query>: terminated` (websearch). Failing loudly
+was chosen over returning compressed bytes as garbage. This is visible only for
+a forced `zstd` header (it is not advertised), and it is pinned by
+`TestParityZstdKnownGap` plus `TestContentEncodingZstdKnownGap` (both tools) and
+`TestDecodeKnownGaps` in `internal/httpdecode`.
+
+## Recorded pre-existing difference: Content-Length mismatch
+
+A response that declares a `Content-Length` above the tool cap while also using
+`Content-Encoding` is rejected before the body is read. Node 24 keeps the
+declared length on encoded responses, but undici's transport fails first, so TS
+reports `terminated`; Go reports `Response too large (exceeds 5MB limit)`
+(webfetch) or `websearch response exceeded 262144 bytes`. This behaviour is
+unchanged from `groobybugs/go-w5-int` and is recorded here rather than fixed.
 
 ## Resolution
 

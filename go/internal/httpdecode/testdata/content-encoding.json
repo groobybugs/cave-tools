@@ -150,7 +150,38 @@
       "encoding": "gzip",
       "body": "H4sIAAAAAAAAA8tIzcnJV0gqAgDI6p4uCAAAAB+LCAAAAAAAAAPLSM3JyVdIKgIAyOqeLggAAAA=",
       "decoded": "aGVsbG8gYnJoZWxsbyBicg=="
+    },
+    {
+      "name": "empty zstd",
+      "encoding": "zstd",
+      "body": "",
+      "decoded": ""
+    },
+    {
+      "name": "corrupt zstd",
+      "encoding": "zstd",
+      "body": "bm90IHpzdGQgYXQgYWxs",
+      "error": "terminated"
     }
   ],
-  "knownGaps": []
+  "knownGaps": [
+    {
+      "name": "zstd",
+      "encoding": "zstd",
+      "body": "KLUv/SAIQQAAaGVsbG8gYnI=",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "zstd gzip",
+      "encoding": "zstd, gzip",
+      "body": "H4sIAAAAAAAAA9PYqv9XgcORgSEjNScnXyGpCACi5kM9EQAAAA==",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "gzip zstd",
+      "encoding": "gzip, zstd",
+      "body": "KLUv/SAc4QAAH4sIAAAAAAAAA8tIzcnJV0gqAgDI6p4uCAAAAA==",
+      "decoded": "aGVsbG8gYnI="
+    }
+  ]
 }

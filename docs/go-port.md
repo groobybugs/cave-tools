@@ -654,10 +654,15 @@ needs a follow-up decision or stays a documented limit.
   (`Accept-Encoding: gzip, deflate`). Fixtures and the repo-level parity tests
   (`TestParityBrotli`, `TestParityContentEncodingFixtures`) cover this; see
   `go/internal/tools/webfetch/known-gaps.md`.
-- **Zstandard (`Content-Encoding: zstd`) remains a gap.** Node 24 undici decodes
-  zstd; Go has no zstd decoder and adding one was not approved, so those bodies
-  pass through undecoded. `TestParityZstdKnownGap` / `TestContentEncodingZstdKnownGap`
-  pin it. No zstd parity claim.
+- **Zstandard (`Content-Encoding: zstd`) is a narrow, loud gap.** Node 24
+  undici decodes zstd; Go has no zstd decoder (no dependency approved), so it
+  recognizes the coding and fails the body read as `terminated` instead of
+  returning compressed bytes as text. Corrupt zstd, empty zstd bodies and
+  already-failing stacks match TS byte-for-byte; the only remaining difference
+  is a non-empty *valid* zstd body, where TS returns decoded text and Go
+  reports `terminated`. Pinned by `TestParityZstdKnownGap`,
+  `TestContentEncodingZstdKnownGap` and `internal/httpdecode`. See
+  `go/internal/tools/webfetch/known-gaps.md`.
 - `daemon-client` models only text/image/resource content. An unknown MCP
   content-block type in a daemon reply is reported as connection-lost (never
   retried) instead of being passed through as arbitrary JSON. No cave-tools
