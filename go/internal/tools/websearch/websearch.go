@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/andybalholm/brotli"
 	"github.com/groobybugs/cave-tools/go/internal/compression"
 	"github.com/groobybugs/cave-tools/go/internal/jsre"
 	"github.com/groobybugs/cave-tools/go/internal/runtime"
@@ -71,9 +72,9 @@ const (
 	// maxRedirects is Node fetch's redirect limit (undici follows 20 hops and
 	// fails the request that would need a 21st).
 	maxRedirects = 20
-	// acceptEncoding is what Node fetch advertises. "br" is not advertised:
-	// the standard library has no Brotli decoder and no new dependency is
-	// allowed.
+	// acceptEncoding is what Node fetch advertises. Brotli is decoded on the
+	// response side, but "br" is deliberately not advertised (Node fetch does
+	// not advertise it either).
 	acceptEncoding = "gzip, deflate"
 )
 
@@ -110,34 +111,44 @@ func sameOrigin(a, b *url.URL) bool {
 	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
 }
 
-// contentEncoding normalizes the Content-Encoding header; an empty result means
-// no decoding is needed.
-func contentEncoding(header http.Header) string {
-	value := strings.ToLower(strings.TrimSpace(header.Get("Content-Encoding")))
-	if value == "" || value == "identity" {
-		return ""
+// maxContentEncodings is undici's cap on stacked Content-Encoding codings.
+const maxContentEncodings = 5
+
+// contentEncodings parses the Content-Encoding header into codings in the order
+// they were applied, or nil when the body must pass through unchanged.
+//
+// Node's fetch rejects more than five codings before it exposes the response.
+// A coding it cannot decode (identity, an empty token, an unknown token, or
+// zstd on Node 24) makes it skip decoding entirely instead of failing.
+func contentEncodings(header http.Header) ([]string, error) {
+	value := strings.TrimSpace(strings.Join(header.Values("Content-Encoding"), ","))
+	if value == "" {
+		return nil, nil
 	}
-	return value
-}
-
-// supportedEncoding reports whether decodedBody can decode the encoding.
-func supportedEncoding(encoding string) bool {
-	switch encoding {
-	case "gzip", "x-gzip", "deflate":
-		return true
-	default:
-		return false
+	tokens := strings.Split(value, ",")
+	if len(tokens) > maxContentEncodings {
+		return nil, errFetchFailed
 	}
+	codings := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		switch coding := strings.ToLower(strings.TrimSpace(token)); coding {
+		case "gzip", "x-gzip", "deflate", "br":
+			codings = append(codings, coding)
+		default:
+			return nil, nil
+		}
+	}
+	return codings, nil
 }
 
-// tolerantGzipReader matches Node's zlib streaming: a body cut before the
-// trailer yields the decompressed prefix without an error, while checksum and
-// header errors still fail the read as "terminated".
-type tolerantGzipReader struct {
-	reader *gzip.Reader
+// tolerantReader matches Node's streaming decoders: a body cut before the
+// trailer yields the decompressed prefix without an error, while checksum,
+// header and Brotli format errors still fail the read as "terminated".
+type tolerantReader struct {
+	reader io.Reader
 }
 
-func (reader *tolerantGzipReader) Read(buffer []byte) (int, error) {
+func (reader *tolerantReader) Read(buffer []byte) (int, error) {
 	count, err := reader.reader.Read(buffer)
 	if errors.Is(err, io.ErrUnexpectedEOF) {
 		err = io.EOF
@@ -145,22 +156,67 @@ func (reader *tolerantGzipReader) Read(buffer []byte) (int, error) {
 	return count, err
 }
 
-// decodedBody wraps a response body with the matching standard-library
-// decompressor. Unsupported encodings (notably "br") pass through unchanged:
-// Brotli has no standard-library decoder and no new dependency is allowed.
-func decodedBody(body io.Reader, encoding string) (io.Reader, func(), error) {
+// tolerantBrotliReader matches Node's Brotli decoder: a truncated stream yields
+// its decompressed prefix, and bytes after the end of the stream (including a
+// second stream) are ignored rather than reported as an error.
+type tolerantBrotliReader struct {
+	reader *brotli.Reader
+}
+
+func (reader *tolerantBrotliReader) Read(buffer []byte) (int, error) {
+	count, err := reader.reader.Read(buffer)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return count, io.EOF
+	}
+	// brotli.errExcessiveInput is unexported; Go has no sentinel to match.
+	if err != nil && err.Error() == "brotli: excessive input" {
+		return count, io.EOF
+	}
+	return count, err
+}
+
+// decodedBody wraps a response body with the decoders for the codings, applying
+// them in reverse order because the last coding was applied last. An empty
+// coding list returns the body unchanged.
+func decodedBody(body io.Reader, codings []string) (io.Reader, func(), error) {
+	reader := body
+	closers := make([]func(), 0, len(codings))
+	closeAll := func() {
+		for index := len(closers) - 1; index >= 0; index-- {
+			closers[index]()
+		}
+	}
+	for index := len(codings) - 1; index >= 0; index-- {
+		decoded, closeFn, err := decodeLayer(reader, codings[index])
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
+		reader = decoded
+		closers = append(closers, closeFn)
+	}
+	return reader, closeAll, nil
+}
+
+// decodeLayer wraps a body with the decoder for one Content-Encoding coding.
+func decodeLayer(body io.Reader, encoding string) (io.Reader, func(), error) {
 	switch encoding {
 	case "gzip", "x-gzip":
-		reader, err := gzip.NewReader(body)
+		buffered := bufio.NewReader(body)
+		header, _ := buffered.Peek(2)
+		reader, err := gzip.NewReader(buffered)
 		if err != nil {
-			// Node treats an empty/incomplete gzip header as an empty body.
+			// Node treats an empty or incomplete gzip header as an empty body,
+			// but a full header whose magic bytes are wrong fails the stream.
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				if len(header) >= 2 && !isGzipHeader(header) {
+					return nil, nil, errTerminated
+				}
 				return strings.NewReader(""), func() {}, nil
 			}
 			return nil, nil, errTerminated
 		}
-		tolerant := &tolerantGzipReader{reader: reader}
-		return tolerant, func() { _ = reader.Close() }, nil
+		return &tolerantReader{reader: reader}, func() { _ = reader.Close() }, nil
 	case "deflate":
 		buffered := bufio.NewReader(body)
 		header, _ := buffered.Peek(2)
@@ -169,15 +225,24 @@ func decodedBody(body io.Reader, encoding string) (io.Reader, func(), error) {
 			if err != nil {
 				return nil, nil, errTerminated
 			}
-			return reader, func() { _ = reader.Close() }, nil
+			tolerant := &tolerantReader{reader: reader}
+			return tolerant, func() { _ = reader.Close() }, nil
 		}
 		// HTTP "deflate" is zlib-wrapped by the spec, but raw DEFLATE is
-		// common; Node's fetch accepts both.
+		// common; Node's fetch accepts both. Like gzip, a truncated stream
+		// yields its decompressed prefix without an error.
 		reader := flate.NewReader(buffered)
-		return reader, func() { _ = reader.Close() }, nil
+		return &tolerantReader{reader: reader}, func() { _ = reader.Close() }, nil
+	case "br":
+		return &tolerantBrotliReader{reader: brotli.NewReader(body)}, func() {}, nil
 	default:
 		return body, func() {}, nil
 	}
+}
+
+// isGzipHeader recognizes the gzip magic bytes (RFC 1952).
+func isGzipHeader(header []byte) bool {
+	return len(header) >= 2 && header[0] == 0x1F && header[1] == 0x8B
 }
 
 // isZlibHeader recognizes the two-byte zlib wrapper (RFC 1950).
@@ -349,16 +414,18 @@ func collectBoundedResponse(response *http.Response) (string, error) {
 			return "", fmt.Errorf("websearch response exceeded %d bytes", MaxResponseBytes)
 		}
 	}
-	encoding := contentEncoding(response.Header)
-	decoding := supportedEncoding(encoding)
+	codings, err := contentEncodings(response.Header)
+	if err != nil {
+		return "", err
+	}
 	// Node's Response can have a null body; treat it as empty so the caller
 	// returns NO_RESULTS instead of panicking.
 	if response.Body == nil {
 		return decodeNodeUTF8(nil), nil
 	}
 	body := io.Reader(response.Body)
-	if encoding != "" {
-		decoded, closeDecoder, err := decodedBody(response.Body, encoding)
+	if len(codings) > 0 {
+		decoded, closeDecoder, err := decodedBody(response.Body, codings)
 		if err != nil {
 			return "", err
 		}
@@ -371,7 +438,7 @@ func collectBoundedResponse(response *http.Response) (string, error) {
 		return "", fmt.Errorf("websearch response exceeded %d bytes", MaxResponseBytes)
 	}
 	if err != nil {
-		if decoding {
+		if len(codings) > 0 {
 			return "", errTerminated
 		}
 		return "", err
@@ -408,6 +475,12 @@ func callMcp(ctx context.Context, url string, tool string, args any, headers map
 		return "", false, errFetchFailed
 	}
 	defer func() { _ = response.Body.Close() }()
+
+	// Node fetch rejects an over-stacked Content-Encoding before the response
+	// is exposed, so this precedes the status check.
+	if _, err := contentEncodings(response.Header); err != nil {
+		return "", false, err
+	}
 
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return "", false, fmt.Errorf("websearch request failed with HTTP %d", response.StatusCode)

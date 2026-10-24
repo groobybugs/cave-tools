@@ -69,9 +69,9 @@ tests use short runtime dirs so they exercise real separate sockets.
   a gate because the documented busy-drop is nondeterministic (Go lost 2/30,
   TS 0/30 on this machine).
 - Accepted deviations remain accepted and are not normalized into the suite:
-  Brotli/stacked `Content-Encoding`, ICU/`localeCompare` ordering outside the
-  covered fixtures, lone-surrogate JSON, unknown MCP content-block types, and
-  malformed `tools/call` `params.name` protocol text.
+  zstd `Content-Encoding`, ICU/`localeCompare` ordering outside the covered
+  fixtures, lone-surrogate JSON, unknown MCP content-block types, and malformed
+  `tools/call` `params.name` protocol text.
 
 ## Not exercised (reported, not waived)
 

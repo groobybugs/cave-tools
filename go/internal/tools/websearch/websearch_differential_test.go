@@ -6,12 +6,16 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -814,6 +818,105 @@ func TestGzipBodyErrors(t *testing.T) {
 			}
 			if got := resultText(t, result); got != test.want {
 				t.Fatalf("text = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+// contentEncodingFixture is one Node-generated Content-Encoding case.
+type contentEncodingFixture struct {
+	Name     string `json:"name"`
+	Encoding string `json:"encoding"`
+	Body     string `json:"body"`
+	Text     string `json:"text"`
+	IsError  bool   `json:"isError"`
+}
+
+// loadContentEncodingFixtures reads the checked-in corpus captured by running
+// dist/tools/websearch.js against a local server (see content-encoding.json).
+func loadContentEncodingFixtures(t *testing.T, key string) []contentEncodingFixture {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "content-encoding.json"))
+	if err != nil {
+		t.Fatalf("content-encoding fixture: %v", err)
+	}
+	var file struct {
+		GeneratedBy string                   `json:"generatedBy"`
+		Cases       []contentEncodingFixture `json:"cases"`
+		KnownGaps   []contentEncodingFixture `json:"knownGaps"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatalf("content-encoding fixture: %v", err)
+	}
+	if key == "knownGaps" {
+		return file.KnownGaps
+	}
+	return file.Cases
+}
+
+// encodeFixtureBodies decodes the base64 bodies from a fixture list.
+func encodeFixtureBodies(t *testing.T, cases []contentEncodingFixture) [][]byte {
+	t.Helper()
+	bodies := make([][]byte, len(cases))
+	for index, testCase := range cases {
+		body, err := base64.StdEncoding.DecodeString(testCase.Body)
+		if err != nil {
+			t.Fatalf("%s body: %v", testCase.Name, err)
+		}
+		bodies[index] = body
+	}
+	return bodies
+}
+
+// TestContentEncodingFixtures replays the Node Content-Encoding corpus over the
+// websearch JSON-RPC path: brotli, stacked codings, passthrough and errors.
+func TestContentEncodingFixtures(t *testing.T) {
+	cases := loadContentEncodingFixtures(t, "cases")
+	bodies := encodeFixtureBodies(t, cases)
+	for index, testCase := range cases {
+		t.Run(testCase.Name, func(t *testing.T) {
+			installFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("content-type", "application/json")
+				w.Header().Set("content-encoding", testCase.Encoding)
+				_, _ = w.Write(bodies[index])
+			}))
+			result := run(t, map[string]string{}, map[string]any{
+				"query": "abc", "provider": "exa", "timeout": float64(5),
+			})
+			if got := resultText(t, result); got != testCase.Text {
+				t.Fatalf("text = %q, want %q", got, testCase.Text)
+			}
+			if result.IsError != testCase.IsError {
+				t.Fatalf("isError = %v, want %v", result.IsError, testCase.IsError)
+			}
+		})
+	}
+}
+
+// TestContentEncodingZstdKnownGap pins the remaining transport gap: Node 24
+// undici decodes Zstandard, Go has no zstd decoder and passes the bytes
+// through, which reads as no search results. See known-gaps.md.
+func TestContentEncodingZstdKnownGap(t *testing.T) {
+	gaps := loadContentEncodingFixtures(t, "knownGaps")
+	bodies := encodeFixtureBodies(t, gaps)
+	for index, testCase := range gaps {
+		t.Run(testCase.Name, func(t *testing.T) {
+			installFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("content-type", "application/json")
+				w.Header().Set("content-encoding", testCase.Encoding)
+				_, _ = w.Write(bodies[index])
+			}))
+			result := run(t, map[string]string{}, map[string]any{
+				"query": "abc", "provider": "exa", "timeout": float64(5),
+			})
+			if result.IsError {
+				t.Fatalf("isError: %s", resultText(t, result))
+			}
+			if got := resultText(t, result); got == testCase.Text {
+				t.Fatalf("Go decoded Zstandard; update known-gaps.md and this test")
+			}
+			if got := resultText(t, result); got != NoResults {
+				t.Fatalf("text = %q, want %q", got, NoResults)
 			}
 		})
 	}

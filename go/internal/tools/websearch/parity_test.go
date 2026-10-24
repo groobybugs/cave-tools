@@ -766,3 +766,96 @@ func TestParityGzipBodyErrors(t *testing.T) {
 		})
 	}
 }
+
+// assertParity runs the TS and Go websearch handlers and requires equal JSON.
+func assertParity(t *testing.T, root string, args map[string]any, fetchBase string) {
+	t.Helper()
+	tsJSON, _ := runTS(t, root, args, nil, fetchBase)
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("args: %v", err)
+	}
+	var goArgs map[string]any
+	if err := json.Unmarshal(encoded, &goArgs); err != nil {
+		t.Fatalf("args: %v", err)
+	}
+	goResult := run(t, map[string]string{}, goArgs)
+	goJSON, err := json.Marshal(goResult)
+	if err != nil {
+		t.Fatalf("go marshal: %v", err)
+	}
+	var tsValue, goValue any
+	if err := json.Unmarshal([]byte(tsJSON), &tsValue); err != nil {
+		t.Fatalf("ts result: %v\n%s", err, tsJSON)
+	}
+	if err := json.Unmarshal(goJSON, &goValue); err != nil {
+		t.Fatalf("go result: %v", err)
+	}
+	if !reflect.DeepEqual(tsValue, goValue) {
+		t.Fatalf("TS and Go disagree\n TS: %s\n Go: %s", tsJSON, goJSON)
+	}
+}
+
+// TestParityContentEncodingFixtures replays the Node-generated Content-Encoding
+// corpus against the TS websearch handler, including stacked codings and
+// unsupported-token passthrough.
+func TestParityContentEncodingFixtures(t *testing.T) {
+	root := repoRoot(t)
+	if _, err := os.Stat(filepath.Join(root, "dist", "tools", "websearch.js")); err != nil {
+		t.Skip("dist/tools/websearch.js missing; run pnpm build")
+	}
+	cases := loadContentEncodingFixtures(t, "cases")
+	bodies := encodeFixtureBodies(t, cases)
+	for index, testCase := range cases {
+		t.Run(testCase.Name, func(t *testing.T) {
+			transport := installFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("content-type", "application/json")
+				w.Header().Set("content-encoding", testCase.Encoding)
+				_, _ = w.Write(bodies[index])
+			}))
+			args := map[string]any{"query": "abc", "provider": "exa", "timeout": float64(5)}
+			assertParity(t, root, args, "http://"+transport.base.Host)
+		})
+	}
+}
+
+// TestParityZstdKnownGap pins the remaining transport gap: Node 24 undici
+// decodes Zstandard and Go cannot without another dependency.
+func TestParityZstdKnownGap(t *testing.T) {
+	root := repoRoot(t)
+	if _, err := os.Stat(filepath.Join(root, "dist", "tools", "websearch.js")); err != nil {
+		t.Skip("dist/tools/websearch.js missing; run pnpm build")
+	}
+	gaps := loadContentEncodingFixtures(t, "knownGaps")
+	bodies := encodeFixtureBodies(t, gaps)
+	for index, testCase := range gaps {
+		t.Run(testCase.Name, func(t *testing.T) {
+			transport := installFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("content-type", "application/json")
+				w.Header().Set("content-encoding", testCase.Encoding)
+				_, _ = w.Write(bodies[index])
+			}))
+			args := map[string]any{"query": "abc", "provider": "exa", "timeout": float64(5)}
+			tsJSON, _ := runTS(t, root, args, nil, "http://"+transport.base.Host)
+			var tsResult struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			}
+			if err := json.Unmarshal([]byte(tsJSON), &tsResult); err != nil {
+				t.Fatalf("ts result: %v\n%s", err, tsJSON)
+			}
+			if tsResult.IsError || len(tsResult.Content) != 1 || tsResult.Content[0].Text != testCase.Text {
+				t.Skipf("Node does not decode zstd: %s", tsJSON)
+			}
+			result := run(t, map[string]string{}, args)
+			if result.IsError {
+				t.Fatalf("go isError: %s", resultText(t, result))
+			}
+			if got := resultText(t, result); got == tsResult.Content[0].Text {
+				t.Fatalf("Go decoded Zstandard; update known-gaps.md and this test")
+			}
+		})
+	}
+}
