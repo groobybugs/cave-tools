@@ -264,6 +264,15 @@ Set `CAVE_TOOLS_DAEMON=1` (in the MCP server's env and/or your shell) to run eve
 - Per client: each call runs with the caller's cwd and environment (PATH, tokens, `CAVE_TOOLS_MODE`, …); relative paths resolve against the caller's cwd; read stubs, re-read diffs and job listings are namespaced per connection; stats get one row per client process.
 - `cave-tools daemon status` / `cave-tools daemon stop`.
 
+### MCP Tasks (Go server)
+
+The Go MCP server supports the MCP Tasks extension (`io.modelcontextprotocol/tasks`, protocol 2026-07-28). When a client declares Tasks on a `cave__bash` call and the command is still running after 10 s, the server answers with a task handle and the command keeps running; the client polls `tasks/get` for the result. Claude Code 2.1.304+ does this in interactive sessions, so a long `cave__bash` call moves to `/tasks` and its result arrives as a task notification.
+
+- Clients that don't declare Tasks (opencode, Codex, legacy `initialize` handshakes) always get a plain result. The extension is advertised only in `server/discover`.
+- `tasks/cancel` (stopping the task in `/tasks`) kills the command's process group. With `CAVE_TOOLS_DAEMON=1` the cancel marks the task cancelled but does not reach the daemon's process.
+- Finished tasks stay answerable for 1 h. Tasks live in the MCP server process: if it exits, an unfinished task is lost.
+- `CAVE_TOOLS_TASKS=0` turns it off. `CAVE_TOOLS_TASK_AFTER_MS` changes the 10 s threshold.
+
 ## Usage Guidance For Agents
 
 Use this instruction block in agent rules:

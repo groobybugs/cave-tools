@@ -425,6 +425,20 @@ func backgroundLogFile(fd int) *os.File {
 	return file
 }
 
+type killOnCancelKey struct{}
+
+// WithKillOnCancel marks ctx so RunCommand kills the process group when ctx
+// is canceled. Plain tool calls never set it (TS parity: a canceled request
+// does not stop the command); MCP task cancellation does.
+func WithKillOnCancel(ctx context.Context) context.Context {
+	return context.WithValue(ctx, killOnCancelKey{}, true)
+}
+
+func killOnCancel(ctx context.Context) bool {
+	marked, _ := ctx.Value(killOnCancelKey{}).(bool)
+	return marked
+}
+
 // port of src/runtime/process.ts:runCommand
 func RunCommand(ctx context.Context, command string, options RunCommandOptions) (RunCommandResult, error) {
 	// Node rejects an empty `file` before shell handling, so the shell never
@@ -498,6 +512,22 @@ func RunCommand(ctx context.Context, command string, options RunCommandOptions) 
 				terminateProcess(pid, signalKill)
 			}))
 		}))
+	}
+
+	if killOnCancel(ctx) {
+		stopWatch := context.AfterFunc(ctx, func() {
+			if finished.isSet() {
+				return
+			}
+			terminateProcess(pid, signalTerm)
+			addTimer(time.AfterFunc(time.Duration(forceKillAfterMs)*time.Millisecond, func() {
+				if finished.isSet() {
+					return
+				}
+				terminateProcess(pid, signalKill)
+			}))
+		})
+		defer stopWatch()
 	}
 
 	waitErr := cmd.Wait()

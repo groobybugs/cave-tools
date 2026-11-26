@@ -73,20 +73,37 @@ func marshalJSONNoEscape(value any) ([]byte, error) {
 // newMCPServer builds the MCP server and installs the list/call handlers.
 // port of src/index.ts:new Server(...)
 func newMCPServer(version string) *mcp.Server {
+	// TS advertises capabilities.tools = {} (no listChanged).
+	capabilities := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
+	if tasksEnabled() {
+		capabilities.AddExtension(tasksExtension, map[string]any{})
+	}
 	server := mcp.NewServer(
 		&mcp.Implementation{Name: serverName, Version: version},
-		&mcp.ServerOptions{
-			// TS advertises capabilities.tools = {} (no listChanged).
-			Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
-		},
+		&mcp.ServerOptions{Capabilities: capabilities},
 	)
+	if tasksEnabled() {
+		if err := registerTaskMethods(server); err != nil {
+			panic(err) // only fails if a name shadows a standard method
+		}
+	}
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			switch method {
+			case "initialize":
+				// Extensions are a 2026-07-28 (server/discover) feature. The
+				// legacy handshake stays byte-identical to TS.
+				result, err := next(ctx, method, req)
+				if init, ok := result.(*mcp.InitializeResult); ok && init.Capabilities != nil {
+					caps := *init.Capabilities
+					caps.Extensions = nil
+					init.Capabilities = &caps
+				}
+				return result, err
 			case "tools/list":
 				return &mcpToolListResult{Tools: listToolsForRequest(ctx)}, nil
 			case "tools/call":
-				result, err := callToolForRequest(ctx, req)
+				result, err := callToolMaybeTask(ctx, req)
 				if err == nil {
 					// Keep the statusline badge fresh in-process instead of
 					// spawning `status --emit-statusline` per tool call.
