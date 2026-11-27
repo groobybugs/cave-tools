@@ -3705,6 +3705,28 @@ process.exit(1);
   }
 
   {
+    console.log("Testing enforce mode lets built-in Read open session scratchpad files:");
+    const root = mkdtempSync("/tmp/ctr-");
+    writeFileSync(join(root, ".cave-tools-active"), "enforce");
+    const script = join(process.cwd(), "claude", "hooks", "cave-tools-redirect.sh");
+    const read = (file_path) => spawnSync("bash", [script], {
+      encoding: "utf8",
+      input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path } }),
+      env: { ...process.env, CLAUDE_CONFIG_DIR: root },
+    }).stdout;
+    try {
+      // Artifact tool saves the live page here and requires a built-in Read before republishing.
+      assert.doesNotMatch(read("/tmp/claude-1000/-home-u-proj/abc-123/scratchpad/artifact/index.html"), /deny/);
+      assert.doesNotMatch(read("/var/folders/x/T/claude-501/-p/s/scratchpad/page.html"), /deny/);
+      assert.match(read("/home/u/proj/src/index.ts"), /deny/, "project files still redirected");
+      assert.match(read("/tmp/claude-1000/p/s/scratchpad/../../../../etc/passwd"), /deny/, "no .. escape");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    console.log("enforce scratchpad Read tests passed\n");
+  }
+
+  {
     console.log("Testing Claude installer wires native Bash hooks:");
     const home = mkdtempSync("/tmp/cti-");
     try {

@@ -162,6 +162,12 @@ case "$TOOL" in
     case "$FPATH" in
       *.png|*.jpg|*.jpeg|*.gif|*.webp|*.bmp|*.ico|*.pdf|*.svg) exit 0 ;;
     esac
+    # Claude Code session scratchpad: harness tools (e.g. Artifact republish)
+    # require a built-in Read of files they saved there.
+    case "$FPATH" in
+      *..*) ;;
+      */claude-[0-9]*/*/scratchpad/*) exit 0 ;;
+    esac
     deny "Use cave__read instead of Read/read_file — optimized drop-in (dedup + line budgets)."
     ;;
   Grep)
