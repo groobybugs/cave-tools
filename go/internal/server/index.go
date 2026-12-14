@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -25,6 +26,11 @@ const (
 	serverName = "cave-tools"
 	// bootLine is the exact stderr line TS prints after connecting stdio.
 	bootLine = "Cave Tools MCP server running on stdio"
+	// minModernProtocolVersion is the SEP-2575 revision requiring resultType
+	// (and cache metadata on tools/list) in responses.
+	minModernProtocolVersion = "2026-07-28"
+	completeResultType       = "complete"
+	defaultCacheScope        = "public"
 )
 
 // mcpToolListResult keeps the TS tool order and the ToolDefinition field order
@@ -32,7 +38,10 @@ const (
 // by name, which would break the published order.
 type mcpToolListResult struct {
 	mcp.ResultBase
-	Tools []types.ToolDefinition `json:"tools"`
+	ResultType string                 `json:"resultType,omitempty"`
+	TTLMs      *int                   `json:"ttlMs,omitempty"`
+	CacheScope string                 `json:"cacheScope,omitempty"`
+	Tools      []types.ToolDefinition `json:"tools"`
 }
 
 // mcpToolCallResult marshals content blocks directly from types.Content, so
@@ -40,17 +49,20 @@ type mcpToolListResult struct {
 // and uses a different key order).
 type mcpToolCallResult struct {
 	mcp.ResultBase
-	Content []types.Content `json:"content"`
-	IsError bool            `json:"isError,omitempty"`
+	ResultType string          `json:"resultType,omitempty"`
+	Content    []types.Content `json:"content"`
+	IsError    bool            `json:"isError,omitempty"`
 }
 
-// MarshalJSON keeps the TS ToolResult field order: content, isError, _meta.
+// MarshalJSON keeps the TS ToolResult field order: content, isError, _meta
+// (plus resultType when serving >= 2026-07-28).
 func (r *mcpToolCallResult) MarshalJSON() ([]byte, error) {
 	wire := struct {
-		Content []types.Content `json:"content"`
-		IsError bool            `json:"isError,omitempty"`
-		Meta    map[string]any  `json:"_meta,omitempty"`
-	}{Content: r.Content, IsError: r.IsError, Meta: r.Meta}
+		ResultType string          `json:"resultType,omitempty"`
+		Content    []types.Content `json:"content"`
+		IsError    bool            `json:"isError,omitempty"`
+		Meta       map[string]any  `json:"_meta,omitempty"`
+	}{ResultType: r.ResultType, Content: r.Content, IsError: r.IsError, Meta: r.Meta}
 	if wire.Content == nil {
 		wire.Content = []types.Content{}
 	}
@@ -101,10 +113,20 @@ func newMCPServer(version string) *mcp.Server {
 				}
 				return result, err
 			case "tools/list":
-				return &mcpToolListResult{Tools: listToolsForRequest(ctx)}, nil
+				res := &mcpToolListResult{Tools: listToolsForRequest(ctx)}
+				if usesModernProtocol(req) {
+					ttl := 0
+					res.ResultType = completeResultType
+					res.TTLMs = &ttl
+					res.CacheScope = defaultCacheScope
+				}
+				return res, nil
 			case "tools/call":
 				result, err := callToolMaybeTask(ctx, req)
 				if err == nil {
+					if r, ok := result.(*mcpToolCallResult); ok && r != nil && usesModernProtocol(req) {
+						r.ResultType = completeResultType
+					}
 					// Keep the statusline badge fresh in-process instead of
 					// spawning `status --emit-statusline` per tool call.
 					// Debounced and off the response path.
@@ -117,6 +139,27 @@ func newMCPServer(version string) *mcp.Server {
 		}
 	})
 	return server
+}
+
+// usesModernProtocol reports whether the incoming request carries a SEP-2575
+// per-request protocolVersion >= 2026-07-28 in params._meta.
+func usesModernProtocol(req mcp.Request) bool {
+	if req == nil {
+		return false
+	}
+	params := req.GetParams()
+	if params == nil {
+		return false
+	}
+	if v := reflect.ValueOf(params); v.Kind() == reflect.Ptr && v.IsNil() {
+		return false
+	}
+	meta := params.GetMeta()
+	if meta == nil {
+		return false
+	}
+	version, ok := meta[mcp.MetaKeyProtocolVersion].(string)
+	return ok && version >= minModernProtocolVersion
 }
 
 // listToolsForRequest mirrors the TS list handler: daemon list first when

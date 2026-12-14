@@ -571,3 +571,107 @@ func TestDecodeCallArgumentsNumberOverflow(t *testing.T) {
 		t.Fatalf("normal args = %#v", normal)
 	}
 }
+
+func TestMCPPipeModernProtocol20260728(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CAVE_TOOLS_DATA_DIR", filepath.Join(dir, "data"))
+	t.Setenv("CAVE_TOOLS_DAEMON", "0")
+	t.Setenv("CAVE_TOOLS_PROFILE", "full")
+	pipe := startMCPPipe(t)
+
+	modernMeta := map[string]any{
+		"io.modelcontextprotocol/protocolVersion":    "2026-07-28",
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+		"sessionID": "modern-1",
+	}
+
+	discover := pipe.call(t, 1, "server/discover", map[string]any{"_meta": modernMeta})
+	discoverRes, ok := discover["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("server/discover response = %#v", discover)
+	}
+	if discoverRes["resultType"] != "complete" {
+		t.Fatalf("discover resultType = %#v, want complete", discoverRes["resultType"])
+	}
+
+	list := pipe.call(t, 2, "tools/list", map[string]any{"_meta": modernMeta})
+	listRes, ok := list["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("tools/list response = %#v", list)
+	}
+	if listRes["resultType"] != "complete" {
+		t.Fatalf("tools/list resultType = %#v, want complete", listRes["resultType"])
+	}
+	if listRes["ttlMs"] != float64(0) {
+		t.Fatalf("tools/list ttlMs = %#v, want 0", listRes["ttlMs"])
+	}
+	if listRes["cacheScope"] != "public" {
+		t.Fatalf("tools/list cacheScope = %#v, want public", listRes["cacheScope"])
+	}
+	listMeta, _ := listRes["_meta"].(map[string]any)
+	if _, ok := listMeta["io.modelcontextprotocol/serverInfo"].(map[string]any); !ok {
+		t.Fatalf("tools/list _meta = %#v, want serverInfo", listMeta)
+	}
+	tools := listRes["tools"].([]any)
+	names := make([]string, len(tools))
+	for i, raw := range tools {
+		names[i] = raw.(map[string]any)["name"].(string)
+	}
+	if !reflect.DeepEqual(names, ToolNames) {
+		t.Fatalf("modern tools/list order = %v", names)
+	}
+
+	path := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(path, []byte("modern wire\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call := pipe.call(t, 3, "tools/call", map[string]any{
+		"name":      "cave__read",
+		"arguments": map[string]any{"file_path": path},
+		"_meta":     modernMeta,
+	})
+	callRes, ok := call["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("tools/call response = %#v", call)
+	}
+	if callRes["resultType"] != "complete" {
+		t.Fatalf("tools/call resultType = %#v, want complete", callRes["resultType"])
+	}
+	callMeta, _ := callRes["_meta"].(map[string]any)
+	if _, ok := callMeta["io.modelcontextprotocol/serverInfo"].(map[string]any); !ok {
+		t.Fatalf("tools/call _meta = %#v, want serverInfo", callMeta)
+	}
+	if got := firstText(t, callRes); got != "modern wire\n" {
+		t.Fatalf("tools/call text = %q", got)
+	}
+}
+
+func TestMCPPipeLegacyOmitsModernFields(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CAVE_TOOLS_DATA_DIR", filepath.Join(dir, "data"))
+	t.Setenv("CAVE_TOOLS_DAEMON", "0")
+	t.Setenv("CAVE_TOOLS_PROFILE", "full")
+	pipe := startMCPPipe(t)
+	pipe.initialize(t)
+
+	list := pipe.call(t, 2, "tools/list", map[string]any{})
+	listRes := list["result"].(map[string]any)
+	for _, key := range []string{"resultType", "ttlMs", "cacheScope"} {
+		if _, exists := listRes[key]; exists {
+			t.Fatalf("legacy tools/list unexpectedly contains %q: %#v", key, listRes)
+		}
+	}
+
+	path := filepath.Join(dir, "legacy.txt")
+	if err := os.WriteFile(path, []byte("legacy wire\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call := pipe.call(t, 3, "tools/call", map[string]any{
+		"name":      "cave__read",
+		"arguments": map[string]any{"file_path": path},
+	})
+	callRes := call["result"].(map[string]any)
+	if _, exists := callRes["resultType"]; exists {
+		t.Fatalf("legacy tools/call unexpectedly contains resultType: %#v", callRes)
+	}
+}
