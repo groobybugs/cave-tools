@@ -16,3 +16,7 @@ scripts/global-rules-backup/
 .claude/settings.local.json
 .codebase-memory/
 .rtk/
+
+# Local agent handoff notes
+[Hh][Aa][Nn][Dd][Oo][Ff][Ff].md
+[Hh][Aa][Nn][Dd][Oo][Ff][Ff][-_.]*.md
