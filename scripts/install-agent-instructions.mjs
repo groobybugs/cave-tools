@@ -1405,7 +1405,10 @@ function installSelectedTargets(targets) {
     installGeminiAndAntigravityRules();
   }
   if (keys.has('kiro')) installKiroRules();
-  if (keys.has('cursor')) installCursorRules();
+  if (keys.has('cursor')) {
+    installCursorHooks();
+    installCursorRules();
+  }
 }
 
 function installGeminiAndAntigravityRules() {
@@ -1645,6 +1648,126 @@ function installKiroRules() {
       readKiroSteeringFile(DISCIPLINE_RULES_PATH, DISCIPLINE_MARKER_BEGIN, DISCIPLINE_MARKER_END),
     );
   }
+}
+
+const CURSOR_JOB_HOOK_REF = 'cursor-job-notify.mjs';
+const CURSOR_JOB_HOOK_TIMEOUT_SEC = 5;
+
+function buildCursorJobHook(nodeBin) {
+  const jobScript = path.join(REPO_ROOT, 'scripts', CURSOR_JOB_HOOK_REF);
+  return {
+    command: `"${nodeBin}" "${jobScript}"`,
+    timeout: CURSOR_JOB_HOOK_TIMEOUT_SEC,
+  };
+}
+
+function isOwnCursorJobHook(handler) {
+  return typeof handler?.command === 'string' && handler.command.includes(CURSOR_JOB_HOOK_REF);
+}
+
+function stripCursorJobHooks(parsed) {
+  let removed = 0;
+  const roots = [parsed?.hooks, parsed].filter((root) =>
+    root && typeof root === 'object' && !Array.isArray(root));
+  for (const root of roots) {
+    for (const event of Object.keys(root)) {
+      if (!Array.isArray(root[event])) continue;
+      let changed = false;
+      const nextEntries = [];
+      for (const entry of root[event]) {
+        if (entry && typeof entry === 'object' && Array.isArray(entry.hooks)) {
+          const hooks = entry.hooks.filter((handler) => {
+            if (!isOwnCursorJobHook(handler)) return true;
+            removed += 1;
+            return false;
+          });
+          if (hooks.length === entry.hooks.length) nextEntries.push(entry);
+          else {
+            changed = true;
+            if (hooks.length > 0) nextEntries.push({ ...entry, hooks });
+          }
+        } else if (isOwnCursorJobHook(entry)) {
+          removed += 1;
+          changed = true;
+        } else {
+          nextEntries.push(entry);
+        }
+      }
+      if (!changed) continue;
+      if (nextEntries.length === 0) delete root[event];
+      else root[event] = nextEntries;
+    }
+  }
+  return removed;
+}
+
+function installCursorHooks() {
+  const cursorDir = path.join(HOME, '.cursor');
+  const hooksPath = path.join(cursorDir, 'hooks.json');
+  if (!fs.existsSync(cursorDir)) {
+    log(`skip (not installed): Cursor CLI → ${cursorDir}`);
+    return;
+  }
+
+  const nodeBin = nodeLauncher();
+  const handler = buildCursorJobHook(nodeBin);
+  const existing = fs.existsSync(hooksPath) ? fs.readFileSync(hooksPath, 'utf8') : null;
+  let parsed;
+  if (existing === null || existing.trim() === '') {
+    parsed = { version: 1, hooks: {} };
+  } else {
+    try {
+      parsed = JSON.parse(existing);
+    } catch (error) {
+      log(`skip (invalid JSON): ${hooksPath} — leaving existing file unchanged`);
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      log(`skip (invalid structure): ${hooksPath} — leaving existing file unchanged`);
+      return;
+    }
+  }
+  if (parsed.version === undefined) parsed.version = 1;
+  if (parsed.hooks === undefined) parsed.hooks = {};
+  if (!parsed.hooks || typeof parsed.hooks !== 'object' || Array.isArray(parsed.hooks)) {
+    log(`skip (invalid hooks structure): ${hooksPath} — leaving existing file unchanged`);
+    return;
+  }
+  for (const event of ['postToolUse', 'sessionStart']) {
+    if (parsed.hooks[event] !== undefined && !Array.isArray(parsed.hooks[event])) {
+      log(`skip (invalid ${event} structure): ${hooksPath} — leaving existing file unchanged`);
+      return;
+    }
+  }
+
+  const removedStale = stripCursorJobHooks(parsed);
+  if (!parsed.hooks || typeof parsed.hooks !== 'object' || Array.isArray(parsed.hooks)) {
+    parsed.hooks = {};
+  }
+  for (const event of ['postToolUse', 'sessionStart']) {
+    if (!Array.isArray(parsed.hooks[event])) parsed.hooks[event] = [];
+    const list = parsed.hooks[event];
+    const grouped = list.some((entry) => entry && typeof entry === 'object' && Array.isArray(entry.hooks));
+    list.push(grouped ? { hooks: [{ ...handler }] } : { ...handler });
+  }
+
+  const next = JSON.stringify(parsed, null, 2) + '\n';
+  if (existing === next) {
+    log(`unchanged: ${hooksPath} already has cave-tools job hooks`);
+    return;
+  }
+  backupOnce(hooksPath);
+  const action = existing === null ? 'create' : 'update';
+  if (DRY_RUN) {
+    trackPath(hooksPath, action);
+    log(`dry-run: would ${action} ${hooksPath}`);
+    return;
+  }
+  ensureDir(cursorDir);
+  fs.writeFileSync(hooksPath, next, { mode: 0o644 });
+  trackPath(hooksPath, action);
+  const stale = removedStale > 0 ? ` (replaced ${removedStale} stale job hook(s))` : '';
+  log(`${action === 'create' ? 'created' : 'updated'}: ${hooksPath}${stale}`);
 }
 
 // Cursor rules live in ~/.cursor/rules/*.mdc with YAML frontmatter. The

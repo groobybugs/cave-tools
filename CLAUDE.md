@@ -149,7 +149,7 @@ replacements over built-ins; use native shell where filtered.
 - `cave__read` instead of Read — dedup cache + line budgets.
 - `cave__grep`, `cave__find`, `cave__ls` instead of Grep/Glob/shell `ls`.
 - Native Bash is the default on Claude Code / opencode (auto-compressed through the CLI filter; never prefix `cave-tools`/`rtk`). Use `cave__bash` for RTK pre-rewrite or guaranteed failure compression.
-- `cave__bash_start`/`cave__bash_status`/`cave__bash_stop` for long jobs whose final output matters: continue other work when notifications are enabled; poll `cave__bash_status` (`wait` up to 60s) only if blocked or notifications are unavailable; never `sleep`-poll. A job whose shell fails to start reports exit 127 (never 0).
+- `cave__bash_start`/`cave__bash_status`/`cave__bash_stop` for long jobs whose final output matters: continue other work when notifications are enabled (Claude Code Tasks, Codex hook + next prompt, OpenCode plugin, Cursor CLI `~/.cursor/hooks.json` postToolUse registers `MCP:cave__bash_start` and drains after successful tools, `sessionStart` recovers the same conversation; no idle wake); `CAVE_TOOLS_JOB_NOTIFY=off` disables Codex/OpenCode/Cursor CLI notifications, `CAVE_TOOLS_JOB_NOTIFY_MODE=failures` limits them to failures; poll `cave__bash_status` (`wait` up to 60s) only if blocked or notifications are unavailable; never `sleep`-poll. A job whose shell fails to start reports exit 127 (never 0).
 - `cave__write` to create/overwrite a single file; `cave__edit` for fuzzy string replacement.
 - `cave__apply_patch` for multi-file add/update/delete/move patches.
 - `cave__invalidate` to refresh the read dedup cache after external edits.

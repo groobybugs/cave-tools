@@ -811,6 +811,101 @@ function removeCodex() {
   }
 }
 
+function removeCursorHooks() {
+  const cursorDir = path.join(HOME, '.cursor');
+  const hooksPath = path.join(cursorDir, 'hooks.json');
+  const CURSOR_JOB_HOOK_REF = 'cursor-job-notify.mjs';
+  if (!fs.existsSync(hooksPath)) {
+    log(`skip (missing): ${hooksPath}`);
+    return;
+  }
+  const existing = fs.readFileSync(hooksPath, 'utf8');
+  if (!existing.includes(CURSOR_JOB_HOOK_REF)) {
+    log(`unchanged: ${hooksPath} no cave-tools Cursor job hook`);
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(existing);
+  } catch (_) {
+    log(`skip (unparseable): ${hooksPath} — leaving existing file unchanged`);
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    log(`skip (invalid structure): ${hooksPath} — leaving existing file unchanged`);
+    return;
+  }
+  if (parsed.hooks !== undefined && (!parsed.hooks || typeof parsed.hooks !== 'object' || Array.isArray(parsed.hooks))) {
+    log(`skip (invalid hooks structure): ${hooksPath} — leaving existing file unchanged`);
+    return;
+  }
+  const isOwn = (handler) => typeof handler?.command === 'string'
+    && handler.command.includes(CURSOR_JOB_HOOK_REF);
+  let removed = 0;
+  for (const root of [parsed.hooks, parsed]) {
+    if (!root || typeof root !== 'object' || Array.isArray(root)) continue;
+    for (const event of Object.keys(root)) {
+      if (!Array.isArray(root[event])) continue;
+      let changed = false;
+      const nextEntries = [];
+      for (const entry of root[event]) {
+        if (entry && typeof entry === 'object' && Array.isArray(entry.hooks)) {
+          const hooks = entry.hooks.filter((handler) => {
+            if (!isOwn(handler)) return true;
+            removed += 1;
+            return false;
+          });
+          if (hooks.length === entry.hooks.length) nextEntries.push(entry);
+          else {
+            changed = true;
+            if (hooks.length > 0) nextEntries.push({ ...entry, hooks });
+          }
+        } else if (isOwn(entry)) {
+          removed += 1;
+          changed = true;
+        } else {
+          nextEntries.push(entry);
+        }
+      }
+      if (!changed) continue;
+      if (nextEntries.length === 0) delete root[event];
+      else root[event] = nextEntries;
+    }
+  }
+  if (removed === 0) {
+    log(`unchanged: ${hooksPath} no cave-tools Cursor job hook`);
+    return;
+  }
+  if (parsed.hooks && Object.keys(parsed.hooks).length === 0) delete parsed.hooks;
+  const rootKeys = Object.keys(parsed).filter((key) => key !== 'version');
+  if (!parsed.hooks && rootKeys.length === 0) {
+    if (DRY_RUN) {
+      trackPath(hooksPath, 'remove');
+      log(`dry-run: would remove ${hooksPath}`);
+    } else {
+      backupOnce(hooksPath);
+      fs.unlinkSync(hooksPath);
+      trackPath(hooksPath, 'remove');
+      log(`removed: ${hooksPath}`);
+    }
+    return;
+  }
+  const next = JSON.stringify(parsed, null, 2) + '\n';
+  if (next === existing) {
+    log(`unchanged: ${hooksPath} no cave-tools Cursor job hook`);
+    return;
+  }
+  backupOnce(hooksPath);
+  if (DRY_RUN) {
+    trackPath(hooksPath, 'update');
+    log(`dry-run: would remove cave-tools Cursor job hook from ${hooksPath}`);
+    return;
+  }
+  fs.writeFileSync(hooksPath, next, { mode: 0o644 });
+  trackPath(hooksPath, 'update');
+  log(`updated: ${hooksPath} removed cave-tools Cursor job hook`);
+}
+
 function removeSelectedTargets(targets) {
   const keys = new Set(targets.map((target) => target.key));
 
@@ -864,23 +959,26 @@ function removeSelectedTargets(targets) {
     removeKiroGeneratedRule();
     if (WITH_EXTRA_RULES) removeDisciplineBlock(path.join(HOME, '.kiro', 'steering', 'cave-discipline.md'));
   }
-  if (keys.has('cursor') && WITH_EXTRA_RULES) {
-    // Cursor discipline rule is a standalone .mdc — delete the whole file.
-    const discPath = path.join(HOME, '.cursor', 'rules', 'cave-discipline.mdc');
-    if (fs.existsSync(discPath)) {
-      const content = fs.readFileSync(discPath, 'utf8');
-      if (content.includes(DISCIPLINE_MARKER_BEGIN)) {
-        backupOnce(discPath);
-        if (DRY_RUN) {
-          trackPath(discPath, 'remove');
-          log(`dry-run: would remove ${discPath}`);
+  if (keys.has('cursor')) {
+    removeCursorHooks();
+    if (WITH_EXTRA_RULES) {
+      // Cursor discipline rule is a standalone .mdc — delete the whole file.
+      const discPath = path.join(HOME, '.cursor', 'rules', 'cave-discipline.mdc');
+      if (fs.existsSync(discPath)) {
+        const content = fs.readFileSync(discPath, 'utf8');
+        if (content.includes(DISCIPLINE_MARKER_BEGIN)) {
+          backupOnce(discPath);
+          if (DRY_RUN) {
+            trackPath(discPath, 'remove');
+            log(`dry-run: would remove ${discPath}`);
+          } else {
+            fs.unlinkSync(discPath);
+            trackPath(discPath, 'remove');
+            log(`removed: ${discPath}`);
+          }
         } else {
-          fs.unlinkSync(discPath);
-          trackPath(discPath, 'remove');
-          log(`removed: ${discPath}`);
+          log(`unchanged: ${discPath} (no discipline block)`);
         }
-      } else {
-        log(`unchanged: ${discPath} (no discipline block)`);
       }
     }
   }

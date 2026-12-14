@@ -21,7 +21,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
-const VALID_HOSTS = new Set(["codex", "opencode"]);
+const VALID_HOSTS = new Set(["codex", "opencode", "cursor"]);
 // Exact tool names only. Substring/suffix lookalikes are rejected.
 const BASH_START_TOOLS = new Set([
   "cave__bash_start",

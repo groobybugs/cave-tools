@@ -206,8 +206,9 @@ Agents keep their own shell tool (background jobs, permission UI); cave-tools co
 
 - **OpenCode:** the native plugin records started jobs from `tool.execute.after` (V1) / `tool.hook("execute.after")` (V2) and injects completed summaries on the next request via `experimental.chat.system.transform` (V1) or `session.hook("context")` (V2). Summaries are session-scoped and delivered once per drain, only on the next request/context (no blocking wait).
 - **Codex:** the installer adds an async `PostToolUse` hook for `cave__bash_start` (registers the job and waits up to 9 min, within a 600 s hook timeout) plus a `UserPromptSubmit` recovery hook that drains pending completions on the next prompt.
+- **Cursor CLI:** `~/.cursor/hooks.json` `postToolUse` registers `MCP:cave__bash_start` and drains completed jobs after successful tools; `sessionStart` recovers pending completions for the same conversation. No idle wake or background push.
 - **Claude Code:** use `cave__bash_start` with the Go server's MCP Tasks extension for task-backed durable jobs (see below).
-- `CAVE_TOOLS_JOB_NOTIFY=off` disables Codex/OpenCode job notifications. `CAVE_TOOLS_JOB_NOTIFY_MODE=failures` notifies only failed jobs (default: all completions).
+- `CAVE_TOOLS_JOB_NOTIFY=off` disables Codex/OpenCode/Cursor CLI job notifications. `CAVE_TOOLS_JOB_NOTIFY_MODE=failures` notifies only failed jobs (default: all completions).
 
 ### Error diagnostics (`cave-tools errors`)
 
@@ -293,7 +294,7 @@ Use this instruction block in agent rules:
 - Use `cave__grep`, `cave__find`, and `cave__ls` instead of shell commands for file exploration when available. Optimized drop-in replacements that respect ignore rules and trim output to a line budget.
 - Shell on Claude Code / opencode: use the built-in native shell by default; output is auto-compressed through the CLI filter. Use `cave__bash` for RTK pre-rewrite or guaranteed failure compression.
 - Shell on other hosts: use `cave__bash` (RTK rewrite, structured extraction, output budgets, max 10min); if MCP is down, run `cave-tools bash -- '<cmd>'` in the native shell.
-- Use `cave__bash_start` when a long job's final output should be compressed (builds, test suites, installs): runs detached, returns a jobId immediately. With notifications enabled (Claude Code Tasks, Codex 9 min hook + next prompt, opencode next request/context), continue other work; poll `cave__bash_status` (`wait` up to 60s — returns when the job exits) only if blocked or notifications are unavailable; stop with `cave__bash_stop`. Never `sleep`-poll.
+- Use `cave__bash_start` when a long job's final output should be compressed (builds, test suites, installs): runs detached, returns a jobId immediately. With notifications enabled (Claude Code Tasks, Codex 9 min hook + next prompt, opencode next request/context, Cursor CLI postToolUse/sessionStart), continue other work; poll `cave__bash_status` (`wait` up to 60s — returns when the job exits) only if blocked or notifications are unavailable; stop with `cave__bash_stop`. Never `sleep`-poll.
 - Use `cave__edit` / `cave__write` for single-file changes and `cave__apply_patch` for multi-file add/update/delete/move patches. For medium+ hunks prefer line-range: `cave__read` with `line_numbers=true`, then `cave__edit` with `start_line`/`end_line`/`content` (+ `expected_hash` from the footer).
 - Use `cave__websearch` for current web information when a local web search tool is needed; results are redacted, archived when trimmed, and budget-compressed.
 - Use `cave__webfetch` to fetch a specific URL and return it as markdown/text/html (or a base64 image block); output is redacted, archived when trimmed, and budget-compressed.

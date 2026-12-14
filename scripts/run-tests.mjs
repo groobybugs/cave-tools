@@ -46,6 +46,8 @@ const DEDICATED_SUITE = [
   { name: "opencode-jobs", script: "scripts/test-opencode-jobs.mjs" },
   { name: "codex-job-notify", script: "scripts/test-codex-job-notify.mjs" },
   { name: "job-uninstall", script: "scripts/test-job-uninstall.mjs" },
+  { name: "cursor-job-install", script: "scripts/test-cursor-job-install.mjs" },
+  { name: "cursor-job-notify", script: "scripts/test-cursor-job-notify.mjs" },
 ];
 
 const FULL_SUITE = [{ name: "core", script: "test.mjs" }, ...DEDICATED_SUITE];
