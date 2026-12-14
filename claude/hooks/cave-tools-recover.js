@@ -89,7 +89,8 @@ function buildRecovery(tool) {
       break;
     case 'cave__bash':
       hint = 'Expected a non-zero exit? Retry with `allowFailure: true`. Hit the 10min cap? ' +
-        'Start it detached with `cave__bash_start` and poll `cave__bash_status`. Never ' +
+        'Start it detached with `cave__bash_start`; continue other work if notifications/Tasks ' +
+        'are enabled, else poll `cave__bash_status` (`wait` up to 60s) only if blocked. Never ' +
         'double-wrap: `cave__bash` already prepends rtk.';
       break;
     case 'cave__websearch':

@@ -9,7 +9,7 @@ export const bashStartTool: Tool & {
 } = {
   name: "cave__bash_start",
   description:
-    "Run a long command (builds, tests, installs) detached when its final output should be compressed; returns a jobId, output goes to a log file. Poll with cave__bash_status, stop with cave__bash_stop. Never sleep-poll. Servers/watchers: native background shell.",
+    "Run a long command (builds, tests, installs) detached when its final output should be compressed; returns a jobId, output goes to a log file. With notifications enabled, continue other work. Poll with cave__bash_status only if blocked or notifications are unavailable. Stop with cave__bash_stop. Never sleep-poll. Servers/watchers: native background shell.",
   inputSchema: {
     type: "object",
     properties: {
@@ -59,7 +59,7 @@ export const bashStartTool: Tool & {
               `pid: ${job.pid}`,
               `logPath: ${job.logPath}`,
               ``,
-              `Poll with cave__bash_status { "jobId": "${job.jobId}", "wait": 60 } — wait returns on exit. Use tail_lines=0 for status only, or reuse next_cursor for new output only. Stop with cave__bash_stop.`,
+              `With notifications enabled, continue other work. Blocked or no notifications? Poll with cave__bash_status { "jobId": "${job.jobId}", "wait": 60 } — wait returns on exit. Use tail_lines=0 for status only, or reuse next_cursor for new output only. Stop with cave__bash_stop.`,
             ].join("\n"),
           },
         ],

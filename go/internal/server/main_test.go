@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	rt "github.com/groobybugs/cave-tools/go/internal/runtime"
 	"github.com/groobybugs/cave-tools/go/internal/storage"
 	"github.com/groobybugs/cave-tools/go/internal/testenv"
 )
@@ -17,6 +18,10 @@ import (
 // connection on first open, so a per-test t.Setenv("CAVE_TOOLS_DATA_DIR")
 // points later tests at a directory t.TempDir already deleted.
 func TestMain(m *testing.M) {
+	// Detached jobs re-exec this binary. Never recurse into the test suite.
+	if len(os.Args) >= 2 && os.Args[1] == rt.JobWorkerCommand {
+		os.Exit(rt.RunJobWorker(os.Args[2:]))
+	}
 	testenv.ScrubProcess()
 	dir, err := os.MkdirTemp("", "cave-server-test-")
 	if err != nil {

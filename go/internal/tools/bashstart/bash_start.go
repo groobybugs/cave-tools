@@ -14,7 +14,7 @@ import (
 // Tool is the cave__bash_start MCP definition.
 var Tool = types.ToolDefinition{
 	Name:        "cave__bash_start",
-	Description: "Run a long command (builds, tests, installs) detached when its final output should be compressed; returns a jobId, output goes to a log file. Poll with cave__bash_status, stop with cave__bash_stop. Never sleep-poll. Servers/watchers: native background shell.",
+	Description: "Run a long command (builds, tests, installs) detached when its final output should be compressed; returns a jobId, output goes to a log file. With notifications enabled, continue other work. Poll with cave__bash_status only if blocked or notifications are unavailable. Stop with cave__bash_stop. Never sleep-poll. Servers/watchers: native background shell.",
 	InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string","description":"5-10 word summary"},"workdir":{"type":"string","description":"Use instead of cd"}},"required":["command","description"]}`),
 	Handler:     handle,
 }
@@ -66,6 +66,6 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 		"pid: " + strconv.FormatInt(job.Pid, 10) + "\n" +
 		"logPath: " + job.LogPath + "\n" +
 		"\n" +
-		"Poll with cave__bash_status { \"jobId\": \"" + job.JobID + "\", \"wait\": 60 } — wait returns on exit. Use tail_lines=0 for status only, or reuse next_cursor for new output only. Stop with cave__bash_stop."
+		"With notifications enabled, continue other work. Blocked or no notifications? Poll with cave__bash_status { \"jobId\": \"" + job.JobID + "\", \"wait\": 60 } — wait returns on exit. Use tail_lines=0 for status only, or reuse next_cursor for new output only. Stop with cave__bash_stop."
 	return types.ToolResult{Content: []types.Content{types.Text(text)}}, nil
 }

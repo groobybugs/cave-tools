@@ -27,6 +27,7 @@ import { dirname, join } from 'node:path';
 import { existsSync, unlinkSync, readFileSync, lstatSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { registerJob, drainJobs } from './job-notify.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -99,7 +100,7 @@ function reinforcementLine(mode) {
   const base = 'CAVE-TOOLS MODE ACTIVE (' + mode + '). ' +
     'Prefer cave__read / cave__grep / cave__find / cave__ls over built-ins. ' +
     'Native shell is the default; output is auto-compressed through the CLI filter. Use cave__bash for RTK pre-rewrite or guaranteed failure compression; never prefix cave-tools or rtk yourself. ' +
-    'Background shell for servers/watchers (uncompressed); cave__bash_start + cave__bash_status wait=60 when a long job\'s final output matters; never sleep-poll. ' +
+    'Background shell for servers/watchers (uncompressed); long jobs: cave__bash_start; continue other work with job notifications (completed summaries arrive on next request/context), else poll cave__bash_status wait=60 only if blocked/unavailable; never sleep-poll. ' +
     '[cave: full output … at <path>]: cave__read/cave__grep that path, do not re-run. Unfiltered: cave-tools raw <cmd>. ' +
     'Call cave__invalidate after external edits. ' +
     'String edit: cave__edit with explicit file_path, old_string, new_string (never infer target). ' +
@@ -535,6 +536,83 @@ function filterV2BashResult(event) {
   event.result = updated;
 }
 
+function hookSessionId(event) {
+  if (!event || typeof event !== 'object') return '';
+  const direct = event.sessionID || event.sessionId || event.session_id;
+  if (typeof direct === 'string' && direct) return direct;
+  const session = event.session;
+  if (typeof session === 'string' && session) return session;
+  if (session && typeof session === 'object') {
+    const id = session.sessionID || session.sessionId || session.session_id || session.id;
+    if (typeof id === 'string' && id) return id;
+  }
+  for (const nested of [event.input, event.output]) {
+    if (!nested || typeof nested !== 'object') continue;
+    const id = nested.sessionID || nested.sessionId || nested.session_id;
+    if (typeof id === 'string' && id) return id;
+  }
+  return '';
+}
+
+function isBashStartTool(toolName) {
+  const raw = String(toolName || '');
+  return raw === 'cave__bash_start' ||
+    raw === 'cave-tools_cave__bash_start' ||
+    raw === 'mcp__cave-tools__cave__bash_start';
+}
+
+function jobOutputValue(value) {
+  if (value == null) return null;
+  if (typeof value === 'string') return value;
+  if (typeof value !== 'object') return null;
+  if (Array.isArray(value.content)) return value;
+  if (typeof value.content === 'string') return value.content;
+  if (typeof value.output === 'string') return value.output;
+  if (typeof value.text === 'string') return value.text;
+  if (value.output && typeof value.output === 'object') {
+    if (Array.isArray(value.output.content)) return value.output;
+    if (typeof value.output.output === 'string') return value.output.output;
+  }
+  return value;
+}
+
+function jobOutputFromV2(event) {
+  if (!event || event.status === 'error') return null;
+  const value = event.result !== undefined
+    ? event.result
+    : event.output !== undefined ? event.output : event.content;
+  return jobOutputValue(value);
+}
+
+function jobOutputFromV1(output) {
+  return jobOutputValue(output);
+}
+
+async function noteStartedJob(host, sessionId, toolName, output) {
+  if (!isBashStartTool(toolName)) return false;
+  if (!sessionId || output == null) return false;
+  try {
+    return (await registerJob(host, sessionId, toolName, output)) === true;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function pushCompletedJobs(host, sessionId, event) {
+  if (!sessionId || !event) return;
+  let summaries;
+  try {
+    summaries = await drainJobs(host, sessionId, { waitMs: 0 });
+  } catch (e) {
+    return;
+  }
+  if (!Array.isArray(summaries)) return;
+  const text = summaries
+    .filter((summary) => typeof summary === 'string' && summary.trim())
+    .join('\n\n');
+  if (text) pushSystem(event, text);
+}
+
 function eventType(event) {
   if (!event) return '';
   return String(event.type || (event.event && event.event.type) || '');
@@ -557,8 +635,13 @@ function v1HookMap() {
       }
     },
 
-    'experimental.chat.system.transform': async (_input, output) => {
+    'experimental.chat.system.transform': async (input, output) => {
       if (!output || !Array.isArray(output.system)) return;
+      await pushCompletedJobs(
+        'opencode',
+        hookSessionId(input) || hookSessionId(output),
+        output
+      );
       const active = readFlag(flagPath);
       if (active && active !== 'off') {
         output.system.push(reinforcementLine(active));
@@ -582,10 +665,18 @@ function v1HookMap() {
     },
 
     'tool.execute.after': async (input, output) => {
-      if (!input || normalizeBuiltin(input.tool) !== 'bash' || !output) return;
-      const command = input.args && input.args.command;
-      const next = filterBashText(output.output, command, input.sessionID);
-      if (next !== null) output.output = next;
+      if (!input || !output) return;
+      if (normalizeBuiltin(input.tool) === 'bash') {
+        const command = input.args && input.args.command;
+        const next = filterBashText(output.output, command, input.sessionID);
+        if (next !== null) output.output = next;
+      }
+      await noteStartedJob(
+        'opencode',
+        hookSessionId(input),
+        input.tool,
+        jobOutputFromV1(output)
+      );
     },
   };
 }
@@ -621,6 +712,7 @@ async function setup(ctx) {
     }));
 
     remember(await ctx.session.hook('context', async (event) => {
+      await pushCompletedJobs('opencode', hookSessionId(event), event);
       const active = readFlag(flagPath);
       if (!active || active === 'off') return;
       if ((active === 'enforce' || active === 'strict') && reloadToolRegistry) {
@@ -651,10 +743,18 @@ async function setup(ctx) {
       wrapBuiltinBash(toolName, args, event && (event.sessionID || event.sessionId));
     }));
 
-    remember(await ctx.tool.hook('execute.after', (event) => {
+    remember(await ctx.tool.hook('execute.after', async (event) => {
       const active = readFlag(flagPath);
       if (active && active !== 'off') compactInputValidationError(event);
       filterV2BashResult(event);
+      if (event) {
+        await noteStartedJob(
+          'opencode',
+          hookSessionId(event),
+          event.tool || event.name,
+          jobOutputFromV2(event)
+        );
+      }
     }));
   }
 

@@ -86,6 +86,7 @@ type taskError struct {
 // taskRecord is one task's state. Guarded by taskStore.mu.
 type taskRecord struct {
 	id        string
+	sessionID string
 	status    string
 	createdAt time.Time
 	updatedAt time.Time
@@ -107,9 +108,9 @@ func newTaskID() string {
 	return "cave-" + hex.EncodeToString(buf)
 }
 
-func (s *taskStore) create(cancel context.CancelFunc) *taskRecord {
+func (s *taskStore) create(sessionID string, cancel context.CancelFunc) *taskRecord {
 	now := time.Now().UTC()
-	record := &taskRecord{id: newTaskID(), status: taskWorking, createdAt: now, updatedAt: now, cancel: cancel}
+	record := &taskRecord{id: newTaskID(), sessionID: sessionID, status: taskWorking, createdAt: now, updatedAt: now, cancel: cancel}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(now)
@@ -161,6 +162,7 @@ func toTaskError(err error) *taskError {
 // taskWire is the Task shape shared by the tools/call handle and tasks/get.
 type taskWire struct {
 	TaskID         string          `json:"taskId"`
+	JobID          string          `json:"jobId,omitempty"`
 	Status         string          `json:"status"`
 	CreatedAt      string          `json:"createdAt"`
 	LastUpdatedAt  string          `json:"lastUpdatedAt"`
@@ -193,31 +195,36 @@ func (r *taskRecord) snapshotLocked(now time.Time) taskWire {
 	return wire
 }
 
-func (s *taskStore) snapshot(id string) (taskWire, bool) {
+func (s *taskStore) snapshotFor(id, sessionID string) (taskWire, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	s.pruneLocked(now)
 	record, ok := s.tasks[id]
-	if !ok {
+	if !ok || record.sessionID != sessionID {
 		return taskWire{}, false
 	}
 	return record.snapshotLocked(now), true
 }
 
-// cancelTask marks a running task cancelled and stops its call.
-func (s *taskStore) cancelTask(id string) bool {
+// cancelTask marks a running task cancelled and stops its call. Tasks are
+// scoped to the session that created them.
+func (s *taskStore) cancelTask(id, sessionID string) bool {
 	s.mu.Lock()
 	record, ok := s.tasks[id]
-	if ok && record.status == taskWorking {
+	if !ok || record.sessionID != sessionID {
+		s.mu.Unlock()
+		return false
+	}
+	if record.status == taskWorking {
 		record.status = taskCancelled
 		record.updatedAt = time.Now().UTC()
 	}
 	s.mu.Unlock()
-	if ok && record.cancel != nil {
+	if record.cancel != nil {
 		record.cancel()
 	}
-	return ok
+	return true
 }
 
 // createTaskResult answers tools/call with a task handle.
@@ -252,8 +259,12 @@ func unknownTaskError(id string) error {
 // registerTaskMethods installs tasks/get, tasks/update and tasks/cancel.
 func registerTaskMethods(server *mcp.Server) error {
 	if err := mcp.AddReceivingCustomMethod(server, "tasks/get",
-		func(_ context.Context, _ *mcp.ServerSession, params *taskIDParams) (*getTaskResult, error) {
-			wire, ok := tasks.snapshot(params.TaskID)
+		func(ctx context.Context, _ *mcp.ServerSession, params *taskIDParams) (*getTaskResult, error) {
+			sessionID := sessionIDFromMeta(params.Meta)
+			wire, ok, err := taskSnapshotFor(ctx, params.TaskID, sessionID)
+			if err != nil {
+				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: err.Error()}
+			}
 			if !ok {
 				return nil, unknownTaskError(params.TaskID)
 			}
@@ -263,8 +274,11 @@ func registerTaskMethods(server *mcp.Server) error {
 	}
 	// No cave-tools task asks for input, so any inputResponses are ignored.
 	if err := mcp.AddReceivingCustomMethod(server, "tasks/update",
-		func(_ context.Context, _ *mcp.ServerSession, params *taskIDParams) (*ackResult, error) {
-			if _, ok := tasks.snapshot(params.TaskID); !ok {
+		func(ctx context.Context, _ *mcp.ServerSession, params *taskIDParams) (*ackResult, error) {
+			sessionID := sessionIDFromMeta(params.Meta)
+			if _, ok, err := taskSnapshotFor(ctx, params.TaskID, sessionID); err != nil {
+				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: err.Error()}
+			} else if !ok {
 				return nil, unknownTaskError(params.TaskID)
 			}
 			return &ackResult{ResultType: "complete"}, nil
@@ -272,8 +286,13 @@ func registerTaskMethods(server *mcp.Server) error {
 		return err
 	}
 	return mcp.AddReceivingCustomMethod(server, "tasks/cancel",
-		func(_ context.Context, _ *mcp.ServerSession, params *taskIDParams) (*ackResult, error) {
-			if !tasks.cancelTask(params.TaskID) {
+		func(ctx context.Context, _ *mcp.ServerSession, params *taskIDParams) (*ackResult, error) {
+			sessionID := sessionIDFromMeta(params.Meta)
+			ok, err := cancelTaskFor(ctx, params.TaskID, sessionID)
+			if err != nil {
+				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: err.Error()}
+			}
+			if !ok {
 				return nil, unknownTaskError(params.TaskID)
 			}
 			return &ackResult{ResultType: "complete"}, nil
@@ -289,7 +308,13 @@ type callOutcome struct {
 // request allows it and the call outlives the threshold.
 func callToolMaybeTask(ctx context.Context, req mcp.Request) (mcp.Result, error) {
 	params, _ := req.GetParams().(*mcp.CallToolParamsRaw)
-	if !tasksEnabled() || params == nil || !taskEligibleTools[params.Name] || !requestDeclaresTasks(params.Meta) {
+	if !tasksEnabled() || params == nil || !requestDeclaresTasks(params.Meta) {
+		return callToolForRequest(ctx, req)
+	}
+	if params.Name == "cave__bash_start" {
+		return callBashStartAsTask(ctx, req, params)
+	}
+	if !taskEligibleTools[params.Name] {
 		return callToolForRequest(ctx, req)
 	}
 	// The call must outlive this request once it becomes a task, so it runs on
@@ -314,9 +339,9 @@ func callToolMaybeTask(ctx context.Context, req mcp.Request) (mcp.Result, error)
 		return outcome.result, outcome.err
 	case <-timer.C:
 	}
-	record := tasks.create(cancel)
+	record := tasks.create(sessionIDFromMeta(params.Meta), cancel)
 	// Snapshot before the finisher runs so the handle always says "working".
-	wire, _ := tasks.snapshot(record.id)
+	wire, _ := tasks.snapshotFor(record.id, record.sessionID)
 	go func() {
 		outcome := <-done
 		tasks.finish(record, outcome.result, outcome.err)

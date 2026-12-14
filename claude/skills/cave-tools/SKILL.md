@@ -32,7 +32,11 @@ Default level: **enforce**. Switch: `/cave-tools off|hint|enforce|strict`.
 - Use `cave__grep`, `cave__find`, `cave__ls` instead of shell/Glob/Grep.
 - Shell, Claude Code / opencode: native Bash/shell is the default in every mode. Output is auto-compressed through the CLI filter (Claude: successful commands only, via PostToolUse; opencode: completed results via `execute.after`). Never prefix `cave-tools` or `rtk` yourself. Use `cave__bash` for RTK pre-rewrite or guaranteed failure compression (max timeout 10min).
 - Shell, other hosts (Codex, Grok, Gemini, Antigravity, Kiro, Hermes, Cursor, ZCode): native shell output is NOT compressed. Use `cave__bash`; if MCP is down, run `cave-tools bash -- '<cmd>'` in the native shell.
-- Long jobs: native background (`run_in_background`, Monitor) for servers, watchers and streams — its output is never compressed. Use `cave__bash_start` when a long job's final output should be compressed: returns a jobId, poll `cave__bash_status` (`wait` up to 60s), stop `cave__bash_stop`. Jobs survive server restarts; `cave-tools jobs` lists/kills them. Never `sleep`-poll. Claude Code: a plain `cave__bash` call still running after 10s becomes an MCP task on its own (result arrives as a task notification); no need to switch to `cave__bash_start` for that.
+- Long jobs: native background (`run_in_background`, Monitor) for servers, watchers and streams — its output is never compressed. Use `cave__bash_start` when a long job's final output should be compressed: returns a jobId, stop with `cave__bash_stop`; jobs survive server restarts and `cave-tools jobs` lists/kills them. With host notifications enabled, continue other work; poll `cave__bash_status` (`wait` up to 60s) only if blocked or notifications are unavailable. Never `sleep`-poll.
+  - **Claude Code Tasks:** with Tasks declared, `cave__bash_start` returns a durable job-backed task handle and completion arrives as a task notification; a plain `cave__bash` still running after 10s also becomes an in-process task. Controls: `CAVE_TOOLS_TASKS=0` disables Tasks, `CAVE_TOOLS_TASK_AFTER_MS` changes the 10s threshold. Limits: in-process tasks stay answerable for 1h and are lost if the MCP server exits; job tasks survive restarts (subject to pruning); notification delivery is best-effort.
+  - **Codex:** async `PostToolUse` hook waits up to 9 min for `cave__bash_start`; `UserPromptSubmit` drains completed jobs on the next prompt. No idle wake; if the hook wait ends or notifications are unavailable, poll `cave__bash_status`.
+  - **OpenCode:** native plugin injects completed job summaries on the next request/context (`experimental.chat.system.transform` V1 / `session.hook("context")` V2). No blocking wait; poll `cave__bash_status` if blocked or notifications are unavailable.
+  - **Controls/limits:** `CAVE_TOOLS_JOB_NOTIFY=off` disables Codex/OpenCode notifications; `CAVE_TOOLS_JOB_NOTIFY_MODE=failures` notifies only failed jobs. Completion is reported only on the next request/prompt/context (no background push while idle); delivery is best-effort, not exactly-once.
 - `[cave: full output … at <path>]` means output was trimmed: `cave__read` offset/limit or `cave__grep` that path; don't re-run the command.
 - Unfiltered output: `cave-tools raw <cmd>` or `CAVE_RAW=1`. Turn the native filter off with `CAVE_TOOLS_FILTER_BASH=0`. `CAVE_TOOLS_WRAP_BASH=1` rewrites native commands to `cave-tools bash` before they run — warning: permission allow/deny rules then match the rewritten command.
 - Do not double-wrap: never run `rtk <cmd>` inside `cave__bash` (it already prepends rtk).
@@ -87,10 +91,10 @@ Run `cave-tools status` (CLI) or `cave__status` (MCP) for reduction %, hit rate,
 The hooks inject only the block below at SessionStart/SubagentStart (keep it short; it costs tokens every session).
 
 <!-- cave-tools-compact-begin -->
-Prefer cave file/web/edit tools over built-ins (same results, fewer tokens):
-- Read→`cave__read`, Grep→`cave__grep`, Glob→`cave__find`, ls→`cave__ls`, WebSearch/WebFetch→`cave__websearch`/`cave__webfetch`.
+Prefer cave file/web/edit tools over built-ins:
+- Read→`cave__read`, Grep→`cave__grep`, Glob→`cave__find`, ls→`cave__ls`, Web→`cave__websearch`/`cave__webfetch`.
 - Native Bash default (CLI-filtered); `cave__bash` for RTK/failures; never prefix `cave-tools`/`rtk`.
-- Background for servers/watchers; long jobs: `cave__bash_start`/`_status` (`wait` ≤60s). No sleep-poll.
+- Background servers/watchers; long jobs: `cave__bash_start`; continue work if notified, else `cave__bash_status` (`wait` ≤60s) if blocked/unavailable; no sleep-poll.
 - `[cave: full output … at <path>]`: `cave__read`/`cave__grep` it.
 - Edit: `cave__edit` old_string/new_string, or line range after `cave__read` `line_numbers=true` (pass `expected_hash`/`expected_range_checksum`). `cave__write` whole files, `cave__apply_patch` multi-file.
 - `cave__invalidate` after outside edits. Read before edit, never parallel. No writes in Plan Mode.

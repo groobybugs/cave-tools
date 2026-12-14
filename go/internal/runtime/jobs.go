@@ -46,6 +46,9 @@ var (
 	closeWaiters   = map[string]chan struct{}{}
 )
 
+// jobForceKillGrace is forceKillGraceMS as a duration; tests shorten it.
+var jobForceKillGrace = time.Duration(forceKillGraceMS) * time.Millisecond
+
 // port of src/runtime/jobs.ts:newJobId
 func newJobID() (string, error) {
 	suffix := make([]byte, 3)
@@ -104,6 +107,7 @@ func StartJob(ctx context.Context, input StartJobInput) (*storage.JobRecord, err
 		LogPath:    logPath,
 		ResultPath: resultPath,
 	})
+	persistJobIdentity(jobID, int64(handle.Pid))
 
 	record := storage.JobRecord{
 		JobID:     jobID,
@@ -116,6 +120,7 @@ func StartJob(ctx context.Context, input StartJobInput) (*storage.JobRecord, err
 		LogPath:   logPath,
 	}
 	if err := storage.InsertJob(record); err != nil {
+		removeJobIdentity(jobID)
 		return nil, err
 	}
 
@@ -142,6 +147,7 @@ func StartJob(ctx context.Context, input StartJobInput) (*storage.JobRecord, err
 			ExitCode: jobOptionalInt64(exitCode),
 			Signal:   jobOptionalString(completionSignal),
 		})
+		removeJobIdentity(jobID)
 		notifyCloseWaiter(jobID)
 	})
 
@@ -319,10 +325,6 @@ func GetJobInfo(jobID string) (*storage.JobRecord, error) {
 	if job == nil || job.State != storage.JobRunning {
 		return job, nil
 	}
-	if hasCloseWaiter(jobID) || (job.Pid > 0 && IsProcessAlive(int(job.Pid))) {
-		return job, nil
-	}
-
 	if durable := recoverFromResult(jobID, ResultPathFor(jobID)); durable != nil {
 		endedAt := durable.EndedAt
 		_ = storage.UpdateJobState(jobID, storage.JobUpdate{
@@ -331,10 +333,15 @@ func GetJobInfo(jobID string) (*storage.JobRecord, error) {
 			ExitCode: jobOptionalInt64(durable.ExitCode),
 			Signal:   jobOptionalString(durable.Signal),
 		})
+		removeJobIdentity(jobID)
 		job.State = storage.JobExited
 		job.ExitCode = durable.ExitCode
 		job.Signal = durable.Signal
 		job.EndedAt = &endedAt
+		return job, nil
+	}
+
+	if hasCloseWaiter(jobID) || jobProcessAlive(jobID, job.Pid) {
 		return job, nil
 	}
 
@@ -346,6 +353,7 @@ func GetJobInfo(jobID string) (*storage.JobRecord, error) {
 			ExitCode: storage.Some(recovered.exitCode),
 			Signal:   jobOptionalString(recovered.signal),
 		})
+		removeJobIdentity(jobID)
 		job.State = storage.JobExited
 		job.ExitCode = &recovered.exitCode
 		job.Signal = recovered.signal
@@ -356,6 +364,7 @@ func GetJobInfo(jobID string) (*storage.JobRecord, error) {
 	endedAt := time.Now().UnixMilli()
 	// Only state/endedAt are written; a recorded exit code and signal survive.
 	_ = storage.UpdateJobState(jobID, storage.JobUpdate{State: storage.JobLost, EndedAt: storage.Some(endedAt)})
+	removeJobIdentity(jobID)
 	// Return the stored row so the result matches the db exactly.
 	if stored, err := storage.GetJob(jobID); err == nil && stored != nil {
 		return stored, nil
@@ -386,9 +395,10 @@ func ListSessionJobs(sessionID string) ([]storage.JobRecord, error) {
 	return out, nil
 }
 
-// StopJob marks the job killed, signals its process group and schedules a
-// SIGKILL after forceKillGraceMS. signal defaults to SIGTERM like TS's default
-// parameter.
+// StopJob marks the job killed and signals its process group only after
+// validating process ownership. On Linux it escalates to SIGKILL after the
+// grace period only if the same birth identity still owns the PID. signal
+// defaults to SIGTERM like TS's default parameter.
 // port of src/runtime/jobs.ts:stopJob
 func StopJob(jobID string, signal ...string) (*storage.JobRecord, error) {
 	requestedSignal := "SIGTERM"
@@ -405,6 +415,9 @@ func StopJob(jobID string, signal ...string) (*storage.JobRecord, error) {
 	if job.State != storage.JobRunning {
 		return job, nil
 	}
+	if !canSignalJobProcess(jobID, job.Pid) {
+		return job, nil
+	}
 
 	endedAt := time.Now().UnixMilli()
 	_ = storage.UpdateJobState(jobID, storage.JobUpdate{
@@ -412,17 +425,8 @@ func StopJob(jobID string, signal ...string) (*storage.JobRecord, error) {
 		EndedAt: storage.Some(endedAt),
 		Signal:  storage.Some(requestedSignal),
 	})
-	// pid 0 means the worker never started (a Go-only state: TS fails the
-	// insert before storing it). Signalling 0 would hit this process group.
-	if job.Pid > 0 {
-		KillProcessGroup(int(job.Pid), requestedSignal)
-		go func(pid int64) {
-			time.Sleep(forceKillGraceMS * time.Millisecond)
-			if IsProcessAlive(int(pid)) {
-				KillProcessGroup(int(pid), "SIGKILL")
-			}
-		}(job.Pid)
-	}
+	KillProcessGroup(int(job.Pid), requestedSignal)
+	scheduleForceKill(jobID, job.Pid)
 
 	returnedAt := time.Now().UnixMilli()
 	result := *job
@@ -430,6 +434,23 @@ func StopJob(jobID string, signal ...string) (*storage.JobRecord, error) {
 	result.Signal = &requestedSignal
 	result.EndedAt = &returnedAt
 	return &result, nil
+}
+
+// scheduleForceKill escalates a stuck Linux job to SIGKILL after the grace
+// period, revalidating the same birth identity immediately before signalling.
+// Non-Linux and unverified/gone processes are skipped.
+func scheduleForceKill(jobID string, pid int64) {
+	if pid <= 0 || !processIdentitySupported() {
+		return
+	}
+	grace := jobForceKillGrace
+	go func() {
+		time.Sleep(grace)
+		if !canSignalJobProcess(jobID, pid) {
+			return
+		}
+		KillProcessGroup(int(pid), "SIGKILL")
+	}()
 }
 
 // waitWithTimeout waits for waiter up to waitMs; waitMs <= 0 returns at once.
@@ -699,6 +720,10 @@ func PruneJobs(maxAgeMS ...int64) (int, error) {
 		if _, err := os.Stat(resultPath); err == nil {
 			_ = os.Remove(resultPath)
 		}
+		identityPath := IdentityPathFor(job.JobID)
+		if _, err := os.Stat(identityPath); err == nil {
+			_ = os.Remove(identityPath)
+		}
 		if err := storage.DeleteJob(job.JobID); err != nil {
 			return removed, err
 		}
@@ -713,6 +738,7 @@ func PruneJobs(maxAgeMS ...int64) (int, error) {
 	for _, job := range jobs {
 		referenced[job.LogPath] = true
 		referenced[ResultPathFor(job.JobID)] = true
+		referenced[IdentityPathFor(job.JobID)] = true
 	}
 	entries, err := os.ReadDir(storage.JobsDir())
 	if err != nil {
@@ -720,7 +746,8 @@ func PruneJobs(maxAgeMS ...int64) (int, error) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasSuffix(name, ".log") && !strings.HasSuffix(name, ".result.json") {
+		if !strings.HasSuffix(name, ".log") && !strings.HasSuffix(name, ".result.json") &&
+			!strings.HasSuffix(name, ".identity.json") {
 			continue
 		}
 		path := filepath.Join(storage.JobsDir(), name)

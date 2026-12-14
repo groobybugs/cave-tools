@@ -1,0 +1,674 @@
+// Durable background-job completion notifications shared by Codex and OpenCode.
+// The helper is dependency-free Node ESM and is intentionally fail-closed: no
+// malformed input or filesystem error may break the host tool hook.
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  watch,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+
+const VALID_HOSTS = new Set(["codex", "opencode"]);
+// Exact tool names only. Substring/suffix lookalikes are rejected.
+const BASH_START_TOOLS = new Set([
+  "cave__bash_start",
+  "cave-tools_cave__bash_start",
+  "mcp__cave-tools__cave__bash_start",
+]);
+const JOB_ID_PATTERN = /^j[A-Za-z0-9_-]{1,63}$/;
+const SIGNAL_PATTERN = /^[A-Za-z0-9_.+-]{1,64}$/;
+const PENDING_VERSION = 1;
+const STALE_MS = 24 * 60 * 60 * 1000;
+const LOCK_STALE_MS = 10 * 1000;
+const LOCK_WAIT_MS = 3000;
+const LOCK_RETRY_MIN_MS = 10;
+const LOCK_RETRY_MAX_MS = 100;
+const WATCH_FALLBACK_MS = 1000;
+const NO_WATCH_FALLBACK_MS = 250;
+const MAX_WAIT_MS = 540 * 1000;
+const MAX_SIDECAR_BYTES = 64 * 1024;
+const IS_WIN = process.platform === "win32";
+const OWNED_RECORD_PATTERN = /^[0-9a-f]{64}\.json$/;
+const OWNED_LOCK_PATTERN = /^[0-9a-f]{64}\.json\.lock$/;
+const OWNED_TEMP_PATTERN = /^\.[0-9a-f]{64}\.json\.\d+\.[0-9a-f]{8}\.tmp$/;
+
+function caveToolsDataDir() {
+  const raw = process.env.CAVE_TOOLS_DATA_DIR;
+  const override = typeof raw === "string" ? raw.trim() : "";
+  return override || join(homedir(), ".cache", "cave-tools");
+}
+
+function jobsDir() {
+  return join(caveToolsDataDir(), "jobs");
+}
+
+function pendingDir() {
+  return join(caveToolsDataDir(), "job-notify");
+}
+
+function tightenMode(target, mode) {
+  if (IS_WIN) return;
+  try {
+    const current = statSync(target).mode & 0o777;
+    if ((current & ~mode) !== 0) chmodSync(target, mode);
+  } catch {
+    // Best effort only.
+  }
+}
+
+function ensurePrivateDir(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  tightenMode(dir, 0o700);
+}
+
+function notificationsDisabled() {
+  const raw = process.env.CAVE_TOOLS_JOB_NOTIFY;
+  return typeof raw === "string" && raw.trim().toLowerCase() === "off";
+}
+
+function failuresOnly() {
+  const raw = process.env.CAVE_TOOLS_JOB_NOTIFY_MODE;
+  return typeof raw === "string" && raw.trim().toLowerCase() === "failures";
+}
+
+function validHost(host) {
+  return typeof host === "string" && VALID_HOSTS.has(host);
+}
+
+function validSession(sessionId) {
+  return (
+    typeof sessionId === "string" &&
+    sessionId.length > 0 &&
+    sessionId.length <= 2048 &&
+    sessionId.trim().length > 0
+  );
+}
+
+function validTool(toolName) {
+  return typeof toolName === "string" && BASH_START_TOOLS.has(toolName);
+}
+
+function strictJobId(jobId) {
+  return typeof jobId === "string" && JOB_ID_PATTERN.test(jobId);
+}
+
+function scopeHash(host, sessionId) {
+  return createHash("sha256")
+    .update(host)
+    .update("\0")
+    .update(sessionId)
+    .digest("hex");
+}
+
+function recordPathFor(dir, host, sessionId) {
+  return join(dir, `${scopeHash(host, sessionId)}.json`);
+}
+
+function collectText(value, out, depth = 0) {
+  if (value == null || depth > 4) return;
+  if (typeof value === "string") {
+    if (!out.includes(value)) out.push(value);
+    return;
+  }
+  if (typeof value !== "object") return;
+  if (value.isError === true) return;
+
+  const push = (text) => {
+    if (typeof text === "string" && !out.includes(text)) out.push(text);
+  };
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string") push(item);
+      else if (item && typeof item === "object" && typeof item.text === "string") {
+        push(item.text);
+      }
+    }
+    return;
+  }
+
+  if (Array.isArray(value.content)) {
+    for (const block of value.content) {
+      if (typeof block === "string") {
+        push(block);
+      } else if (block && typeof block === "object") {
+        if (block.type !== undefined && block.type !== "text") continue;
+        if (typeof block.text === "string") push(block.text);
+      }
+    }
+  } else if (typeof value.content === "string") {
+    push(value.content);
+  }
+
+  if (value.result && typeof value.result === "object") {
+    collectText(value.result, out, depth + 1);
+  }
+  if (typeof value.output === "string") push(value.output);
+  else if (value.output && typeof value.output === "object") {
+    collectText(value.output, out, depth + 1);
+  }
+  if (typeof value.text === "string") push(value.text);
+}
+
+function extractText(output) {
+  if (typeof output === "string") return output;
+  if (!output || typeof output !== "object") return "";
+  if (output.isError === true) return "";
+  const parts = [];
+  collectText(output, parts);
+  return parts.join("\n");
+}
+
+function parseJobStart(output) {
+  const text = extractText(output);
+  if (!text) return null;
+
+  const jobIds = [];
+  const logPaths = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    let match = /^jobId:\s*(\S+)$/.exec(line);
+    if (match) {
+      jobIds.push(match[1]);
+      continue;
+    }
+    match = /^logPath:\s*(.+)$/.exec(line);
+    if (match) {
+      logPaths.push(match[1].trim());
+    }
+  }
+
+  if (jobIds.length !== 1 || logPaths.length !== 1) return null;
+  const jobId = jobIds[0];
+  const logPath = logPaths[0];
+  if (!strictJobId(jobId) || !logPath || logPath.includes("\0")) return null;
+
+  const trustedJobsDir = jobsDir();
+  const expectedLogPath = join(trustedJobsDir, `${jobId}.log`);
+  if (resolve(expectedLogPath) !== resolve(logPath)) return null;
+  if (resolve(dirname(logPath)) !== resolve(trustedJobsDir)) return null;
+  if (basename(logPath) !== `${jobId}.log`) return null;
+
+  return { jobId, logPath: expectedLogPath };
+}
+
+function sleep(ms) {
+  return new Promise((done) => setTimeout(done, ms));
+}
+
+function readPendingRecord(recordPath) {
+  let stat;
+  try {
+    stat = lstatSync(recordPath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size > 1024 * 1024) return null;
+
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(recordPath, "utf8"));
+  } catch {
+    return null;
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    parsed.version !== PENDING_VERSION ||
+    !Array.isArray(parsed.pending)
+  ) {
+    return null;
+  }
+
+  const entries = [];
+  const seen = new Set();
+  for (const item of parsed.pending) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const jobId = item.jobId;
+    if (!strictJobId(jobId) || seen.has(jobId)) continue;
+    const registeredAt =
+      typeof item.registeredAt === "number" && Number.isFinite(item.registeredAt)
+        ? item.registeredAt
+        : stat.mtimeMs;
+    seen.add(jobId);
+    entries.push({ jobId, registeredAt });
+  }
+  return { entries, mtimeMs: stat.mtimeMs };
+}
+
+function writePendingRecord(recordPath, entries) {
+  if (entries.length === 0) {
+    try {
+      unlinkSync(recordPath);
+    } catch (error) {
+      if (!error || error.code !== "ENOENT") throw error;
+    }
+    return;
+  }
+
+  const dir = dirname(recordPath);
+  ensurePrivateDir(dir);
+  const tempPath = join(
+    dir,
+    `.${basename(recordPath)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`,
+  );
+  const body = JSON.stringify({
+    version: PENDING_VERSION,
+    pending: entries.map((entry) => ({
+      jobId: entry.jobId,
+      registeredAt: entry.registeredAt,
+    })),
+  });
+  try {
+    writeFileSync(tempPath, body, { mode: 0o600, flag: "wx" });
+    tightenMode(tempPath, 0o600);
+    renameSync(tempPath, recordPath);
+    tightenMode(recordPath, 0o600);
+  } catch (error) {
+    try {
+      unlinkSync(tempPath);
+    } catch {
+      // Best effort cleanup.
+    }
+    throw error;
+  }
+}
+
+function lockIsStale(lockPath) {
+  try {
+    const stat = statSync(lockPath);
+    if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) return true;
+  } catch {
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
+    if (
+      parsed &&
+      Number.isInteger(parsed.pid) &&
+      parsed.pid > 0 &&
+      parsed.pid !== process.pid
+    ) {
+      try {
+        process.kill(parsed.pid, 0);
+      } catch (error) {
+        if (error && error.code === "ESRCH") return true;
+      }
+    }
+  } catch {
+    // Unreadable lock still obeys the mtime stale bound.
+  }
+  return false;
+}
+
+async function acquireLock(lockPath, timeoutMs = LOCK_WAIT_MS) {
+  const waitBudget =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : 0;
+  const deadline = Date.now() + waitBudget;
+  let delay = LOCK_RETRY_MIN_MS;
+  for (;;) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      try {
+        writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      } catch {
+        // Lock ownership still comes from the exclusive create.
+      }
+      try {
+        closeSync(fd);
+      } catch {
+        // Best effort.
+      }
+      tightenMode(lockPath, 0o600);
+      return true;
+    } catch (error) {
+      if (error && error.code === "ENOENT") {
+        try {
+          ensurePrivateDir(dirname(lockPath));
+        } catch {
+          return false;
+        }
+        continue;
+      }
+      if (!error || error.code !== "EEXIST") return false;
+      if (lockIsStale(lockPath)) {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // Another process may have released or replaced it.
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) return false;
+      const remaining = deadline - Date.now();
+      await sleep(Math.min(delay, remaining));
+      delay = Math.min(delay * 2, LOCK_RETRY_MAX_MS);
+    }
+  }
+}
+
+function releaseLock(lockPath) {
+  try {
+    unlinkSync(lockPath);
+  } catch {
+    // Best effort.
+  }
+}
+
+function cleanupStaleFiles(dir, now = Date.now()) {
+  try {
+    for (const name of readdirSync(dir)) {
+      const isRecord = OWNED_RECORD_PATTERN.test(name);
+      const isLock = OWNED_LOCK_PATTERN.test(name);
+      const isTemp = OWNED_TEMP_PATTERN.test(name);
+      if (!isRecord && !isLock && !isTemp) continue;
+      const target = join(dir, name);
+      let stat;
+      try {
+        stat = lstatSync(target);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile()) continue;
+      const staleAfter = isLock ? LOCK_STALE_MS : STALE_MS;
+      if (now - stat.mtimeMs <= staleAfter) continue;
+      if (isRecord) {
+        try {
+          const lockStat = statSync(`${target}.lock`);
+          if (now - lockStat.mtimeMs <= LOCK_STALE_MS) continue;
+        } catch {
+          // No live lock protecting the stale record.
+        }
+      }
+      try {
+        unlinkSync(target);
+      } catch {
+        // Best effort.
+      }
+    }
+  } catch {
+    // Missing or unreadable directory is not an error for the host.
+  }
+}
+
+function validResult(value, jobId) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if (value.version !== 1 || value.jobId !== jobId) return false;
+  if (typeof value.endedAt !== "number" || !Number.isFinite(value.endedAt)) {
+    return false;
+  }
+  const codeOk =
+    value.exitCode === null ||
+    (typeof value.exitCode === "number" &&
+      Number.isFinite(value.exitCode) &&
+      Number.isInteger(value.exitCode));
+  if (!codeOk) return false;
+  const signalOk =
+    value.signal === null ||
+    (typeof value.signal === "string" && SIGNAL_PATTERN.test(value.signal));
+  return signalOk;
+}
+
+function readResultSidecar(jobId) {
+  const resultPath = join(jobsDir(), `${jobId}.result.json`);
+  let stat;
+  try {
+    stat = lstatSync(resultPath);
+  } catch (error) {
+    if (error && error.code === "ENOENT") return { state: "pending" };
+    return { state: "invalid" };
+  }
+  if (!stat.isFile() || stat.size > MAX_SIDECAR_BYTES) return { state: "invalid" };
+
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(resultPath, "utf8"));
+  } catch {
+    return { state: "invalid" };
+  }
+  if (!validResult(parsed, jobId)) return { state: "invalid" };
+  return { state: "completed", result: parsed };
+}
+
+function resultFailed(result) {
+  return result.signal !== null || result.exitCode !== 0;
+}
+
+function formatSummary(jobId, result) {
+  const code = result.exitCode === null ? "null" : String(result.exitCode);
+  const signal = result.signal ? ` (signal ${result.signal})` : "";
+  return `cave job ${jobId} exited with exit code ${code}${signal}`;
+}
+
+async function drainOnce(recordPath, lockTimeoutMs = 0) {
+  const lockPath = `${recordPath}.lock`;
+  const acquired = await acquireLock(lockPath, lockTimeoutMs);
+  if (!acquired) return { summaries: [], pendingCount: 1 };
+
+  try {
+    const loaded = readPendingRecord(recordPath);
+    if (loaded === null) {
+      try {
+        if (existsSync(recordPath)) unlinkSync(recordPath);
+      } catch {
+        // Best effort for corrupt/abandoned records.
+      }
+      return { summaries: [], pendingCount: 0 };
+    }
+    if (loaded.entries.length === 0) {
+      try {
+        unlinkSync(recordPath);
+      } catch {
+        // Best effort for an empty record.
+      }
+      return { summaries: [], pendingCount: 0 };
+    }
+
+    const now = Date.now();
+    const cutoff = now - STALE_MS;
+    const fileStale = loaded.mtimeMs < cutoff;
+    const remaining = [];
+    const summaries = [];
+    let changed = false;
+
+    for (const entry of loaded.entries) {
+      if (fileStale || entry.registeredAt < cutoff) {
+        changed = true;
+        continue;
+      }
+      const sidecar = readResultSidecar(entry.jobId);
+      if (sidecar.state === "pending") {
+        remaining.push(entry);
+        continue;
+      }
+      changed = true;
+      if (sidecar.state === "invalid") {
+        // Poisoned or malformed sidecars are dropped without notifying.
+        continue;
+      }
+      if (!failuresOnly() || resultFailed(sidecar.result)) {
+        summaries.push(formatSummary(entry.jobId, sidecar.result));
+      }
+    }
+
+    if (changed) writePendingRecord(recordPath, remaining);
+    return { summaries, pendingCount: remaining.length };
+  } finally {
+    releaseLock(lockPath);
+  }
+}
+
+function parseWaitMs(options) {
+  if (!options || typeof options !== "object" || Array.isArray(options)) return 0;
+  const raw = options.waitMs;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return 0;
+  return Math.min(Math.floor(raw), MAX_WAIT_MS);
+}
+
+export async function registerJob(host, sessionId, toolName, output) {
+  try {
+    if (notificationsDisabled()) return false;
+    if (!validHost(host) || !validSession(sessionId) || !validTool(toolName)) {
+      return false;
+    }
+    if (output == null) return false;
+    const parsed = parseJobStart(output);
+    if (!parsed) return false;
+
+    const dir = pendingDir();
+    ensurePrivateDir(dir);
+    cleanupStaleFiles(dir);
+    const recordPath = recordPathFor(dir, host, sessionId);
+    const lockPath = `${recordPath}.lock`;
+    const acquired = await acquireLock(lockPath);
+    if (!acquired) return false;
+
+    try {
+      const existing = readPendingRecord(recordPath);
+      const now = Date.now();
+      const cutoff = now - STALE_MS;
+      const entries = [];
+      if (existing) {
+        const fileStale = existing.mtimeMs < cutoff;
+        for (const entry of existing.entries) {
+          if (fileStale || entry.registeredAt < cutoff) continue;
+          if (entry.jobId === parsed.jobId) continue;
+          entries.push(entry);
+        }
+      }
+      entries.push({ jobId: parsed.jobId, registeredAt: now });
+      writePendingRecord(recordPath, entries);
+      return true;
+    } finally {
+      releaseLock(lockPath);
+    }
+  } catch {
+    return false;
+  }
+}
+
+export async function drainJobs(host, sessionId, options = {}) {
+  try {
+    if (!validHost(host) || !validSession(sessionId)) return [];
+    if (notificationsDisabled()) return [];
+    const waitMs = parseWaitMs(options);
+    const dir = pendingDir();
+    if (!existsSync(dir)) return [];
+
+    const recordPath = recordPathFor(dir, host, sessionId);
+    let recordStat;
+    try {
+      recordStat = lstatSync(recordPath);
+    } catch {
+      return [];
+    }
+    if (!recordStat.isFile()) return [];
+
+    const first = await drainOnce(
+      recordPath,
+      waitMs > 0 ? Math.min(waitMs, LOCK_WAIT_MS) : 0,
+    );
+    if (first.summaries.length > 0 || first.pendingCount === 0 || waitMs <= 0) {
+      return first.summaries;
+    }
+
+    const deadline = Date.now() + waitMs;
+    let watcher = null;
+    let watcherActive = false;
+    let pendingWake = null;
+    let woke = false;
+    const wake = () => {
+      woke = true;
+      if (pendingWake) {
+        const finish = pendingWake;
+        pendingWake = null;
+        finish();
+      }
+    };
+
+    try {
+      const watchDir = jobsDir();
+      if (existsSync(watchDir)) {
+        watcher = watch(watchDir, { persistent: false }, (_event, filename) => {
+          if (!filename || String(filename).endsWith(".result.json")) wake();
+        });
+        watcherActive = true;
+        if (typeof watcher.on === "function") {
+          watcher.on("error", () => {
+            watcherActive = false;
+            try {
+              watcher.close();
+            } catch {
+              // Fallback polling continues.
+            }
+          });
+        }
+      }
+    } catch {
+      watcher = null;
+    }
+
+    try {
+      while (Date.now() < deadline) {
+        if (!woke) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          const fallbackMs = watcherActive
+            ? WATCH_FALLBACK_MS
+            : NO_WATCH_FALLBACK_MS;
+          const slice = Math.min(fallbackMs, remaining);
+          await new Promise((done) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              if (pendingWake === finish) pendingWake = null;
+              done();
+            };
+            const timer = setTimeout(finish, slice);
+            pendingWake = finish;
+          });
+        }
+        woke = false;
+        if (Date.now() >= deadline) break;
+
+        const lockTimeout = Math.min(
+          LOCK_WAIT_MS,
+          Math.max(0, deadline - Date.now()),
+        );
+        const drained = await drainOnce(recordPath, lockTimeout);
+        if (drained.summaries.length > 0) return drained.summaries;
+        if (drained.pendingCount === 0) return [];
+      }
+      const final = await drainOnce(recordPath, 0);
+      return final.summaries;
+    } finally {
+      if (watcher) {
+        try {
+          watcher.close();
+        } catch {
+          // Already closed.
+        }
+      }
+    }
+  } catch {
+    return [];
+  }
+}

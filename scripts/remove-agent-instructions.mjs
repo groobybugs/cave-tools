@@ -672,6 +672,39 @@ function removeCodex() {
   const agentsMd = path.join(codexDir, 'AGENTS.md');
   const hooksPath = path.join(codexDir, 'hooks.json');
   const CODEX_HOOK_MARKER = 'CAVE-TOOLS ACTIVE';
+  const CODEX_JOB_HOOK_REF = 'codex-job-notify.mjs';
+  const isOwnCodexHook = (handler) => typeof handler?.command === 'string'
+    && (handler.command.includes(CODEX_HOOK_MARKER) || handler.command.includes(CODEX_JOB_HOOK_REF));
+  const stripOwnCodexHooks = (parsed) => {
+    for (const root of [parsed.hooks, parsed]) {
+      if (!root || typeof root !== 'object' || Array.isArray(root)) continue;
+      for (const event of Object.keys(root)) {
+        if (!Array.isArray(root[event])) continue;
+        let changed = false;
+        const nextGroups = root[event]
+          .map((group) => {
+            if (!group || !Array.isArray(group.hooks)) return group;
+            const nextHooks = group.hooks.filter((handler) => !isOwnCodexHook(handler));
+            if (nextHooks.length === group.hooks.length) return group;
+            changed = true;
+            return { ...group, hooks: nextHooks };
+          })
+          .filter((group) => !group || !Array.isArray(group.hooks) || group.hooks.length > 0);
+        if (!changed) continue;
+        if (nextGroups.length === 0) delete root[event];
+        else root[event] = nextGroups;
+      }
+    }
+    if (parsed.hooks && typeof parsed.hooks === 'object' && !Array.isArray(parsed.hooks)
+      && Object.keys(parsed.hooks).length === 0) {
+      delete parsed.hooks;
+    }
+    return parsed;
+  };
+  const hasRemainingCodexHooks = (parsed) => [parsed.hooks, parsed].some((root) =>
+    root && typeof root === 'object' && !Array.isArray(root)
+    && Object.values(root).some((entries) => Array.isArray(entries)
+      && entries.some((group) => group && Array.isArray(group.hooks) && group.hooks.length > 0)));
 
   // 1. Strip [mcp_servers.cave-tools] and its [mcp_servers.cave-tools.tools.*]
   //    approval sub-tables from config.toml. Line-based: a character-class
@@ -700,19 +733,20 @@ function removeCodex() {
       log(`unchanged: ${configPath} no [mcp_servers.cave-tools] section`);
     }
 
-    // Flip hooks = true → false only if hooks.json no longer needs it.
+    // Flip hooks = true → false only if no hooks remain after removing ours.
     if (fs.existsSync(hooksPath)) {
       const hooks = fs.readFileSync(hooksPath, 'utf8');
-      const stillNeeded = hooks.includes('SessionStart') && !hooks.includes(CODEX_HOOK_MARKER);
-      // Also check for any non-cave-tools SessionStart hook.
-      const otherHooksPresent = hooks.includes('SessionStart') && (
-        hooks.includes('CAVEMAN') || hooks.includes('caveman') ||
-        /"command"\s*:\s*"echo[^"]*caveman/i.test(hooks));
+      let hooksRemain = true;
+      try {
+        hooksRemain = hasRemainingCodexHooks(stripOwnCodexHooks(JSON.parse(hooks)));
+      } catch (_) {
+        // Leave hooks enabled when the file cannot be inspected safely.
+      }
       // Re-read: step 1 may have rewritten the file, and flipping the stale
       // copy would restore the stripped cave-tools sections.
       const currentCfg = DRY_RUN ? cfg : fs.readFileSync(configPath, 'utf8');
       const hooksTrueRe = /^([ \t]*)hooks[ \t]*=[ \t]*true[ \t]*$/m;
-      const shouldFlip = hooksTrueRe.test(currentCfg) && !stillNeeded && !otherHooksPresent;
+      const shouldFlip = hooksTrueRe.test(currentCfg) && !hooksRemain;
       if (shouldFlip) {
         const nextCfg = currentCfg.replace(hooksTrueRe, '$1hooks = false');
         backupOnce(configPath);
@@ -735,25 +769,15 @@ function removeCodex() {
   //    only ours remains.
   if (fs.existsSync(hooksPath)) {
     const hooks = fs.readFileSync(hooksPath, 'utf8');
-    if (hooks.includes(CODEX_HOOK_MARKER)) {
+    if (hooks.includes(CODEX_HOOK_MARKER) || hooks.includes(CODEX_JOB_HOOK_REF)) {
       try {
         const parsed = JSON.parse(hooks);
         // Codex nests events under a "hooks" wrapper: { hooks: { SessionStart: [...] } }.
-        // Strip our hook from parsed.hooks.SessionStart (the correct location).
-        // Also clean up any stray root-level SessionStart left by older buggy
-        // installs that wrote it at the root.
-        for (const root of [parsed.hooks, parsed]) {
-          if (!root || !Array.isArray(root.SessionStart)) continue;
-          root.SessionStart = root.SessionStart
-            .map((g) => g && Array.isArray(g.hooks) ? {
-              ...g,
-              hooks: g.hooks.filter((h) => !(typeof h?.command === 'string' && h.command.includes(CODEX_HOOK_MARKER))),
-            } : g)
-            .filter((g) => !g || !Array.isArray(g.hooks) || g.hooks.length > 0);
-          if (root.SessionStart.length === 0) delete root.SessionStart;
-        }
-        // If the root-level SessionStart (the buggy one) is now empty/absent and
-        // hooks is empty too, the file is vestigial — delete it.
+        // Strip only our handlers (SessionStart marker + job notify hooks) from
+        // every event, keeping unrelated events, groups, and root fields intact.
+        // Also clean up stray root-level events from older buggy installs.
+        stripOwnCodexHooks(parsed);
+        // If no events remain and there are no other root fields, delete the file.
         const hooksEmpty = !parsed.hooks || Object.keys(parsed.hooks).length === 0;
         const rootKeys = Object.keys(parsed).filter((k) => k !== 'hooks');
         if (hooksEmpty && rootKeys.length === 0) {

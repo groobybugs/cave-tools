@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -83,6 +84,37 @@ func insertJob(t *testing.T, jobID, session string, state storage.JobState, logT
 		t.Fatal(err)
 	}
 	return logPath
+}
+
+// writeTestJobIdentity records the current process's Linux birth identity for
+// jobID so liveness checks can authenticate a synthetic running job row. On
+// non-Linux platforms liveness uses PID fallback, so there is nothing to write.
+func writeTestJobIdentity(t *testing.T, jobID string, pid int64) {
+	t.Helper()
+	if goruntime.GOOS != "linux" {
+		return
+	}
+	data, err := os.ReadFile(filepath.Join("/proc", strconv.FormatInt(pid, 10), "stat"))
+	if err != nil {
+		t.Fatalf("read process birth identity: %v", err)
+	}
+	text := string(data)
+	closeParen := strings.LastIndexByte(text, ')')
+	if closeParen < 0 || closeParen+2 >= len(text) {
+		t.Fatalf("malformed /proc/%d/stat", pid)
+	}
+	fields := strings.Fields(text[closeParen+2:])
+	if len(fields) <= 19 {
+		t.Fatalf("malformed /proc/%d/stat", pid)
+	}
+	if err := os.MkdirAll(storage.JobsDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	identityPath := filepath.Join(storage.JobsDir(), jobID+".identity.json")
+	identity := fmt.Sprintf("{\"version\":1,\"jobId\":%q,\"pid\":%d,\"startTime\":%q}\n", jobID, pid, fields[19])
+	if err := os.WriteFile(identityPath, []byte(identity), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestExitedStatus ports test.mjs background job case 1.
@@ -300,6 +332,7 @@ func TestRunningWaitWithNoCompletion(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	writeTestJobIdentity(t, "j-running", int64(os.Getpid()))
 	got := text(t, run(t, map[string]any{"jobId": "j-running", "wait": 0.01}))
 	if !strings.Contains(got, "running (") {
 		t.Fatalf("text = %q", got)

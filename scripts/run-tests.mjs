@@ -41,6 +41,11 @@ const DEDICATED_SUITE = [
   { name: "impl-switch", script: "scripts/test-impl-switch.mjs" },
   { name: "statusline-emit", script: "scripts/test-statusline-emit.mjs" },
   { name: "usage-analyzer", script: "scripts/test-usage-analyzer.mjs" },
+  { name: "job-notify", script: "scripts/test-job-notify.mjs" },
+  { name: "job-ownership", script: "scripts/test-job-ownership.mjs" },
+  { name: "opencode-jobs", script: "scripts/test-opencode-jobs.mjs" },
+  { name: "codex-job-notify", script: "scripts/test-codex-job-notify.mjs" },
+  { name: "job-uninstall", script: "scripts/test-job-uninstall.mjs" },
 ];
 
 const FULL_SUITE = [{ name: "core", script: "test.mjs" }, ...DEDICATED_SUITE];

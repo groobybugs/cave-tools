@@ -35,7 +35,7 @@ const CAVE_TOOLS_BLOCK = [
   '- Use `cave__read` instead of the built-in read tool for file reads. Optimized drop-in replacement (read dedup + line budgets).',
   '- Use `cave__grep`, `cave__find`, and `cave__ls` instead of shell commands or built-in search tools when available.',
   '- Shell: this host does not compress native shell output. Use `cave__bash` (RTK rewrite, structured extraction, line budgets, max 10min); if MCP is down, run `cave-tools bash -- \'<cmd>\'` in the native shell.',
-  '- Long jobs: `cave__bash_start` when the final output should be compressed (returns a jobId; poll `cave__bash_status` with `wait` up to 60s, stop `cave__bash_stop`). Native background only for servers/watchers that must stream. Never `sleep`-poll.',
+  '- Long jobs: `cave__bash_start` when the final output should be compressed (returns a jobId; stop `cave__bash_stop`; native background only for servers/watchers that must stream). With notifications enabled, continue other work; poll `cave__bash_status` (`wait` up to 60s) only if blocked or notifications are unavailable. Never `sleep`-poll.',
   '- `[cave: full output … at <path>]` means output was trimmed: `cave__read` offset/limit or `cave__grep` that path; do not re-run. Unfiltered: `cave-tools raw <cmd>`.',
   '- Do not double-wrap: never run `rtk <cmd>` inside `cave__bash`; pass the raw command.',
   '- Use `cave__edit` / `cave__write` for single-file edits and `cave__apply_patch` for multi-file add/update/delete/move patches.',
@@ -66,7 +66,7 @@ const OPENCODE_CAVE_TOOLS_BLOCK = [
   '- Use `cave__read` instead of the built-in read tool for file reads. Optimized drop-in replacement (read dedup + line budgets).',
   '- Use `cave__grep`, `cave__find`, and `cave__ls` instead of shell commands or built-in search tools when available.',
   '- Shell: native shell is the default; output is auto-compressed through the CLI filter (`tool.execute.after` / `execute.after`). Use `cave__bash` for RTK pre-rewrite or guaranteed failure compression. Never prefix `cave-tools` or `rtk` yourself.',
-  '- Long jobs: native background shell for servers/watchers (output uncompressed); `cave__bash_start` when a long job\'s final output should be compressed (poll `cave__bash_status` with `wait` up to 60s, stop `cave__bash_stop`). Never `sleep`-poll.',
+  '- Long jobs: native background shell for servers/watchers (output uncompressed); `cave__bash_start` when a long job\'s final output should be compressed (returns a jobId; stop `cave__bash_stop`). With plugin notifications on, continue other work and results arrive on the next request/context; poll `cave__bash_status` (`wait` up to 60s) only if blocked or notifications are unavailable. Never `sleep`-poll.',
   '- `[cave: full output … at <path>]` means output was trimmed: `cave__read` offset/limit or `cave__grep` that path; do not re-run. Unfiltered: `cave-tools raw <cmd>` / `CAVE_RAW=1`. `CAVE_TOOLS_FILTER_BASH=0` disables the filter; `CAVE_TOOLS_WRAP_BASH=1` wraps commands before they run (changes which permission/deny rules match).',
   '- Do not double-wrap: never run `rtk <cmd>` inside `cave__bash`; pass the raw command.',
   '- Use `cave__edit` / `cave__write` for single-file edits and `cave__apply_patch` for multi-file add/update/delete/move patches.',
@@ -191,7 +191,7 @@ const ZCODE_CAVE_TOOLS_SKILL = [
   '- Use `cave__read` instead of built-in read tools for file reads.',
   '- Use `cave__grep`, `cave__find`, and `cave__ls` instead of shell search/listing commands.',
   '- Shell: this host does not compress native shell output. Use `cave__bash` (RTK rewrite, structured extraction, line budgets, max 10min); if MCP is down, run `cave-tools bash -- \'<cmd>\'` in the native shell.',
-  '- Long jobs: `cave__bash_start` when the final output should be compressed (returns a jobId; poll `cave__bash_status` with `wait` up to 60s, stop `cave__bash_stop`). Native background only for servers/watchers that must stream. Never `sleep`-poll.',
+  '- Long jobs: `cave__bash_start` when the final output should be compressed (returns a jobId; stop `cave__bash_stop`; native background only for servers/watchers that must stream). With notifications enabled, continue other work; poll `cave__bash_status` (`wait` up to 60s) only if blocked or notifications are unavailable. Never `sleep`-poll.',
   '- `[cave: full output … at <path>]` means output was trimmed: `cave__read` offset/limit or `cave__grep` that path; do not re-run. Unfiltered: `cave-tools raw <cmd>`.',
   '- Do not double-wrap: never run `rtk <cmd>` inside `cave__bash`; pass the raw command.',
   '- Use `cave__edit` / `cave__write` for single-file changes and `cave__apply_patch` for multi-file add/update/delete/move changes.',
@@ -482,6 +482,81 @@ const CAVE_READ_ONLY_TOOLS = [
   'cave__webfetch',
   'cave__websearch',
 ];
+const CODEX_JOB_HOOK_REF = 'codex-job-notify.mjs';
+const CODEX_JOB_TOOL_MATCHER = '^mcp__cave[-_]tools__cave__bash_start$';
+const CODEX_JOB_POST_TIMEOUT_SEC = 600;
+const CODEX_JOB_PROMPT_TIMEOUT_SEC = 5;
+
+function buildCodexHooks(nodeBin) {
+  const jobScript = path.join(REPO_ROOT, 'scripts', CODEX_JOB_HOOK_REF);
+  return {
+    SessionStart: [{
+      matcher: 'startup|resume',
+      hooks: [{
+        type: 'command',
+        command: `echo '${CODEX_HOOK_MARKER}. Prefer cave__read/cave__bash/cave__grep/cave__find/cave__ls/cave__write/cave__edit/cave__apply_patch/cave__websearch/cave__webfetch over built-ins. Do not double-wrap rtk inside cave__bash.'`,
+        timeout: 5,
+        statusMessage: 'Loading cave-tools rules...',
+      }],
+    }],
+    PostToolUse: [{
+      matcher: CODEX_JOB_TOOL_MATCHER,
+      hooks: [{
+        type: 'command',
+        command: `"${nodeBin}" "${jobScript}" --hook`,
+        timeout: CODEX_JOB_POST_TIMEOUT_SEC,
+        async: true,
+        statusMessage: 'Registering cave-tools background job...',
+      }],
+    }],
+    UserPromptSubmit: [{
+      hooks: [{
+        type: 'command',
+        command: `"${nodeBin}" "${jobScript}" --recover`,
+        timeout: CODEX_JOB_PROMPT_TIMEOUT_SEC,
+      }],
+    }],
+  };
+}
+
+function stripCodexJobHooks(parsed) {
+  let removed = 0;
+  const isOwn = (handler) => typeof handler?.command === 'string'
+    && handler.command.includes(CODEX_JOB_HOOK_REF);
+  for (const root of [parsed?.hooks, parsed]) {
+    if (!root || typeof root !== 'object' || Array.isArray(root)) continue;
+    for (const event of Object.keys(root)) {
+      if (!Array.isArray(root[event])) continue;
+      let changed = false;
+      const nextGroups = [];
+      for (const group of root[event]) {
+        if (!group || !Array.isArray(group.hooks)) {
+          nextGroups.push(group);
+          continue;
+        }
+        const hooks = group.hooks.filter((handler) => {
+          if (!isOwn(handler)) return true;
+          removed += 1;
+          return false;
+        });
+        if (hooks.length === group.hooks.length) {
+          nextGroups.push(group);
+        } else {
+          changed = true;
+          if (hooks.length > 0) nextGroups.push({ ...group, hooks });
+        }
+      }
+      if (!changed) continue;
+      if (nextGroups.length === 0) delete root[event];
+      else root[event] = nextGroups;
+    }
+  }
+  if (parsed && parsed.hooks && typeof parsed.hooks === 'object' && !Array.isArray(parsed.hooks)
+    && Object.keys(parsed.hooks).length === 0) {
+    delete parsed.hooks;
+  }
+  return removed;
+}
 
 function codexConfigDir() {
   return path.join(HOME, '.codex');
@@ -612,61 +687,66 @@ function installCodex() {
     }
   }
 
-  //    Write hooks.json with a SessionStart echo (only if ours missing).
+  //    Write hooks.json with SessionStart echo + background job hooks.
   //    Codex's hooks.json schema requires events nested under a "hooks" wrapper:
-  //    { "hooks": { "SessionStart": [...] } }. A root-level SessionStart is
-  //    rejected ("unknown field `SessionStart`, expected `description` or `hooks`").
-  const hooksBody = JSON.stringify({
-    hooks: {
-      SessionStart: [{
-        matcher: 'startup|resume',
-        hooks: [{
-          type: 'command',
-          command: `echo '${CODEX_HOOK_MARKER}. Prefer cave__read/cave__bash/cave__grep/cave__find/cave__ls/cave__write/cave__edit/cave__apply_patch/cave__websearch/cave__webfetch over built-ins. Do not double-wrap rtk inside cave__bash.'`,
-          timeout: 5,
-          statusMessage: 'Loading cave-tools rules...',
-        }],
-      }],
-    },
-  }, null, 2) + '\n';
+  //    { "hooks": { "SessionStart": [...] } }. Merge idempotently: replace only
+  //    stale cave-tools job-notify handlers and preserve unrelated hooks/events.
+  const nodeBin = nodeLauncher();
+  const desiredHooks = buildCodexHooks(nodeBin);
+  const hooksBody = JSON.stringify({ hooks: desiredHooks }, null, 2) + '\n';
 
   if (fs.existsSync(hooksPath)) {
     const existing = fs.readFileSync(hooksPath, 'utf8');
-    if (existing.includes(CODEX_HOOK_MARKER)) {
-      log(`unchanged: ${hooksPath} already has cave-tools SessionStart hook`);
-    } else {
-      // Append our hook to the existing hooks.json. Merge into hooks.SessionStart
-      // (creating the hooks wrapper if the file lacks it). Best-effort parse;
-      // if it fails, back up + overwrite.
-      try {
-        const parsed = JSON.parse(existing);
-        if (!parsed.hooks || typeof parsed.hooks !== 'object' || Array.isArray(parsed.hooks)) parsed.hooks = {};
-        if (!Array.isArray(parsed.hooks.SessionStart)) parsed.hooks.SessionStart = [];
-        const ours = JSON.parse(hooksBody).hooks.SessionStart[0];
-        const hasOurs = parsed.hooks.SessionStart.some((g) =>
-          Array.isArray(g.hooks) && g.hooks.some((h) =>
-            typeof h.command === 'string' && h.command.includes(CODEX_HOOK_MARKER)));
-        if (!hasOurs) parsed.hooks.SessionStart.push(ours);
-        const merged = JSON.stringify(parsed, null, 2) + '\n';
+    try {
+      const parsed = JSON.parse(existing);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('hooks.json root must be an object');
+      }
+      if (!parsed.hooks || typeof parsed.hooks !== 'object' || Array.isArray(parsed.hooks)) {
+        parsed.hooks = {};
+      }
+      const removedStale = stripCodexJobHooks(parsed);
+      if (!parsed.hooks || typeof parsed.hooks !== 'object' || Array.isArray(parsed.hooks)) {
+        parsed.hooks = {};
+      }
+      const ensureEvent = (event) => {
+        if (!Array.isArray(parsed.hooks[event])) parsed.hooks[event] = [];
+      };
+      ensureEvent('SessionStart');
+      const hasSession = parsed.hooks.SessionStart.some((group) =>
+        Array.isArray(group?.hooks) && group.hooks.some((handler) =>
+          typeof handler?.command === 'string' && handler.command.includes(CODEX_HOOK_MARKER)));
+      if (!hasSession) parsed.hooks.SessionStart.push(desiredHooks.SessionStart[0]);
+
+      ensureEvent('PostToolUse');
+      parsed.hooks.PostToolUse.push(desiredHooks.PostToolUse[0]);
+      ensureEvent('UserPromptSubmit');
+      parsed.hooks.UserPromptSubmit.push(desiredHooks.UserPromptSubmit[0]);
+
+      const merged = JSON.stringify(parsed, null, 2) + '\n';
+      if (merged === existing) {
+        log(`unchanged: ${hooksPath} already has cave-tools SessionStart and job hooks`);
+      } else {
         backupOnce(hooksPath);
         if (DRY_RUN) {
           trackPath(hooksPath, 'update');
-          log(`dry-run: would merge cave-tools hook into ${hooksPath}`);
+          log(`dry-run: would merge cave-tools hooks into ${hooksPath}`);
         } else {
           fs.writeFileSync(hooksPath, merged, { mode: 0o644 });
           trackPath(hooksPath, 'update');
-          log(`updated: ${hooksPath} merged cave-tools SessionStart hook`);
+          const stale = removedStale > 0 ? ` (replaced ${removedStale} stale job hook(s))` : '';
+          log(`updated: ${hooksPath} merged cave-tools hooks${stale}`);
         }
-      } catch (_) {
-        backupOnce(hooksPath);
-        if (DRY_RUN) {
-          trackPath(hooksPath, 'update');
-          log(`dry-run: would overwrite ${hooksPath} (existing parse failed)`);
-        } else {
-          fs.writeFileSync(hooksPath, hooksBody, { mode: 0o644 });
-          trackPath(hooksPath, 'update');
-          log(`updated: ${hooksPath} (overwrote unparseable existing)`);
-        }
+      }
+    } catch (_) {
+      backupOnce(hooksPath);
+      if (DRY_RUN) {
+        trackPath(hooksPath, 'update');
+        log(`dry-run: would overwrite ${hooksPath} (existing parse failed)`);
+      } else {
+        fs.writeFileSync(hooksPath, hooksBody, { mode: 0o644 });
+        trackPath(hooksPath, 'update');
+        log(`updated: ${hooksPath} (overwrote unparseable existing)`);
       }
     }
   } else {
@@ -973,6 +1053,11 @@ function installOpencodeMcp() {
     path.join(OPENCODE_PLUGIN_SRC, 'plugin.js'),
     path.join(pluginDir, 'plugin.js'),
     'opencode plugin.js',
+  );
+  copyFileIfNeeded(
+    path.join(OPENCODE_PLUGIN_SRC, 'job-notify.mjs'),
+    path.join(pluginDir, 'job-notify.mjs'),
+    'opencode job-notify.mjs',
   );
   // OpenCode 2 loads a plugin directory only through <dir>/server or <dir>/index.
   copyFileIfNeeded(

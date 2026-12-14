@@ -15,10 +15,16 @@ import { join } from "path";
 import { fileURLToPath } from "url";
 import {
   defaultShell,
-  isProcessAlive,
   killProcessGroup,
   startDurableBackgroundCommand,
 } from "./process.js";
+import {
+  canSignalJobProcess,
+  identityPathFor,
+  jobProcessAlive,
+  persistJobIdentity,
+  removeJobIdentity,
+} from "./job-identity.js";
 import {
   deleteJob,
   getJob,
@@ -77,6 +83,8 @@ export async function startJob(input: {
     resultPath,
   });
 
+  persistJobIdentity(jobId, handle.pid);
+
   const record: JobRecord = {
     jobId,
     pid: handle.pid,
@@ -109,6 +117,7 @@ export async function startJob(input: {
     const current = getJob(jobId);
     const state: JobState = current?.state === "killed" ? "killed" : "exited";
     updateJobState(jobId, { state, endedAt, exitCode, signal: completionSignal });
+    removeJobIdentity(jobId);
     notify();
     closeWaiters.delete(jobId);
   });
@@ -172,7 +181,6 @@ function recoverFromMarker(logPath: string): { exitCode: number; signal: string 
 export function getJobInfo(jobId: string): JobRecord | null {
   const job = getJob(jobId);
   if (!job || job.state !== "running") return job;
-  if (closeWaiters.has(jobId) || isProcessAlive(job.pid)) return job;
 
   const durable = recoverFromResult(jobId, resultPathFor(jobId));
   if (durable) {
@@ -182,6 +190,7 @@ export function getJobInfo(jobId: string): JobRecord | null {
       exitCode: durable.exitCode,
       signal: durable.signal,
     });
+    removeJobIdentity(jobId);
     return {
       ...job,
       state: "exited",
@@ -191,6 +200,8 @@ export function getJobInfo(jobId: string): JobRecord | null {
     };
   }
 
+  if (closeWaiters.has(jobId) || jobProcessAlive(jobId, job.pid)) return job;
+
   const recovered = recoverFromMarker(job.logPath);
   if (recovered) {
     updateJobState(jobId, {
@@ -199,9 +210,11 @@ export function getJobInfo(jobId: string): JobRecord | null {
       exitCode: recovered.exitCode,
       signal: recovered.signal,
     });
+    removeJobIdentity(jobId);
     return { ...job, state: "exited", exitCode: recovered.exitCode, signal: recovered.signal, endedAt: Date.now() };
   }
   updateJobState(jobId, { state: "lost", endedAt: Date.now() });
+  removeJobIdentity(jobId);
   // Return the stored row so the result matches the db exactly.
   return getJob(jobId) ?? { ...job, state: "lost" };
 }
@@ -214,12 +227,17 @@ export function stopJob(jobId: string, signal: NodeJS.Signals = "SIGTERM"): JobR
   const job = getJobInfo(jobId);
   if (!job) return null;
   if (job.state !== "running") return job;
+  if (!canSignalJobProcess(jobId, job.pid)) return job;
 
   updateJobState(jobId, { state: "killed", endedAt: Date.now(), signal });
   killProcessGroup(job.pid, signal);
-  setTimeout(() => {
-    if (isProcessAlive(job.pid)) killProcessGroup(job.pid, "SIGKILL");
-  }, FORCE_KILL_GRACE_MS).unref();
+  if (process.platform === "linux") {
+    setTimeout(() => {
+      // Revalidate the same birth identity immediately before escalating.
+      if (!canSignalJobProcess(jobId, job.pid)) return;
+      killProcessGroup(job.pid, "SIGKILL");
+    }, FORCE_KILL_GRACE_MS).unref();
+  }
 
   return { ...job, state: "killed", signal, endedAt: Date.now() };
 }
@@ -384,6 +402,7 @@ export function pruneJobs(maxAgeMs: number = DEFAULT_MAX_AGE_MS): number {
       if (existsSync(job.logPath)) unlinkSync(job.logPath);
       const resultPath = resultPathFor(job.jobId);
       if (existsSync(resultPath)) unlinkSync(resultPath);
+      removeJobIdentity(job.jobId);
     } catch {
       // Best effort.
     }
@@ -394,11 +413,14 @@ export function pruneJobs(maxAgeMs: number = DEFAULT_MAX_AGE_MS): number {
   for (const job of listJobs()) {
     referencedPaths.add(job.logPath);
     referencedPaths.add(resultPathFor(job.jobId));
+    referencedPaths.add(identityPathFor(job.jobId));
   }
   try {
     if (existsSync(jobsDir())) {
       for (const name of readdirSync(jobsDir())) {
-        if (!name.endsWith(".log") && !name.endsWith(".result.json")) continue;
+        if (!name.endsWith(".log") && !name.endsWith(".result.json") && !name.endsWith(".identity.json")) {
+          continue;
+        }
         const path = join(jobsDir(), name);
         try {
           if (!referencedPaths.has(path) && statSync(path).mtimeMs < cutoff) {

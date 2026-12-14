@@ -340,6 +340,341 @@ func TestGetJobInfoMissing(t *testing.T) {
 	}
 }
 
+// A live but unrelated PID (PID reuse) must not keep a running row alive.
+func TestGetJobInfoIgnoresUnrelatedPID(t *testing.T) {
+	if !processIdentitySupported() {
+		t.Skip("process birth identity is Linux-only")
+	}
+	id := "j-test-pid-reuse"
+	logPath := filepath.Join(t.TempDir(), id+".log")
+	if err := os.WriteFile(logPath, []byte("fake log\n"), 0o600); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+	if err := storage.InsertJob(storage.JobRecord{
+		JobID:     id,
+		Pid:       int64(os.Getpid()),
+		SessionID: "test-jobs-pid-reuse",
+		Command:   "fake",
+		StartedAt: time.Now().UnixMilli() - 1000,
+		State:     storage.JobRunning,
+		LogPath:   logPath,
+	}); err != nil {
+		t.Fatalf("insert job: %v", err)
+	}
+	t.Cleanup(func() {
+		removeJobIdentity(id)
+		_ = storage.DeleteJob(id)
+	})
+
+	job, err := GetJobInfo(id)
+	if err != nil {
+		t.Fatalf("GetJobInfo: %v", err)
+	}
+	if job == nil || job.State != storage.JobLost {
+		t.Fatalf("job = %+v, want lost for unrelated live pid", job)
+	}
+}
+
+// An authenticated matching completion sidecar wins over a live recovered PID
+// and clears stale ownership metadata.
+func TestGetJobInfoPrefersCompletionSidecarOverRecoveredPID(t *testing.T) {
+	id := "j-test-result-before-pid"
+	logPath := filepath.Join(t.TempDir(), id+".log")
+	if err := os.WriteFile(logPath, []byte("fake log\n"), 0o600); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+	if err := os.MkdirAll(storage.JobsDir(), 0o700); err != nil {
+		t.Fatalf("mkdir jobs: %v", err)
+	}
+	result := durableJobResult{
+		Version:  1,
+		JobID:    id,
+		EndedAt:  1700000000123,
+		ExitCode: jobInt64Ptr(9),
+		Signal:   nil,
+	}
+	if err := os.WriteFile(ResultPathFor(id), jobJSONLine(result), 0o600); err != nil {
+		t.Fatalf("write result: %v", err)
+	}
+	if err := os.WriteFile(IdentityPathFor(id), []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write identity: %v", err)
+	}
+	if err := storage.InsertJob(storage.JobRecord{
+		JobID:     id,
+		Pid:       int64(os.Getpid()),
+		SessionID: "test-jobs-result-priority",
+		Command:   "fake",
+		StartedAt: time.Now().UnixMilli() - 1000,
+		State:     storage.JobRunning,
+		LogPath:   logPath,
+	}); err != nil {
+		t.Fatalf("insert job: %v", err)
+	}
+	t.Cleanup(func() {
+		removeJobIdentity(id)
+		_ = os.Remove(ResultPathFor(id))
+		_ = storage.DeleteJob(id)
+	})
+
+	job, err := GetJobInfo(id)
+	if err != nil {
+		t.Fatalf("GetJobInfo: %v", err)
+	}
+	if job == nil || job.State != storage.JobExited || job.ExitCode == nil || *job.ExitCode != 9 {
+		t.Fatalf("job = %+v, want exited code 9", job)
+	}
+	if _, err := os.Stat(IdentityPathFor(id)); !os.IsNotExist(err) {
+		t.Fatalf("identity sidecar still exists: %v", err)
+	}
+}
+
+// A mismatched or missing birth identity fails safe: GetJobInfo/StopJob never
+// signal an unrelated process.
+func TestStopJobDoesNotSignalUnrelatedPID(t *testing.T) {
+	if !processIdentitySupported() {
+		t.Skip("process birth identity is Linux-only")
+	}
+	handle := StartBackgroundCommand(context.Background(), "sleep 30", StartBackgroundOptions{
+		Shell: DefaultShell(context.Background()),
+	})
+	if handle.Pid <= 0 {
+		t.Fatal("background helper did not start")
+	}
+	t.Cleanup(func() {
+		KillProcessGroup(handle.Pid, "SIGKILL")
+	})
+
+	mkRow := func(t *testing.T, id string) string {
+		t.Helper()
+		logPath := filepath.Join(t.TempDir(), id+".log")
+		if err := os.WriteFile(logPath, []byte("fake log\n"), 0o600); err != nil {
+			t.Fatalf("write log: %v", err)
+		}
+		if err := storage.InsertJob(storage.JobRecord{
+			JobID:     id,
+			Pid:       int64(handle.Pid),
+			SessionID: "test-jobs-unrelated-pid",
+			Command:   "fake",
+			StartedAt: time.Now().UnixMilli() - 1000,
+			State:     storage.JobRunning,
+			LogPath:   logPath,
+		}); err != nil {
+			t.Fatalf("insert job: %v", err)
+		}
+		return logPath
+	}
+
+	mismatchID := "j-test-identity-mismatch"
+	mkRow(t, mismatchID)
+	if err := os.MkdirAll(storage.JobsDir(), 0o700); err != nil {
+		t.Fatalf("mkdir jobs: %v", err)
+	}
+	mismatch := jobIdentity{
+		Version:   1,
+		JobID:     mismatchID,
+		Pid:       int64(handle.Pid),
+		StartTime: "0",
+	}
+	if err := os.WriteFile(IdentityPathFor(mismatchID), jobJSONLine(mismatch), 0o600); err != nil {
+		t.Fatalf("write mismatch identity: %v", err)
+	}
+	t.Cleanup(func() { _ = storage.DeleteJob(mismatchID); removeJobIdentity(mismatchID) })
+
+	job, err := GetJobInfo(mismatchID)
+	if err != nil || job == nil || job.State != storage.JobLost {
+		t.Fatalf("GetJobInfo(mismatch) = %+v, %v; want lost", job, err)
+	}
+	stopped, err := StopJob(mismatchID, "SIGKILL")
+	if err != nil || stopped == nil || stopped.State != storage.JobLost {
+		t.Fatalf("StopJob(mismatch) = %+v, %v; want lost", stopped, err)
+	}
+	if !IsProcessAlive(handle.Pid) {
+		t.Fatal("StopJob signalled an unrelated process with mismatched identity")
+	}
+
+	missingID := "j-test-identity-missing"
+	mkRow(t, missingID)
+	t.Cleanup(func() { _ = storage.DeleteJob(missingID); removeJobIdentity(missingID) })
+	stopped, err = StopJob(missingID, "SIGKILL")
+	if err != nil || stopped == nil || stopped.State != storage.JobLost {
+		t.Fatalf("StopJob(missing identity) = %+v, %v; want lost", stopped, err)
+	}
+	if !IsProcessAlive(handle.Pid) {
+		t.Fatal("StopJob signalled an unrelated process without identity")
+	}
+}
+
+func TestStartJobPersistsAndCleansIdentity(t *testing.T) {
+	if !processIdentitySupported() {
+		t.Skip("process birth identity is Linux-only")
+	}
+	record, err := StartJob(context.Background(), StartJobInput{
+		Command:   "sleep 30",
+		SessionID: "test-jobs-identity-lifecycle",
+	})
+	if err != nil {
+		t.Fatalf("StartJob: %v", err)
+	}
+	t.Cleanup(func() {
+		removeJobIdentity(record.JobID)
+		_ = storage.DeleteJob(record.JobID)
+	})
+	identity, ok := readJobIdentity(record.JobID)
+	if !ok {
+		t.Fatalf("identity sidecar missing or invalid for %s", record.JobID)
+	}
+	if identity.Pid != record.Pid {
+		t.Fatalf("identity pid = %d, want %d", identity.Pid, record.Pid)
+	}
+	current, ok := readProcessBirthIdentity(int(record.Pid))
+	if !ok || current != identity.StartTime {
+		t.Fatalf("identity startTime = %q, current = %q (%v)", identity.StartTime, current, ok)
+	}
+
+	stopped, err := StopJob(record.JobID, "SIGTERM")
+	if err != nil || stopped == nil || stopped.State != storage.JobKilled {
+		t.Fatalf("StopJob = %+v, %v; want killed", stopped, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(IdentityPathFor(record.JobID)); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("identity sidecar was not cleaned after completion")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	fast := jobsStartAndWait(t, "echo identity-clean", "test-jobs-identity-clean")
+	if _, err := os.Stat(IdentityPathFor(fast.JobID)); !os.IsNotExist(err) {
+		t.Fatalf("completed job kept identity sidecar: %v", err)
+	}
+}
+
+// The delayed SIGKILL escalation rechecks the same birth identity before
+// signalling: matching kills a stuck job, mismatch/missing skips safely.
+func TestStopJobDelayedKillRechecksIdentity(t *testing.T) {
+	if !processIdentitySupported() {
+		t.Skip("delayed escalation identity recheck is Linux-only")
+	}
+	oldGrace := jobForceKillGrace
+	jobForceKillGrace = 150 * time.Millisecond
+	t.Cleanup(func() { jobForceKillGrace = oldGrace })
+	grace := jobForceKillGrace
+
+	spawnStuck := func(t *testing.T) *BackgroundHandle {
+		t.Helper()
+		ready := filepath.Join(t.TempDir(), "ready")
+		command := fmt.Sprintf("trap '' TERM; touch %s; while :; do sleep 1; done", ready)
+		handle := StartBackgroundCommand(context.Background(), command, StartBackgroundOptions{
+			Shell: DefaultShell(context.Background()),
+		})
+		if handle.Pid <= 0 {
+			t.Fatal("stuck helper did not start")
+		}
+		t.Cleanup(func() { KillProcessGroup(handle.Pid, "SIGKILL") })
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if _, err := os.Stat(ready); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("stuck helper did not install SIGTERM trap")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return handle
+	}
+
+	mkStuckJob := func(t *testing.T, id string, pid int) {
+		t.Helper()
+		logPath := filepath.Join(t.TempDir(), id+".log")
+		if err := os.WriteFile(logPath, []byte("fake log\n"), 0o600); err != nil {
+			t.Fatalf("write log: %v", err)
+		}
+		if err := os.MkdirAll(storage.JobsDir(), 0o700); err != nil {
+			t.Fatalf("mkdir jobs: %v", err)
+		}
+		if err := storage.InsertJob(storage.JobRecord{
+			JobID:     id,
+			Pid:       int64(pid),
+			SessionID: "test-jobs-delayed-identity",
+			Command:   "fake",
+			StartedAt: time.Now().UnixMilli() - 1000,
+			State:     storage.JobRunning,
+			LogPath:   logPath,
+		}); err != nil {
+			t.Fatalf("insert job: %v", err)
+		}
+		startTime, ok := readProcessBirthIdentity(pid)
+		if !ok {
+			t.Fatalf("read birth identity for %d", pid)
+		}
+		record := jobIdentity{Version: 1, JobID: id, Pid: int64(pid), StartTime: startTime}
+		if err := os.WriteFile(IdentityPathFor(id), jobJSONLine(record), 0o600); err != nil {
+			t.Fatalf("write identity: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = storage.DeleteJob(id)
+			removeJobIdentity(id)
+		})
+	}
+
+	t.Run("matching identity escalates", func(t *testing.T) {
+		handle := spawnStuck(t)
+		id := "j-test-delayed-match"
+		mkStuckJob(t, id, handle.Pid)
+		stopped, err := StopJob(id, "SIGTERM")
+		if err != nil || stopped == nil || stopped.State != storage.JobKilled {
+			t.Fatalf("StopJob = %+v, %v; want killed", stopped, err)
+		}
+		if !IsProcessAlive(handle.Pid) {
+			t.Fatal("stuck helper should survive SIGTERM until escalation")
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for IsProcessAlive(handle.Pid) {
+			if time.Now().After(deadline) {
+				t.Fatalf("stuck pid %d survived matching delayed SIGKILL", handle.Pid)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+
+	t.Run("mismatch recheck skips escalation", func(t *testing.T) {
+		handle := spawnStuck(t)
+		id := "j-test-delayed-mismatch"
+		mkStuckJob(t, id, handle.Pid)
+		stopped, err := StopJob(id, "SIGTERM")
+		if err != nil || stopped == nil || stopped.State != storage.JobKilled {
+			t.Fatalf("StopJob = %+v, %v; want killed", stopped, err)
+		}
+		mismatch := jobIdentity{Version: 1, JobID: id, Pid: int64(handle.Pid), StartTime: "0"}
+		if err := os.WriteFile(IdentityPathFor(id), jobJSONLine(mismatch), 0o600); err != nil {
+			t.Fatalf("overwrite identity: %v", err)
+		}
+		time.Sleep(3 * grace)
+		if !IsProcessAlive(handle.Pid) {
+			t.Fatalf("mismatched recheck still signalled pid %d", handle.Pid)
+		}
+	})
+
+	t.Run("missing identity skips escalation", func(t *testing.T) {
+		handle := spawnStuck(t)
+		id := "j-test-delayed-missing"
+		mkStuckJob(t, id, handle.Pid)
+		stopped, err := StopJob(id, "SIGTERM")
+		if err != nil || stopped == nil || stopped.State != storage.JobKilled {
+			t.Fatalf("StopJob = %+v, %v; want killed", stopped, err)
+		}
+		removeJobIdentity(id)
+		time.Sleep(3 * grace)
+		if !IsProcessAlive(handle.Pid) {
+			t.Fatalf("unverified missing identity still signalled pid %d", handle.Pid)
+		}
+	})
+}
+
 // Mirrors test.mjs case 9: byte chunks never split a UTF-8 sequence and resume
 // without duplicates.
 func TestReadFileChunkUTF8Boundary(t *testing.T) {
@@ -549,6 +884,28 @@ func TestPruneJobs(t *testing.T) {
 		t.Fatalf("write orphan: %v", err)
 	}
 
+	activeIdentity := IdentityPathFor(activeID)
+	if err := os.WriteFile(activeIdentity, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write active identity: %v", err)
+	}
+	if err := os.Chtimes(activeIdentity, old, old); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	endedIdentity := IdentityPathFor(endedID)
+	if err := os.WriteFile(endedIdentity, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write ended identity: %v", err)
+	}
+	if err := os.Chtimes(endedIdentity, old, old); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	orphanOldIdentity := filepath.Join(storage.JobsDir(), "j-orphan-old.identity.json")
+	if err := os.WriteFile(orphanOldIdentity, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write orphan identity: %v", err)
+	}
+	if err := os.Chtimes(orphanOldIdentity, old, old); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+
 	removed, err := PruneJobs()
 	if err != nil {
 		t.Fatalf("PruneJobs: %v", err)
@@ -564,6 +921,15 @@ func TestPruneJobs(t *testing.T) {
 	}
 	if _, err := os.Stat(endedResult); !os.IsNotExist(err) {
 		t.Fatalf("ended job result still exists: %v", err)
+	}
+	if _, err := os.Stat(endedIdentity); !os.IsNotExist(err) {
+		t.Fatalf("ended job identity still exists: %v", err)
+	}
+	if _, err := os.Stat(activeIdentity); err != nil {
+		t.Fatalf("active job identity was pruned: %v", err)
+	}
+	if _, err := os.Stat(orphanOldIdentity); !os.IsNotExist(err) {
+		t.Fatalf("old orphan identity still exists: %v", err)
 	}
 	if job, err := storage.GetJob(endedID); err != nil || job != nil {
 		t.Fatalf("ended job row = %+v, %v; want deleted", job, err)

@@ -133,7 +133,7 @@ All tool names use the MCP names exported by the server.
 | ----------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
 | `cave__read`      | Optimized drop-in replacement for Read (dedup + line budgets). Reads images (`.png/.jpg/.jpeg/.gif/.webp/.bmp/.svg`) as MCP image content (base64, up to 5 MB). | Based on `read`, plus standalone dedup cache + image support.       |
 | `cave__bash`      | Optimized drop-in replacement for the shell tool (RTK rewrite + structured extraction + line budgets). Supports opt-in soft failures via `allowFailure`. Max timeout 10min. | Based on `bash` output behavior, not permission/TUI handling.  |
-| `cave__bash_start` | Start a long command detached; returns a jobId immediately, output goes to a log file on disk. Jobs survive server restarts. | Cave Tools-specific background jobs. |
+| `cave__bash_start` | Start a long command detached; returns a jobId immediately. Uses durable log/result sidecars plus a Linux-only identity sidecar under the data dir; jobs survive server restarts. | Cave Tools-specific background jobs. |
 | `cave__bash_status` | Poll a background job: state, exit code, duration, log tail. `wait` (up to 60s) returns the moment the job exits. No jobId lists the session's jobs. | Cave Tools-specific background jobs. |
 | `cave__bash_stop` | Stop a background job's process group (SIGTERM, SIGKILL after 3s). | Cave Tools-specific background jobs. |
 | `cave__grep`      | Search file contents with `rg --json`, match limits, context lines, long-line truncation. | Based on `grep`.                                                    |
@@ -199,6 +199,15 @@ Agents keep their own shell tool (background jobs, permission UI); cave-tools co
 - **Health:** the OpenCode plugin tracks process-local filter attempts, compressed results, no-op results, and fallbacks. While the latest attempt is a fallback, context guidance shows those counts and recommends `cave__bash` for large/failing commands; original output is always preserved.
 - **Opt-in: wrap.** `CAVE_TOOLS_WRAP_BASH=1` rewrites native commands before they run to `cave-tools bash --session <id> -- '<cmd>'` (also rtk-rewrites them). Tradeoffs: permission rules are matched against the rewritten command, so allow rules like `Bash(git status:*)` stop matching and, worse, deny rules like `Bash(rm:*)` no longer catch `cave-tools bash -- 'rm …'`; a `cd` inside the command doesn't persist to the next call. Interactive (vim, less, ssh, `docker run -it`, `git add -p`, heredocs…) and background commands are never wrapped.
 - **Raw.** `cave-tools raw <command...>` runs a command with no rewrite or compression, inherited stdio and the real exit code (the `rtk proxy` equivalent). `CAVE_RAW=1 cave-tools bash ...` does the same.
+
+### Background job notifications
+
+`cave__bash_start` keeps using the existing durable job sidecars (`<jobId>.log`, `<jobId>.result.json`, plus Linux-only `<jobId>.identity.json` for worker PID ownership). When host job notifications are installed, a finished job is reported to the model on the next request/context. There is no idle wake or background push while no request is running; pending per-session notification records live under `<data dir>/job-notify/` (hashed filenames, `0600`, stale entries cleaned). Delivery is best-effort and not exactly-once: a summary may be dropped on hook failure or repeated across surfaces.
+
+- **OpenCode:** the native plugin records started jobs from `tool.execute.after` (V1) / `tool.hook("execute.after")` (V2) and injects completed summaries on the next request via `experimental.chat.system.transform` (V1) or `session.hook("context")` (V2). Summaries are session-scoped and delivered once per drain, only on the next request/context (no blocking wait).
+- **Codex:** the installer adds an async `PostToolUse` hook for `cave__bash_start` (registers the job and waits up to 9 min, within a 600 s hook timeout) plus a `UserPromptSubmit` recovery hook that drains pending completions on the next prompt.
+- **Claude Code:** use `cave__bash_start` with the Go server's MCP Tasks extension for task-backed durable jobs (see below).
+- `CAVE_TOOLS_JOB_NOTIFY=off` disables Codex/OpenCode job notifications. `CAVE_TOOLS_JOB_NOTIFY_MODE=failures` notifies only failed jobs (default: all completions).
 
 ### Error diagnostics (`cave-tools errors`)
 
@@ -266,12 +275,12 @@ Set `CAVE_TOOLS_DAEMON=1` (in the MCP server's env and/or your shell) to run eve
 
 ### MCP Tasks (Go server)
 
-The Go MCP server supports the MCP Tasks extension (`io.modelcontextprotocol/tasks`, protocol 2026-07-28). When a client declares Tasks on a `cave__bash` call and the command is still running after 10 s, the server answers with a task handle and the command keeps running; the client polls `tasks/get` for the result. Claude Code 2.1.304+ does this in interactive sessions, so a long `cave__bash` call moves to `/tasks` and its result arrives as a task notification.
+The Go MCP server supports the MCP Tasks extension (`io.modelcontextprotocol/tasks`, protocol 2026-07-28). A Tasks-declared `cave__bash_start` call returns a task handle immediately for the durable job with a distinct HMAC-signed capability `taskId` derived from the jobId and owning session (raw jobIds are never taskIds); the tool result and handle keep `jobId` for manual recovery with `cave__bash_status`. `tasks/get` derives status from the job row using the task capability and returns the bounded compressed `cave__bash_status` view on completion, and `tasks/cancel` stops the job. Lookups and cancellation are scoped to the owning session. Because the job row is durable, the task remains recoverable after a server restart. A Tasks-declared `cave__bash` call still running after 10 s also becomes a task (in-process); Claude Code 2.1.304+ declares Tasks in interactive sessions, so long `cave__bash` calls move to `/tasks` and arrive as task notifications — use `cave__bash_start` to opt into durable job tasks.
 
 - Clients that don't declare Tasks (opencode, Codex, legacy `initialize` handshakes) always get a plain result. The extension is advertised only in `server/discover`.
-- `tasks/cancel` (stopping the task in `/tasks`) kills the command's process group. With `CAVE_TOOLS_DAEMON=1` the cancel marks the task cancelled but does not reach the daemon's process.
-- Finished tasks stay answerable for 1 h. Tasks live in the MCP server process: if it exits, an unfinished task is lost.
-- `CAVE_TOOLS_TASKS=0` turns it off. `CAVE_TOOLS_TASK_AFTER_MS` changes the 10 s threshold.
+- `tasks/cancel` (stopping the task in `/tasks`) kills the command's process group for in-process `cave__bash` tasks; job-backed `cave__bash_start` tasks stop the durable job. With `CAVE_TOOLS_DAEMON=1` cancelling an in-process task marks the task cancelled but does not reach the daemon's process.
+- In-process `cave__bash` tasks stay answerable for 1 h and are lost if the MCP server exits; `cave__bash_start` task/job rows are durable (subject to job pruning). Task notification delivery is best-effort, with no exactly-once guarantee.
+- `CAVE_TOOLS_TASKS=0` turns it off. `CAVE_TOOLS_TASK_AFTER_MS` changes the 10 s threshold for in-process `cave__bash` tasks.
 
 ## Usage Guidance For Agents
 
@@ -284,7 +293,7 @@ Use this instruction block in agent rules:
 - Use `cave__grep`, `cave__find`, and `cave__ls` instead of shell commands for file exploration when available. Optimized drop-in replacements that respect ignore rules and trim output to a line budget.
 - Shell on Claude Code / opencode: use the built-in native shell by default; output is auto-compressed through the CLI filter. Use `cave__bash` for RTK pre-rewrite or guaranteed failure compression.
 - Shell on other hosts: use `cave__bash` (RTK rewrite, structured extraction, output budgets, max 10min); if MCP is down, run `cave-tools bash -- '<cmd>'` in the native shell.
-- Use `cave__bash_start` when a long job's final output should be compressed (builds, test suites, installs): runs detached, returns a jobId immediately. Poll with `cave__bash_status` (`wait` up to 60s — returns the moment the job exits); stop with `cave__bash_stop`. Never `sleep`-poll.
+- Use `cave__bash_start` when a long job's final output should be compressed (builds, test suites, installs): runs detached, returns a jobId immediately. With notifications enabled (Claude Code Tasks, Codex 9 min hook + next prompt, opencode next request/context), continue other work; poll `cave__bash_status` (`wait` up to 60s — returns when the job exits) only if blocked or notifications are unavailable; stop with `cave__bash_stop`. Never `sleep`-poll.
 - Use `cave__edit` / `cave__write` for single-file changes and `cave__apply_patch` for multi-file add/update/delete/move patches. For medium+ hunks prefer line-range: `cave__read` with `line_numbers=true`, then `cave__edit` with `start_line`/`end_line`/`content` (+ `expected_hash` from the footer).
 - Use `cave__websearch` for current web information when a local web search tool is needed; results are redacted, archived when trimmed, and budget-compressed.
 - Use `cave__webfetch` to fetch a specific URL and return it as markdown/text/html (or a base64 image block); output is redacted, archived when trimmed, and budget-compressed.

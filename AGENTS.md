@@ -9,7 +9,7 @@ use the shell routing below.
 - `cave__read` instead of Read — optimized drop-in replacement (dedup cache + line budgets).
 - `cave__grep`, `cave__find`, `cave__ls` instead of shell/Glob/Grep.
 - Native Bash/shell is the default on Claude Code and opencode: output is auto-compressed through the CLI filter. Never prefix `cave-tools`/`rtk` yourself. Use `cave__bash` for RTK pre-rewrite or guaranteed failure compression; on hosts without the filter use it for every command (max timeout 10min).
-- Native background shells/Monitor for servers and watchers (output not compressed). `cave__bash_start` when a long job's final output matters (builds, test suites, installs): runs detached, returns a jobId, output goes to a log file. Poll with `cave__bash_status` (`wait` up to 60s, returns the moment the job exits); stop with `cave__bash_stop`. Jobs survive server restarts; `cave-tools jobs` lists/kills them from a terminal. A job whose shell fails to start reports exit 127 (never 0); a job found dead without a result is `lost` and keeps any exit code already recorded.
+- Native background shells/Monitor for servers and watchers (output not compressed). `cave__bash_start` when a long job's final output matters (builds, test suites, installs): runs detached, returns a jobId, output goes to a log file. With notifications enabled (Claude Code Tasks, Codex 9 min hook + next prompt, opencode next request/context), continue other work; poll `cave__bash_status` (`wait` up to 60s, returns the moment the job exits) only if blocked or notifications are unavailable. Stop with `cave__bash_stop`. Jobs survive server restarts; `cave-tools jobs` lists/kills them from a terminal. A job whose shell fails to start reports exit 127 (never 0); a job found dead without a result is `lost` and keeps any exit code already recorded.
 - `[cave: full output … at <path>]` lines point at the archived full output: `cave__read` offset/limit or `cave__grep` it instead of re-running. `cave-tools raw <cmd>` / `CAVE_RAW=1` for unfiltered output; `CAVE_TOOLS_FILTER_BASH=0` disables the native filter; `CAVE_TOOLS_WRAP_BASH=1` opts into command rewriting (changes which permission/deny rules match).
 - `cave__write` to create/overwrite a single file; `cave__edit` for str-replace **or** line-range (`start_line`/`end_line`/`content` after numbered read; optional `expected_hash`/`expected_range_checksum`; `delete`/`insert_before` move; multi-file `edits[]`).
 - `cave__apply_patch` for multi-file add/update/delete/move patches.
@@ -23,7 +23,7 @@ use the shell routing below.
 ## Rules
 - Do not double-wrap: never run `rtk <cmd>` inside `cave__bash` (it already prepends rtk).
 - Pass raw file paths / patterns / commands — do not wrap tools in extra scripts.
-- Never `sleep`-poll to wait for long tasks: use `cave__bash_start` + `cave__bash_status { wait: 60 }` instead.
+- Never `sleep`-poll long tasks: continue other work when notifications are enabled; use `cave__bash_start` + `cave__bash_status { wait: 60 }` only if blocked or notifications are unavailable.
 - Interactive commands, stream monitors, and hook-sensitive stdin: native shell.
 - OpenCode: native plugin at `src/plugins/opencode/` (installed to `~/.config/opencode/plugins/cave-tools/`) provides per-turn reinforce + built-in redirect. Prefer that over rules-only installs.
 
