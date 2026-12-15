@@ -20,3 +20,4 @@ scripts/global-rules-backup/
 # Local agent handoff notes
 [Hh][Aa][Nn][Dd][Oo][Ff][Ff].md
 [Hh][Aa][Nn][Dd][Oo][Ff][Ff][-_.]*.md
+go/bin/

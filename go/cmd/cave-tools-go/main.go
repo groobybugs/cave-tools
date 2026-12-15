@@ -20,7 +20,7 @@ import (
 //	go build -ldflags "-X main.version=$(node -p "require('./package.json').version")" ./cmd/cave-tools-go
 //
 // Without -ldflags the constant below is used (plain `go build` / `go test`).
-var version = "0.6.1"
+var version = "0.7.0"
 
 func main() {
 	os.Exit(run(os.Args, os.Stdin, os.Stdout, os.Stderr))
