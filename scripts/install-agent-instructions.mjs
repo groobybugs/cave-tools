@@ -157,7 +157,7 @@ const ZCODE_CAVE_TOOLS_SKILL = [
   '- Use `cave__websearch` for current web information when a local web search tool is needed.',
   '- Use `cave__webfetch` to fetch a specific URL and return markdown/text/html (or a base64 image block).',
   '- After editing a file outside Cave Tools, call `cave__invalidate` with changed paths so later reads are fresh.',
-  '- Use `cave__compress` for large pasted or tool-produced text, and `cave__status` to inspect savings and RTK availability.',
+  '- Hidden helpers in the standard profile are CLI-only: `cave-tools status` or `cave-tools tool <name>` (or `CAVE_TOOLS_PROFILE=full`).',
   '',
   '## Fallbacks',
   '',
