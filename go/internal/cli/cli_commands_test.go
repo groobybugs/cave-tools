@@ -25,6 +25,11 @@ func insertJobRow(t *testing.T, job storage.JobRecord) {
 	if err := storage.InsertJob(job); err != nil {
 		t.Fatalf("InsertJob: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := storage.DeleteJob(job.JobID); err != nil {
+			t.Errorf("DeleteJob(%q): %v", job.JobID, err)
+		}
+	})
 }
 
 func TestJobsEmpty(t *testing.T) {
@@ -533,6 +538,9 @@ func TestLocalToolCallFlushesStats(t *testing.T) {
 }
 
 func TestDaemonCallDoesNotFlushLocalStats(t *testing.T) {
+	if runIsolatedTest(t, "TestDaemonCallDoesNotFlushLocalStats") {
+		return
+	}
 	minimalEnv(t)
 	const sentinelCalls = int64(7)
 	if err := storage.UpsertSessionStats(storage.PersistedStats{

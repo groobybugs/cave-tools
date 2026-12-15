@@ -503,9 +503,6 @@ func loadFilterNodeFixture(t *testing.T) []filterNodeCase {
 // SyntaxError text. Every expectation comes from testdata/gen_filter_cases.mjs.
 func TestFilterCasesMatchNode(t *testing.T) {
 	minimalEnv(t)
-	// Each filter run records stats; keep them out of the package-wide data dir
-	// so status-summary tests still see only their own seeded sessions.
-	t.Setenv("CAVE_TOOLS_DATA_DIR", t.TempDir())
 	for _, tc := range loadFilterNodeFixture(t) {
 		tc := tc
 		t.Run(tc.Name, func(t *testing.T) {
@@ -570,7 +567,6 @@ func loadOverflowCLIFixture(t *testing.T) []overflowCLICase {
 // testdata/gen_overflow_cases.mjs.
 func TestCLIOverflowNumbersMatchNode(t *testing.T) {
 	minimalEnv(t)
-	t.Setenv("CAVE_TOOLS_DATA_DIR", t.TempDir())
 	for _, tc := range loadOverflowCLIFixture(t) {
 		tc := tc
 		t.Run(tc.Name, func(t *testing.T) {

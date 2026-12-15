@@ -16,6 +16,26 @@ import (
 	"github.com/groobybugs/cave-tools/go/internal/storage"
 )
 
+const isolatedTestChildEnv = "CAVE_TOOLS_CLI_TEST_ISOLATED_CHILD"
+
+// runIsolatedTest reruns the current test in a child process whose TestMain
+// gives it a fresh SQLite data dir, so shared-package tests cannot race rows
+// keyed by this PID.
+func runIsolatedTest(t *testing.T, name string) bool {
+	t.Helper()
+	if os.Getenv(isolatedTestChildEnv) == "1" {
+		t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+		t.Setenv("CAVE_TOOLS_DAEMON", "0")
+		return false
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+name+"$")
+	cmd.Env = append(os.Environ(), isolatedTestChildEnv+"=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("isolated %s: %v\n%s", name, err, output)
+	}
+	return true
+}
+
 func TestFormatStatuslineSuffix(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -262,6 +282,9 @@ func TestBudgetEntriesOrder(t *testing.T) {
 }
 
 func TestBuildStatusSummaryAggregates(t *testing.T) {
+	if runIsolatedTest(t, "TestBuildStatusSummaryAggregates") {
+		return
+	}
 	minimalEnv(t)
 	pid := int64(os.Getpid())
 	err := storage.UpsertSessionStats(storage.PersistedStats{
