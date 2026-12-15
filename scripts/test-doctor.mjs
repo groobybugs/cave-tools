@@ -416,7 +416,7 @@ function testInstallerRoundtrip() {
     CLAUDE_CONFIG_DIR: join(home, ".claude"),
     XDG_CONFIG_HOME: join(home, ".config"),
   });
-  const install = spawnSync(process.execPath, [INSTALLER, "--agent", "claude,codex,opencode,cursor"], {
+  const install = spawnSync(process.execPath, [INSTALLER, "--agent", "claude,codex,opencode,cursor", "--with-extra-rules"], {
     cwd: home,
     env: installEnv,
     encoding: "utf8",

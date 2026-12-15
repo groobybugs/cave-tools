@@ -28,5 +28,6 @@ export function isOwnedUnmodifiedCursorRule(content, marker) {
 
 export function isLegacyCursorDisciplineRule(content, beginMarker, endMarker, shippedBody) {
   const expected = `${CURSOR_DISCIPLINE_LEGACY_FRONTMATTER}${beginMarker}\n${shippedBody}${endMarker}\n`;
-  return content === expected;
+  // Also recognize the exact pre-profile rules file, never a user-edited copy.
+  return content === expected || sha256(content) === 'aebf1ee87e45b1d52e4576a0b7ee41a18bc2dfc332c0d5a6a7f68e524656bdf1';
 }
