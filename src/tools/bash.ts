@@ -97,12 +97,13 @@ export const bashTool: Tool & {
 } = {
   name: "cave__bash",
   description:
-    "Shell with RTK pre-rewrite, secret redaction, output budget, and failure compression. On Claude Code/opencode use native shell by default (CLI-filtered); use this for RTK pre-rewrite or guaranteed failure compression. Never prefix rtk yourself.",
+    "Shell with RTK pre-rewrite, secret redaction, output budget, and failure compression. Prefer native shell when auto-filtered or interactive; use this for RTK or guaranteed failure compression. Long jobs: cave__bash_start. Never prefix rtk yourself.",
   inputSchema: {
     type: "object",
     properties: {
       command: {
         type: "string",
+        description: "Shell command to run",
       },
       description: {
         type: "string",
@@ -130,6 +131,17 @@ export const bashTool: Tool & {
     required: ["command", "description"],
   },
   handler: async (args) => {
+    if (args != null && !Object.prototype.hasOwnProperty.call(args, "command") && Object.prototype.hasOwnProperty.call(args, "cmd")) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: 'Missing required key "command". Use "command", not "cmd"; aliases are not accepted.',
+          },
+        ],
+        isError: true,
+      };
+    }
     const command = String(args.command);
     const workdir = args.workdir ? String(args.workdir) : undefined;
     const allowFailure = args.allowFailure === true;

@@ -26,8 +26,8 @@ func isSupportedSignal(name string) bool {
 // Tool is the cave__bash_stop MCP definition.
 var Tool = types.ToolDefinition{
 	Name:        "cave__bash_stop",
-	Description: "Stop a cave__bash_start job by signalling its process group; escalates to SIGKILL after 3s.",
-	InputSchema: json.RawMessage(`{"type":"object","properties":{"jobId":{"type":"string"},"signal":{"type":"string","description":"SIGTERM, SIGINT, SIGHUP, or SIGKILL","default":"SIGTERM"}},"required":["jobId"]}`),
+	Description: "Stop a cave__bash_start job by signalling its process group; escalates to SIGKILL after 3s. Requires the jobId returned by cave__bash_start.",
+	InputSchema: json.RawMessage(`{"type":"object","properties":{"jobId":{"type":"string","description":"Job id from cave__bash_start to stop"},"signal":{"type":"string","description":"SIGTERM, SIGINT, SIGHUP, or SIGKILL","default":"SIGTERM"}},"required":["jobId"]}`),
 	Handler:     handle,
 }
 
@@ -50,12 +50,18 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 		return errorResult("Unsupported signal: " + requested + ". Use one of: " + joined), nil
 	}
 
+	if _, hasJobID := args["jobId"]; !hasJobID {
+		if _, hasJobIDAlias := args["job_id"]; hasJobIDAlias {
+			return errorResult(`Missing required key "jobId". Use "jobId", not "job_id"; aliases are not accepted.`), nil
+		}
+	}
+
 	job, err := rt.StopJob(jobID, requested)
 	if err != nil {
 		return types.ToolResult{}, err
 	}
 	if job == nil {
-		return errorResult("Unknown job: " + jobID), nil
+		return errorResult("Unknown job: " + jobID + ". Check the jobId from cave__bash_start, or list jobs with cave__bash_status without jobId."), nil
 	}
 	if job.State != "killed" {
 		exit := ""

@@ -28,8 +28,8 @@ const maxTimeout = 10 * 60 * 1000
 // Tool is the cave__bash MCP definition.
 var Tool = types.ToolDefinition{
 	Name:        "cave__bash",
-	Description: "Shell with RTK pre-rewrite, secret redaction, output budget, and failure compression. On Claude Code/opencode use native shell by default (CLI-filtered); use this for RTK pre-rewrite or guaranteed failure compression. Never prefix rtk yourself.",
-	InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string","description":"5-10 word summary"},"workdir":{"type":"string","description":"Use instead of cd"},"timeout":{"type":"number","description":"ms; 0 disables, max 600000","default":120000},"allowFailure":{"type":"boolean","description":"Return non-zero exits as text, not errors","default":false},"redact_secrets":{"type":"boolean","default":true}},"required":["command","description"]}`),
+	Description: "Shell with RTK pre-rewrite, secret redaction, output budget, and failure compression. Prefer native shell when auto-filtered or interactive; use this for RTK or guaranteed failure compression. Long jobs: cave__bash_start. Never prefix rtk yourself.",
+	InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"},"description":{"type":"string","description":"5-10 word summary"},"workdir":{"type":"string","description":"Use instead of cd"},"timeout":{"type":"number","description":"ms; 0 disables, max 600000","default":120000},"allowFailure":{"type":"boolean","description":"Return non-zero exits as text, not errors","default":false},"redact_secrets":{"type":"boolean","default":true}},"required":["command","description"]}`),
 	Handler:     handle,
 }
 
@@ -159,6 +159,11 @@ func FilterShellOutput(ctx context.Context, input ShellOutput) FilteredShellOutp
 // handle is the cave__bash handler.
 // port of src/tools/bash.ts:bashTool.handler
 func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) {
+	if _, hasCommand := args["command"]; !hasCommand {
+		if _, hasCmd := args["cmd"]; hasCmd {
+			return errorResult(`Missing required key "command". Use "command", not "cmd"; aliases are not accepted.`), nil
+		}
+	}
 	command := jsArgString(args, "command")
 	var workdir string
 	if raw, ok := args["workdir"]; ok && jsTruthy(raw) {

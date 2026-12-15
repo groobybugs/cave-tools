@@ -16,16 +16,17 @@ export const grepTool: Tool & {
   name: "cave__grep",
   annotations: { readOnlyHint: true },
   description:
-    "Use instead of Grep (ripgrep). Respects .gitignore, caps hits per file, trims output to a budget.",
+    "Use instead of Grep (ripgrep) to search file contents; respects .gitignore, caps hits per file, and trims output to a budget. Use cave__find for file paths/names, not content search. pattern is a regex by default; set literal=true for literal text (metacharacters are not escaped automatically).",
   inputSchema: {
     type: "object",
     properties: {
       pattern: {
         type: "string",
-        description: "Regex (or literal with literal=true)",
+        description: "Regex by default; literal text with literal=true",
       },
       path: {
         type: "string",
+        description: "File or directory to search (default: cwd)",
       },
       glob: {
         type: "string",
@@ -33,9 +34,11 @@ export const grepTool: Tool & {
       },
       ignoreCase: {
         type: "boolean",
+        description: "Case-insensitive search",
       },
       literal: {
         type: "boolean",
+        description: "Treat pattern as literal text, not regex",
       },
       context: {
         type: "number",
@@ -67,7 +70,7 @@ export const grepTool: Tool & {
       } catch {
         return {
           content: [
-            { type: "text" as const, text: `Path not found: ${searchPath}` },
+            { type: "text" as const, text: `Path not found: ${searchPath}. Check path, or use cave__find to locate files.` },
           ],
           isError: true,
         };
@@ -99,11 +102,15 @@ export const grepTool: Tool & {
         content: [{ type: "text" as const, text: `${compressed}${handle}` }],
       };
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const hint = /regex parse error|error parsing regex/i.test(message)
+        ? "\nHint: pattern is regex by default; set literal=true to search literal text, or use cave__find for file paths."
+        : "";
       return {
         content: [
           {
             type: "text" as const,
-            text: `Error: ${error instanceof Error ? error.message : String(error)}`,
+            text: `Error: ${message}${hint}`,
           },
         ],
         isError: true,

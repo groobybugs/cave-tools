@@ -78,8 +78,21 @@ func TestUnsupportedSignal(t *testing.T) {
 // TestUnknownJob pins the unknown-job error.
 func TestUnknownJob(t *testing.T) {
 	result := run(t, map[string]any{"jobId": "j-surely-missing"})
-	if !result.IsError || text(t, result) != "Unknown job: j-surely-missing" {
+	want := "Unknown job: j-surely-missing. Check the jobId from cave__bash_start, or list jobs with cave__bash_status without jobId."
+	if !result.IsError || text(t, result) != want {
 		t.Fatalf("result = %+v", result)
+	}
+}
+
+// TestMissingJobIdAliasHint covers the missing-key hint for job_id vs jobId.
+func TestMissingJobIdAliasHint(t *testing.T) {
+	result := run(t, map[string]any{"job_id": "j-surely-missing"})
+	if !result.IsError {
+		t.Fatal("isError = false")
+	}
+	want := `Missing required key "jobId". Use "jobId", not "job_id"; aliases are not accepted.`
+	if got := text(t, result); got != want {
+		t.Fatalf("text = %q, want %q", got, want)
 	}
 }
 

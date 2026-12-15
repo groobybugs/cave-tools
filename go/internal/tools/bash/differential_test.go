@@ -41,6 +41,7 @@ func TestDifferentialAgainstTypeScript(t *testing.T) {
 		{name: "budgeted-lines", args: `{"command":"seq 1 70","description":"d","allowFailure":true}`},
 		{name: "compact-json", args: `{"command":"printf '{\\n  \"a\": 1,\\n  \"b\": 2\\n}'","description":"d"}`},
 		{name: "missing-workdir", args: `{"command":"echo hi","description":"d","workdir":"nope-does-not-exist"}`},
+		{name: "cmd-alias-hint", args: `{"cmd":"echo hi","description":"d"}`},
 		{name: "cli-mode", args: `{"command":"echo o; echo e >&2; exit 3","description":"cli","__cli":true}`},
 		{name: "cli-mode-clean", args: `{"command":"echo clean","description":"cli","__cli":true}`},
 	}

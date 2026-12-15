@@ -25,8 +25,8 @@ const perFileLineCap = 10
 var Tool = types.ToolDefinition{
 	Name:        "cave__grep",
 	Annotations: json.RawMessage(`{"readOnlyHint":true}`),
-	Description: "Use instead of Grep (ripgrep). Respects .gitignore, caps hits per file, trims output to a budget.",
-	InputSchema: json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string","description":"Regex (or literal with literal=true)"},"path":{"type":"string"},"glob":{"type":"string","description":"File filter, e.g. '*.ts'"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"context":{"type":"number","description":"Lines around each match"},"limit":{"type":"number","description":"Max matches (default 100)"}},"required":["pattern"]}`),
+	Description: "Use instead of Grep (ripgrep) to search file contents; respects .gitignore, caps hits per file, and trims output to a budget. Use cave__find for file paths/names, not content search. pattern is a regex by default; set literal=true for literal text (metacharacters are not escaped automatically).",
+	InputSchema: json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string","description":"Regex by default; literal text with literal=true"},"path":{"type":"string","description":"File or directory to search (default: cwd)"},"glob":{"type":"string","description":"File filter, e.g. '*.ts'"},"ignoreCase":{"type":"boolean","description":"Case-insensitive search"},"literal":{"type":"boolean","description":"Treat pattern as literal text, not regex"},"context":{"type":"number","description":"Lines around each match"},"limit":{"type":"number","description":"Max matches (default 100)"}},"required":["pattern"]}`),
 	Handler:     handle,
 }
 
@@ -59,7 +59,7 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 	searchPath := resolvePath(rt.GetCwd(ctx), searchDir)
 	info, err := os.Stat(searchPath)
 	if err != nil {
-		return errorResult("Path not found: " + searchPath), nil
+		return errorResult("Path not found: " + searchPath + ". Check path, or use cave__find to locate files."), nil
 	}
 	isDirectory := info.IsDir()
 
@@ -79,7 +79,13 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 		Literal:    literal,
 	})
 	if err != nil {
-		return errorResult("Error: " + err.Error()), nil
+		message := err.Error()
+		lower := strings.ToLower(message)
+		hint := ""
+		if strings.Contains(lower, "regex parse error") || strings.Contains(lower, "error parsing regex") {
+			hint = "\nHint: pattern is regex by default; set literal=true to search literal text, or use cave__find for file paths."
+		}
+		return errorResult("Error: " + message + hint), nil
 	}
 	truncated := result.Truncated
 	matchesPath := cwd

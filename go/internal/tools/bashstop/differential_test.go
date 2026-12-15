@@ -48,6 +48,7 @@ func TestDifferentialAgainstTypeScript(t *testing.T) {
 		{name: "unsupported-signal", args: `{"jobId":"j-diff-stop","signal":"SIGBOGUS"}`},
 		{name: "unknown-job", args: `{"jobId":"j-diff-stop-missing"}`},
 		{name: "missing-job-id", args: `{}`},
+		{name: "job-id-alias-hint", args: `{"job_id":"j-diff-stop"}`},
 		{name: "null-job-id", args: `{"jobId":null}`},
 		{
 			name: "already-finished",

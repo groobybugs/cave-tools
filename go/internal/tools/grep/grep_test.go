@@ -148,8 +148,9 @@ func TestMissingPath(t *testing.T) {
 	if !result.IsError {
 		t.Fatal("isError = false")
 	}
-	if got := text(t, result); !strings.Contains(got, "Path not found") {
-		t.Fatalf("text = %q", got)
+	want := "Path not found: " + filepath.Join(dir, "nope") + ". Check path, or use cave__find to locate files."
+	if got := text(t, result); got != want {
+		t.Fatalf("text = %q, want %q", got, want)
 	}
 }
 
@@ -202,7 +203,7 @@ func TestInvalidPattern(t *testing.T) {
 	if !result.IsError {
 		t.Fatal("isError = false")
 	}
-	if got := text(t, result); !strings.HasPrefix(got, "Error: ") {
+	if got := text(t, result); !strings.HasPrefix(got, "Error: ") || !strings.Contains(got, "Hint: pattern is regex by default; set literal=true") {
 		t.Fatalf("text = %q", got)
 	}
 }

@@ -9,12 +9,13 @@ export const bashStartTool: Tool & {
 } = {
   name: "cave__bash_start",
   description:
-    "Run a long command (builds, tests, installs) detached when its final output should be compressed; returns a jobId, output goes to a log file. With notifications enabled, continue other work. Poll with cave__bash_status only if blocked or notifications are unavailable. Stop with cave__bash_stop. Never sleep-poll. Servers/watchers: native background shell.",
+    "Start a long command (builds, tests, installs) detached when its final output should be compressed; returns a jobId and log path immediately. Use native background shell for servers/watchers. Continue other work when notifications are enabled; otherwise poll cave__bash_status with jobId and wait<=60 (returns on exit). Stop with cave__bash_stop; never sleep-poll.",
   inputSchema: {
     type: "object",
     properties: {
       command: {
         type: "string",
+        description: "Shell command to run detached",
       },
       description: {
         type: "string",
@@ -28,6 +29,17 @@ export const bashStartTool: Tool & {
     required: ["command", "description"],
   },
   handler: async (args) => {
+    if (args != null && !Object.prototype.hasOwnProperty.call(args, "command") && Object.prototype.hasOwnProperty.call(args, "cmd")) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: 'Missing required key "command". Use "command", not "cmd"; aliases are not accepted.',
+          },
+        ],
+        isError: true,
+      };
+    }
     const command = String(args.command);
     const description = String(args.description ?? "");
     const sessionId = String(args.__sessionId ?? "default");
@@ -39,7 +51,7 @@ export const bashStartTool: Tool & {
       } catch {
         return {
           content: [
-            { type: "text", text: `Path not found or not a directory: ${String(args.workdir)}` },
+            { type: "text", text: `Path not found or not a directory: ${String(args.workdir)}. Check that workdir exists and is a directory.` },
           ],
           isError: true,
         };

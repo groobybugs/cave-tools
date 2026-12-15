@@ -62,13 +62,25 @@ func TestToolMetadata(t *testing.T) {
 	if Tool.Annotations != nil {
 		t.Fatalf("annotations = %s, want none", Tool.Annotations)
 	}
-	const wantDescription = "Shell with RTK pre-rewrite, secret redaction, output budget, and failure compression. On Claude Code/opencode use native shell by default (CLI-filtered); use this for RTK pre-rewrite or guaranteed failure compression. Never prefix rtk yourself."
+	const wantDescription = "Shell with RTK pre-rewrite, secret redaction, output budget, and failure compression. Prefer native shell when auto-filtered or interactive; use this for RTK or guaranteed failure compression. Long jobs: cave__bash_start. Never prefix rtk yourself."
 	if Tool.Description != wantDescription {
 		t.Fatalf("description = %q, want %q", Tool.Description, wantDescription)
 	}
-	const wantInputSchema = `{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string","description":"5-10 word summary"},"workdir":{"type":"string","description":"Use instead of cd"},"timeout":{"type":"number","description":"ms; 0 disables, max 600000","default":120000},"allowFailure":{"type":"boolean","description":"Return non-zero exits as text, not errors","default":false},"redact_secrets":{"type":"boolean","default":true}},"required":["command","description"]}`
+	const wantInputSchema = `{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"},"description":{"type":"string","description":"5-10 word summary"},"workdir":{"type":"string","description":"Use instead of cd"},"timeout":{"type":"number","description":"ms; 0 disables, max 600000","default":120000},"allowFailure":{"type":"boolean","description":"Return non-zero exits as text, not errors","default":false},"redact_secrets":{"type":"boolean","default":true}},"required":["command","description"]}`
 	if got := string(Tool.InputSchema); got != wantInputSchema {
 		t.Fatalf("input schema = %s, want %s", got, wantInputSchema)
+	}
+}
+
+// TestMissingCommandAliasHint covers the missing-key hint for cmd vs command.
+func TestMissingCommandAliasHint(t *testing.T) {
+	result := run(t, map[string]any{"cmd": "echo should-not-run", "description": "wrong key"})
+	if !result.IsError {
+		t.Fatal("isError = false")
+	}
+	want := `Missing required key "command". Use "command", not "cmd"; aliases are not accepted.`
+	if got := text(t, result); got != want {
+		t.Fatalf("text = %q, want %q", got, want)
 	}
 }
 

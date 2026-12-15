@@ -57,6 +57,10 @@ func TestToolMetadata(t *testing.T) {
 	if Tool.Annotations != nil {
 		t.Fatalf("annotations = %s, want none", Tool.Annotations)
 	}
+	const wantDescription = "Start a long command (builds, tests, installs) detached when its final output should be compressed; returns a jobId and log path immediately. Use native background shell for servers/watchers. Continue other work when notifications are enabled; otherwise poll cave__bash_status with jobId and wait<=60 (returns on exit). Stop with cave__bash_stop; never sleep-poll."
+	if Tool.Description != wantDescription {
+		t.Fatalf("description = %q, want %q", Tool.Description, wantDescription)
+	}
 	if !strings.Contains(string(Tool.InputSchema), `"required":["command","description"]`) {
 		t.Fatalf("input schema = %s", Tool.InputSchema)
 	}
@@ -132,8 +136,24 @@ func TestMissingWorkdir(t *testing.T) {
 	if !result.IsError {
 		t.Fatal("isError = false")
 	}
-	if got := text(t, result); got != "Path not found or not a directory: /definitely/not/here" {
+	if got := text(t, result); got != "Path not found or not a directory: /definitely/not/here. Check that workdir exists and is a directory." {
 		t.Fatalf("text = %q", got)
+	}
+}
+
+// TestMissingCommandAliasHint covers the missing-key hint for cmd vs command.
+func TestMissingCommandAliasHint(t *testing.T) {
+	result := run(t, map[string]any{
+		"cmd":         "echo should-not-run",
+		"description": "wrong key",
+		"__sessionId": "alias-hint",
+	})
+	if !result.IsError {
+		t.Fatal("isError = false")
+	}
+	want := `Missing required key "command". Use "command", not "cmd"; aliases are not accepted.`
+	if got := text(t, result); got != want {
+		t.Fatalf("text = %q, want %q", got, want)
 	}
 }
 

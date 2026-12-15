@@ -9,12 +9,13 @@ export const bashStopTool: Tool & {
 } = {
   name: "cave__bash_stop",
   description:
-    "Stop a cave__bash_start job by signalling its process group; escalates to SIGKILL after 3s.",
+    "Stop a cave__bash_start job by signalling its process group; escalates to SIGKILL after 3s. Requires the jobId returned by cave__bash_start.",
   inputSchema: {
     type: "object",
     properties: {
       jobId: {
         type: "string",
+        description: "Job id from cave__bash_start to stop",
       },
       signal: {
         type: "string",
@@ -36,10 +37,22 @@ export const bashStopTool: Tool & {
       };
     }
 
+    if (args != null && !Object.prototype.hasOwnProperty.call(args, "jobId") && Object.prototype.hasOwnProperty.call(args, "job_id")) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: 'Missing required key "jobId". Use "jobId", not "job_id"; aliases are not accepted.',
+          },
+        ],
+        isError: true,
+      };
+    }
+
     const job = stopJob(jobId, requested as NodeJS.Signals);
     if (!job) {
       return {
-        content: [{ type: "text", text: `Unknown job: ${jobId}` }],
+        content: [{ type: "text", text: `Unknown job: ${jobId}. Check the jobId from cave__bash_start, or list jobs with cave__bash_status without jobId.` }],
         isError: true,
       };
     }

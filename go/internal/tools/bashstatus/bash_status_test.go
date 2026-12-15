@@ -223,7 +223,8 @@ func TestNonNegativeValidation(t *testing.T) {
 // TestUnknownJob pins the unknown-job error.
 func TestUnknownJob(t *testing.T) {
 	result := run(t, map[string]any{"jobId": "j-nope", "__sessionId": "s1"})
-	if !result.IsError || text(t, result) != "Unknown job: j-nope" {
+	want := "Unknown job: j-nope. Check the jobId from cave__bash_start, or omit jobId to list session jobs."
+	if !result.IsError || text(t, result) != want {
 		t.Fatalf("result = %+v", result)
 	}
 }

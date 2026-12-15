@@ -14,14 +14,22 @@ import (
 // Tool is the cave__bash_start MCP definition.
 var Tool = types.ToolDefinition{
 	Name:        "cave__bash_start",
-	Description: "Run a long command (builds, tests, installs) detached when its final output should be compressed; returns a jobId, output goes to a log file. With notifications enabled, continue other work. Poll with cave__bash_status only if blocked or notifications are unavailable. Stop with cave__bash_stop. Never sleep-poll. Servers/watchers: native background shell.",
-	InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string","description":"5-10 word summary"},"workdir":{"type":"string","description":"Use instead of cd"}},"required":["command","description"]}`),
+	Description: "Start a long command (builds, tests, installs) detached when its final output should be compressed; returns a jobId and log path immediately. Use native background shell for servers/watchers. Continue other work when notifications are enabled; otherwise poll cave__bash_status with jobId and wait<=60 (returns on exit). Stop with cave__bash_stop; never sleep-poll.",
+	InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run detached"},"description":{"type":"string","description":"5-10 word summary"},"workdir":{"type":"string","description":"Use instead of cd"}},"required":["command","description"]}`),
 	Handler:     handle,
 }
 
 // handle is the cave__bash_start handler.
 // port of src/tools/bash-start.ts:bashStartTool.handler
 func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) {
+	if _, hasCommand := args["command"]; !hasCommand {
+		if _, hasCmd := args["cmd"]; hasCmd {
+			return types.ToolResult{
+				Content: []types.Content{types.Text(`Missing required key "command". Use "command", not "cmd"; aliases are not accepted.`)},
+				IsError: true,
+			}, nil
+		}
+	}
 	command := jsArgString(args, "command")
 	description := ""
 	if raw, ok := args["description"]; ok && raw != nil {
@@ -37,7 +45,7 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 		cwd, err := rt.ResolveExistingDirectory(ctx, jsString(raw))
 		if err != nil {
 			return types.ToolResult{
-				Content: []types.Content{types.Text("Path not found or not a directory: " + jsString(raw))},
+				Content: []types.Content{types.Text("Path not found or not a directory: " + jsString(raw) + ". Check that workdir exists and is a directory.")},
 				IsError: true,
 			}, nil
 		}

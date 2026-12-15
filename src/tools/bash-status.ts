@@ -75,13 +75,13 @@ export const bashStatusTool: Tool & {
   name: "cave__bash_status",
   annotations: { readOnlyHint: true },
   description:
-    "Check a cave__bash_start job: state, exit code, duration, log output.",
+    "Check a cave__bash_start job: state, exit code, duration, log output. Omit jobId to list session jobs; pass the jobId returned by cave__bash_start to inspect one. Use wait (max 60; returns on exit) only if blocked or notifications are unavailable; tail_lines=0 is status only; reuse cursor for new output; never sleep-poll.",
   inputSchema: {
     type: "object",
     properties: {
       jobId: {
         type: "string",
-        description: "Omit to list session jobs",
+        description: "Job id from cave__bash_start; omit to list session jobs",
       },
       tail_lines: {
         type: "number",
@@ -96,7 +96,7 @@ export const bashStatusTool: Tool & {
       },
       wait: {
         type: "number",
-        description: `Seconds to block until exit (max ${MAX_WAIT_SECONDS})`,
+        description: `Seconds to block until exit (clamped to 0-${MAX_WAIT_SECONDS})`,
       },
       redact_secrets: {
         type: "boolean",
@@ -131,7 +131,7 @@ export const bashStatusTool: Tool & {
     let job = getJobInfo(jobId);
     if (!job) {
       return {
-        content: [{ type: "text", text: `Unknown job: ${jobId}` }],
+        content: [{ type: "text", text: `Unknown job: ${jobId}. Check the jobId from cave__bash_start, or omit jobId to list session jobs.` }],
         isError: true,
       };
     }
