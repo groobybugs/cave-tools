@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -487,10 +488,42 @@ fetch(url, {
 	})
 }
 
-// TestParityBrotliKnownGap documents the unresolved Brotli gap: Node fetch
-// decodes Content-Encoding: br, the Go standard library cannot. This test
-// asserts the known difference instead of pretending parity.
-func TestParityBrotliKnownGap(t *testing.T) {
+// assertParity runs the TS and Go handlers on args and requires equal JSON.
+func assertParity(t *testing.T, root string, args map[string]any) {
+	t.Helper()
+	tsJSON := runTS(t, root, "dist/tools/webfetch.js", "webfetchTool", args, nil, "")
+
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("args: %v", err)
+	}
+	var goArgs map[string]any
+	if err := json.Unmarshal(encoded, &goArgs); err != nil {
+		t.Fatalf("args: %v", err)
+	}
+	goResult, err := Tool.Handler(runtimeCtx(), goArgs)
+	if err != nil {
+		t.Fatalf("go handler: %v", err)
+	}
+	goJSON, err := json.Marshal(goResult)
+	if err != nil {
+		t.Fatalf("go marshal: %v", err)
+	}
+
+	var tsValue, goValue any
+	if err := json.Unmarshal([]byte(tsJSON), &tsValue); err != nil {
+		t.Fatalf("ts result is not JSON: %v\n%s", err, tsJSON)
+	}
+	if err := json.Unmarshal(goJSON, &goValue); err != nil {
+		t.Fatalf("go result is not JSON: %v", err)
+	}
+	if !reflect.DeepEqual(tsValue, goValue) {
+		t.Fatalf("TS and Go disagree\n TS: %s\n Go: %s", tsJSON, goJSON)
+	}
+}
+
+// TestParityBrotli proves Go now decodes Content-Encoding: br like Node fetch.
+func TestParityBrotli(t *testing.T) {
 	root := repoRoot(t)
 	if _, err := os.Stat(filepath.Join(root, "dist", "tools", "webfetch.js")); err != nil {
 		t.Skip("dist/tools/webfetch.js missing; run pnpm build")
@@ -501,48 +534,103 @@ func TestParityBrotliKnownGap(t *testing.T) {
 		_, _ = w.Write(brotliHelloBR)
 	}))
 	t.Cleanup(server.Close)
-	args := map[string]any{"url": server.URL + "/br", "format": "text"}
+	assertParity(t, root, map[string]any{"url": server.URL + "/br", "format": "text"})
+}
 
-	tsJSON := runTS(t, root, "dist/tools/webfetch.js", "webfetchTool", args, nil, "")
-	var tsResult struct {
-		Content []struct {
-			Text string `json:"text"`
-		} `json:"content"`
-		IsError bool `json:"isError"`
+// TestParityContentEncodingFixtures replays the Node-generated Content-Encoding
+// corpus against the TS handler, including stacked codings and passthrough.
+func TestParityContentEncodingFixtures(t *testing.T) {
+	root := repoRoot(t)
+	if _, err := os.Stat(filepath.Join(root, "dist", "tools", "webfetch.js")); err != nil {
+		t.Skip("dist/tools/webfetch.js missing; run pnpm build")
 	}
-	if err := json.Unmarshal([]byte(tsJSON), &tsResult); err != nil {
-		t.Fatalf("ts result: %v\n%s", err, tsJSON)
+	cases := loadContentEncodingFixtures(t, "cases")
+	bodies := encodeFixtureBodies(t, cases)
+	server := serveContentEncodingFixtures(t, cases, bodies)
+	for index, testCase := range cases {
+		t.Run(testCase.Name, func(t *testing.T) {
+			assertParity(t, root, map[string]any{
+				"url":    server.URL + "/" + strconv.Itoa(index),
+				"format": "text",
+			})
+		})
 	}
-	if tsResult.IsError || len(tsResult.Content) != 1 || tsResult.Content[0].Text != "hello br" {
-		t.Fatalf("TS brotli result = %s", tsJSON)
-	}
+}
 
-	encoded, _ := json.Marshal(args)
-	var goArgs map[string]any
-	if err := json.Unmarshal(encoded, &goArgs); err != nil {
-		t.Fatalf("args: %v", err)
+// TestParityZstdKnownGap pins the remaining transport gap: Node 24 undici
+// decodes Zstandard and Go cannot without another dependency, so Go fails the
+// body as "terminated" (the error undici reports for corrupt zstd) instead of
+// returning compressed bytes as text. Node versions without zstd decoding are
+// skipped loudly; a Node 24+ that stops decoding zstd fails the gate.
+func TestParityZstdKnownGap(t *testing.T) {
+	root := repoRoot(t)
+	if _, err := os.Stat(filepath.Join(root, "dist", "tools", "webfetch.js")); err != nil {
+		t.Skip("dist/tools/webfetch.js missing; run pnpm build")
 	}
-	goResult, err := Tool.Handler(context.Background(), goArgs)
+	gaps := loadContentEncodingFixtures(t, "knownGaps")
+	bodies := encodeFixtureBodies(t, gaps)
+	server := serveContentEncodingFixtures(t, gaps, bodies)
+	major := nodeMajor(t)
+	for index, testCase := range gaps {
+		t.Run(testCase.Name, func(t *testing.T) {
+			args := map[string]any{
+				"url":    server.URL + "/" + strconv.Itoa(index),
+				"format": "text",
+			}
+			tsJSON := runTS(t, root, "dist/tools/webfetch.js", "webfetchTool", args, nil, "")
+			var tsResult struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			}
+			if err := json.Unmarshal([]byte(tsJSON), &tsResult); err != nil {
+				t.Fatalf("ts result: %v\n%s", err, tsJSON)
+			}
+			if tsResult.IsError || len(tsResult.Content) != 1 || tsResult.Content[0].Text != testCase.Text {
+				if major >= 24 {
+					t.Fatalf("Node %s (major >= 24) does not decode zstd; the known gap cannot be pinned: %s", nodeVersion(t), tsJSON)
+				}
+				t.Skipf("SKIPPING zstd known gap: Node %s (major %d) predates zstd decoding, so the gap cannot be asserted against this runtime: %s", nodeVersion(t), major, tsJSON)
+			}
+			result := run(t, args)
+			if !result.IsError {
+				t.Fatalf("go did not fail on undecodable zstd: %s", resultText(t, result))
+			}
+			want := "Unable to fetch " + args["url"].(string) + ": terminated"
+			if got := resultText(t, result); got != want {
+				t.Fatalf("go text = %q, want %q", got, want)
+			}
+			if testCase.Text == want {
+				t.Fatalf("fixture text equals the Go error; the gap may have closed")
+			}
+		})
+	}
+}
+
+// nodeMajor returns the major version of the node on PATH, or 0 when unknown.
+func nodeMajor(t *testing.T) int {
+	t.Helper()
+	out, err := exec.Command("node", "--version").Output()
 	if err != nil {
-		t.Fatalf("go handler: %v", err)
+		return 0
 	}
-	goJSON, err := json.Marshal(goResult)
+	version := strings.TrimPrefix(strings.TrimSpace(string(out)), "v")
+	major, err := strconv.Atoi(strings.SplitN(version, ".", 2)[0])
 	if err != nil {
-		t.Fatalf("go marshal: %v", err)
+		return 0
 	}
-	goText := ""
-	if len(goResult.Content) == 1 {
-		if block, ok := goResult.Content[0].(types.TextContent); ok {
-			goText = block.Text
-		}
+	return major
+}
+
+// nodeVersion is used only in skip messages.
+func nodeVersion(t *testing.T) string {
+	t.Helper()
+	out, err := exec.Command("node", "--version").Output()
+	if err != nil {
+		return "unknown"
 	}
-	t.Logf("KNOWN BROTLI GAP: TS=%q (decoded) Go=%q (raw bytes as text) goJSON=%s", tsResult.Content[0].Text, goText, goJSON)
-	if goText == tsResult.Content[0].Text {
-		t.Fatalf("Go unexpectedly decoded Brotli; update the known-gap documentation and test")
-	}
-	if !strings.Contains(goText, "hello br") {
-		t.Fatalf("raw Brotli bytes missing literal substring: %q", goText)
-	}
+	return strings.TrimSpace(string(out))
 }
 
 // TestParityClosedPortFetchFailed compares a local transport failure with Node.

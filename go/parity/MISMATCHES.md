@@ -61,10 +61,11 @@ normalized into the suite. They are limits, not parity claims.
 7. **Standalone binary daemon key.** A standalone Go binary run outside the
    repository with no `CAVE_TOOLS_GO_DIST_DIR` cannot derive the dist-based
    daemon key and stays in-process.
-8. **Go-native web gaps, not on the routed path.** Under the opt-in switch
-   `webfetch`/`websearch` stay in TypeScript, so these only apply when the Go
-   binary is invoked directly: no Brotli and no zstd decoding (and no new Go
-   dependency is allowed), stacked `Content-Encoding` is not decoded, and the
+8. **Go-native web gap: zstd only.** Under the opt-in switch
+   `webfetch`/`websearch` stay in TypeScript, so this applies only when the Go
+   binary is invoked directly. Brotli and stacked `Content-Encoding` are
+   decoded (`internal/httpdecode`, andybalholm/brotli); a non-empty valid zstd
+   body fails as `terminated` in Go where Node decodes it. The
    pre-decode `Content-Length`/gzip-trailing-junk behaviour is Go-native. See
    `docs/go-port.md` "Web transport".
 9. **Windows is TODO for runtime acceptance.** Only `GOOS=windows go vet ./...`

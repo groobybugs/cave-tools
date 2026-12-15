@@ -1,0 +1,187 @@
+{
+  "generatedBy": "node v24.19.0 zlib + undici fetch (shared httpdecode corpus)",
+  "cases": [
+    {
+      "name": "gzip",
+      "encoding": "gzip",
+      "body": "H4sIAAAAAAAAA8tIzcnJV0gqAgDI6p4uCAAAAA==",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "x-gzip",
+      "encoding": "x-gzip",
+      "body": "H4sIAAAAAAAAA8tIzcnJV0gqAgDI6p4uCAAAAA==",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "deflate zlib",
+      "encoding": "deflate",
+      "body": "eJzLSM3JyVdIKgIADgEDCQ==",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "deflate raw",
+      "encoding": "deflate",
+      "body": "y0jNyclXSCoCAA==",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "br",
+      "encoding": "br",
+      "body": "iwOAaGVsbG8gYnID",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "gzip deflate",
+      "encoding": "gzip, deflate",
+      "body": "eJyT7+ZgAAPm0x5nT54M99BiYjjxap4eSBQAZOIHeQ==",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "deflate gzip",
+      "encoding": "deflate, gzip",
+      "body": "H4sIAAAAAAAAA6uYc9rj7MmT4R5aTAx8jMycABbqRYwQAAAA",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "gzip br",
+      "encoding": "gzip, br",
+      "body": "iw2AH4sIAAAAAAAAA8tIzcnJV0gqAgDI6p4uCAAAAAM=",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "mixed case whitespace",
+      "encoding": "  GZip ,  DEFLATE ",
+      "body": "eJyT7+ZgAAPm0x5nT54M99BiYjjxap4eSBQAZOIHeQ==",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "identity passthrough",
+      "encoding": "identity",
+      "body": "aGVsbG8gYnI=",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "unknown foo passthrough",
+      "encoding": "foo",
+      "body": "H4sIAAAAAAAAA8tIzcnJV0gqAgDI6p4uCAAAAA==",
+      "decoded": "H4sIAAAAAAAAA8tIzcnJV0gqAgDI6p4uCAAAAA=="
+    },
+    {
+      "name": "five gzip",
+      "encoding": "gzip, gzip, gzip, gzip, gzip",
+      "body": "H4sIAAAAAAAAA5Pv5mAAA+bJ758lMDA/O/l+vqqBgb31z7p9qxob/+bNffn+ze/5//NiF126K//zZ2dv95FdOzv11YyyDI0Kjs7amcn8lYEhtX9fpw3QFAByksjTTgAAAA==",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "six stacked rejected",
+      "encoding": "gzip, gzip, gzip, gzip, gzip, gzip",
+      "body": "H4sIAAAAAAAAA5Pv5mAAA+bJ758lMDA/O/l+vqqBgb31z7p9qxob9349v6t2tZT0/2dna3/+O/v+5//PSeKxu7T/f05Pz/8+Mdba+uvVnk08vVx9527NPPlnaqPi1vr45bwXRBiKJp247Ac0GADZW8+lYQAAAA==",
+      "error": "fetch failed"
+    },
+    {
+      "name": "corrupt gzip",
+      "encoding": "gzip",
+      "body": "bm90IGd6aXAgYXQgYWxs",
+      "error": "terminated"
+    },
+    {
+      "name": "corrupt deflate",
+      "encoding": "deflate",
+      "body": "bm90IGRlZmxhdGUgYXQgYWxs",
+      "error": "terminated"
+    },
+    {
+      "name": "corrupt br",
+      "encoding": "br",
+      "body": "bm90IGJyb3RsaSBhdCBhbGw=",
+      "error": "terminated"
+    },
+    {
+      "name": "empty gzip",
+      "encoding": "gzip",
+      "body": "",
+      "decoded": ""
+    },
+    {
+      "name": "empty deflate",
+      "encoding": "deflate",
+      "body": "",
+      "decoded": ""
+    },
+    {
+      "name": "empty br",
+      "encoding": "br",
+      "body": "",
+      "decoded": ""
+    },
+    {
+      "name": "truncated gzip",
+      "encoding": "gzip",
+      "body": "H4sIAAAAAAAAA8tI",
+      "decoded": "aA=="
+    },
+    {
+      "name": "truncated br",
+      "encoding": "br",
+      "body": "iwOAaA==",
+      "decoded": "aA=="
+    },
+    {
+      "name": "truncated deflate zlib",
+      "encoding": "deflate",
+      "body": "eJzLSM3JyVc=",
+      "decoded": "aGVsbG8="
+    },
+    {
+      "name": "br trailing junk",
+      "encoding": "br",
+      "body": "iwOAaGVsbG8gYnIDanVuaw==",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "br concatenated",
+      "encoding": "br",
+      "body": "iwOAaGVsbG8gYnIDiwOAaGVsbG8gYnID",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "gzip concatenated",
+      "encoding": "gzip",
+      "body": "H4sIAAAAAAAAA8tIzcnJV0gqAgDI6p4uCAAAAB+LCAAAAAAAAAPLSM3JyVdIKgIAyOqeLggAAAA=",
+      "decoded": "aGVsbG8gYnJoZWxsbyBicg=="
+    },
+    {
+      "name": "empty zstd",
+      "encoding": "zstd",
+      "body": "",
+      "decoded": ""
+    },
+    {
+      "name": "corrupt zstd",
+      "encoding": "zstd",
+      "body": "bm90IHpzdGQgYXQgYWxs",
+      "error": "terminated"
+    }
+  ],
+  "knownGaps": [
+    {
+      "name": "zstd",
+      "encoding": "zstd",
+      "body": "KLUv/SAIQQAAaGVsbG8gYnI=",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "zstd gzip",
+      "encoding": "zstd, gzip",
+      "body": "H4sIAAAAAAAAA9PYqv9XgcORgSEjNScnXyGpCACi5kM9EQAAAA==",
+      "decoded": "aGVsbG8gYnI="
+    },
+    {
+      "name": "gzip zstd",
+      "encoding": "gzip, zstd",
+      "body": "KLUv/SAc4QAAH4sIAAAAAAAAA8tIzcnJV0gqAgDI6p4uCAAAAA==",
+      "decoded": "aGVsbG8gYnI="
+    }
+  ]
+}

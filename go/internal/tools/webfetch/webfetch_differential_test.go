@@ -6,12 +6,17 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -63,8 +68,7 @@ func rawDeflateBytes(t *testing.T, data []byte) []byte {
 }
 
 // brotliHelloBR is `brotliCompressSync(Buffer.from("hello br"))` from Node.
-// The standard library has no Brotli decoder, so this fixture documents the
-// unresolved gap rather than a supported encoding.
+// Go decodes it with github.com/andybalholm/brotli.
 var brotliHelloBR = []byte{0x8b, 0x03, 0x80, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x20, 0x62, 0x72, 0x03}
 
 // truncatedGzipHello is Node's zlib.gzipSync("hello truncated gzip body") cut
@@ -745,6 +749,123 @@ func TestURLUserInfoCredentials(t *testing.T) {
 			}
 			if requests[0].authorization != "" {
 				t.Fatalf("Authorization = %q, want empty", requests[0].authorization)
+			}
+		})
+	}
+}
+
+// contentEncodingFixture is one Node-generated Content-Encoding case.
+type contentEncodingFixture struct {
+	Name     string `json:"name"`
+	Encoding string `json:"encoding"`
+	Status   int    `json:"status"`
+	Body     string `json:"body"`
+	Text     string `json:"text"`
+	IsError  bool   `json:"isError"`
+}
+
+// loadContentEncodingFixtures reads the checked-in corpus captured by running
+// dist/tools/webfetch.js against a local server (see content-encoding.json).
+func loadContentEncodingFixtures(t *testing.T, key string) []contentEncodingFixture {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "content-encoding.json"))
+	if err != nil {
+		t.Fatalf("content-encoding fixture: %v", err)
+	}
+	var file struct {
+		GeneratedBy string                   `json:"generatedBy"`
+		Cases       []contentEncodingFixture `json:"cases"`
+		KnownGaps   []contentEncodingFixture `json:"knownGaps"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatalf("content-encoding fixture: %v", err)
+	}
+	if key == "knownGaps" {
+		return file.KnownGaps
+	}
+	return file.Cases
+}
+
+// encodeFixtureBodies decodes the base64 bodies from a fixture list.
+func encodeFixtureBodies(t *testing.T, cases []contentEncodingFixture) [][]byte {
+	t.Helper()
+	bodies := make([][]byte, len(cases))
+	for index, testCase := range cases {
+		body, err := base64.StdEncoding.DecodeString(testCase.Body)
+		if err != nil {
+			t.Fatalf("%s body: %v", testCase.Name, err)
+		}
+		bodies[index] = body
+	}
+	return bodies
+}
+
+// serveContentEncodingFixtures serves each case at /<index> with its header.
+func serveContentEncodingFixtures(t *testing.T, cases []contentEncodingFixture, bodies [][]byte) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		index, err := strconv.Atoi(strings.TrimPrefix(request.URL.Path, "/"))
+		if err != nil || index < 0 || index >= len(cases) {
+			http.NotFound(w, request)
+			return
+		}
+		w.Header().Set("content-type", "text/plain")
+		w.Header().Set("content-encoding", cases[index].Encoding)
+		if cases[index].Status != 0 {
+			w.WriteHeader(cases[index].Status)
+		}
+		_, _ = w.Write(bodies[index])
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// TestContentEncodingFixtures replays the Node Content-Encoding corpus: brotli,
+// every stacked order Go can decode, unsupported-token passthrough, the
+// five-coding cap, corrupt bodies and truncated streams.
+func TestContentEncodingFixtures(t *testing.T) {
+	cases := loadContentEncodingFixtures(t, "cases")
+	bodies := encodeFixtureBodies(t, cases)
+	server := serveContentEncodingFixtures(t, cases, bodies)
+	for index, testCase := range cases {
+		t.Run(testCase.Name, func(t *testing.T) {
+			result := run(t, map[string]any{
+				"url":    server.URL + "/" + strconv.Itoa(index),
+				"format": "text",
+			})
+			want := strings.Replace(testCase.Text, "http://fixture.invalid", server.URL, 1)
+			if got := resultText(t, result); got != want {
+				t.Fatalf("text = %q, want %q", got, want)
+			}
+			if result.IsError != testCase.IsError {
+				t.Fatalf("isError = %v, want %v", result.IsError, testCase.IsError)
+			}
+		})
+	}
+}
+
+// TestContentEncodingZstdKnownGap pins the remaining transport gap: Node 24
+// undici decodes Zstandard, Go cannot, so Go fails the body as "terminated"
+// rather than returning compressed bytes as text. See known-gaps.md.
+func TestContentEncodingZstdKnownGap(t *testing.T) {
+	gaps := loadContentEncodingFixtures(t, "knownGaps")
+	bodies := encodeFixtureBodies(t, gaps)
+	server := serveContentEncodingFixtures(t, gaps, bodies)
+	for index, testCase := range gaps {
+		t.Run(testCase.Name, func(t *testing.T) {
+			result := run(t, map[string]any{
+				"url":    server.URL + "/" + strconv.Itoa(index),
+				"format": "text",
+			})
+			if !result.IsError {
+				t.Fatalf("go did not fail on undecodable zstd: %s", resultText(t, result))
+			}
+			want := "Unable to fetch " + server.URL + "/" + strconv.Itoa(index) + ": terminated"
+			if got := resultText(t, result); got != want {
+				t.Fatalf("text = %q, want %q", got, want)
+			}
+			if testCase.Text == want {
+				t.Fatalf("fixture text equals the Go error; the gap may have closed")
 			}
 		})
 	}

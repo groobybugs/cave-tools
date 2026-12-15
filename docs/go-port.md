@@ -226,7 +226,7 @@ semantics helpers or platform splits, not extra product features:
 | `go/internal/tools/bash/signal_unix.go`, `go/internal/tools/bash/signal_windows.go` | Signal naming/exit-code mapping. |
 | `go/internal/tools/read/jsutil.go`, `go/internal/tools/read/path.go`, `go/internal/tools/read/path_unix.go`, `go/internal/tools/read/path_windows.go` | JS `String`/`Number`/locale and Node path semantics used by `read.ts`. |
 | `go/parity/` | TS ↔ Go parity harness (no TS module). |
-| `go/internal/tools/webfetch/known-gaps.md` | Brotli/stacked-encoding limitation record. |
+| `go/internal/tools/webfetch/known-gaps.md` | Content-Encoding parity record (zstd gap). |
 
 ### Durable job worker
 
@@ -560,8 +560,10 @@ into W3. W5 is integrated; see "Status".
 | W4k | `go/internal/cli/`, `go/cmd/cave-tools-go/` + tests |
 | W5 | main sync (done at `d163dae`), remaining parity expansion, launcher switch, benchmark, docs/audit |
 
-`go.mod` is W0-only: later waves must not add dependencies. If one is truly
-needed, ask the coordinator.
+`go.mod` was W0-only through W4. W5 added exactly one module, with coordinator
+approval: `github.com/andybalholm/brotli v1.2.7` (pure Go, decodes
+`Content-Encoding: br`). No other dependency may be added without asking the
+coordinator, and `go mod tidy` is still not part of the workflow.
 
 ## Implementations switch (W5, integrated)
 
@@ -837,21 +839,25 @@ follow-up decision or stays a documented limit.
   they run the reference Node/undici stack and the gaps below are **not** on
   the routed path. The Go-native web code is reachable only by invoking the Go
   binary directly (`go/bin/cave-tools-go webfetch <url>`,
-  `… websearch <query>`). That code keeps:
-  - **Brotli.** Go's standard library has no Brotli decoder and no new
-    dependency is allowed. The tools advertise `Accept-Encoding: gzip,
-    deflate`; a forced `Content-Encoding: br` body passes through undecoded
-    (Node decodes it). `go/internal/tools/webfetch/known-gaps.md` records the
-    repro and `TestParityBrotliKnownGap` pins it. No Brotli parity claim.
-  - **Stacked `Content-Encoding`** (e.g. `gzip, deflate`) is not decoded; the
-    decoder matches a single token and the body passes through unchanged.
-  - **zstd** is not decoded. Node fetch handles it; Go advertises only `gzip`
-    and `deflate`, and a forced zstd body passes through.
-  - Gzip trailing-junk tolerance and the pre-decode `Content-Length`
-    mismatch check are pre-existing Go-native behaviour; they are not claims
-    about the routed path.
-  Branch `go-w5-fix-c` (andybalholm/brotli plus a shared decoder) was **not
-  merged**, by decision: W5 adds no new Go dependency.
+  `… websearch <query>`).
+  The Go-native code:
+  - **Brotli and stacked `Content-Encoding` are decoded.** Go uses
+    `github.com/andybalholm/brotli v1.2.7` (the one module approved for W5) and
+    applies codings in reverse order, with undici's five-coding cap. A token it
+    cannot decode (`identity`, empty, unknown) makes it skip decoding the whole
+    body, exactly like Node. Request negotiation is unchanged
+    (`Accept-Encoding: gzip, deflate`). Fixtures and the repo-level parity tests
+    (`TestParityBrotli`, `TestParityContentEncodingFixtures`) cover this; see
+    `go/internal/tools/webfetch/known-gaps.md`.
+  - **Zstandard (`Content-Encoding: zstd`) is a narrow, loud gap.** Node 24
+    undici decodes zstd; Go has no zstd decoder (no dependency approved), so it
+    recognizes the coding and fails the body read as `terminated` instead of
+    returning compressed bytes as text. Corrupt zstd, empty zstd bodies and
+    already-failing stacks match TS byte-for-byte; the only remaining difference
+    is a non-empty *valid* zstd body, where TS returns decoded text and Go
+    reports `terminated`. Pinned by `TestParityZstdKnownGap`,
+    `TestContentEncodingZstdKnownGap` and `internal/httpdecode`. See
+    `go/internal/tools/webfetch/known-gaps.md`.
 - `daemon-client` models only text/image/resource content. An unknown MCP
   content-block type in a daemon reply is reported as connection-lost (never
   retried) instead of being passed through as arbitrary JSON. No cave-tools
@@ -1053,8 +1059,8 @@ than it states.
     stdin UTF-8, ±Infinity numbers) is not on this branch; the parity case is
     expected to fail until the coordinator merges it. It is written as part of
     W5 in "Status".
-  - Brotli, stacked `Content-Encoding` and zstd parity in the Go-native web
-    path: `go-w5-fix-c` was not merged, by decision.
+  - Brotli and stacked `Content-Encoding` parity landed in W5 (Brotli module
+    v1.2.7); `zstd` remains a documented transport gap.
   - Windows runtime behavior: only `GOOS=windows go vet` is claimed. The
     Unix-socket daemon interop tests skip on Windows, so named-pipe interop is
     not proven by tests. macOS has no runtime run either.

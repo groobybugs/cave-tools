@@ -3,6 +3,7 @@ module github.com/groobybugs/cave-tools/go
 go 1.26.0
 
 require (
+	github.com/andybalholm/brotli v1.2.7
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	golang.org/x/text v0.43.0
 	modernc.org/sqlite v1.61.0

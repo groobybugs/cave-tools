@@ -3,10 +3,6 @@
 package webfetch
 
 import (
-	"bufio"
-	"compress/flate"
-	"compress/gzip"
-	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/groobybugs/cave-tools/go/internal/compression"
+	"github.com/groobybugs/cave-tools/go/internal/httpdecode"
 	"github.com/groobybugs/cave-tools/go/internal/jsre"
 	"github.com/groobybugs/cave-tools/go/internal/types"
 )
@@ -45,8 +42,9 @@ type webFetchInput struct {
 // fails the request that would need a 21st).
 const maxRedirects = 20
 
-// acceptEncoding is the set Node fetch advertises. The standard library has no
-// Brotli decoder, so "br" is deliberately not advertised.
+// acceptEncoding is the set Node fetch advertises. Brotli is decoded on the
+// response side, but "br" is deliberately not advertised (Node fetch does not
+// advertise it either).
 const acceptEncoding = "gzip, deflate"
 
 // httpClient issues fetch requests. Tests may point it at a local server.
@@ -77,88 +75,9 @@ func sameOrigin(a, b *url.URL) bool {
 	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
 }
 
-// contentEncoding normalizes the Content-Encoding header; an empty result means
-// no decoding is needed.
-func contentEncoding(header http.Header) string {
-	value := strings.ToLower(strings.TrimSpace(header.Get("Content-Encoding")))
-	if value == "" || value == "identity" {
-		return ""
-	}
-	return value
-}
-
-// supportedEncoding reports whether decodedBody can decode the encoding.
-func supportedEncoding(encoding string) bool {
-	switch encoding {
-	case "gzip", "x-gzip", "deflate":
-		return true
-	default:
-		return false
-	}
-}
-
-// tolerantGzipReader matches Node's zlib streaming: a body cut before the
-// trailer yields the decompressed prefix without an error, while checksum and
-// header errors still fail the read as "terminated".
-type tolerantGzipReader struct {
-	reader *gzip.Reader
-}
-
-func (reader *tolerantGzipReader) Read(buffer []byte) (int, error) {
-	count, err := reader.reader.Read(buffer)
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		err = io.EOF
-	}
-	return count, err
-}
-
-// decodedBody wraps a response body with the matching standard-library
-// decompressor. Unsupported encodings (notably "br") pass through unchanged:
-// Brotli has no standard-library decoder and no new dependency is allowed.
-func decodedBody(body io.Reader, encoding string) (io.Reader, func(), error) {
-	switch encoding {
-	case "gzip", "x-gzip":
-		reader, err := gzip.NewReader(body)
-		if err != nil {
-			// Node treats an empty/incomplete gzip header as an empty body.
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return strings.NewReader(""), func() {}, nil
-			}
-			return nil, nil, errTerminated
-		}
-		tolerant := &tolerantGzipReader{reader: reader}
-		return tolerant, func() { _ = reader.Close() }, nil
-	case "deflate":
-		buffered := bufio.NewReader(body)
-		header, _ := buffered.Peek(2)
-		if isZlibHeader(header) {
-			reader, err := zlib.NewReader(buffered)
-			if err != nil {
-				return nil, nil, errTerminated
-			}
-			return reader, func() { _ = reader.Close() }, nil
-		}
-		// HTTP "deflate" is zlib-wrapped by the spec, but raw DEFLATE is
-		// common; Node's fetch accepts both.
-		reader := flate.NewReader(buffered)
-		return reader, func() { _ = reader.Close() }, nil
-	default:
-		return body, func() {}, nil
-	}
-}
-
-// isZlibHeader recognizes the two-byte zlib wrapper (RFC 1950).
-func isZlibHeader(header []byte) bool {
-	if len(header) < 2 {
-		return false
-	}
-	cmf, flg := header[0], header[1]
-	return cmf&0x0F == 8 && (uint16(cmf)<<8|uint16(flg))%31 == 0
-}
-
 var (
-	errFetchFailed       = errors.New("fetch failed")
-	errTerminated        = errors.New("terminated")
+	errFetchFailed       = httpdecode.ErrFetchFailed
+	errTerminated        = httpdecode.ErrTerminated
 	errResponseTooLarge  = errors.New("Response too large (exceeds 5MB limit)")
 	schemeRE             = jsre.MustCompile("^https?://", "i")
 	nbspEntityRE         = jsre.MustCompile("&nbsp;", "gi")
@@ -289,6 +208,13 @@ func fetchBounded(ctx context.Context, url string, headers map[string]string, ti
 	}
 	defer func() { _ = response.Body.Close() }()
 
+	// Node fetch rejects an over-stacked Content-Encoding before the response
+	// is exposed, so this precedes the status and Cloudflare checks.
+	codings, err := httpdecode.ContentEncodings(response.Header)
+	if err != nil {
+		return fetchResult{}, err
+	}
+
 	// Cloudflare bot challenge: caller retries with honest UA.
 	if isCloudflareChallenge(response) {
 		return fetchResult{}, &cloudflareChallengeError{}
@@ -305,12 +231,10 @@ func fetchBounded(ctx context.Context, url string, headers map[string]string, ti
 			return fetchResult{}, errResponseTooLarge
 		}
 	}
-	encoding := contentEncoding(response.Header)
-	decoding := supportedEncoding(encoding)
 	body := io.Reader(response.Body)
 	closeDecoder := func() {}
-	if encoding != "" {
-		decoded, closeFn, decodeErr := decodedBody(response.Body, encoding)
+	if len(codings) > 0 {
+		decoded, closeFn, decodeErr := httpdecode.DecodedBody(response.Body, codings)
 		if decodeErr != nil {
 			return fetchResult{}, decodeErr
 		}
@@ -325,7 +249,7 @@ func fetchBounded(ctx context.Context, url string, headers map[string]string, ti
 		if errors.Is(err, errResponseTooLarge) {
 			return fetchResult{}, errResponseTooLarge
 		}
-		if decoding {
+		if len(codings) > 0 {
 			return fetchResult{}, errTerminated
 		}
 		return fetchResult{}, err

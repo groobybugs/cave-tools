@@ -768,3 +768,134 @@ func TestParityGzipBodyErrors(t *testing.T) {
 		})
 	}
 }
+
+// assertParity runs the TS and Go websearch handlers and requires equal JSON.
+func assertParity(t *testing.T, root string, args map[string]any, fetchBase string) {
+	t.Helper()
+	tsJSON, _ := runTS(t, root, args, nil, fetchBase)
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("args: %v", err)
+	}
+	var goArgs map[string]any
+	if err := json.Unmarshal(encoded, &goArgs); err != nil {
+		t.Fatalf("args: %v", err)
+	}
+	goResult := run(t, map[string]string{}, goArgs)
+	goJSON, err := json.Marshal(goResult)
+	if err != nil {
+		t.Fatalf("go marshal: %v", err)
+	}
+	var tsValue, goValue any
+	if err := json.Unmarshal([]byte(tsJSON), &tsValue); err != nil {
+		t.Fatalf("ts result: %v\n%s", err, tsJSON)
+	}
+	if err := json.Unmarshal(goJSON, &goValue); err != nil {
+		t.Fatalf("go result: %v", err)
+	}
+	if !reflect.DeepEqual(tsValue, goValue) {
+		t.Fatalf("TS and Go disagree\n TS: %s\n Go: %s", tsJSON, goJSON)
+	}
+}
+
+// TestParityContentEncodingFixtures replays the Node-generated Content-Encoding
+// corpus against the TS websearch handler, including stacked codings and
+// unsupported-token passthrough.
+func TestParityContentEncodingFixtures(t *testing.T) {
+	root := repoRoot(t)
+	if _, err := os.Stat(filepath.Join(root, "dist", "tools", "websearch.js")); err != nil {
+		t.Skip("dist/tools/websearch.js missing; run pnpm build")
+	}
+	cases := loadContentEncodingFixtures(t, "cases")
+	bodies := encodeFixtureBodies(t, cases)
+	for index, testCase := range cases {
+		t.Run(testCase.Name, func(t *testing.T) {
+			transport := installFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("content-type", "application/json")
+				w.Header().Set("content-encoding", testCase.Encoding)
+				if testCase.Status != 0 {
+					w.WriteHeader(testCase.Status)
+				}
+				_, _ = w.Write(bodies[index])
+			}))
+			args := map[string]any{"query": "abc", "provider": "exa", "timeout": float64(5)}
+			assertParity(t, root, args, "http://"+transport.base.Host)
+		})
+	}
+}
+
+// TestParityZstdKnownGap pins the remaining transport gap: Node 24 undici
+// decodes Zstandard and Go cannot without another dependency, so Go fails the
+// body as "terminated" (the error undici reports for corrupt zstd) instead of
+// returning compressed bytes as text. Node versions without zstd decoding are
+// skipped loudly; a Node 24+ that stops decoding zstd fails the gate.
+func TestParityZstdKnownGap(t *testing.T) {
+	root := repoRoot(t)
+	if _, err := os.Stat(filepath.Join(root, "dist", "tools", "websearch.js")); err != nil {
+		t.Skip("dist/tools/websearch.js missing; run pnpm build")
+	}
+	gaps := loadContentEncodingFixtures(t, "knownGaps")
+	bodies := encodeFixtureBodies(t, gaps)
+	major := nodeMajor(t)
+	for index, testCase := range gaps {
+		t.Run(testCase.Name, func(t *testing.T) {
+			transport := installFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("content-type", "application/json")
+				w.Header().Set("content-encoding", testCase.Encoding)
+				if testCase.Status != 0 {
+					w.WriteHeader(testCase.Status)
+				}
+				_, _ = w.Write(bodies[index])
+			}))
+			args := map[string]any{"query": "abc", "provider": "exa", "timeout": float64(5)}
+			tsJSON, _ := runTS(t, root, args, nil, "http://"+transport.base.Host)
+			var tsResult struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			}
+			if err := json.Unmarshal([]byte(tsJSON), &tsResult); err != nil {
+				t.Fatalf("ts result: %v\n%s", err, tsJSON)
+			}
+			if tsResult.IsError || len(tsResult.Content) != 1 || tsResult.Content[0].Text != testCase.Text {
+				if major >= 24 {
+					t.Fatalf("Node %s (major >= 24) does not decode zstd; the known gap cannot be pinned: %s", nodeVersion(t), tsJSON)
+				}
+				t.Skipf("SKIPPING zstd known gap: Node %s (major %d) predates zstd decoding, so the gap cannot be asserted against this runtime: %s", nodeVersion(t), major, tsJSON)
+			}
+			result := run(t, map[string]string{}, args)
+			if !result.IsError {
+				t.Fatalf("go did not fail on undecodable zstd: %s", resultText(t, result))
+			}
+			want := "Unable to search the web for abc: terminated"
+			if got := resultText(t, result); got != want {
+				t.Fatalf("go text = %q, want %q", got, want)
+			}
+			if testCase.Text == want {
+				t.Fatalf("fixture text equals the Go error; the gap may have closed")
+			}
+		})
+	}
+}
+
+// nodeVersion reports the node on PATH for diagnostics.
+func nodeVersion(t *testing.T) string {
+	t.Helper()
+	out, err := exec.Command("node", "--version").Output()
+	if err != nil {
+		return "unknown"
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// nodeMajor returns the major version of the node on PATH, or 0 when unknown.
+func nodeMajor(t *testing.T) int {
+	t.Helper()
+	version := strings.TrimPrefix(nodeVersion(t), "v")
+	major, err := strconv.Atoi(strings.SplitN(version, ".", 2)[0])
+	if err != nil {
+		return 0
+	}
+	return major
+}

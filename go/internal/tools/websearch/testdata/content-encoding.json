@@ -1,0 +1,330 @@
+{
+  "generatedBy": "node v24.19.0 zlib + dist handlers",
+  "cases": [
+    {
+      "name": "gzip",
+      "encoding": "gzip",
+      "body": "H4sIAAAAAAAAA6tWKkotLs0pUbKqVkrOzytJzStRsoquViqpLEhVslIqSa0oUdKBUFZKGak5OfkKSUVKtbG1tQAt+vriOgAAAA==",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "x-gzip",
+      "encoding": "x-gzip",
+      "body": "H4sIAAAAAAAAA6tWKkotLs0pUbKqVkrOzytJzStRsoquViqpLEhVslIqSa0oUdKBUFZKGak5OfkKSUVKtbG1tQAt+vriOgAAAA==",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "deflate zlib",
+      "encoding": "deflate",
+      "body": "eJyrVipKLS7NKVGyqlZKzs8rSc0rUbKKrlYqqSxIVbJSKkmtKFHSgVBWShmpOTn5CklFSrWxtbUAWHwUOw==",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "deflate raw",
+      "encoding": "deflate",
+      "body": "q1YqSi0uzSlRsqpWSs7PK0nNK1Gyiq5WKqksSFWyUipJrShR0oFQVkoZqTk5+QpJRUq1sbW1AA==",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "br",
+      "encoding": "br",
+      "body": "GzkAiJwHdsPHjYQaCDifm7UW2aPbmmJlcq3T18WyRPBgA04ECnQZ5zvRadkYC5GyZDzeG7DfWi8=",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "gzip deflate",
+      "encoding": "gzip, deflate",
+      "body": "eJyT7+ZgAAPm1WFaXrp6ZzUDN60K8zp3XtvzrHbgpq51YVordTxCNwVpea7VCLzUGBDmJbnS0vInl6er19aNW7cy6P769cgKaAAAg3ka+w==",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "deflate gzip",
+      "encoding": "deflate, gzip",
+      "body": "H4sIAAAAAAAAAwE9AML/eJyrVipKLS7NKVGyqlZKzs8rSc0rUbKKrlYqqSxIVbJSKkmtKFHSgVBWShmpOTn5CklFSrWxtbUAWHwUO7Bc7As9AAAA",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "br gzip",
+      "encoding": "br, gzip",
+      "body": "H4sIAAAAAAAAAwE4AMf/GzkAiJwHdsPHjYQaCDifm7UW2aPbmmJlcq3T18WyRPBgA04ECnQZ5zvRadkYC5GyZDzeG7DfWi/qGUOrOAAAAA==",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "gzip br",
+      "encoding": "gzip, br",
+      "body": "CySAH4sIAAAAAAAAA6tWKkotLs0pUbKqVkrOzytJzStRsoquViqpLEhVslIqSa0oUdKBUFZKGak5OfkKSUVKtbG1tQAt+vriOgAAAAM=",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "gzip br deflate",
+      "encoding": "gzip, br, deflate",
+      "body": "eJzjVmmQ7+ZgAAPm1WFaXrp6ZzUDN60K8zp3XtvzrHbgpq51YVordTxCNwVpea7VCLzUGBDmJbnS0vInl6er19aNW7cy6P769cgKpB8A0fkbrQ==",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "five gzip",
+      "encoding": "gzip, gzip, gzip, gzip, gzip",
+      "body": "H4sIAAAAAAAAA5Pv5mAAA2bGfIYJ/+Xh3MnvnyUwMD87+X6+qoGB/e5ZEqLbV2vdnXKzRvd6+upPO27Pvz7FNmLbOhNDr91Xjp2cY7q56G5on224Csu8le/2lLyc/OvL09Xr41/33sv78uj++vXqO4wkJB5dZllj0+jGxJBx+X9MNAMDw7QTV7vzgdYBALoaFVaGAAAA",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "mixed case whitespace",
+      "encoding": "  GZip ,  DEFLATE ",
+      "body": "eJyT7+ZgAAPm1WFaXrp6ZzUDN60K8zp3XtvzrHbgpq51YVordTxCNwVpea7VCLzUGBDmJbnS0vInl6er19aNW7cy6P769cgKaAAAg3ka+w==",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "identity passthrough",
+      "encoding": "identity",
+      "body": "eyJyZXN1bHQiOnsiY29udGVudCI6W3sidHlwZSI6InRleHQiLCJ0ZXh0IjoiaGVsbG8gYnIifV19fQ==",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "unknown foo passthrough",
+      "encoding": "foo",
+      "body": "H4sIAAAAAAAAA6tWKkotLs0pUbKqVkrOzytJzStRsoquViqpLEhVslIqSa0oUdKBUFZKGak5OfkKSUVKtbG1tQAt+vriOgAAAA==",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "gzip identity passthrough",
+      "encoding": "gzip, identity",
+      "body": "H4sIAAAAAAAAA6tWKkotLs0pUbKqVkrOzytJzStRsoquViqpLEhVslIqSa0oUdKBUFZKGak5OfkKSUVKtbG1tQAt+vriOgAAAA==",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "empty token passthrough",
+      "encoding": "gzip, , deflate",
+      "body": "eJyT7+ZgAAPm1WFaXrp6ZzUDN60K8zp3XtvzrHbgpq51YVordTxCNwVpea7VCLzUGBDmJbnS0vInl6er19aNW7cy6P769cgKaAAAg3ka+w==",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "trailing comma passthrough",
+      "encoding": "gzip,",
+      "body": "H4sIAAAAAAAAA6tWKkotLs0pUbKqVkrOzytJzStRsoquViqpLEhVslIqSa0oUdKBUFZKGak5OfkKSUVKtbG1tQAt+vriOgAAAA==",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "leading comma passthrough",
+      "encoding": ",gzip",
+      "body": "H4sIAAAAAAAAA6tWKkotLs0pUbKqVkrOzytJzStRsoquViqpLEhVslIqSa0oUdKBUFZKGak5OfkKSUVKtbG1tQAt+vriOgAAAA==",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "double comma passthrough",
+      "encoding": "gzip,,deflate",
+      "body": "eJyT7+ZgAAPm1WFaXrp6ZzUDN60K8zp3XtvzrHbgpq51YVordTxCNwVpea7VCLzUGBDmJbnS0vInl6er19aNW7cy6P769cgKaAAAg3ka+w==",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "six stacked rejected",
+      "encoding": "gzip, gzip, gzip, gzip, gzip, gzip",
+      "body": "H4sIAAAAAAAAAwGWAGn/H4sIAAAAAAAAA5Pv5mAAA2bGfIYJ/+Xh3MnvnyUwMD87+X6+qoGB/e5ZEqLbV2vdnXKzRvd6+upPO27Pvz7FNmLbOhNDr91Xjp2cY7q56G5on224Csu8le/2lLyc/OvL09Xr41/33sv78uj++vXqO4wkJB5dZllj0+jGxJBx+X9MNAMDw7QTV7vzgdYBALoaFVaGAAAAquRBpZYAAAA=",
+      "text": "Unable to search the web for abc: fetch failed",
+      "isError": true
+    },
+    {
+      "name": "corrupt gzip",
+      "encoding": "gzip",
+      "body": "bm90IGd6aXAgYXQgYWxs",
+      "text": "Unable to search the web for abc: terminated",
+      "isError": true
+    },
+    {
+      "name": "corrupt deflate",
+      "encoding": "deflate",
+      "body": "bm90IGRlZmxhdGUgYXQgYWxs",
+      "text": "Unable to search the web for abc: terminated",
+      "isError": true
+    },
+    {
+      "name": "corrupt br",
+      "encoding": "br",
+      "body": "bm90IGJyb3RsaSBhdCBhbGw=",
+      "text": "Unable to search the web for abc: terminated",
+      "isError": true
+    },
+    {
+      "name": "stacked inner corrupt",
+      "encoding": "gzip, deflate",
+      "body": "eJxLTyxKSkxPBQALNgLK",
+      "text": "Unable to search the web for abc: terminated",
+      "isError": true
+    },
+    {
+      "name": "empty gzip",
+      "encoding": "gzip",
+      "body": "",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "empty deflate",
+      "encoding": "deflate",
+      "body": "",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "empty br",
+      "encoding": "br",
+      "body": "",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "truncated gzip",
+      "encoding": "gzip",
+      "body": "H4sIAAAAAAAAA6tW",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "truncated br",
+      "encoding": "br",
+      "body": "GzkAiA==",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "truncated deflate zlib",
+      "encoding": "deflate",
+      "body": "eJyrVipKLS7NKVGyqlZKzs8rSc0rUbKKrlYqqSxI",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "truncated deflate raw",
+      "encoding": "deflate",
+      "body": "q1YqSi0uzSlRsqpWSs7PK0nNK1Gyiq5WKqks",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "br trailing junk",
+      "encoding": "br",
+      "body": "GzkAiJwHdsPHjYQaCDifm7UW2aPbmmJlcq3T18WyRPBgA04ECnQZ5zvRadkYC5GyZDzeG7DfWi9qdW5r",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "br concatenated",
+      "encoding": "br",
+      "body": "GzkAiJwHdsPHjYQaCDifm7UW2aPbmmJlcq3T18WyRPBgA04ECnQZ5zvRadkYC5GyZDzeG7DfWi8bOQCInAd2w8eNhBoIOJ+btRbZo9uaYmVyrdPXxbJE8GADTgQKdBnnO9Fp2RgLkbJkPN4bsN9aLw==",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "gzip concatenated",
+      "encoding": "gzip",
+      "body": "H4sIAAAAAAAAA6tWKkotLs0pUbKqVkrOzytJzStRsoquViqpLEhVslIqSa0oUdKBUFZKGak5OfkKSUVKtbG1tQAt+vriOgAAAB+LCAAAAAAAAAOrVipKLS7NKVGyqlZKzs8rSc0rUbKKrlYqqSxIVbJSKkmtKFHSgVBWShmpOTn5CklFSrWxtbUALfr64joAAAA=",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "deflate trailing junk",
+      "encoding": "deflate",
+      "body": "eJyrVipKLS7NKVGyqlZKzs8rSc0rUbKKrlYqqSxIVbJSKkmtKFHSgVBWShmpOTn5CklFSrWxtbUAWHwUO2p1bms=",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "br br",
+      "encoding": "br, br",
+      "body": "ixuAGzkAiJwHdsPHjYQaCDifm7UW2aPbmmJlcq3T18WyRPBgA04ECnQZ5zvRadkYC5GyZDzeG7DfWi8D",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "uppercase BR",
+      "encoding": "BR",
+      "body": "GzkAiJwHdsPHjYQaCDifm7UW2aPbmmJlcq3T18WyRPBgA04ECnQZ5zvRadkYC5GyZDzeG7DfWi8=",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "gzip;q=1",
+      "encoding": "gzip;q=1",
+      "body": "H4sIAAAAAAAAA6tWKkotLs0pUbKqVkrOzytJzStRsoquViqpLEhVslIqSa0oUdKBUFZKGak5OfkKSUVKtbG1tQAt+vriOgAAAA==",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "whitespace-only header",
+      "encoding": "   ",
+      "body": "H4sIAAAAAAAAA6tWKkotLs0pUbKqVkrOzytJzStRsoquViqpLEhVslIqSa0oUdKBUFZKGak5OfkKSUVKtbG1tQAt+vriOgAAAA==",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "five with unknown",
+      "encoding": "gzip, gzip, gzip, gzip, foo",
+      "body": "H4sIAAAAAAAAA6tWKkotLs0pUbKqVkrOzytJzStRsoquViqpLEhVslIqSa0oUdKBUFZKGak5OfkKSUVKtbG1tQAt+vriOgAAAA==",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    },
+    {
+      "name": "six unknown",
+      "encoding": "foo, foo, foo, foo, foo, foo",
+      "body": "eyJyZXN1bHQiOnsiY29udGVudCI6W3sidHlwZSI6InRleHQiLCJ0ZXh0IjoiaGVsbG8gYnIifV19fQ==",
+      "text": "Unable to search the web for abc: fetch failed",
+      "isError": true
+    },
+    {
+      "name": "corrupt zstd",
+      "encoding": "zstd",
+      "body": "bm90IHpzdGQgYXQgYWxs",
+      "text": "Unable to search the web for abc: terminated",
+      "isError": true
+    },
+    {
+      "name": "204 with encoding",
+      "encoding": "gzip",
+      "status": 204,
+      "body": "",
+      "text": "No search results found. Please try a different query.",
+      "isError": false
+    }
+  ],
+  "knownGaps": [
+    {
+      "name": "zstd",
+      "encoding": "zstd",
+      "body": "KLUv/SA60QEAeyJyZXN1bHQiOnsiY29udGVudCI6W3sidHlwZSI6InRleHQiLCJ0ZXh0IjoiaGVsbG8gYnIifV19fQ==",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "zstd gzip",
+      "encoding": "zstd, gzip",
+      "body": "H4sIAAAAAAAAA9PYqv9XweoiI0O1UlFqcWlOiZJVtVJyfl5Jal6JklV0tVJJZUGqkpVSSWpFiZIOhLJSykjNyclXSCpSqo2trQUAXIdiMEMAAAA=",
+      "text": "hello br",
+      "isError": false
+    },
+    {
+      "name": "gzip zstd",
+      "encoding": "gzip, zstd",
+      "body": "KLUv/SBJSQIAH4sIAAAAAAAAA6tWKkotLs0pUbKqVkrOzytJzStRsoquViqpLEhVslIqSa0oUdKBUFZKGak5OfkKSUVKtbG1tQAt+vriOgAAAA==",
+      "text": "hello br",
+      "isError": false
+    }
+  ]
+}

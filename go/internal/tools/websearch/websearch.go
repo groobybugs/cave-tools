@@ -3,11 +3,7 @@
 package websearch
 
 import (
-	"bufio"
 	"bytes"
-	"compress/flate"
-	"compress/gzip"
-	"compress/zlib"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -24,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/groobybugs/cave-tools/go/internal/compression"
+	"github.com/groobybugs/cave-tools/go/internal/httpdecode"
 	"github.com/groobybugs/cave-tools/go/internal/jsjson"
 	"github.com/groobybugs/cave-tools/go/internal/jsre"
 	"github.com/groobybugs/cave-tools/go/internal/runtime"
@@ -72,17 +69,17 @@ const (
 	// maxRedirects is Node fetch's redirect limit (undici follows 20 hops and
 	// fails the request that would need a 21st).
 	maxRedirects = 20
-	// acceptEncoding is what Node fetch advertises. "br" is not advertised:
-	// the standard library has no Brotli decoder and no new dependency is
-	// allowed.
+	// acceptEncoding is what Node fetch advertises. Brotli is decoded on the
+	// response side, but "br" is deliberately not advertised (Node fetch does
+	// not advertise it either).
 	acceptEncoding = "gzip, deflate"
 )
 
 var (
 	// httpClient issues JSON-RPC requests. Tests may replace it.
 	httpClient          = &http.Client{}
-	errFetchFailed      = errors.New("fetch failed")
-	errTerminated       = errors.New("terminated")
+	errFetchFailed      = httpdecode.ErrFetchFailed
+	errTerminated       = httpdecode.ErrTerminated
 	errOperationAborted = errors.New("This operation was aborted")
 )
 
@@ -109,85 +106,6 @@ func checkRedirect(request *http.Request, via []*http.Request) error {
 // sameOrigin is the fetch "same origin" test (ports are part of the origin).
 func sameOrigin(a, b *url.URL) bool {
 	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
-}
-
-// contentEncoding normalizes the Content-Encoding header; an empty result means
-// no decoding is needed.
-func contentEncoding(header http.Header) string {
-	value := strings.ToLower(strings.TrimSpace(header.Get("Content-Encoding")))
-	if value == "" || value == "identity" {
-		return ""
-	}
-	return value
-}
-
-// supportedEncoding reports whether decodedBody can decode the encoding.
-func supportedEncoding(encoding string) bool {
-	switch encoding {
-	case "gzip", "x-gzip", "deflate":
-		return true
-	default:
-		return false
-	}
-}
-
-// tolerantGzipReader matches Node's zlib streaming: a body cut before the
-// trailer yields the decompressed prefix without an error, while checksum and
-// header errors still fail the read as "terminated".
-type tolerantGzipReader struct {
-	reader *gzip.Reader
-}
-
-func (reader *tolerantGzipReader) Read(buffer []byte) (int, error) {
-	count, err := reader.reader.Read(buffer)
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		err = io.EOF
-	}
-	return count, err
-}
-
-// decodedBody wraps a response body with the matching standard-library
-// decompressor. Unsupported encodings (notably "br") pass through unchanged:
-// Brotli has no standard-library decoder and no new dependency is allowed.
-func decodedBody(body io.Reader, encoding string) (io.Reader, func(), error) {
-	switch encoding {
-	case "gzip", "x-gzip":
-		reader, err := gzip.NewReader(body)
-		if err != nil {
-			// Node treats an empty/incomplete gzip header as an empty body.
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return strings.NewReader(""), func() {}, nil
-			}
-			return nil, nil, errTerminated
-		}
-		tolerant := &tolerantGzipReader{reader: reader}
-		return tolerant, func() { _ = reader.Close() }, nil
-	case "deflate":
-		buffered := bufio.NewReader(body)
-		header, _ := buffered.Peek(2)
-		if isZlibHeader(header) {
-			reader, err := zlib.NewReader(buffered)
-			if err != nil {
-				return nil, nil, errTerminated
-			}
-			return reader, func() { _ = reader.Close() }, nil
-		}
-		// HTTP "deflate" is zlib-wrapped by the spec, but raw DEFLATE is
-		// common; Node's fetch accepts both.
-		reader := flate.NewReader(buffered)
-		return reader, func() { _ = reader.Close() }, nil
-	default:
-		return body, func() {}, nil
-	}
-}
-
-// isZlibHeader recognizes the two-byte zlib wrapper (RFC 1950).
-func isZlibHeader(header []byte) bool {
-	if len(header) < 2 {
-		return false
-	}
-	cmf, flg := header[0], header[1]
-	return cmf&0x0F == 8 && (uint16(cmf)<<8|uint16(flg))%31 == 0
 }
 
 // Tool is the cave__websearch tool definition. Annotations, description and
@@ -350,16 +268,18 @@ func collectBoundedResponse(response *http.Response) (string, error) {
 			return "", fmt.Errorf("websearch response exceeded %d bytes", MaxResponseBytes)
 		}
 	}
-	encoding := contentEncoding(response.Header)
-	decoding := supportedEncoding(encoding)
+	codings, err := httpdecode.ContentEncodings(response.Header)
+	if err != nil {
+		return "", err
+	}
 	// Node's Response can have a null body; treat it as empty so the caller
 	// returns NO_RESULTS instead of panicking.
 	if response.Body == nil {
 		return decodeNodeUTF8(nil), nil
 	}
 	body := io.Reader(response.Body)
-	if encoding != "" {
-		decoded, closeDecoder, err := decodedBody(response.Body, encoding)
+	if len(codings) > 0 {
+		decoded, closeDecoder, err := httpdecode.DecodedBody(response.Body, codings)
 		if err != nil {
 			return "", err
 		}
@@ -372,7 +292,7 @@ func collectBoundedResponse(response *http.Response) (string, error) {
 		return "", fmt.Errorf("websearch response exceeded %d bytes", MaxResponseBytes)
 	}
 	if err != nil {
-		if decoding {
+		if len(codings) > 0 {
 			return "", errTerminated
 		}
 		return "", err
@@ -409,6 +329,12 @@ func callMcp(ctx context.Context, url string, tool string, args any, headers map
 		return "", false, errFetchFailed
 	}
 	defer func() { _ = response.Body.Close() }()
+
+	// Node fetch rejects an over-stacked Content-Encoding before the response
+	// is exposed, so this precedes the status check.
+	if _, err := httpdecode.ContentEncodings(response.Header); err != nil {
+		return "", false, err
+	}
 
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return "", false, fmt.Errorf("websearch request failed with HTTP %d", response.StatusCode)
