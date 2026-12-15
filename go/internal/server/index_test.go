@@ -32,15 +32,33 @@ type mcpPipe struct {
 	lastRaw []byte
 }
 
+// packageVersion reads the repo package.json version so the in-process Go
+// server reports the same serverInfo.version as the TS dist it is compared to.
+func packageVersion(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "package.json"))
+	if err != nil {
+		t.Fatalf("read package.json: %v", err)
+	}
+	var pkg struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &pkg); err != nil || pkg.Version == "" {
+		t.Fatalf("package.json version: %v", err)
+	}
+	return pkg.Version
+}
+
 func startMCPPipe(t *testing.T) *mcpPipe {
 	t.Helper()
+	version := packageVersion(t)
 	stdinReader, stdinWriter := io.Pipe()
 	stdoutReader, stdoutWriter := io.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
 	stderr := &bytes.Buffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- StartServer(ctx, "0.6.1", stdinReader, stdoutWriter, stderr)
+		done <- StartServer(ctx, version, stdinReader, stdoutWriter, stderr)
 	}()
 	pipe := &mcpPipe{
 		in:      stdinWriter,
@@ -306,7 +324,7 @@ func TestMCPPipeInitializeListCallError(t *testing.T) {
 		t.Fatalf("protocolVersion = %v", init["protocolVersion"])
 	}
 	serverInfo := init["serverInfo"].(map[string]any)
-	if serverInfo["name"] != "cave-tools" || serverInfo["version"] != "0.6.1" {
+	if serverInfo["name"] != "cave-tools" || serverInfo["version"] != packageVersion(t) {
 		t.Fatalf("serverInfo = %#v", serverInfo)
 	}
 	capabilities := init["capabilities"].(map[string]any)

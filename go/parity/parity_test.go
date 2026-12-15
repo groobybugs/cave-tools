@@ -50,7 +50,7 @@ type parityCase struct {
 
 // tsUsageLine is what src/cli.ts prints for an unknown command, including
 // --version (it has no version branch).
-const tsUsageLine = "Usage: cave-tools [mcp|bench|install-agent|init|status [--emit-statusline|--verbose]|errors [--limit N]|jobs [kill <id> [signal]|log <id> [lines]]|bins|daemon [start|stop|status]|raw <command...>|filter --json [--session <id>]|help [tool]|<tool> [args...]|tool <tool> [args...]]"
+const tsUsageLine = "Usage: cave-tools [mcp|bench|install-agent|init|status [--emit-statusline|--verbose]|errors [--limit N]|doctor [--json]|jobs [kill <id> [signal]|log <id> [lines]]|bins|daemon [start|stop|status]|raw <command...>|filter --json [--session <id>]|help [tool]|<tool> [args...]|tool <tool> [args...]]"
 
 // parityCases is the shipped table. Wave 4 grows it with one case per CLI
 // command; wave 0 can only pin --version because the Go binary is a stub.

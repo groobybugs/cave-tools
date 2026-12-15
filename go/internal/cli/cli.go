@@ -21,7 +21,7 @@ import (
 
 // usageLineCLI is the top-level usage error for unknown commands.
 // port of src/cli.ts:else usage branch
-const usageLineCLI = "Usage: cave-tools [mcp|bench|install-agent|init|status [--emit-statusline|--verbose]|errors [--limit N]|jobs [kill <id> [signal]|log <id> [lines]]|bins|daemon [start|stop|status]|raw <command...>|filter --json [--session <id>]|help [tool]|<tool> [args...]|tool <tool> [args...]]"
+const usageLineCLI = "Usage: cave-tools [mcp|bench|install-agent|init|status [--emit-statusline|--verbose]|errors [--limit N]|doctor [--json]|jobs [kill <id> [signal]|log <id> [lines]]|bins|daemon [start|stop|status]|raw <command...>|filter --json [--session <id>]|help [tool]|<tool> [args...]|tool <tool> [args...]]"
 
 // caveInstructions is the CLAUDE.md/AGENTS.md text `init` writes.
 // port of src/cli.ts:CAVE_INSTRUCTIONS
