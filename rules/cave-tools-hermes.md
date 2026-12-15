@@ -21,5 +21,5 @@ The `cave-tools` plugin blocks `read_file` and `search_files` at `enforce`, so r
 - `[cave: full output … at <path>]`: `cave__read` offset/limit or `cave__grep` that path; do not re-run. Unfiltered: `cave-tools raw <cmd>`.
 - Do not double-wrap: never run `rtk <cmd>` inside `cave__bash`. The `rtk-rewrite` plugin already rewrites `terminal` commands, and `cave__bash` prepends `rtk` itself.
 - After editing a file outside Cave Tools, call `cave__invalidate` with the changed path(s) so the next `cave__read` returns fresh content.
-- Use `cave__compress` to shrink large pasted or tool-produced text; `cave__status` for RTK availability, cache state, and savings.
+- Hidden helpers in the standard profile are CLI-only: `cave-tools status` or `cave-tools tool <name>` (or `CAVE_TOOLS_PROFILE=full`).
 - `terminal` stays available as the escape hatch — it is not blocked.

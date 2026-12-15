@@ -17,9 +17,6 @@ Prefer Cave Tools MCP over Kiro built-ins. Same results, fewer tokens. Always on
 | `cave__websearch` | ad-hoc web search when a local tool is needed |
 | `cave__webfetch` | fetch one URL → markdown/text/html (or image) |
 | `cave__invalidate` | after external edits (never empty `cave__write` for cache-only) |
-| `cave__compress` | large pasted or tool-produced text |
-| `cave__status` | RTK availability, cache, savings |
-| `cave__configure` | budgets / cache reset |
 
 ## Rules
 
@@ -30,4 +27,5 @@ Prefer Cave Tools MCP over Kiro built-ins. Same results, fewer tokens. Always on
 - Do not double-wrap: never run `rtk <cmd>` inside `cave__bash`; pass the raw command.
 - After editing a file outside Cave Tools, call `cave__invalidate` with changed path(s).
 - Prefer `cave__read` then `cave__edit` / `cave__apply_patch`. Do not batch read and edit in parallel.
+- Hidden helpers in the standard profile are CLI-only: `cave-tools status` or `cave-tools tool <name>` (or `CAVE_TOOLS_PROFILE=full`).
 - MCP tool names may appear as `cave__read` or `@cave-tools/cave__read` — same tools.

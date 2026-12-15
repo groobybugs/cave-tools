@@ -138,28 +138,12 @@ Overall average: **60-90% token reduction** on common development operations.
 <!-- /rtk-instructions -->
 
 <!-- cave-tools-instructions -->
-# Cave Tools — token-optimized MCP
+# Cave Tools MCP
 
-Cave Tools provides optimized drop-in replacements for built-in file/shell/web
-tools. Same results, fewer tokens (RTK rewriting, structured JSON/XML extraction,
-per-tool line budgets, dedup cache, redaction, archiving). Prefer file/web/edit
-replacements over built-ins; use native shell where filtered.
-
-## Tools
-- `cave__read` instead of Read — dedup cache + line budgets.
-- `cave__grep`, `cave__find`, `cave__ls` instead of Grep/Glob/shell `ls`.
-- Native Bash is the default on Claude Code / opencode (auto-compressed through the CLI filter; never prefix `cave-tools`/`rtk`). Use `cave__bash` for RTK pre-rewrite or guaranteed failure compression.
-- `cave__bash_start`/`cave__bash_status`/`cave__bash_stop` for long jobs whose final output matters: continue other work when notifications are enabled (Claude Code Tasks, Codex hook + next prompt, OpenCode plugin, Cursor CLI `~/.cursor/hooks.json` postToolUse registers `MCP:cave__bash_start` and drains after successful tools, `sessionStart` recovers the same conversation; no idle wake); `CAVE_TOOLS_JOB_NOTIFY=off` disables Codex/OpenCode/Cursor CLI notifications, `CAVE_TOOLS_JOB_NOTIFY_MODE=failures` limits them to failures; poll `cave__bash_status` (`wait` up to 60s) only if blocked or notifications are unavailable; never `sleep`-poll. A job whose shell fails to start reports exit 127 (never 0).
-- `cave__write` to create/overwrite a single file; `cave__edit` for fuzzy string replacement.
-- `cave__apply_patch` for multi-file add/update/delete/move patches.
-- `cave__invalidate` to refresh the read dedup cache after external edits.
-- `cave__websearch` (Exa/Parallel) and `cave__webfetch` (URL → markdown/text/html) for web content.
-- `cave__compress` to shrink large pasted/tool text; `cave__status` for savings stats.
-- `cave__configure` to set per-tool budgets, reset cache, or reset stats.
-
-## Golden Rules
-- Do not double-wrap: never run `rtk <cmd>` inside `cave__bash` (it already prepends rtk).
-- Read before edit. Do not batch read + edit in parallel.
-- `cave__write`/`cave__edit` write to disk; `cave__invalidate` is cache-only.
-- In Plan Mode / read-only phase, never call write-capable tools (`cave__write`, `cave__edit`, `cave__apply_patch`, or mutating shell commands).
+Prefer `cave__read` over built-in read; `cave__grep`/`cave__find`/`cave__ls` over shell search/list.
+Read before edit; `cave__edit` edits (range after `cave__read` line_numbers=true), `cave__apply_patch` multi-file; `cave__invalidate` after outside edits.
+Web: `cave__websearch`/`cave__webfetch`. CLI: `cave-tools status`; standard visible tools only; never assume unlisted helpers.
+Never double-wrap rtk in `cave__bash`.
+- Shell: native Bash default (PostToolUse CLI filter); `cave__bash` for RTK/guaranteed failure compression; MCP down: `cave-tools bash -- '<cmd>'`.
+- Jobs: explicitly start long runs via `cave__bash_start`; Claude Tasks only Go server with Tasks + `CAVE_TOOLS_TASKS!=0`; no idle wake; continue until blocked; poll `cave__bash_status` (wait<=60s) if blocked/unnotified; stop `cave__bash_stop`; no sleep-poll.
 <!-- /cave-tools-instructions -->

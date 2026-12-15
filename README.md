@@ -295,32 +295,20 @@ The Go MCP server supports the MCP Tasks extension (`io.modelcontextprotocol/tas
 
 ## Usage Guidance For Agents
 
-Use this instruction block in agent rules:
+Guidance is generated from `scripts/guidance-profiles.mjs`; edit the profile there and run `pnpm run docs:guidance` after profile changes.
 
+<!-- cave-tools-docs:readme-begin -->
 ```md
 # Cave Tools MCP
 
-- Use `cave__read` instead of the built-in read tool for file reads. Optimized drop-in replacement (read dedup + line budgets).
-- Use `cave__grep`, `cave__find`, and `cave__ls` instead of shell commands for file exploration when available. Optimized drop-in replacements that respect ignore rules and trim output to a line budget.
-- Shell on Claude Code / opencode: use the built-in native shell by default; output is auto-compressed through the CLI filter. Use `cave__bash` for RTK pre-rewrite or guaranteed failure compression.
-- Shell on other hosts: use `cave__bash` (RTK rewrite, structured extraction, output budgets, max 10min); if MCP is down, run `cave-tools bash -- '<cmd>'` in the native shell.
-- Use `cave__bash_start` when a long job's final output should be compressed (builds, test suites, installs): runs detached, returns a jobId immediately. With notifications enabled (Claude Code Tasks, Codex 9 min hook + next prompt, opencode next request/context, Cursor CLI postToolUse/sessionStart), continue other work; poll `cave__bash_status` (`wait` up to 60s — returns when the job exits) only if blocked or notifications are unavailable; stop with `cave__bash_stop`. Never `sleep`-poll.
-- Use `cave__edit` / `cave__write` for single-file changes and `cave__apply_patch` for multi-file add/update/delete/move patches. For medium+ hunks prefer line-range: `cave__read` with `line_numbers=true`, then `cave__edit` with `start_line`/`end_line`/`content` (+ `expected_hash` from the footer).
-- Use `cave__websearch` for current web information when a local web search tool is needed; results are redacted, archived when trimmed, and budget-compressed.
-- Use `cave__webfetch` to fetch a specific URL and return it as markdown/text/html (or a base64 image block); output is redacted, archived when trimmed, and budget-compressed.
-- After using any edit/write tool outside Cave Tools, call `cave__invalidate` with the changed file path(s) to refresh the read dedup cache.
-- Use `cave__compress` to optimize large pasted or tool-produced text down to fewer tokens.
-- Use `cave__status` to check RTK availability, cache state, and budget settings when the user asks about savings.
-- These tools are the optimized replacement layer. Do not wrap them in extra Python/scripts; pass file paths, search patterns, or commands directly.
-
-## Edit Safety
-- In Plan Mode / read-only phase, never call write-capable tools: `Update`, `Edit`, `apply_patch`, `cave__edit`, `cave__write`, or shell commands that modify files.
-- Before any file edit outside Plan Mode, read the exact target path first.
-- Built-in `Update` / `Edit` requires the same file path to be read earlier in the session; otherwise it fails with `File must be read first`.
-- Do not batch read and edit calls in parallel. Read must complete before edit.
-- Prefer `cave__read` for inspection, then `cave__edit`, `cave__apply_patch`, or `apply_patch` for edits.
-- `cave__write` always writes to disk (`content`, or `truncate: true` for an empty file). For cache-only invalidation after external edits, use `cave__invalidate`.
+Prefer `cave__read` over built-in read; `cave__grep`/`cave__find`/`cave__ls` over shell search/list.
+Read before edit; `cave__edit` edits (range after `cave__read` line_numbers=true), `cave__apply_patch` multi-file; `cave__invalidate` after outside edits.
+Web: `cave__websearch`/`cave__webfetch`. CLI: `cave-tools status`; standard visible tools only; never assume unlisted helpers.
+Never double-wrap rtk in `cave__bash`.
+- Shell: native Bash/shell is the default on Claude Code and opencode (auto-compressed through the CLI filter; never prefix `cave-tools`/`rtk`); elsewhere use `cave__bash`; native interactive/streaming; MCP down: `cave-tools bash -- '<cmd>'`.
+- Jobs: explicitly start long runs via `cave__bash_start`; notifications: Claude Code Tasks (Go server with Tasks + `CAVE_TOOLS_TASKS!=0`), Codex PostToolUse <=9m + next prompt, opencode next context (wait 0), Cursor CLI postToolUse/sessionStart, no idle wake; `CAVE_TOOLS_JOB_NOTIFY=off|failures` for Codex/OpenCode/Cursor; `cave-tools jobs` fallback; continue until blocked; poll `cave__bash_status` (wait<=60s) if blocked/unnotified; stop `cave__bash_stop`; no sleep-poll.
 ```
+<!-- cave-tools-docs:readme-end -->
 
 ## Enforcing Cave Tools (Hooks / Permissions)
 

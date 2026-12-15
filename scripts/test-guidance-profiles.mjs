@@ -3,9 +3,15 @@
 // Pure local checks; no config, env, or processes touched.
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { renderClaudeCompact, renderGuidance } from './guidance-profiles.mjs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { renderClaudeCompact, renderGuidance, renderGuidanceBody } from './guidance-profiles.mjs';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const HIDDEN_HELPERS = /\bcave__(?:compress|status|configure)\b/;
 
 const VISIBLE = [
   'cave__read', 'cave__grep', 'cave__find', 'cave__ls',
@@ -122,4 +128,42 @@ for (const mode of ['hint', 'enforce', 'strict', 'off']) {
 for (const mode of ['unknown', 'toString', '__proto__', 'constructor']) {
   assert.throws(() => renderClaudeCompact(mode), /unknown compact mode/, `compact rejects ${mode}`);
 }
-console.log('guidance profile matrix tests passed');
+
+const repoBlock = renderGuidance('repo');
+assert.ok(repoBlock.startsWith('<!-- cave-tools-begin -->\n'), 'repo: marker begin');
+assert.ok(repoBlock.endsWith('<!-- cave-tools-end -->\n'), 'repo: marker end');
+assert.doesNotMatch(repoBlock, HIDDEN_HELPERS, 'repo: no hidden helpers');
+assert.equal(renderGuidanceBody('claude'), renderGuidance('claude').replace('<!-- cave-tools-begin -->\n', '').replace('<!-- cave-tools-end -->\n', '').trimEnd(), 'guidance body strips outer markers');
+
+function extractRegion(text, begin, end, label) {
+  const start = text.indexOf(begin);
+  const stop = text.indexOf(end, start + begin.length);
+  assert.ok(start !== -1 && stop !== -1, `${label}: markers present`);
+  return text.slice(start + begin.length, stop).replace(/^\n/, '').replace(/\n$/, '');
+}
+
+const readme = readFileSync(resolve(ROOT, 'README.md'), 'utf8');
+const agents = readFileSync(resolve(ROOT, 'AGENTS.md'), 'utf8');
+const claude = readFileSync(resolve(ROOT, 'CLAUDE.md'), 'utf8');
+const readmeGuidance = extractRegion(readme, '<!-- cave-tools-docs:readme-begin -->', '<!-- cave-tools-docs:readme-end -->', 'README.md');
+const agentsGuidance = extractRegion(agents, '<!-- cave-tools-docs:agents-begin -->', '<!-- cave-tools-docs:agents-end -->', 'AGENTS.md');
+const claudeBlock = extractRegion(claude, '<!-- cave-tools-instructions -->', '<!-- /cave-tools-instructions -->', 'CLAUDE.md');
+
+const syncCheck = spawnSync(process.execPath, [resolve(ROOT, 'scripts/sync-guidance-docs.mjs'), '--check'], {
+  cwd: ROOT,
+  encoding: 'utf8',
+});
+assert.equal(syncCheck.status, 0, `docs generated regions drift (run pnpm run docs:guidance):\n${syncCheck.stderr}${syncCheck.stdout}`);
+assert.equal(readmeGuidance, ['```md', renderGuidanceBody('repo'), '```'].join('\n'), 'README.md guidance block matches renderer');
+assert.equal(agentsGuidance, renderGuidanceBody('repo'), 'AGENTS.md guidance block matches renderer');
+assert.equal(claudeBlock, renderGuidanceBody('claude'), 'CLAUDE.md cave-tools block matches renderer');
+
+assert.doesNotMatch(readmeGuidance, HIDDEN_HELPERS, 'README.md agent-guidance block: no hidden helpers');
+assert.doesNotMatch(agents, HIDDEN_HELPERS, 'AGENTS.md: no hidden helpers');
+assert.doesNotMatch(claudeBlock, HIDDEN_HELPERS, 'CLAUDE.md cave-tools block: no hidden helpers');
+for (const file of ['rules/cave-tools-kiro.md', 'rules/cave-tools-hermes.md']) {
+  const text = readFileSync(resolve(ROOT, file), 'utf8');
+  assert.doesNotMatch(text, HIDDEN_HELPERS, `${file}: no hidden helpers`);
+  assert.match(text, /cave-tools tool <name>/, `${file}: CLI fallback line`);
+}
+console.log('guidance profile matrix and docs drift tests passed');

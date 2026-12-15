@@ -25,6 +25,10 @@ const PROFILES = {
     shell: '`cave__bash` (native output unfiltered); MCP down: `cave-tools bash -- \'<cmd>\'`',
     jobs: 'postToolUse/sessionStart notify MCP:cave__bash_start next turn/context, no idle wake; `cave-tools jobs` fallback',
   },
+  repo: {
+    shell: 'native Bash/shell is the default on Claude Code and opencode (auto-compressed through the CLI filter; never prefix `cave-tools`/`rtk`); elsewhere use `cave__bash`; native interactive/streaming; MCP down: `cave-tools bash -- \'<cmd>\'`',
+    jobs: 'notifications: Claude Code Tasks (Go server with Tasks + `CAVE_TOOLS_TASKS!=0`), Codex PostToolUse <=9m + next prompt, opencode next context (wait 0), Cursor CLI postToolUse/sessionStart, no idle wake; `CAVE_TOOLS_JOB_NOTIFY=off|failures` for Codex/OpenCode/Cursor; `cave-tools jobs` fallback',
+  },
 };
 
 export function renderGuidance(host) {
@@ -41,6 +45,12 @@ export function renderGuidance(host) {
     `- Jobs: explicitly start long runs via \`cave__bash_start\`; ${profile.jobs}; continue until blocked; poll \`cave__bash_status\` (wait<=60s) if blocked/unnotified; stop \`cave__bash_stop\`; no sleep-poll.`,
   ].join('\n');
   return `${MARKER_BEGIN}\n${body}\n${MARKER_END}\n`;
+}
+
+// Body between the installer markers, for docs blocks with their own wrappers.
+export function renderGuidanceBody(host) {
+  const block = renderGuidance(host);
+  return block.slice(MARKER_BEGIN.length + 1, block.length - MARKER_END.length - 2);
 }
 
 const CLAUDE_COMPACT_MODES = ['off', 'hint', 'enforce', 'strict'];
