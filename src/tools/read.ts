@@ -238,13 +238,13 @@ export const readTool: Tool & {
   name: "cave__read",
   annotations: { readOnlyHint: true },
   description:
-    "Use instead of Read. Returns a stub if the file is unchanged since the last read. Images return as image blocks, PDFs as resources; binary files are rejected.",
+    "Read files instead of cat or shell slices. Use offset/limit for pages, line_numbers=true before range edits, force=true to refresh an unchanged stub. Images return as image blocks, PDFs as resources; other binary files are rejected.",
   inputSchema: {
     type: "object",
     properties: {
       file_path: {
         type: "string",
-        description: "Absolute path",
+        description: "File to read; prefer an absolute path.",
       },
       offset: {
         type: "number",
@@ -253,6 +253,7 @@ export const readTool: Tool & {
       },
       limit: {
         type: "number",
+        description: "Maximum lines per page in full mode.",
         default: 200,
       },
       mode: {
@@ -276,7 +277,13 @@ export const readTool: Tool & {
     required: ["file_path"],
   },
   handler: async (args) => {
-    const filePath = String(args.file_path);
+    const filePath = args.file_path;
+    if (typeof filePath !== "string" || filePath.trim() === "") {
+      return {
+        content: [{ type: "text", text: "file_path must be a non-empty string. Retry cave__read with file_path, not path." }],
+        isError: true,
+      };
+    }
     const offset = Number(args.offset) || 1;
     const limit = Number(args.limit) || 200;
     const mode = String(args.mode || "full");

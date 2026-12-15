@@ -69,7 +69,7 @@ var Tool = types.ToolDefinition{
 			},
 			"old_string": {
 				"type": "string",
-				"description": "Not combinable with range/move"
+				"description": "Exact unique text to replace; include context if ambiguous. Not combinable with range/move"
 			},
 			"new_string": {
 				"type": "string",
@@ -402,7 +402,11 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 		filePath = text
 	}
 	if filePath == "" {
-		return errResult("file_path is required for a single edit; supply it explicitly (never inferred from a prior read). String edits use file_path, old_string, new_string."), nil
+		message := "file_path is required for a single edit; supply it explicitly (never inferred from a prior read). String edits use file_path, old_string, new_string."
+		if alias, ok := args["path"]; ok && alias != nil {
+			message = "Use file_path instead of path. " + message
+		}
+		return errResult(message), nil
 	}
 
 	if fieldErr := checkFieldTypes(args, ""); fieldErr != nil {

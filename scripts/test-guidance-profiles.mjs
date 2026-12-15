@@ -1,0 +1,125 @@
+#!/usr/bin/env node
+// Matrix tests for standard-profile guidance blocks and installer wiring.
+// Pure local checks; no config, env, or processes touched.
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { renderClaudeCompact, renderGuidance } from './guidance-profiles.mjs';
+
+const VISIBLE = [
+  'cave__read', 'cave__grep', 'cave__find', 'cave__ls',
+  'cave__write', 'cave__edit', 'cave__apply_patch',
+  'cave__websearch', 'cave__webfetch', 'cave__invalidate',
+  'cave__bash', 'cave__bash_start', 'cave__bash_stop', 'cave__bash_status',
+];
+
+const ROUTING = [
+  'Prefer `cave__read` over built-in read', '`cave__grep`/`cave__find`/`cave__ls` over shell search/list',
+  'Read before edit', '`cave__edit` edits', '`cave__read` line_numbers=true',
+  '`cave__apply_patch` multi-file', '`cave__invalidate` after outside edits',
+  'Web: `cave__websearch`/`cave__webfetch`', 'CLI: `cave-tools status`', 'never assume unlisted helpers',
+  'Never double-wrap rtk in `cave__bash`', 'explicitly start long runs via `cave__bash_start`',
+  'continue until blocked', '`cave__bash_status` (wait<=60s)', 'if blocked/unnotified',
+  'stop `cave__bash_stop`', 'no sleep-poll',
+];
+
+const MATRIX = {
+  generic: {
+    shell: ['this host does not compress native shell output', '`cave__bash`; MCP down:', "`cave-tools bash -- '<cmd>'`", 'native interactive/streaming', 'built-ins fallback'],
+    jobs: ['no host notifications', '`cave-tools jobs` fallback if MCP down'],
+  },
+  codex: {
+    shell: ['`cave__bash` (native output unfiltered)', "`cave-tools bash -- '<cmd>'`"],
+    jobs: ['PostToolUse <=9m', 'UserPromptSubmit recovers next prompt', 'no idle wake', '`cave-tools jobs` fallback', '`CAVE_TOOLS_JOB_NOTIFY=off|failures`'],
+  },
+  claude: {
+    shell: ['native Bash default (PostToolUse CLI filter)', 'RTK/guaranteed failure compression', "`cave-tools bash -- '<cmd>'`"],
+    jobs: ['Claude Tasks only Go server with Tasks', '`CAVE_TOOLS_TASKS!=0`', 'no idle wake'],
+  },
+  opencode: {
+    shell: ['native shell is the default', 'RTK/guaranteed failure compression', "`cave-tools bash -- '<cmd>'`"],
+    jobs: ['plugin injects summaries next context (wait 0)', '`CAVE_TOOLS_JOB_NOTIFY=off|failures`'],
+  },
+  cursor: {
+    shell: ['`cave__bash` (native output unfiltered)', "`cave-tools bash -- '<cmd>'`"],
+    jobs: ['postToolUse/sessionStart notify MCP:cave__bash_start next turn/context, no idle wake', '`cave-tools jobs` fallback'],
+  },
+};
+
+for (const [host, expected] of Object.entries(MATRIX)) {
+  const block = renderGuidance(host);
+  assert.ok(block.startsWith('<!-- cave-tools-begin -->\n'), `${host}: marker begin`);
+  assert.ok(block.endsWith('<!-- cave-tools-end -->\n'), `${host}: marker end + final newline`);
+  assert.match(block, /# Cave Tools MCP/, `${host}: heading`);
+  const body = block.slice(block.indexOf('\n') + 1, block.lastIndexOf('<!-- cave-tools-end -->')).trim();
+  assert.ok(Buffer.byteLength(block) <= 900, `${host}: block <= 900 bytes (${Buffer.byteLength(block)})`);
+  assert.ok(Buffer.byteLength(body) <= 900, `${host}: body <= 900 bytes (${Buffer.byteLength(body)})`);
+  assert.match(block, /cave-tools status/, `${host}: CLI status`);
+  assert.doesNotMatch(block, /cave__compress|cave__configure|cave__status/, `${host}: no hidden helpers`);
+  assert.doesNotMatch(block, /CAVE_TOOLS_WRAP_BASH/, `${host}: no confusing wrap suggestion`);
+  const used = new Set(block.match(/\bcave__[a-z_]+/g));
+  assert.ok(used.size > 0, `${host}: references tools`);
+  assert.deepEqual([...used].filter((name) => !VISIBLE.includes(name)), [], `${host}: only visible tools`);
+  for (const phrase of ROUTING) assert.ok(block.includes(phrase), `${host}: missing ${phrase}`);
+  for (const phrase of [...expected.shell, ...expected.jobs]) {
+    assert.ok(block.includes(phrase), `${host}: missing ${phrase}`);
+  }
+}
+
+for (const host of ['unknown', 'toString', '__proto__', 'constructor']) {
+  assert.throws(() => renderGuidance(host), /unknown guidance host/, `rejects ${host}`);
+}
+const installer = readFileSync(new URL('./install-agent-instructions.mjs', import.meta.url), 'utf8');
+for (const host of ['generic', 'codex', 'claude', 'opencode']) {
+  assert.match(installer, new RegExp(`renderGuidance\\('${host}'\\)`), `installer wires ${host}`);
+}
+assert.ok(installer.includes('const CURSOR_CAVE_TOOLS_BLOCK = renderGuidance("cursor");'), 'Cursor block exported for consumer');
+assert.match(installer, /upsertFencedBlock\(agentsMd, CODEX_CAVE_TOOLS_BLOCK/, 'Codex AGENTS.md uses codex profile');
+assert.match(installer, /upsertFencedBlock\(path\.join\(claudeDir, 'CLAUDE\.md'\), CLAUDE_CAVE_TOOLS_BLOCK\)/, 'Claude CLAUDE.md uses claude profile');
+assert.match(installer, /upsertFencedBlock\(path\.join\(claudeDir, 'skills', 'caveman', 'SKILL\.md'\), CAVE_TOOLS_POINTER_BLOCK\)/, 'Claude skill pointer preserved');
+assert.match(installer, /upsertFencedBlock\(path\.join\(HOME, '\.agents', 'skills', 'caveman', 'SKILL\.md'\), CAVE_TOOLS_POINTER_BLOCK\)/, 'shared neutral pointer preserved');
+
+const skill = readFileSync(new URL('../claude/skills/cave-tools/SKILL.md', import.meta.url), 'utf8');
+const hookSource = readFileSync(new URL('../claude/hooks/cave-tools-config.js', import.meta.url), 'utf8');
+const config = createRequire(import.meta.url)('../claude/hooks/cave-tools-config.js');
+
+const compactBegin = '<!-- cave-tools-compact-begin -->';
+const compactEnd = '<!-- cave-tools-compact-end -->';
+const compactStart = skill.indexOf(compactBegin);
+const compactStop = skill.indexOf(compactEnd, compactStart + compactBegin.length);
+assert.ok(compactStart !== -1 && compactStop !== -1, 'SKILL.md has compact markers');
+assert.equal(
+  skill.slice(compactStart + compactBegin.length, compactStop).trim(),
+  renderClaudeCompact(),
+  'SKILL.md compact block matches renderer',
+);
+assert.doesNotMatch(skill, /cave__compress|cave__configure|cave__status/, 'skill does not recommend standard hidden helpers');
+assert.match(skill, /Shell, Claude Code \/ opencode: native Bash\/shell is the default/, 'skill scopes native default to filtered hosts');
+assert.match(skill, /Shell, other hosts .* native shell output is NOT compressed\. Use `cave__bash`/, 'skill routes unfiltered hosts to cave__bash');
+assert.doesNotMatch(hookSource, /guidance-profiles|require\((['\"])\.{1,2}\//, 'hook standalone: no repo runtime imports');
+
+for (const mode of ['hint', 'enforce', 'strict', 'off']) {
+  const rendered = renderClaudeCompact(mode);
+  const extracted = config.extractCompactRuleset(skill, mode);
+  assert.ok(extracted, `${mode}: compact block extracted`);
+  assert.equal(extracted, rendered, `${mode}: SKILL.md extraction matches renderer`);
+  assert.equal(config.fallbackRuleset(mode), rendered, `${mode}: hook fallback matches renderer`);
+  assert.equal(config.buildRuleset(mode), rendered, `${mode}: hook buildRuleset matches renderer`);
+  assert.ok(Buffer.byteLength(rendered) <= 900, `${mode}: compact <= 900 bytes (${Buffer.byteLength(rendered)})`);
+  assert.match(rendered, /never prefix `cave-tools`\/`rtk`/, `${mode}: shell no-prefix rule`);
+  assert.match(rendered, /\[cave: full output/, `${mode}: archive pointer rule`);
+  assert.match(rendered, /expected_hash\/expected_range_checksum/, `${mode}: hash proof rule`);
+  assert.match(rendered, /no Plan Mode writes/, `${mode}: plan-mode protection`);
+  assert.match(rendered, /^- Claude:.*unfiltered: `cave__bash`/m, `${mode}: unfiltered hosts use cave__bash`);
+  assert.doesNotMatch(rendered, /cave__compress|cave__configure|cave__status/, `${mode}: no hidden helpers`);
+  for (const other of ['hint', 'enforce', 'strict']) {
+    if (other === mode) assert.match(rendered, new RegExp(`\\*\\*${other}\\*\\*`), `${mode}: keeps active row`);
+    else assert.doesNotMatch(rendered, new RegExp(`\\*\\*${other}\\*\\*`), `${mode}: drops ${other} row`);
+  }
+  assert.doesNotMatch(rendered, /cave-tools-compact-(begin|end)/, `${mode}: markers stripped`);
+}
+for (const mode of ['unknown', 'toString', '__proto__', 'constructor']) {
+  assert.throws(() => renderClaudeCompact(mode), /unknown compact mode/, `compact rejects ${mode}`);
+}
+console.log('guidance profile matrix tests passed');

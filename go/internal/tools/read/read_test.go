@@ -115,11 +115,11 @@ func TestToolDefinition(t *testing.T) {
 	if string(Tool.Annotations) != `{"readOnlyHint":true}` {
 		t.Fatalf("Annotations = %s", Tool.Annotations)
 	}
-	wantDescription := "Use instead of Read. Returns a stub if the file is unchanged since the last read. Images return as image blocks, PDFs as resources; binary files are rejected."
+	wantDescription := "Read files instead of cat or shell slices. Use offset/limit for pages, line_numbers=true before range edits, force=true to refresh an unchanged stub. Images return as image blocks, PDFs as resources; other binary files are rejected."
 	if Tool.Description != wantDescription {
 		t.Fatalf("Description = %q", Tool.Description)
 	}
-	wantSchema := `{"type":"object","properties":{"file_path":{"type":"string","description":"Absolute path"},"offset":{"type":"number","description":"1-indexed start line","default":1},"limit":{"type":"number","default":200},"mode":{"type":"string","enum":["full","signatures","aggressive"],"description":"signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit.","default":"full"},"line_numbers":{"type":"boolean","description":"Tag lines and append a file_hash/range_checksum footer for cave__edit range mode. Disables codebook compression.","default":false},"force":{"type":"boolean","description":"Bypass dedup cache","default":false}},"required":["file_path"]}`
+	wantSchema := `{"type":"object","properties":{"file_path":{"type":"string","description":"File to read; prefer an absolute path."},"offset":{"type":"number","description":"1-indexed start line","default":1},"limit":{"type":"number","description":"Maximum lines per page in full mode.","default":200},"mode":{"type":"string","enum":["full","signatures","aggressive"],"description":"signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit.","default":"full"},"line_numbers":{"type":"boolean","description":"Tag lines and append a file_hash/range_checksum footer for cave__edit range mode. Disables codebook compression.","default":false},"force":{"type":"boolean","description":"Bypass dedup cache","default":false}},"required":["file_path"]}`
 	if string(Tool.InputSchema) != wantSchema {
 		t.Fatalf("InputSchema drifted:\n got %s\nwant %s", Tool.InputSchema, wantSchema)
 	}
@@ -917,5 +917,19 @@ func TestSuggestPathsJSUnicodeCase(t *testing.T) {
 	if got, want := suggestPaths(filepath.Join(dir, "\u03b1\u03c2")),
 		"\n\nDid you mean one of these?\n"+filepath.Join(dir, "\u0391\u03a3"); got != want {
 		t.Fatalf("final-sigma needle = %q, want %q", got, want)
+	}
+}
+
+func TestReadValidationAndSchema(t *testing.T) {
+	want := "file_path must be a non-empty string. Retry cave__read with file_path, not path."
+	ctx := resetState(t)
+	for i, args := range []map[string]any{
+		{}, {"file_path": nil}, {"file_path": 42}, {"file_path": true},
+		{"file_path": []any{"a"}}, {"file_path": ""}, {"file_path": " \t\n"}, {"path": "/tmp/a"},
+	} {
+		result := callRead(t, ctx, args)
+		if !result.IsError || resultText(t, result) != want {
+			t.Fatalf("case %d (%#v): isError=%v text=%q", i, args, result.IsError, resultText(t, result))
+		}
 	}
 }

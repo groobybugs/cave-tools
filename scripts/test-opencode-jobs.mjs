@@ -5,10 +5,19 @@
 // live user config, jobs, or installation are touched.
 
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { renderGuidance } from "./guidance-profiles.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, "..");
@@ -108,6 +117,52 @@ function hook(hooks, name) {
 
 function textOf(system) {
   return system.map((part) => (typeof part === "string" ? part : part.text || "")).join("\n");
+}
+
+function standardHiddenHelpers() {
+  const source = readFileSync(path.join(repo, "src", "profile.ts"), "utf8");
+  const match = /STANDARD_HIDDEN\s*=\s*new Set\(\[([^\]]*)\]\)/.exec(source);
+  assert.ok(match, "standard profile hidden tool list is present");
+  const names = [...match[1].matchAll(/["']([^"']+)["']/g)].map((item) => item[1]);
+  assert.ok(names.length > 0, "standard profile lists hidden helpers");
+  return names;
+}
+
+function assertOpencodeGuidance(text, hiddenHelpers, { mode = "hint", normalHealthy = true } = {}) {
+  assert.match(text, /CAVE-TOOLS MODE ACTIVE \(/);
+  assert.match(text, /Native shell is the default \(filtered\)/);
+  assert.match(text, /cave__bash for RTK pre-rewrite or guaranteed failure compression/);
+  assert.match(text, /MCP down: cave-tools bash -- '<cmd>'/);
+  assert.match(text, /no double-wrap rtk/);
+  assert.match(text, /plugin injects summaries next context \(wait 0\)/);
+  assert.match(text, /CAVE_TOOLS_JOB_NOTIFY=off\|failures/);
+  assert.match(text, /cave__bash_start long runs/);
+  assert.match(text, /cave__bash_status wait<=60s if blocked\/unnotified/);
+  assert.match(text, /cave__bash_stop/);
+  assert.match(text, /no sleep-poll/);
+  assert.match(text, /\[cave: full output … at <path>\]: cave__read\/grep path; do not re-run/);
+  assert.match(text, /Unfiltered: cave-tools raw <cmd>/);
+  assert.match(text, /CLI: cave-tools status\. Read before edits/);
+  assert.match(text, /cave__edit explicit file_path\/old_string\/new_string \(never infer target\)/);
+  assert.match(text, /cave__read line_numbers=true \+ expected_hash\/expected_range_checksum/);
+  assert.match(text, /delete\/insert_before/);
+  assert.match(text, /cave__invalidate after external edits/);
+  for (const hidden of hiddenHelpers) {
+    assert.doesNotMatch(text, new RegExp(`\\b${hidden}\\b`), `guidance must not advertise hidden helper ${hidden}`);
+  }
+  if (mode === "hint") {
+    assert.doesNotMatch(text, / (?:ENFORCE|STRICT): /);
+  }
+  if (mode === "enforce") {
+    assert.match(text, /ENFORCE: text reads use cave__read, not read\. grep\/glob\/list blocked\./);
+  }
+  if (mode === "strict") {
+    assert.match(text, /STRICT: built-in edit\/write need prior cave__read; range\/move need hash or range_checksum\. Text reads use cave__read\./);
+  }
+  if (normalHealthy) {
+    const bytes = Buffer.byteLength(text, "utf8");
+    assert.ok(bytes <= 900, `healthy ${mode} guidance is ${bytes} bytes`);
+  }
 }
 
 try {
@@ -290,6 +345,125 @@ try {
     await hook(fake.hooks, "session:context")(event);
     assert.match(textOf(event.system), new RegExp(`cave job ${jobId} exited with exit code 0`));
     ok("real job-notify module registers and drains through the standalone plugin");
+  }
+
+  // 6. Installer guidance profile and injected context share opencode routing.
+  {
+    const hiddenHelpers = standardHiddenHelpers();
+    const opencodeProfile = renderGuidance("opencode");
+    assert.match(opencodeProfile, /native shell is the default \(filtered\)/);
+    assert.match(opencodeProfile, /cave__bash` for RTK\/guaranteed failure compression/);
+    assert.match(opencodeProfile, /MCP down: `cave-tools bash -- '<cmd>'`/);
+    assert.match(opencodeProfile, /plugin injects summaries next context \(wait 0\)/);
+    assert.match(opencodeProfile, /CAVE_TOOLS_JOB_NOTIFY=off\|failures/);
+    assert.match(opencodeProfile, /cave__bash_start/);
+    assert.match(opencodeProfile, /cave__bash_status/);
+    assert.match(opencodeProfile, /cave__bash_stop/);
+    assert.match(opencodeProfile, /no sleep-poll/);
+    assert.match(opencodeProfile, /CLI: `cave-tools status`/);
+    assert.match(opencodeProfile, /standard visible tools only; never assume unlisted helpers/);
+    assert.doesNotMatch(opencodeProfile, /this host does not compress native shell output/);
+    for (const hidden of hiddenHelpers) {
+      assert.doesNotMatch(opencodeProfile, new RegExp(`\\b${hidden}\\b`));
+    }
+    assert.match(renderGuidance("codex"), /native output unfiltered/);
+    assert.doesNotMatch(renderGuidance("codex"), /native shell is the default \(filtered\)/);
+    assert.match(renderGuidance("generic"), /this host does not compress native shell output/);
+    ok("renderGuidance('opencode') host routing matches plugin shell/jobs/CLI policy");
+  }
+
+  // 7. V2 hint and enforce inject the profile contract within 900 healthy bytes.
+  {
+    const hiddenHelpers = standardHiddenHelpers();
+    for (const mode of ["hint", "enforce"]) {
+      const { hooks } = await setupV2("guidance-v2-" + mode, mode);
+      const context = { sessionID: "ses_guide_v2_" + mode, system: [], tools: {} };
+      await hook(hooks, "session:context")(context);
+      assertOpencodeGuidance(textOf(context.system), hiddenHelpers, { mode });
+    }
+    ok("V2 hint/enforce injected context matches opencode routing and 900-byte budget");
+  }
+
+  // 8. V1 hint and enforce inject the same guidance contract.
+  {
+    const hiddenHelpers = standardHiddenHelpers();
+    for (const mode of ["hint", "enforce"]) {
+      const fixture = makeFixture("guidance-v1-" + mode, mode);
+      const mod = await import(pathToFileURL(fixture.pluginPath).href);
+      const v1 = await mod.CaveToolsPlugin({});
+      const output = { system: [] };
+      await v1["experimental.chat.system.transform"](
+        { sessionID: "ses_guide_v1_" + mode },
+        output,
+      );
+      assertOpencodeGuidance(textOf(output.system), hiddenHelpers, { mode });
+    }
+    ok("V1 hint/enforce injected context matches opencode routing and 900-byte budget");
+  }
+
+  // 9. Strict adds its edit/read behavior without dropping the base guidance.
+  {
+    const hiddenHelpers = standardHiddenHelpers();
+    const { hooks } = await setupV2("guidance-strict", "strict");
+    const context = { sessionID: "ses_guide_strict", system: [], tools: {} };
+    await hook(hooks, "session:context")(context);
+    assertOpencodeGuidance(textOf(context.system), hiddenHelpers, {
+      mode: "strict",
+      normalHealthy: false,
+    });
+    ok("strict injected context adds strict edit/read behavior guidance");
+  }
+
+  // 10. Dynamic fallback adds bounded health guidance; a later success clears it.
+  {
+    const hiddenHelpers = standardHiddenHelpers();
+    const oldPath = process.env.PATH;
+    try {
+      const { hooks } = await setupV2("guidance-fallback", "hint");
+      const after = hook(hooks, "tool:execute.after");
+      const context = hook(hooks, "session:context");
+      const shellEvent = () => ({
+        status: "completed",
+        tool: "shell",
+        sessionID: "ses_guide_fallback",
+        input: { command: "make" },
+        result: { content: "x".repeat(3000) },
+      });
+
+      process.env.PATH = path.join(scratch, "no-such-bin");
+      await after(shellEvent());
+      const fallbackEvent = { sessionID: "ses_guide_fallback", system: [], tools: {} };
+      await context(fallbackEvent);
+      const fallbackText = textOf(fallbackEvent.system);
+      assertOpencodeGuidance(fallbackText, hiddenHelpers, {
+        mode: "hint",
+        normalHealthy: false,
+      });
+      assert.match(
+        fallbackText,
+        /Native filter health: 0\/1 compressed, 0 no-op, 1 fallback; latest attempt kept original output\. Use cave__bash for large\/failing commands\./,
+      );
+
+      const bin = path.join(scratch, "filter-bin");
+      mkdirSync(bin, { recursive: true, mode: 0o700 });
+      const filterTool = path.join(bin, "cave-tools");
+      writeFileSync(
+        filterTool,
+        "#!/bin/sh\n/bin/cat >/dev/null\nprintf '%s' '{\"stdout\":\"compressed\\n\",\"stderr\":\"\"}'\n",
+        { mode: 0o700 },
+      );
+      chmodSync(filterTool, 0o755);
+      process.env.PATH = bin;
+      await after(shellEvent());
+      const recoveryEvent = { sessionID: "ses_guide_fallback", system: [], tools: {} };
+      await context(recoveryEvent);
+      const recoveryText = textOf(recoveryEvent.system);
+      assert.doesNotMatch(recoveryText, /Native filter health/);
+      assertOpencodeGuidance(recoveryText, hiddenHelpers, { mode: "hint" });
+    } finally {
+      process.env.PATH = oldPath;
+    }
+    ok("dynamic native-filter fallback adds health hint and recovery clears it");
   }
 
   console.log(`\n${pass} OpenCode job notification tests passed`);

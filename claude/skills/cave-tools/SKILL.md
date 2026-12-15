@@ -2,7 +2,7 @@
 name: cave-tools
 description: >
   Token-saving file/shell/web tool layer (cave__read / cave__bash / cave__grep / cave__find /
-  cave__ls / cave__write / cave__edit / cave__apply_patch / cave__websearch / cave__webfetch / cave__compress / cave__status). Auto-activates every session.
+  cave__ls / cave__write / cave__edit / cave__apply_patch / cave__websearch / cave__webfetch). Auto-activates every session.
   Use when the user says "use cave-tools", invokes /cave-tools, asks to save tokens,
   or whenever file/shell operations are needed.
 hooks:
@@ -46,8 +46,6 @@ Default level: **enforce**. Switch: `/cave-tools off|hint|enforce|strict`.
 - Use `cave__websearch` for current web information when a local web search tool is needed; results are redacted, archived when trimmed, and budget-compressed.
 - Use `cave__webfetch` to fetch a specific URL and return markdown/text/html (or a base64 image block); output is redacted, archived when trimmed, and budget-compressed.
 - After editing a file outside Cave Tools, call `cave__invalidate` with the changed path(s) so the next `cave__read` returns fresh content (not a stub).
-- Use `cave__compress` to optimize large pasted or tool-produced text down to fewer tokens.
-- Use `cave__status` to check RTK availability, cache state, savings %, budgets.
 - Pass raw file paths / patterns / commands. Do not wrap cave-tools calls in extra Python/shell scripts.
 - Interactive commands (vim, less, ssh, `git add -p`) and hook-sensitive stdin: native shell.
 
@@ -85,20 +83,20 @@ Yes: `cave__read` returns stub → edit with built-in Edit → call `cave__inval
 
 ## Savings
 
-Run `cave-tools status` (CLI) or `cave__status` (MCP) for reduction %, hit rate, RTK rewrites, budgets. The statusline badge shows the live summary as `[CAVE-TOOLS] ↓X% • Yk tok` (or `[CAVE-TOOLS] ↓X% • Ncache` on a fresh session with no tokens saved yet).
+Run `cave-tools status` (CLI) for reduction %, hit rate, RTK rewrites, budgets. Standard profile hides rare MCP helpers; use the CLI (`cave-tools tool <name>`) or `CAVE_TOOLS_PROFILE=full` to expose them. The statusline badge shows the live summary as `[CAVE-TOOLS] ↓X% • Yk tok` (or `[CAVE-TOOLS] ↓X% • Ncache` on a fresh session with no tokens saved yet).
 
 ## Compact ruleset
 
 The hooks inject only the block below at SessionStart/SubagentStart (keep it short; it costs tokens every session).
 
 <!-- cave-tools-compact-begin -->
-Prefer cave file/web/edit tools over built-ins:
-- Read→`cave__read`, Grep→`cave__grep`, Glob→`cave__find`, ls→`cave__ls`, Web→`cave__websearch`/`cave__webfetch`.
-- Native Bash default (CLI-filtered); `cave__bash` for RTK/failures; never prefix `cave-tools`/`rtk`.
-- Background servers/watchers; long jobs: `cave__bash_start`; continue work if notified, else `cave__bash_status` (`wait` ≤60s) if blocked/unavailable; no sleep-poll.
-- `[cave: full output … at <path>]`: `cave__read`/`cave__grep` it.
-- Edit: `cave__edit` old_string/new_string, or line range after `cave__read` `line_numbers=true` (pass `expected_hash`/`expected_range_checksum`). `cave__write` whole files, `cave__apply_patch` multi-file.
-- `cave__invalidate` after outside edits. Read before edit, never parallel. No writes in Plan Mode.
+Prefer Cave:
+- Read/Grep/Glob/ls/Web→`cave__read`/`cave__grep`/`cave__find`/`cave__ls`/`cave__websearch`/`cave__webfetch`
+- Claude: native Bash default (PostToolUse CLI filter); `cave__bash` for RTK/guaranteed failure compression; MCP down: `cave-tools bash -- '<cmd>'`; unfiltered: `cave__bash`; never prefix `cave-tools`/`rtk`
+- `cave__bash_start`; Claude Tasks only Go server with Tasks + `CAVE_TOOLS_TASKS!=0`; no idle wake; `cave__bash_status` wait<=60s if blocked/unnotified; `cave__bash_stop`; no sleep-poll
+- `[cave: full output … at <path>]`: `cave__read`/`cave__grep` it
+- `cave__edit` old_string/new_string or `cave__read` line_numbers=true + expected_hash/expected_range_checksum; `cave__write`; `cave__apply_patch`
+- `cave__invalidate` after outside edits; read first, no parallel; no Plan Mode writes
 | **hint** | Advisory; built-ins allowed. |
 | **enforce** | Built-in Read/Grep/Glob/WebFetch/WebSearch are blocked. |
 | **strict** | Above + Edit/Write need prior cave__read; range/move need hash. |

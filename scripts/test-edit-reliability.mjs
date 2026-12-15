@@ -335,6 +335,56 @@ try {
     console.log("6. write-time failure reporting skipped (root/unsupported platform)");
   }
 
+  console.log("7. schema descriptions and argument-shape guards");
+
+  equal(
+    readTool.description,
+    "Read files instead of cat or shell slices. Use offset/limit for pages, line_numbers=true before range edits, force=true to refresh an unchanged stub. Images return as image blocks, PDFs as resources; other binary files are rejected.",
+    "cave__read description",
+  );
+  equal(readTool.inputSchema.properties.file_path.description, "File to read; prefer an absolute path.", "read file_path description");
+  equal(readTool.inputSchema.properties.limit.description, "Maximum lines per page in full mode.", "read limit description");
+  equal(
+    editTool.inputSchema.properties.old_string.description,
+    "Exact unique text to replace; include context if ambiguous. Not combinable with range/move",
+    "edit old_string description",
+  );
+
+  const readShapeError = "file_path must be a non-empty string. Retry cave__read with file_path, not path.";
+  const shapeFile = fixture("shape-target.txt", "shape payload\n");
+  const invalidReadShapes = [
+    {},
+    { file_path: null },
+    { file_path: 7 },
+    { file_path: "" },
+    { file_path: " \t\n" },
+    { path: shapeFile },
+  ];
+  for (const [i, args] of invalidReadShapes.entries()) {
+    const result = await readTool.handler(args);
+    equal(result.isError, true, `invalid read shape ${i} must fail`);
+    equal(text(result), readShapeError, `invalid read shape ${i} message`);
+  }
+  const normalRead = await readTool.handler({ file_path: shapeFile });
+  equal(normalRead.isError, undefined, `normal read unchanged: ${text(normalRead)}`);
+  assert.match(text(normalRead), /shape payload/);
+
+  const aliasFile = fixture("alias-edit.txt", "alpha\nbeta\n");
+  const aliasError = await rejectsUnchanged(aliasFile, { path: aliasFile, old_string: "alpha", new_string: "ALPHA" });
+  equal(
+    aliasError,
+    "Error: Use file_path instead of path. file_path is required for a single edit; supply it explicitly (never inferred from a prior read). String edits use file_path, old_string, new_string.",
+    "path alias must hint without aliasing",
+  );
+  const batchAliasFile = fixture("batch-alias.txt", "alpha\n");
+  const batchAlias = await editTool.handler({
+    path: batchAliasFile,
+    edits: [{ old_string: "alpha", new_string: "ALPHA" }],
+  });
+  equal(batchAlias.isError, true, "batch path alias must fail");
+  ok(!text(batchAlias).startsWith("Error: Use file_path instead of path."), "batch error stays unchanged");
+  equal(readText(batchAliasFile), "alpha\n", "batch path alias must not write");
+
   console.log(`\nPASS: ${checks} assertions`);
 } finally {
   rmSync(WORK_DIR, { recursive: true, force: true });

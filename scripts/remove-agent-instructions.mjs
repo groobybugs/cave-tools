@@ -4,6 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+import {
+  CURSOR_DISCIPLINE_MARKER,
+  CURSOR_RULES_MARKER,
+  isLegacyCursorDisciplineRule,
+  isOwnedUnmodifiedCursorRule,
+} from './cursor-rule.mjs';
 
 const HOME = os.homedir();
 
@@ -906,6 +913,60 @@ function removeCursorHooks() {
   log(`updated: ${hooksPath} removed cave-tools Cursor job hook`);
 }
 
+function removeCursorRules() {
+  const cursorDir = path.join(HOME, '.cursor');
+  const cursorRulesDir = path.join(cursorDir, 'rules');
+  const lstat = (filePath) => {
+    try { return fs.lstatSync(filePath); } catch { return null; }
+  };
+  const cursorDirStat = lstat(cursorDir);
+  if (cursorDirStat && !cursorDirStat.isDirectory()) {
+    log(`kept: ${cursorDir} (symlink or non-directory)`);
+    return;
+  }
+  const rulesDirStat = lstat(cursorRulesDir);
+  if (rulesDirStat && !rulesDirStat.isDirectory()) {
+    log(`kept: ${cursorRulesDir} (symlink or non-directory)`);
+    return;
+  }
+  const removeRule = (filePath, marker, acceptLegacy) => {
+    const stat = lstat(filePath);
+    if (!stat) {
+      log(`skip (missing): ${filePath}`);
+      return;
+    }
+    if (!stat.isFile()) {
+      log(`kept: ${filePath} (not a regular file)`);
+      return;
+    }
+    const current = fs.readFileSync(filePath, 'utf8');
+    if (!isOwnedUnmodifiedCursorRule(current, marker) && !(acceptLegacy && acceptLegacy(current))) {
+      log(`kept: ${filePath} (not an unmodified cave-tools rule)`);
+      return;
+    }
+    backupOnce(filePath);
+    if (DRY_RUN) {
+      trackPath(filePath, 'remove');
+      log(`dry-run: would remove ${filePath}`);
+      return;
+    }
+    fs.unlinkSync(filePath);
+    trackPath(filePath, 'remove');
+    log(`removed: ${filePath}`);
+  };
+
+  removeRule(path.join(cursorRulesDir, 'cave-tools.mdc'), CURSOR_RULES_MARKER);
+  if (WITH_EXTRA_RULES) {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const shippedBody = fs.readFileSync(path.join(repoRoot, 'rules', 'cave-discipline.md'), 'utf8').trimEnd() + '\n';
+    removeRule(
+      path.join(cursorRulesDir, 'cave-discipline.mdc'),
+      CURSOR_DISCIPLINE_MARKER,
+      (current) => isLegacyCursorDisciplineRule(current, DISCIPLINE_MARKER_BEGIN, DISCIPLINE_MARKER_END, shippedBody),
+    );
+  }
+}
+
 function removeSelectedTargets(targets) {
   const keys = new Set(targets.map((target) => target.key));
 
@@ -961,26 +1022,7 @@ function removeSelectedTargets(targets) {
   }
   if (keys.has('cursor')) {
     removeCursorHooks();
-    if (WITH_EXTRA_RULES) {
-      // Cursor discipline rule is a standalone .mdc — delete the whole file.
-      const discPath = path.join(HOME, '.cursor', 'rules', 'cave-discipline.mdc');
-      if (fs.existsSync(discPath)) {
-        const content = fs.readFileSync(discPath, 'utf8');
-        if (content.includes(DISCIPLINE_MARKER_BEGIN)) {
-          backupOnce(discPath);
-          if (DRY_RUN) {
-            trackPath(discPath, 'remove');
-            log(`dry-run: would remove ${discPath}`);
-          } else {
-            fs.unlinkSync(discPath);
-            trackPath(discPath, 'remove');
-            log(`removed: ${discPath}`);
-          }
-        } else {
-          log(`unchanged: ${discPath} (no discipline block)`);
-        }
-      }
-    }
+    removeCursorRules();
   }
 }
 

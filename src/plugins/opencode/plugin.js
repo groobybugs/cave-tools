@@ -98,14 +98,13 @@ function readRegistryPath() {
 
 function reinforcementLine(mode) {
   const base = 'CAVE-TOOLS MODE ACTIVE (' + mode + '). ' +
-    'Prefer cave__read / cave__grep / cave__find / cave__ls over built-ins. ' +
-    'Native shell is the default; output is auto-compressed through the CLI filter. Use cave__bash for RTK pre-rewrite or guaranteed failure compression; never prefix cave-tools or rtk yourself. ' +
-    'Background shell for servers/watchers (uncompressed); long jobs: cave__bash_start; continue other work with job notifications (completed summaries arrive on next request/context), else poll cave__bash_status wait=60 only if blocked/unavailable; never sleep-poll. ' +
-    '[cave: full output … at <path>]: cave__read/cave__grep that path, do not re-run. Unfiltered: cave-tools raw <cmd>. ' +
-    'Call cave__invalidate after external edits. ' +
-    'String edit: cave__edit with explicit file_path, old_string, new_string (never infer target). ' +
-    'Medium+ edits: cave__read line_numbers=true → cave__edit start_line/end_line/content ' +
-    '(+ expected_hash or expected_range_checksum); delete:true / insert_before for move.' +
+    'Prefer cave__read/cave__grep/cave__find/cave__ls. ' +
+    'Native shell is the default (filtered); cave__bash for RTK pre-rewrite or guaranteed failure compression; MCP down: cave-tools bash -- \'<cmd>\'; no double-wrap rtk. ' +
+    'Jobs: cave__bash_start long runs; plugin injects summaries next context (wait 0); CAVE_TOOLS_JOB_NOTIFY=off|failures; poll cave__bash_status wait<=60s if blocked/unnotified; cave__bash_stop; no sleep-poll. ' +
+    '[cave: full output … at <path>]: cave__read/grep path; do not re-run. Unfiltered: cave-tools raw <cmd>. ' +
+    'CLI: cave-tools status. Read before edits. ' +
+    'cave__edit explicit file_path/old_string/new_string (never infer target); medium+ cave__read line_numbers=true + expected_hash/expected_range_checksum; delete/insert_before. ' +
+    'cave__invalidate after external edits.' +
     nativeFilterHealthPrompt();
   if (mode === 'strict') {
     return base + ' STRICT: built-in edit/write need prior cave__read; range/move need hash or range_checksum. Text reads use cave__read.';

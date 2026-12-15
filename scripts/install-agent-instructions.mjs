@@ -1,12 +1,20 @@
 #!/usr/bin/env node
 
 import { execFileSync } from 'node:child_process';
+import { renderGuidance } from './guidance-profiles.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { TS_ROUTED_COMMANDS, TS_ROUTED_TOOLS } from './impl-routes.mjs';
+import {
+  CURSOR_DISCIPLINE_MARKER,
+  CURSOR_RULES_MARKER,
+  buildManagedCursorRule,
+  isLegacyCursorDisciplineRule,
+  isOwnedUnmodifiedCursorRule,
+} from './cursor-rule.mjs';
 
 const HOME = os.homedir();
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -23,61 +31,12 @@ const VERBOSE = process.argv.includes('--verbose');
 const WITH_EXTRA_RULES = process.argv.includes('--with-extra-rules');
 const touchedPaths = new Map();
 
-// Long-form rules block for agents without a skill/plugin reinforcement path.
-// Claude uses the shorter pointer below (SKILL.md + SessionStart are SoT).
-// OpenCode uses OPENCODE_CAVE_TOOLS_BLOCK (plugin + this AGENTS.md base).
-const CAVE_TOOLS_BLOCK = [
-  MARKER_BEGIN,
-  '# Cave Tools MCP',
-  '',
-  'When caveman mode loads, also use Cave Tools as the preferred optimized drop-in replacements for built-in file/shell/web tools (same results, fewer tokens).',
-  '',
-  '- Use `cave__read` instead of the built-in read tool for file reads. Optimized drop-in replacement (read dedup + line budgets).',
-  '- Use `cave__grep`, `cave__find`, and `cave__ls` instead of shell commands or built-in search tools when available.',
-  '- Shell: this host does not compress native shell output. Use `cave__bash` (RTK rewrite, structured extraction, line budgets, max 10min); if MCP is down, run `cave-tools bash -- \'<cmd>\'` in the native shell.',
-  '- Long jobs: `cave__bash_start` when the final output should be compressed (returns a jobId; stop `cave__bash_stop`; native background only for servers/watchers that must stream). With notifications enabled, continue other work; poll `cave__bash_status` (`wait` up to 60s) only if blocked or notifications are unavailable. Never `sleep`-poll.',
-  '- `[cave: full output … at <path>]` means output was trimmed: `cave__read` offset/limit or `cave__grep` that path; do not re-run. Unfiltered: `cave-tools raw <cmd>`.',
-  '- Do not double-wrap: never run `rtk <cmd>` inside `cave__bash`; pass the raw command.',
-  '- Use `cave__edit` / `cave__write` for single-file edits and `cave__apply_patch` for multi-file add/update/delete/move patches.',
-  '- Use `cave__websearch` for current web information when a local web search tool is needed; results are redacted, archived if large, and budget-compressed.',
-  '- Use `cave__webfetch` to fetch a specific URL and return markdown/text/html (or a base64 image block); output is redacted, archived if large, and budget-compressed.',
-  '- After editing a file outside Cave Tools, call `cave__invalidate` with changed path(s) to refresh the read dedup cache.',
-  '- Use `cave__compress` to optimize large pasted or tool-produced text down to fewer tokens.',
-  '- Use `cave__status` to inspect RTK availability, cache state, and savings.',
-  MARKER_END,
-  '',
-].join('\n');
-
-// OpenCode AGENTS.md block — always-on base. Dynamic mode + per-turn reinforce
-// + built-in blocking come from the native plugin (plugins/cave-tools/plugin.js).
-const OPENCODE_CAVE_TOOLS_BLOCK = [
-  MARKER_BEGIN,
-  '# Cave Tools MCP',
-  '',
-  'Native opencode plugin (`~/.config/opencode/plugins/cave-tools/plugin.js`) keeps cave-tools active every turn:',
-  '- `session.created` writes mode flag (`~/.config/opencode/.cave-tools-active`)',
-  '- OpenCode 2: `session.hook("context")` injects per-turn reinforcement (Claude UserPromptSubmit twin)',
-  '- OpenCode 2: `tool.hook("execute.before")` blocks built-in read/grep/glob/list in `enforce`/`strict` (points to `cave__*`)',
-  '- OpenCode 2: `session.hook("compaction")` keeps rules across compaction',
-  '- Switch: `/cave-tools off|hint|enforce|strict` or natural language ("use cave-tools" / "stop cave-tools")',
-  '',
-  'Prefer cave__* file/web/edit tools over built-ins; use native shell by default:',
-  '',
-  '- Use `cave__read` instead of the built-in read tool for file reads. Optimized drop-in replacement (read dedup + line budgets).',
-  '- Use `cave__grep`, `cave__find`, and `cave__ls` instead of shell commands or built-in search tools when available.',
-  '- Shell: native shell is the default; output is auto-compressed through the CLI filter (`tool.execute.after` / `execute.after`). Use `cave__bash` for RTK pre-rewrite or guaranteed failure compression. Never prefix `cave-tools` or `rtk` yourself.',
-  '- Long jobs: native background shell for servers/watchers (output uncompressed); `cave__bash_start` when a long job\'s final output should be compressed (returns a jobId; stop `cave__bash_stop`). With plugin notifications on, continue other work and results arrive on the next request/context; poll `cave__bash_status` (`wait` up to 60s) only if blocked or notifications are unavailable. Never `sleep`-poll.',
-  '- `[cave: full output … at <path>]` means output was trimmed: `cave__read` offset/limit or `cave__grep` that path; do not re-run. Unfiltered: `cave-tools raw <cmd>` / `CAVE_RAW=1`. `CAVE_TOOLS_FILTER_BASH=0` disables the filter; `CAVE_TOOLS_WRAP_BASH=1` wraps commands before they run (changes which permission/deny rules match).',
-  '- Do not double-wrap: never run `rtk <cmd>` inside `cave__bash`; pass the raw command.',
-  '- Use `cave__edit` / `cave__write` for single-file edits and `cave__apply_patch` for multi-file add/update/delete/move patches.',
-  '- Use `cave__websearch` for current web information when a local web search tool is needed; results are redacted, archived if large, and budget-compressed.',
-  '- Use `cave__webfetch` to fetch a specific URL and return markdown/text/html (or a base64 image block); output is redacted, archived if large, and budget-compressed.',
-  '- After editing a file outside Cave Tools, call `cave__invalidate` with changed path(s) to refresh the read dedup cache.',
-  '- Use `cave__compress` to optimize large pasted or tool-produced text down to fewer tokens.',
-  '- Use `cave__status` to inspect RTK availability, cache state, and savings.',
-  MARKER_END,
-  '',
-].join('\n');
+// Standard-profile guidance is single-sourced in guidance-profiles.mjs.
+const CAVE_TOOLS_BLOCK = renderGuidance('generic');
+const CODEX_CAVE_TOOLS_BLOCK = renderGuidance('codex');
+const CLAUDE_CAVE_TOOLS_BLOCK = renderGuidance('claude');
+const OPENCODE_CAVE_TOOLS_BLOCK = renderGuidance('opencode');
+const CURSOR_CAVE_TOOLS_BLOCK = renderGuidance("cursor");
 
 const OPENCODE_PLUGIN_REL = './plugins/cave-tools';
 const OPENCODE_PLUGIN_SRC = path.join(REPO_ROOT, 'src', 'plugins', 'opencode');
@@ -458,9 +417,9 @@ function installClaudeMcp() {
   writeJson(settingsPath, settings);
   log(`${DRY_RUN ? 'dry-run: would configure' : 'configured'}: ${settingsPath} mcpServers.cave-tools`);
 
-  // Source of truth lives in claude/skills/cave-tools/SKILL.md. Write only a
-  // short pointer to avoid token-wasting duplication.
-  upsertFencedBlock(path.join(claudeDir, 'CLAUDE.md'), CAVE_TOOLS_POINTER_BLOCK);
+  // Claude CLAUDE.md gets rendered guidance; caveman skill keeps the short
+  // pointer to claude/skills/cave-tools/SKILL.md to avoid duplication.
+  upsertFencedBlock(path.join(claudeDir, 'CLAUDE.md'), CLAUDE_CAVE_TOOLS_BLOCK);
   upsertFencedBlock(path.join(claudeDir, 'skills', 'caveman', 'SKILL.md'), CAVE_TOOLS_POINTER_BLOCK);
   upsertDisciplineBlock(path.join(claudeDir, 'CLAUDE.md'));
 }
@@ -652,7 +611,7 @@ function installCodex() {
   }
 
   // 2. Rules block in AGENTS.md.
-  upsertFencedBlock(agentsMd, CAVE_TOOLS_BLOCK, { skipIfExistingGuidance: true });
+  upsertFencedBlock(agentsMd, CODEX_CAVE_TOOLS_BLOCK, { skipIfExistingGuidance: true });
   upsertDisciplineBlock(agentsMd);
 
   // 3. Hooks enable + SessionStart echo. Idempotent via marker check.
@@ -1771,33 +1730,83 @@ function installCursorHooks() {
 }
 
 // Cursor rules live in ~/.cursor/rules/*.mdc with YAML frontmatter. The
-// discipline block gets its own .mdc file (alwaysApply: true) so Cursor loads
-// it every session. Only runs with --with-extra-rules.
+// cave-tools block is always installed (alwaysApply: true); discipline is
+// additional and only installed with --with-extra-rules. Managed files carry
+// an ownership marker + content digest so user-edited or unrelated files are
+// preserved. Symlinks are never followed or removed.
 function installCursorRules() {
-  if (!WITH_EXTRA_RULES) return;
-  const cursorRulesDir = path.join(HOME, '.cursor', 'rules');
-  if (!fs.existsSync(cursorRulesDir)) return;
-  const discPath = path.join(cursorRulesDir, 'cave-discipline.mdc');
-  const frontmatter = '---\ndescription: Cave discipline rules — cave-tools MCP, RTK, codebase-memory-mcp, MCP init, subagent propagation.\nglobs: *\nalwaysApply: true\n---\n\n';
-  const body = fs.readFileSync(DISCIPLINE_RULES_PATH, 'utf8').trimEnd() + '\n';
-  const block = `${DISCIPLINE_MARKER_BEGIN}\n${body}${DISCIPLINE_MARKER_END}\n`;
-  const next = frontmatter + block;
-  if (fs.existsSync(discPath)) {
-    const current = fs.readFileSync(discPath, 'utf8');
-    if (current === next) {
-      log(`unchanged: ${discPath}`);
-      return;
-    }
-    backupOnce(discPath);
-  }
-  if (DRY_RUN) {
-    trackPath(discPath, 'create');
-    log(`dry-run: would create ${discPath}`);
+  const cursorDir = path.join(HOME, '.cursor');
+  const cursorRulesDir = path.join(cursorDir, 'rules');
+  const lstat = (filePath) => {
+    try { return fs.lstatSync(filePath); } catch { return null; }
+  };
+  const cursorDirStat = lstat(cursorDir);
+  if (!cursorDirStat || !cursorDirStat.isDirectory()) {
+    log(`skip (not a regular Cursor directory): ${cursorDir} — leaving existing path unchanged`);
     return;
   }
-  fs.writeFileSync(discPath, next, { mode: 0o644 });
-  trackPath(discPath, 'create');
-  log(`created: ${discPath}`);
+  const rulesDirStat = lstat(cursorRulesDir);
+  if (rulesDirStat && !rulesDirStat.isDirectory()) {
+    log(`skip (symlink or non-directory): ${cursorRulesDir} — leaving existing path unchanged`);
+    return;
+  }
+  const upsertRule = (filePath, marker, next, acceptLegacy) => {
+    const stat = lstat(filePath);
+    if (stat && !stat.isFile()) {
+      log(`skip (not a regular file): ${filePath} — leaving existing path unchanged`);
+      return;
+    }
+    if (stat) {
+      const current = fs.readFileSync(filePath, 'utf8');
+      if (current === next) {
+        log(`unchanged: ${filePath}`);
+        return;
+      }
+      if (!isOwnedUnmodifiedCursorRule(current, marker) && !(acceptLegacy && acceptLegacy(current))) {
+        log(`skip (not an unmodified cave-tools rule): ${filePath} — leaving existing file unchanged`);
+        return;
+      }
+      backupOnce(filePath);
+      if (DRY_RUN) {
+        trackPath(filePath, 'update');
+        log(`dry-run: would update ${filePath}`);
+        return;
+      }
+      ensureDir(path.dirname(filePath));
+      fs.writeFileSync(filePath, next, { mode: 0o644 });
+      trackPath(filePath, 'update');
+      log(`updated: ${filePath}`);
+      return;
+    }
+    if (DRY_RUN) {
+      trackPath(filePath, 'create');
+      log(`dry-run: would create ${filePath}`);
+      return;
+    }
+    ensureDir(path.dirname(filePath));
+    fs.writeFileSync(filePath, next, { mode: 0o644 });
+    trackPath(filePath, 'create');
+    log(`created: ${filePath}`);
+  };
+
+  const rulesFrontmatter = '---\ndescription: Cave Tools MCP rules — optimized file/shell/web tools.\nglobs: "**/*"\nalwaysApply: true\n---\n\n';
+  upsertRule(
+    path.join(cursorRulesDir, 'cave-tools.mdc'),
+    CURSOR_RULES_MARKER,
+    buildManagedCursorRule(rulesFrontmatter, CURSOR_RULES_MARKER, CURSOR_CAVE_TOOLS_BLOCK),
+  );
+
+  if (WITH_EXTRA_RULES) {
+    const discFrontmatter = '---\ndescription: Cave discipline rules — cave-tools MCP, RTK, codebase-memory-mcp, MCP init, subagent propagation.\nglobs: "**/*"\nalwaysApply: true\n---\n\n';
+    const body = fs.readFileSync(DISCIPLINE_RULES_PATH, 'utf8').trimEnd() + '\n';
+    const block = `${DISCIPLINE_MARKER_BEGIN}\n${body}${DISCIPLINE_MARKER_END}\n`;
+    upsertRule(
+      path.join(cursorRulesDir, 'cave-discipline.mdc'),
+      CURSOR_DISCIPLINE_MARKER,
+      buildManagedCursorRule(discFrontmatter, CURSOR_DISCIPLINE_MARKER, block),
+      (current) => isLegacyCursorDisciplineRule(current, DISCIPLINE_MARKER_BEGIN, DISCIPLINE_MARKER_END, body),
+    );
+  }
 }
 
 function installSharedCavemanSkill() {

@@ -277,7 +277,7 @@ export const editTool: Tool & {
       },
       old_string: {
         type: "string",
-        description: "Not combinable with range/move",
+        description: "Exact unique text to replace; include context if ambiguous. Not combinable with range/move",
       },
       new_string: {
         type: "string",
@@ -359,7 +359,15 @@ export const editTool: Tool & {
       }
       filePath = args.file_path;
     }
-    if (!filePath) return err("file_path is required for a single edit; supply it explicitly (never inferred from a prior read). String edits use file_path, old_string, new_string.");
+    if (!filePath) {
+      const aliasHint =
+        args.path !== undefined && args.path !== null
+          ? "Use file_path instead of path. "
+          : "";
+      return err(
+        `${aliasHint}file_path is required for a single edit; supply it explicitly (never inferred from a prior read). String edits use file_path, old_string, new_string.`,
+      );
+    }
 
     const fieldErr = checkFieldTypes(args, "");
     if (fieldErr) return fieldErr;

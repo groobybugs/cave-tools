@@ -1387,3 +1387,32 @@ func TestCheckExpectedHashUTF16Length(t *testing.T) {
 		t.Fatalf("deadbeef: got %q, want an expected_hash mismatch", got)
 	}
 }
+
+func TestEditAliasAndSchema(t *testing.T) {
+	h := newHarness(t)
+	filePath := h.fixture("alias.txt", "alpha\n")
+	missing := "file_path is required for a single edit; supply it explicitly (never inferred from a prior read). String edits use file_path, old_string, new_string."
+	result := h.run(map[string]any{"path": filePath, "old_string": "alpha", "new_string": "omega"})
+	if !result.IsError || resultText(result) != "Error: Use file_path instead of path. "+missing {
+		t.Fatalf("alias edit = isError=%v text=%q", result.IsError, resultText(result))
+	}
+	if got := h.read(filePath); got != "alpha\n" {
+		t.Fatalf("file mutated: %q", got)
+	}
+	result = h.run(map[string]any{"old_string": "alpha", "new_string": "omega"})
+	if !result.IsError || resultText(result) != "Error: "+missing {
+		t.Fatalf("missing file_path = isError=%v text=%q", result.IsError, resultText(result))
+	}
+	var schema struct {
+		Properties map[string]struct {
+			Description string `json:"description"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(Tool.InputSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	want := "Exact unique text to replace; include context if ambiguous. Not combinable with range/move"
+	if got := schema.Properties["old_string"].Description; got != want {
+		t.Fatalf("old_string description = %q", got)
+	}
+}

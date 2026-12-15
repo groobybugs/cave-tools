@@ -191,17 +191,17 @@ function extractCompactRuleset(skillContent, mode) {
   return filterModeRows(skillContent.slice(begin + COMPACT_BEGIN.length, end), mode).trim();
 }
 
-// Hardcoded copy of the SKILL.md compact block, used when SKILL.md can't be
-// found. test.mjs asserts it matches the SKILL.md block.
+// Standalone copy of the compact block rendered by the guidance renderer.
+// No repo import at runtime; SKILL.md and guidance matrix tests assert sync.
 function fallbackRuleset(mode) {
   return filterModeRows(
-    'Prefer cave file/web/edit tools over built-ins:\n' +
-    '- Read→`cave__read`, Grep→`cave__grep`, Glob→`cave__find`, ls→`cave__ls`, Web→`cave__websearch`/`cave__webfetch`.\n' +
-    '- Native Bash default (CLI-filtered); `cave__bash` for RTK/failures; never prefix `cave-tools`/`rtk`.\n' +
-    '- Background servers/watchers; long jobs: `cave__bash_start`; continue work if notified, else `cave__bash_status` (`wait` ≤60s) if blocked/unavailable; no sleep-poll.\n' +
-    '- `[cave: full output … at <path>]`: `cave__read`/`cave__grep` it.\n' +
-    '- Edit: `cave__edit` old_string/new_string, or line range after `cave__read` `line_numbers=true` (pass `expected_hash`/`expected_range_checksum`). `cave__write` whole files, `cave__apply_patch` multi-file.\n' +
-    '- `cave__invalidate` after outside edits. Read before edit, never parallel. No writes in Plan Mode.\n' +
+    'Prefer Cave:\n' +
+    '- Read/Grep/Glob/ls/Web→`cave__read`/`cave__grep`/`cave__find`/`cave__ls`/`cave__websearch`/`cave__webfetch`\n' +
+    '- Claude: native Bash default (PostToolUse CLI filter); `cave__bash` for RTK/guaranteed failure compression; MCP down: `cave-tools bash -- \'<cmd>\'`; unfiltered: `cave__bash`; never prefix `cave-tools`/`rtk`\n' +
+    '- `cave__bash_start`; Claude Tasks only Go server with Tasks + `CAVE_TOOLS_TASKS!=0`; no idle wake; `cave__bash_status` wait<=60s if blocked/unnotified; `cave__bash_stop`; no sleep-poll\n' +
+    '- `[cave: full output … at <path>]`: `cave__read`/`cave__grep` it\n' +
+    '- `cave__edit` old_string/new_string or `cave__read` line_numbers=true + expected_hash/expected_range_checksum; `cave__write`; `cave__apply_patch`\n' +
+    '- `cave__invalidate` after outside edits; read first, no parallel; no Plan Mode writes\n' +
     '| **hint** | Advisory; built-ins allowed. |\n' +
     '| **enforce** | Built-in Read/Grep/Glob/WebFetch/WebSearch are blocked. |\n' +
     '| **strict** | Above + Edit/Write need prior cave__read; range/move need hash. |',

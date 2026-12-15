@@ -7,15 +7,23 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  CURSOR_DISCIPLINE_LEGACY_FRONTMATTER,
+  CURSOR_DISCIPLINE_MARKER,
+  CURSOR_RULES_MARKER,
+  buildManagedCursorRule,
+} from "./cursor-rule.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const INSTALLER = join(ROOT, "scripts", "install-agent-instructions.mjs");
@@ -226,11 +234,237 @@ function testMalformedJsonFailsSafe() {
   console.log("ok - malformed Cursor hooks.json is left unchanged");
 }
 
+function legacyDisciplineContent() {
+  const body = readFileSync(join(ROOT, "rules", "cave-discipline.md"), "utf8").trimEnd() + "\n";
+  return `${CURSOR_DISCIPLINE_LEGACY_FRONTMATTER}<!-- cave-discipline-begin -->\n${body}<!-- cave-discipline-end -->\n`;
+}
+
+function testCursorRulesFreshInstallAndDisciplineOptional() {
+  const { home, bin } = makeHome();
+  const rulesDir = join(home, ".cursor", "rules");
+  const rulesPath = join(rulesDir, "cave-tools.mdc");
+  const discPath = join(rulesDir, "cave-discipline.mdc");
+  const first = runScript(INSTALLER, home, bin, ["--agent", "cursor"]);
+  assert.equal(first.status, 0, `${first.stderr}\n${first.stdout}`);
+  assert.equal(existsSync(rulesPath), true, "cave-tools.mdc always installed");
+  const content = readFileSync(rulesPath, "utf8");
+  assert.equal(content.startsWith("---\n"), true, "frontmatter starts file");
+  const frontmatter = content.slice(4, content.indexOf("\n---\n", 4));
+  assert.match(frontmatter, /^alwaysApply: true$/m, "valid alwaysApply frontmatter");
+  assert.match(content, /<!-- cave-tools-managed: cursor-rules -->/);
+  assert.match(content, /postToolUse\/sessionStart/, "Cursor receives its own notification guidance");
+  assert.match(content, /<!-- cave-tools-digest: sha256:[0-9a-f]{64} -->/);
+  assert.match(content, /<!-- cave-tools-begin -->\n# Cave Tools MCP/);
+  assert.match(content, /<!-- cave-tools-end -->/);
+  assert.equal(existsSync(discPath), false, "discipline not installed without flag");
+
+  const second = runScript(INSTALLER, home, bin, ["--agent", "cursor"]);
+  assert.equal(second.status, 0, `${second.stderr}\n${second.stdout}`);
+  assert.equal(readFileSync(rulesPath, "utf8"), content, "rules install byte-idempotent");
+  assert.match(second.stdout, /unchanged:.*cave-tools\.mdc/);
+
+  const extra = runScript(INSTALLER, home, bin, ["--agent", "cursor", "--with-extra-rules"]);
+  assert.equal(extra.status, 0, `${extra.stderr}\n${extra.stdout}`);
+  assert.equal(readFileSync(rulesPath, "utf8"), content, "extra rules leave cave-tools.mdc unchanged");
+  assert.equal(existsSync(discPath), true, "discipline installed with flag");
+  const disc = readFileSync(discPath, "utf8");
+  assert.match(disc, /^alwaysApply: true$/m);
+  assert.match(disc, /<!-- cave-tools-managed: cursor-discipline -->/);
+  assert.match(disc, /<!-- cave-tools-digest: sha256:[0-9a-f]{64} -->/);
+  assert.match(disc, /<!-- cave-discipline-begin -->/);
+  console.log("ok - Cursor rules fresh install, frontmatter, idempotence, optional discipline");
+}
+
+function testCursorRulesUpgradeOwnedAndDryRun() {
+  const { home, bin } = makeHome();
+  const rulesDir = join(home, ".cursor", "rules");
+  const rulesPath = join(rulesDir, "cave-tools.mdc");
+  mkdirSync(rulesDir, { recursive: true });
+  const marker = CURSOR_RULES_MARKER;
+  const frontmatter = "---\ndescription: Old cave rules\nglobs: \"**/*\"\nalwaysApply: true\n---\n\n";
+  const oldBlock = "<!-- cave-tools-begin -->\n# Old Cave Tools\n<!-- cave-tools-end -->\n";
+  const oldContent = buildManagedCursorRule(frontmatter, marker, oldBlock);
+  writeFileSync(rulesPath, oldContent);
+
+  const dry = runScript(INSTALLER, home, bin, ["--agent", "cursor", "--dry-run"]);
+  assert.equal(dry.status, 0, `${dry.stderr}\n${dry.stdout}`);
+  assert.equal(readFileSync(rulesPath, "utf8"), oldContent, "upgrade dry-run leaves rule unchanged");
+  assert.equal(existsSync(`${rulesPath}.bak`), false, "dry-run creates no backup");
+  assert.match(dry.stdout, /dry-run: would update.*cave-tools\.mdc/);
+
+  const upgraded = runScript(INSTALLER, home, bin, ["--agent", "cursor"]);
+  assert.equal(upgraded.status, 0, `${upgraded.stderr}\n${upgraded.stdout}`);
+  const next = readFileSync(rulesPath, "utf8");
+  assert.equal(next.includes("# Old Cave Tools"), false, "old owned rule replaced");
+  assert.match(next, /<!-- cave-tools-begin -->\n# Cave Tools MCP/);
+  assert.equal(readFileSync(`${rulesPath}.bak`, "utf8"), oldContent, "upgrade backs up old rule");
+  assert.match(upgraded.stdout, /updated:.*cave-tools\.mdc/);
+  console.log("ok - Cursor rules upgrade replaces owned unmodified file and honors dry-run");
+}
+
+function testCursorRulesUninstallIdempotentAndDiscipline() {
+  const { home, bin } = makeHome();
+  const rulesDir = join(home, ".cursor", "rules");
+  const rulesPath = join(rulesDir, "cave-tools.mdc");
+  const discPath = join(rulesDir, "cave-discipline.mdc");
+  const installed = runScript(INSTALLER, home, bin, ["--agent", "cursor", "--with-extra-rules"]);
+  assert.equal(installed.status, 0, `${installed.stderr}\n${installed.stdout}`);
+  const rulesBefore = readFileSync(rulesPath, "utf8");
+  const discBefore = readFileSync(discPath, "utf8");
+
+  const dry = runScript(REMOVER, home, bin, ["--agent", "cursor", "--dry-run"]);
+  assert.equal(dry.status, 0, `${dry.stderr}\n${dry.stdout}`);
+  assert.equal(readFileSync(rulesPath, "utf8"), rulesBefore, "uninstall dry-run keeps cave-tools.mdc");
+  assert.equal(readFileSync(discPath, "utf8"), discBefore, "uninstall dry-run keeps discipline");
+  assert.equal(existsSync(`${rulesPath}.bak`), false, "uninstall dry-run creates no backup");
+
+  const first = runScript(REMOVER, home, bin, ["--agent", "cursor"]);
+  assert.equal(first.status, 0, `${first.stderr}\n${first.stdout}`);
+  assert.equal(existsSync(rulesPath), false, "owned unmodified cave-tools.mdc removed");
+  assert.equal(readFileSync(discPath, "utf8"), discBefore, "discipline kept without extra flag");
+  const second = runScript(REMOVER, home, bin, ["--agent", "cursor"]);
+  assert.equal(second.status, 0, `${second.stderr}\n${second.stdout}`);
+  assert.equal(existsSync(rulesPath), false, "second uninstall idempotent");
+  assert.equal(readFileSync(discPath, "utf8"), discBefore, "discipline still kept");
+
+  const withExtra = runScript(REMOVER, home, bin, ["--agent", "cursor", "--with-extra-rules"]);
+  assert.equal(withExtra.status, 0, `${withExtra.stderr}\n${withExtra.stdout}`);
+  assert.equal(existsSync(discPath), false, "discipline removed with extra flag");
+  const third = runScript(REMOVER, home, bin, ["--agent", "cursor", "--with-extra-rules"]);
+  assert.equal(third.status, 0, `${third.stderr}\n${third.stdout}`);
+  console.log("ok - Cursor rules uninstall is owned, dry-run safe, idempotent, discipline preserved by default");
+}
+
+function testCursorDisciplineLegacyExactOnly() {
+  const legacy = legacyDisciplineContent();
+  {
+    const { home, bin } = makeHome();
+    const rulesDir = join(home, ".cursor", "rules");
+    const discPath = join(rulesDir, "cave-discipline.mdc");
+    mkdirSync(rulesDir, { recursive: true });
+    writeFileSync(discPath, legacy);
+    const dry = runScript(INSTALLER, home, bin, ["--agent", "cursor", "--with-extra-rules", "--dry-run"]);
+    assert.equal(dry.status, 0, `${dry.stderr}\n${dry.stdout}`);
+    assert.equal(readFileSync(discPath, "utf8"), legacy, "legacy discipline dry-run leaves file unchanged");
+    assert.equal(existsSync(`${discPath}.bak`), false, "legacy dry-run creates no backup");
+    assert.match(dry.stdout, /dry-run: would update.*cave-discipline\.mdc/);
+    const upgraded = runScript(INSTALLER, home, bin, ["--agent", "cursor", "--with-extra-rules"]);
+    assert.equal(upgraded.status, 0, `${upgraded.stderr}\n${upgraded.stdout}`);
+    const next = readFileSync(discPath, "utf8");
+    assert.equal(next.includes(CURSOR_DISCIPLINE_MARKER), true, "legacy discipline upgraded to managed file");
+    assert.match(next, /<!-- cave-tools-digest: sha256:[0-9a-f]{64} -->/);
+    assert.equal(readFileSync(`${discPath}.bak`, "utf8"), legacy, "legacy upgrade backs up old file");
+  }
+  {
+    const { home, bin } = makeHome();
+    const rulesDir = join(home, ".cursor", "rules");
+    const discPath = join(rulesDir, "cave-discipline.mdc");
+    mkdirSync(rulesDir, { recursive: true });
+    writeFileSync(discPath, legacy);
+    const dry = runScript(REMOVER, home, bin, ["--agent", "cursor", "--with-extra-rules", "--dry-run"]);
+    assert.equal(dry.status, 0, `${dry.stderr}\n${dry.stdout}`);
+    assert.equal(readFileSync(discPath, "utf8"), legacy, "legacy removal dry-run leaves file unchanged");
+    assert.equal(existsSync(`${discPath}.bak`), false, "legacy removal dry-run creates no backup");
+    const removed = runScript(REMOVER, home, bin, ["--agent", "cursor", "--with-extra-rules"]);
+    assert.equal(removed.status, 0, `${removed.stderr}\n${removed.stdout}`);
+    assert.equal(existsSync(discPath), false, "exact legacy discipline removed");
+    assert.equal(readFileSync(`${discPath}.bak`, "utf8"), legacy, "legacy removal backs up old file");
+  }
+  {
+    const { home, bin } = makeHome();
+    const rulesDir = join(home, ".cursor", "rules");
+    const discPath = join(rulesDir, "cave-discipline.mdc");
+    mkdirSync(rulesDir, { recursive: true });
+    const modified = `${legacy}\nuser edit\n`;
+    writeFileSync(discPath, modified);
+    const installed = runScript(INSTALLER, home, bin, ["--agent", "cursor", "--with-extra-rules"]);
+    assert.equal(installed.status, 0, `${installed.stderr}\n${installed.stdout}`);
+    assert.equal(readFileSync(discPath, "utf8"), modified, "modified legacy discipline preserved on install");
+    const removed = runScript(REMOVER, home, bin, ["--agent", "cursor", "--with-extra-rules"]);
+    assert.equal(removed.status, 0, `${removed.stderr}\n${removed.stdout}`);
+    assert.equal(readFileSync(discPath, "utf8"), modified, "modified legacy discipline preserved on removal");
+  }
+  console.log("ok - Cursor legacy discipline upgrades/removes only exact shipped output, preserves modified");
+}
+
+function testCursorRulesPreserveUserAndSymlink() {
+  {
+    const { home, bin } = makeHome();
+    const rulesDir = join(home, ".cursor", "rules");
+    const rulesPath = join(rulesDir, "cave-tools.mdc");
+    mkdirSync(rulesDir, { recursive: true });
+    mkdirSync(rulesPath);
+    const installed = runScript(INSTALLER, home, bin, ["--agent", "cursor"]);
+    assert.equal(installed.status, 0, `${installed.stderr}\n${installed.stdout}`);
+    assert.equal(lstatSync(rulesPath).isDirectory(), true, "directory rule path not read or overwritten");
+    const removed = runScript(REMOVER, home, bin, ["--agent", "cursor"]);
+    assert.equal(removed.status, 0, `${removed.stderr}\n${removed.stdout}`);
+    assert.equal(lstatSync(rulesPath).isDirectory(), true, "directory rule path not removed");
+  }
+  {
+    const { home, bin } = makeHome();
+    const rulesDir = join(home, ".cursor", "rules");
+    const rulesPath = join(rulesDir, "cave-tools.mdc");
+    mkdirSync(rulesDir, { recursive: true });
+    writeFileSync(rulesPath, "# User custom rules\n");
+    const installed = runScript(INSTALLER, home, bin, ["--agent", "cursor"]);
+    assert.equal(installed.status, 0, `${installed.stderr}\n${installed.stdout}`);
+    assert.equal(readFileSync(rulesPath, "utf8"), "# User custom rules\n", "unrelated file preserved on install");
+    assert.equal(existsSync(`${rulesPath}.bak`), false, "unrelated file not backed up/overwritten");
+    const removed = runScript(REMOVER, home, bin, ["--agent", "cursor"]);
+    assert.equal(removed.status, 0, `${removed.stderr}\n${removed.stdout}`);
+    assert.equal(readFileSync(rulesPath, "utf8"), "# User custom rules\n", "unrelated file preserved on uninstall");
+  }
+  {
+    const { home, bin } = makeHome();
+    const rulesDir = join(home, ".cursor", "rules");
+    const rulesPath = join(rulesDir, "cave-tools.mdc");
+    const discPath = join(rulesDir, "cave-discipline.mdc");
+    const installed = runScript(INSTALLER, home, bin, ["--agent", "cursor", "--with-extra-rules"]);
+    assert.equal(installed.status, 0, `${installed.stderr}\n${installed.stdout}`);
+    writeFileSync(rulesPath, `${readFileSync(rulesPath, "utf8")}\nuser edit\n`);
+    writeFileSync(discPath, `${readFileSync(discPath, "utf8")}\nuser discipline edit\n`);
+    const rulesEdited = readFileSync(rulesPath, "utf8");
+    const discEdited = readFileSync(discPath, "utf8");
+    const reinstall = runScript(INSTALLER, home, bin, ["--agent", "cursor", "--with-extra-rules"]);
+    assert.equal(reinstall.status, 0, `${reinstall.stderr}\n${reinstall.stdout}`);
+    assert.equal(readFileSync(rulesPath, "utf8"), rulesEdited, "modified rule preserved on install");
+    assert.equal(readFileSync(discPath, "utf8"), discEdited, "modified discipline preserved on install");
+    const removed = runScript(REMOVER, home, bin, ["--agent", "cursor", "--with-extra-rules"]);
+    assert.equal(removed.status, 0, `${removed.stderr}\n${removed.stdout}`);
+    assert.equal(readFileSync(rulesPath, "utf8"), rulesEdited, "modified rule preserved on uninstall");
+    assert.equal(readFileSync(discPath, "utf8"), discEdited, "modified discipline preserved on uninstall");
+  }
+  {
+    const { home, bin } = makeHome();
+    const rulesDir = join(home, ".cursor", "rules");
+    const target = join(home, "target.txt");
+    const rulesPath = join(rulesDir, "cave-tools.mdc");
+    mkdirSync(rulesDir, { recursive: true });
+    writeFileSync(target, "target untouched\n");
+    symlinkSync(target, rulesPath);
+    const installed = runScript(INSTALLER, home, bin, ["--agent", "cursor"]);
+    assert.equal(installed.status, 0, `${installed.stderr}\n${installed.stdout}`);
+    assert.equal(lstatSync(rulesPath).isSymbolicLink(), true, "symlink rule not overwritten");
+    assert.equal(readFileSync(target, "utf8"), "target untouched\n", "symlink target untouched on install");
+    const removed = runScript(REMOVER, home, bin, ["--agent", "cursor"]);
+    assert.equal(removed.status, 0, `${removed.stderr}\n${removed.stdout}`);
+    assert.equal(lstatSync(rulesPath).isSymbolicLink(), true, "symlink rule not removed");
+    assert.equal(readFileSync(target, "utf8"), "target untouched\n", "symlink target untouched on uninstall");
+  }
+  console.log("ok - Cursor rules preserve unrelated, user-modified, and symlink paths");
+}
+
 try {
   testFreshInstallAndIdempotence();
   testMergeDryRunAndUninstallPreservesUnrelated();
   testRemovesOurOnlyFile();
   testMalformedJsonFailsSafe();
+  testCursorRulesFreshInstallAndDisciplineOptional();
+  testCursorRulesUpgradeOwnedAndDryRun();
+  testCursorRulesUninstallIdempotentAndDiscipline();
+  testCursorDisciplineLegacyExactOnly();
+  testCursorRulesPreserveUserAndSymlink();
   console.log("cursor job install tests passed");
 } finally {
   for (const root of fixtures) {

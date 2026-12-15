@@ -4107,11 +4107,13 @@ process.exit(1);
       assert.doesNotMatch(text, /exceed ~2-3min|Jobs over ~2 min|Commands >2-3min|over ~2 min/, `${f}: stale blanket long-job rule`);
       assert.doesNotMatch(text, /native (?:Bash|shell)(?:\/shell)? is fine|cave__bash` also works|Use `cave__bash` instead of the built-in shell|read\/grep\/glob\/bash/, `${f}: stale shell routing rule`);
     }
-    const installer = readFileSync(join(process.cwd(), "scripts", "install-agent-instructions.mjs"), "utf8");
-    assert.match(installer, /this host does not compress native shell output/, "no-hook hosts told to use cave__bash");
-    assert.match(installer, /native shell is the default/, "opencode block makes native shell default");
-    assert.match(installer, /guaranteed failure compression/, "opencode block keeps failure fallback");
-    assert.match(installer, /CAVE_TOOLS_WRAP_BASH=1/);
+    const { renderGuidance } = await import("./scripts/guidance-profiles.mjs");
+    const genericGuidance = renderGuidance("generic");
+    const opencodeGuidance = renderGuidance("opencode");
+    assert.match(genericGuidance, /this host does not compress native shell output/, "no-hook hosts told to use cave__bash");
+    assert.match(opencodeGuidance, /native shell is the default/, "opencode block makes native shell default");
+    assert.match(opencodeGuidance, /guaranteed failure compression/, "opencode block keeps failure fallback");
+    assert.doesNotMatch(opencodeGuidance, /CAVE_TOOLS_WRAP_BASH=1/, "no confusing wrap suggestion");
     console.log("agent instruction tests passed\n");
   }
 

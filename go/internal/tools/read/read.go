@@ -416,8 +416,8 @@ func errorResult(text string) types.ToolResult {
 var Tool = types.ToolDefinition{
 	Name:        "cave__read",
 	Annotations: json.RawMessage(`{"readOnlyHint":true}`),
-	Description: "Use instead of Read. Returns a stub if the file is unchanged since the last read. Images return as image blocks, PDFs as resources; binary files are rejected.",
-	InputSchema: json.RawMessage(`{"type":"object","properties":{"file_path":{"type":"string","description":"Absolute path"},"offset":{"type":"number","description":"1-indexed start line","default":1},"limit":{"type":"number","default":200},"mode":{"type":"string","enum":["full","signatures","aggressive"],"description":"signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit.","default":"full"},"line_numbers":{"type":"boolean","description":"Tag lines and append a file_hash/range_checksum footer for cave__edit range mode. Disables codebook compression.","default":false},"force":{"type":"boolean","description":"Bypass dedup cache","default":false}},"required":["file_path"]}`),
+	Description: "Read files instead of cat or shell slices. Use offset/limit for pages, line_numbers=true before range edits, force=true to refresh an unchanged stub. Images return as image blocks, PDFs as resources; other binary files are rejected.",
+	InputSchema: json.RawMessage(`{"type":"object","properties":{"file_path":{"type":"string","description":"File to read; prefer an absolute path."},"offset":{"type":"number","description":"1-indexed start line","default":1},"limit":{"type":"number","description":"Maximum lines per page in full mode.","default":200},"mode":{"type":"string","enum":["full","signatures","aggressive"],"description":"signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit.","default":"full"},"line_numbers":{"type":"boolean","description":"Tag lines and append a file_hash/range_checksum footer for cave__edit range mode. Disables codebook compression.","default":false},"force":{"type":"boolean","description":"Bypass dedup cache","default":false}},"required":["file_path"]}`),
 	Handler:     handleRead,
 }
 
@@ -426,7 +426,10 @@ var Tool = types.ToolDefinition{
 // returned as an isError result.
 // port of src/tools/read.ts:readTool.handler
 func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, error) {
-	filePath := jsString(args["file_path"])
+	filePath, isPath := args["file_path"].(string)
+	if !isPath || strings.TrimSpace(filePath) == "" {
+		return errorResult("file_path must be a non-empty string. Retry cave__read with file_path, not path."), nil
+	}
 	offset := jsNumber(args["offset"])
 	if offset == 0 || math.IsNaN(offset) {
 		offset = 1
