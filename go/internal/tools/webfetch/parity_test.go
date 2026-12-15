@@ -23,7 +23,6 @@ import (
 	"testing"
 
 	"github.com/groobybugs/cave-tools/go/internal/testenv"
-	"github.com/groobybugs/cave-tools/go/internal/types"
 )
 
 // Differential harness: runs the TypeScript handler from dist/ and the Go

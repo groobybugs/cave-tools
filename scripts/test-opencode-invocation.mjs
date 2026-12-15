@@ -8,7 +8,7 @@
 // Run: node scripts/test-opencode-invocation.mjs
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -37,6 +37,7 @@ async function loadPlugin(mode, tag) {
   const claude = path.join(root, "claude");
   mkdirSync(xdg, { recursive: true, mode: 0o700 });
   mkdirSync(claude, { recursive: true, mode: 0o700 });
+  delete process.env.OPENCODE_CONFIG_DIR;
   process.env.XDG_CONFIG_HOME = xdg;
   process.env.CLAUDE_CONFIG_DIR = claude;
   process.env.CAVE_TOOLS_MODE = mode;
@@ -48,25 +49,25 @@ async function loadPlugin(mode, tag) {
   };
 }
 
-function fakeCtx() {
+function fakeCtx(options = {}) {
   const hooks = new Map();
-  return {
-    hooks,
-    ctx: {
-      session: {
-        hook: async (name, callback) => {
-          hooks.set("session:" + name, callback);
-          return { dispose() {} };
-        },
-      },
-      tool: {
-        hook: async (name, callback) => {
-          hooks.set("tool:" + name, callback);
-          return { dispose() {} };
-        },
-      },
+  const session = {
+    hook: async (name, callback) => {
+      if (options.rejectHook === name) throw new Error("unknown hook: " + name);
+      hooks.set("session:" + name, callback);
+      return { dispose() {} };
     },
   };
+  if (typeof options.synthetic === "function") session.synthetic = options.synthetic;
+  const tool = {
+    hook: async (name, callback) => {
+      hooks.set("tool:" + name, callback);
+      return { dispose() {} };
+    },
+  };
+  if (typeof options.reload === "function") tool.reload = options.reload;
+  if (typeof options.transform === "function") tool.transform = options.transform;
+  return { hooks, ctx: { session, tool } };
 }
 
 async function setupV2(mode, tag) {
@@ -199,6 +200,272 @@ try {
     await context({ system: [], tools });
     assert.equal("edit" in tools, false, "strict filters");
     ok("mode toggles gate filtering (hint/off unchanged)");
+  }
+
+  // 4b. Expanded natives hide beside their Cave replacements and enforce at execution.
+  {
+    const { hooks } = await setupV2("enforce", "native-expanded");
+    const tools = {
+      read: definition(), edit: definition(), write: definition(), patch: definition(),
+      grep: definition(), glob: definition(), list: definition(),
+      webfetch: definition(), websearch: definition(),
+      "cave__read": definition(), "cave__edit": definition(), "cave__write": definition(),
+      "cave__apply_patch": definition(), "cave-tools_cave__grep": definition(),
+      "cave-tools_cave__find": definition(), "mcp__cave-tools__cave__webfetch": definition(),
+      "cave__websearch": definition(),
+    };
+    await hook(hooks, "session:context")({ system: [], tools });
+    for (const native of ["read", "edit", "write", "patch", "grep", "glob", "list", "webfetch", "websearch"]) {
+      assert.equal(native in tools, false, `${native} hidden beside Cave replacement`);
+    }
+    for (const cave of ["cave-tools_cave__grep", "cave-tools_cave__find", "mcp__cave-tools__cave__webfetch", "cave__websearch"]) {
+      assert.equal(cave in tools, true);
+    }
+    const before = hook(hooks, "tool:execute.before");
+    await assert.rejects(async () => before({ tool: "grep", input: { pattern: "x" } }), /cave__grep/);
+    await assert.rejects(async () => before({ tool: "glob", input: { pattern: "*" } }), /cave__find/);
+    await assert.rejects(async () => before({ tool: "webfetch", input: { url: "https://example.com" } }), /cave__webfetch/);
+    await assert.rejects(async () => before({ tool: "websearch", input: { query: "x" } }), /cave__websearch/);
+
+    const noReplacements = await setupV2("enforce", "native-expanded-absent");
+    await hook(noReplacements.hooks, "session:context")({
+      system: [],
+      tools: { grep: definition(), webfetch: definition(), websearch: definition() },
+    });
+    const noReplBefore = hook(noReplacements.hooks, "tool:execute.before");
+    await noReplBefore({ tool: "grep", input: { pattern: "x" } });
+    await noReplBefore({ tool: "webfetch", input: { url: "https://example.com" } });
+    await noReplBefore({ tool: "websearch", input: { query: "x" } });
+    ok("grep/glob/list/webfetch/websearch hide beside Cave replacements and enforce");
+  }
+
+  // 4c. Registry reload happens only on enforce/strict <-> off/hint transitions.
+  {
+    const reloads = [];
+    const loaded = await loadPlugin("enforce", "registry-boundary");
+    const fake = fakeCtx({ reload: async () => { reloads.push("reload"); } });
+    await loaded.mod.default.setup(fake.ctx);
+    const context = hook(fake.hooks, "session:context");
+    const tools = () => ({ read: definition(), cave__read: definition() });
+
+    await context({ system: [], tools: tools() });
+    assert.equal(reloads.length, 1, "first enforce context applies hiding");
+    await context({ system: [], tools: tools() });
+    assert.equal(reloads.length, 1, "repeated enforce context does not reload");
+
+    writeFileSync(loaded.flagPath, "hint");
+    await context({ system: [], tools: tools() });
+    assert.equal(reloads.length, 2, "hint restores removed natives");
+    await context({ system: [], tools: tools() });
+    assert.equal(reloads.length, 2, "repeated hint context does not reload");
+
+    writeFileSync(loaded.flagPath, "off");
+    await context({ system: [], tools: tools() });
+    assert.equal(reloads.length, 2, "off after hint stays in same unhidden category");
+
+    await hook(fake.hooks, "session:prompt")({ text: "/cave-tools strict" });
+    assert.equal(reloads.length, 3, "mode change into strict reloads");
+    await hook(fake.hooks, "session:prompt")({ text: "/cave-tools off" });
+    assert.equal(reloads.length, 4, "mode change to off reloads");
+
+    writeFileSync(loaded.flagPath, "enforce");
+    const compactionEvent = {
+      sessionID: "ses_compaction",
+      system: [],
+      tools: { read: definition(), cave__read: definition(), grep: definition(), cave__grep: definition() },
+    };
+    await hook(fake.hooks, "session:compaction")(compactionEvent);
+    assert.equal(reloads.length, 5, "compaction triggers boundary reload");
+    assert.equal("read" in compactionEvent.tools, false);
+    assert.equal("grep" in compactionEvent.tools, false);
+    assert.match(textOf(compactionEvent.system), /CAVE-TOOLS MODE ACTIVE/);
+    ok("registry reload only crosses enforce/strict boundary and restores off/hint");
+  }
+
+  // 4d. V2 shell filtering preserves trailing blocks, running status, and cut pointers.
+  {
+    const oldPath = process.env.PATH;
+    try {
+      const bin = path.join(scratch, "bash-filter-bin");
+      mkdirSync(bin, { recursive: true, mode: 0o700 });
+      const filterTool = path.join(bin, "cave-tools");
+      writeFileSync(
+        filterTool,
+        "#!/bin/sh\n/bin/cat >/dev/null\nprintf '%s' '{\"stdout\":\"compressed\\n\",\"stderr\":\"\"}'\n",
+        { mode: 0o700 },
+      );
+      chmodSync(filterTool, 0o755);
+      process.env.PATH = bin;
+      const { hooks } = await setupV2("enforce", "bash-filter");
+      const after = hook(hooks, "tool:execute.after");
+      const body = "x".repeat(3000);
+      const pointer = "[part of 1-10 of 20 cut (3.2KB); full output saved to /tmp/full.log]";
+      const shellEvent = {
+        status: "completed",
+        tool: "shell",
+        sessionID: "ses_bash",
+        input: { command: "make" },
+        result: {
+          output: { output: body + "\n\n" + pointer, exitCode: 1 },
+          content: [
+            { type: "text", text: body + "\n\n" + pointer },
+            { type: "text", text: "Exit code: 1" },
+          ],
+          metadata: { status: "completed", exitCode: 1 },
+        },
+      };
+      await after(shellEvent);
+      assert.equal(shellEvent.result.content.length, 2, "trailing notice block kept");
+      assert.match(shellEvent.result.content[0].text, /^compressed\b/);
+      assert.ok(shellEvent.result.content[0].text.endsWith(pointer), "cut pointer kept in content");
+      assert.deepEqual(shellEvent.result.content[1], { type: "text", text: "Exit code: 1" });
+      assert.match(shellEvent.result.output.output, /compressed/);
+      assert.ok(shellEvent.result.output.output.endsWith(pointer), "cut pointer kept in output");
+      assert.equal(shellEvent.result.output.exitCode, 1);
+
+      const simplePointer = "[1024 cut; full output saved to /tmp/full2.log]";
+      const simpleEvent = {
+        status: "completed",
+        tool: "shell",
+        sessionID: "ses_bash",
+        input: { command: "make" },
+        result: {
+          output: { output: body + "\n" + simplePointer },
+          content: [{ type: "text", text: body + "\n" + simplePointer }],
+          metadata: { status: "completed" },
+        },
+      };
+      await after(simpleEvent);
+      assert.ok(simpleEvent.result.output.output.endsWith(simplePointer));
+      assert.ok(simpleEvent.result.content[0].text.endsWith(simplePointer));
+
+      const runningBody = "y".repeat(3000);
+      const runningEvent = {
+        status: "completed",
+        tool: "shell",
+        sessionID: "ses_bash_running",
+        input: { command: "make" },
+        result: {
+          output: { output: runningBody, shellID: "sh_1" },
+          content: [
+            { type: "text", text: runningBody },
+            { type: "text", text: "Background shell is still running." },
+          ],
+          metadata: { status: "running", shellID: "sh_1" },
+        },
+      };
+      const snapshot = structuredClone(runningEvent.result);
+      await after(runningEvent);
+      assert.deepEqual(runningEvent.result, snapshot, "running shell result untouched");
+    } finally {
+      process.env.PATH = oldPath;
+    }
+    ok("V2 shell filter preserves trailing blocks, running status, and cut pointers");
+  }
+
+  // 4e. Strict read-registry matches resolved relative paths and refreshes by size/mtime.
+  {
+    const loaded = await setupV2("strict", "read-registry-cache");
+    const regPath = path.join(process.env.CLAUDE_CONFIG_DIR, "cave-tools", "read-registry.txt");
+    mkdirSync(path.dirname(regPath), { recursive: true, mode: 0o700 });
+    const absA = path.join(scratch, "registry-a.txt");
+    const absB = path.join(scratch, "registry-b.txt");
+    writeFileSync(regPath, absA + "\n");
+    const before = hook(loaded.hooks, "tool:execute.before");
+    const relA = path.relative(process.cwd(), absA);
+    await before({ tool: "edit", input: { path: relA, oldString: "a", newString: "b" } });
+    writeFileSync(regPath, absA + "\n" + absB + "\n");
+    const relB = path.relative(process.cwd(), absB);
+    await before({ tool: "edit", input: { path: relB, oldString: "a", newString: "b" } });
+    const unread = path.join(scratch, "registry-c.txt");
+    await assert.rejects(
+      async () => before({ tool: "edit", input: { path: path.relative(process.cwd(), unread), oldString: "a", newString: "b" } }),
+      /cave__read/,
+    );
+    ok("strict read-registry resolves relative paths and invalidates cache on size change");
+  }
+
+  // 4f. Code Mode validation errors, object system parts, and awaited setup cleanup.
+  {
+    const { hooks } = await setupV2("enforce", "compact-codemode");
+    const after = hook(hooks, "tool:execute.after");
+    const signature = "(input: {\n- path: string\n}) => Promise<string>";
+    const message = 'Invalid arguments for tool "edit":\n- path: Missing key\n\nExpected input: ' +
+      signature +
+      '\n\nArguments provided:\n' + JSON.stringify({ path: "x", content: "z".repeat(2000) }) +
+      '\n\nUpdate the arguments and call the tool again.';
+    const error = new Error(message);
+    await after({ status: "error", tool: "edit", error });
+    assert.match(error.message, /Expected input:/);
+    assert.match(error.message, /- path: string/);
+    assert.match(error.message, /path: Missing key/);
+    assert.doesNotMatch(error.message, /Arguments provided/);
+
+    const direct = new Error(message);
+    await after({ status: "error", tool: "edit", codemode: true, error: direct });
+    assert.equal(direct.message, message, "Code Mode validation errors skip compaction");
+
+    const contextEvent = { system: [] };
+    await hook(hooks, "session:context")(contextEvent);
+    assert.equal(contextEvent.system.length, 1);
+    assert.equal(typeof contextEvent.system[0], "object");
+    assert.equal(contextEvent.system[0].type, "text");
+    assert.match(contextEvent.system[0].text, /CAVE-TOOLS MODE ACTIVE/);
+
+    const loaded = await loadPlugin("enforce", "cleanup-awaits");
+    const fake = fakeCtx({
+      transform: async (callback) => ({ async dispose() { await Promise.resolve(); } }),
+    });
+    const originalHook = fake.ctx.session.hook;
+    let disposed = false;
+    fake.ctx.session.hook = async (name, callback) => {
+      const reg = await originalHook(name, callback);
+      return {
+        async dispose() {
+          await Promise.resolve();
+          disposed = true;
+        },
+      };
+    };
+    const cleanup = await loaded.mod.default.setup(fake.ctx);
+    assert.equal(typeof cleanup, "function");
+    await cleanup();
+    assert.equal(disposed, true, "async dispose awaited");
+    ok("expected-input errors preserved, Code Mode skipped, system parts object, cleanup awaited");
+  }
+
+  // 4g. OPENCODE_CONFIG_DIR takes precedence for the plugin flag path.
+  {
+    const saved = {
+      xdg: process.env.XDG_CONFIG_HOME,
+      claude: process.env.CLAUDE_CONFIG_DIR,
+      opencode: process.env.OPENCODE_CONFIG_DIR,
+      mode: process.env.CAVE_TOOLS_MODE,
+    };
+    try {
+      const root = path.join(scratch, "config-dir-precedence");
+      const xdg = path.join(root, "xdg");
+      const claude = path.join(root, "claude");
+      const custom = path.join(root, "custom-opencode");
+      mkdirSync(xdg, { recursive: true, mode: 0o700 });
+      mkdirSync(claude, { recursive: true, mode: 0o700 });
+      mkdirSync(custom, { recursive: true, mode: 0o700 });
+      process.env.XDG_CONFIG_HOME = xdg;
+      process.env.CLAUDE_CONFIG_DIR = claude;
+      process.env.OPENCODE_CONFIG_DIR = custom;
+      process.env.CAVE_TOOLS_MODE = "enforce";
+      const mod = await import(pathToFileURL(pluginPath).href + "?case=configdir-" + caseId++);
+      const fake = fakeCtx();
+      await mod.default.setup(fake.ctx);
+      assert.equal(existsSync(path.join(custom, ".cave-tools-active")), true);
+      assert.equal(existsSync(path.join(xdg, "opencode", ".cave-tools-active")), false);
+    } finally {
+      if (saved.xdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = saved.xdg;
+      if (saved.claude === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = saved.claude;
+      if (saved.opencode === undefined) delete process.env.OPENCODE_CONFIG_DIR; else process.env.OPENCODE_CONFIG_DIR = saved.opencode;
+      if (saved.mode === undefined) delete process.env.CAVE_TOOLS_MODE; else process.env.CAVE_TOOLS_MODE = saved.mode;
+    }
+    ok("OPENCODE_CONFIG_DIR takes precedence for plugin config state");
   }
 
   // 5. Distinct requests do not leak deletions into later tool lists.
@@ -409,11 +676,16 @@ try {
     const { hooks } = await setupV2("enforce", "read-hide");
     const original = readDefinition();
     const snapshot = structuredClone(original);
-    const tools = { read: original, "mcp__cave-tools__cave__read": definition(), grep: definition() };
+    const tools = {
+      read: original,
+      "mcp__cave-tools__cave__read": definition(),
+      grep: definition(),
+      "cave-tools_cave__grep": definition(),
+    };
     const event = { system: [], tools };
     await hook(hooks, "session:context")(event);
     assert.equal("read" in tools, false);
-    assert.equal("grep" in tools, true);
+    assert.equal("grep" in tools, false);
     assert.equal("mcp__cave-tools__cave__read" in tools, true);
     assert.deepEqual(original, snapshot, "hiding read does not mutate the shared definition");
     assert.match(textOf(event.system), /cave__read, not read/);

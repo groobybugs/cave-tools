@@ -76,14 +76,10 @@ type Summary struct {
 // defaults must keep that order; unknown (custom) tools sort after them.
 var knownBudgetOrder = []string{"bash", "read", "grep", "web", "find", "ls"}
 
-// BuildCore aggregates lifetime + visible-session stats without the rtk probe
-// or the by-tool table (neither is part of the statusline badge).
-// port of src/statusline.ts:buildStatusCore
-func BuildCore() Summary {
-	compression.PruneDeadSessions()
-	lifetime := compression.GetLifetimeStats()
-	sessions := compression.ListSessionStats(false)
-
+// buildCoreFromData aggregates lifetime + visible-session stats from already
+// fetched rows, without the rtk probe or the by-tool table.
+// port of src/statusline.ts:aggregateStatusCore
+func buildCoreFromData(sessions []storage.SessionStatsRow, lifetime storage.LifetimeStats) Summary {
 	liveSessions := make([]storage.SessionStatsRow, 0, len(sessions))
 	for _, session := range sessions {
 		if rt.IsProcessAlive(int(session.Pid)) {
@@ -181,11 +177,36 @@ func BuildCore() Summary {
 	}
 }
 
+// BuildCore aggregates lifetime + visible-session stats without the rtk probe
+// or the by-tool table (neither is part of the statusline badge).
+// port of src/statusline.ts:buildStatusCore
+func buildCore(prune bool) Summary {
+	if prune {
+		compression.PruneDeadSessions()
+	}
+	lifetime := compression.GetLifetimeStats()
+	sessions := compression.ListSessionStats(false)
+	return buildCoreFromData(sessions, lifetime)
+}
+
+func BuildCore() Summary { return buildCore(true) }
+
 // Build returns the full summary: core aggregates plus the rtk probe and the
 // by-tool table the status renderer needs.
 // port of src/cli.ts:buildStatusSummary
 func Build() Summary {
-	summary := BuildCore()
+	// One listSessionStats call supplies both the active-session core and the
+	// all-session by-tool table.
+	compression.PruneDeadSessions()
+	lifetime := compression.GetLifetimeStats()
+	allSessions := compression.ListSessionStats(true)
+	activeSessions := make([]storage.SessionStatsRow, 0, len(allSessions))
+	for _, session := range allSessions {
+		if session.EndedAt == nil {
+			activeSessions = append(activeSessions, session)
+		}
+	}
+	summary := buildCoreFromData(activeSessions, lifetime)
 	summary.RtkAvailable = compression.IsRtkAvailable()
 
 	// Aggregate by-tool from all sessions (live + ended) for the breakdown
@@ -194,7 +215,7 @@ func Build() Summary {
 	// saved chars, leaving only exact ties implementation-dependent.
 	byToolOrder := []string{}
 	byToolMap := map[string]*ToolBreakdown{}
-	for _, session := range compression.ListSessionStats(true) {
+	for _, session := range allSessions {
 		names := make([]string, 0, len(session.Savings.ByTool))
 		for name := range session.Savings.ByTool {
 			names = append(names, name)
@@ -252,7 +273,7 @@ func Format(summary Summary) string {
 // BuildSuffix is the badge text the CLI would write for the current DB state.
 // port of src/statusline.ts:buildStatuslineSuffix
 func BuildSuffix() string {
-	return Format(BuildCore())
+	return Format(buildCore(false))
 }
 
 // SuffixPath resolves the badge path with the same env/config-dir rules as the
@@ -305,6 +326,9 @@ func Write(suffix string) {
 			return
 		}
 	} else if !os.IsNotExist(err) {
+		return
+	}
+	if existing, err := os.ReadFile(realPath); err == nil && string(existing) == suffix {
 		return
 	}
 

@@ -61,13 +61,16 @@ function isCaveToolsPluginRef(entry) {
 }
 
 function ensureOpencodePluginEntry(config, pluginAbs) {
-  const keys = new Set(['plugin']);
-  if (Array.isArray(config.plugins)) keys.add('plugins');
-  for (const key of keys) {
-    const current = Array.isArray(config[key]) ? config[key] : [];
-    const next = current.filter((item) => !isCaveToolsPluginRef(item));
-    next.push(pluginAbs);
-    config[key] = next;
+  // `plugins` is V2's canonical key. Migrate cave-tools out of legacy `plugin`
+  // instead of writing the same absolute path into both keys.
+  const current = Array.isArray(config.plugins) ? config.plugins : [];
+  const next = current.filter((item) => !isCaveToolsPluginRef(item));
+  next.push(pluginAbs);
+  config.plugins = next;
+  if (Array.isArray(config.plugin)) {
+    const legacy = config.plugin.filter((item) => !isCaveToolsPluginRef(item));
+    if (legacy.length > 0) config.plugin = legacy;
+    else delete config.plugin;
   }
 }
 
@@ -724,6 +727,8 @@ function installCodex() {
 function opencodeConfigDir() {
   // opencode uses ~/.config/opencode on every platform (incl. Windows via
   // os.homedir()), NOT %APPDATA% — same as caveman install.
+  const explicit = process.env.OPENCODE_CONFIG_DIR;
+  if (explicit && explicit.trim()) return explicit.trim();
   if (process.env.XDG_CONFIG_HOME) return path.join(process.env.XDG_CONFIG_HOME, 'opencode');
   return path.join(HOME, '.config', 'opencode');
 }

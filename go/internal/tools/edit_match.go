@@ -66,6 +66,16 @@ type EditResult struct {
 // with one character.
 // port of src/tools/edit-match.ts:normalizeForMatch
 func NormalizeForMatch(value string) string {
+	ascii := true
+	for i := 0; i < len(value); i++ {
+		if value[i] >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return value
+	}
 	value = reNormalizeSingleQuotes.ReplaceAllLiteralString(value, "'")
 	value = reNormalizeDoubleQuotes.ReplaceAllLiteralString(value, `"`)
 	value = reNormalizeDashes.ReplaceAllLiteralString(value, "-")
@@ -79,6 +89,30 @@ func NormalizeForMatch(value string) string {
 // untouched; Go's byte offsets do not, and the unicode tier must map them back
 // before slicing the source.
 func normalizeForMatchWithOffsets(value string) (string, []int) {
+	norm, offsets, identity := normalizeForMatchWithOffsetsFast(value)
+	if identity {
+		offsets = make([]int, len(norm)+1)
+		for i := range offsets {
+			offsets[i] = i
+		}
+	}
+	return norm, offsets
+}
+
+// normalizeForMatchWithOffsetsFast is the allocation-free identity path for
+// pure ASCII input; identity=true means byte offsets equal normalized offsets
+// and offsets is nil.
+func normalizeForMatchWithOffsetsFast(value string) (string, []int, bool) {
+	ascii := true
+	for i := 0; i < len(value); i++ {
+		if value[i] >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return value, nil, true
+	}
 	norm := NormalizeForMatch(value)
 	offsets := make([]int, 0, len(norm)+1)
 	vi := 0
@@ -96,7 +130,7 @@ func normalizeForMatchWithOffsets(value string) (string, []int) {
 		offsets = append(offsets, vi)
 	}
 	offsets = append(offsets, len(value))
-	return norm, offsets
+	return norm, offsets, false
 }
 
 // FindOccurrences returns the non-overlapping occurrences of search (upstream
@@ -222,8 +256,18 @@ func FindLineOccurrences(content, search string) []EditSpan {
 // none/tie.
 // port of src/tools/edit-match.ts:lineEnding
 func LineEnding(text, fallback string) string {
-	crlfCount := strings.Count(text, crlf)
-	lfCount := strings.Count(text, "\n") - crlfCount
+	crlfCount := 0
+	lfCount := 0
+	for i := 0; i < len(text); i++ {
+		if text[i] != '\n' {
+			continue
+		}
+		if i > 0 && text[i-1] == '\r' {
+			crlfCount++
+		} else {
+			lfCount++
+		}
+	}
 	if crlfCount == lfCount {
 		return fallback
 	}
@@ -238,6 +282,13 @@ func LineEnding(text, fallback string) string {
 // the place of; -1 means no counterpart (TS undefined).
 // port of src/tools/edit-match.ts:alignLines
 func AlignLines(before, after []string) []int {
+	if uint64(len(before)+1)*uint64(len(after)+1) > 4_000_000 {
+		result := make([]int, len(after))
+		for i := range result {
+			result[i] = -1
+		}
+		return result
+	}
 	width := len(after) + 1
 	table := make([]uint32, (len(before)+1)*width)
 	for i := len(before) - 1; i >= 0; i-- {
@@ -368,24 +419,36 @@ type MatchViewResult struct {
 // unicode-normalized, then trailing-whitespace line window.
 // port of src/tools/edit-match.ts:matchView
 func MatchView(source, oldString, newString string) MatchViewResult {
-	view := strings.ReplaceAll(source, crlf, "\n")
+	view := source
 	removed := []int{}
-	for index, match := range reCRLF.FindAllStringIndex(source, -1) {
-		removed = append(removed, match[0]-index)
+	fileEnding := "\n"
+	if strings.Contains(source, "\r") {
+		view = strings.ReplaceAll(source, crlf, "\n")
+		for index, match := range reCRLF.FindAllStringIndex(source, -1) {
+			removed = append(removed, match[0]-index)
+		}
+		fileEnding = LineEnding(source, "\n")
 	}
-	fileEnding := LineEnding(source, "\n")
-	search := strings.ReplaceAll(oldString, crlf, "\n")
-	replacement := strings.ReplaceAll(newString, crlf, "\n")
+	search := oldString
+	if strings.Contains(oldString, "\r") {
+		search = strings.ReplaceAll(oldString, crlf, "\n")
+	}
+	replacement := newString
+	if strings.Contains(newString, "\r") {
+		replacement = strings.ReplaceAll(newString, crlf, "\n")
+	}
 
 	exact := FindOccurrences(view, search)
 	// These one-to-one mappings preserve offsets into the LF view.
 	unicode := []EditSpan{}
 	if len(exact) == 0 {
-		normView, offsets := normalizeForMatchWithOffsets(view)
+		normView, offsets, identity := normalizeForMatchWithOffsetsFast(view)
 		normSearch := NormalizeForMatch(search)
 		unicode = FindOccurrences(normView, normSearch)
-		for i := range unicode {
-			unicode[i] = EditSpan{Start: offsets[unicode[i].Start], End: offsets[unicode[i].End]}
+		if !identity {
+			for i := range unicode {
+				unicode[i] = EditSpan{Start: offsets[unicode[i].Start], End: offsets[unicode[i].End]}
+			}
 		}
 	}
 	trailing := []EditSpan{}

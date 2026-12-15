@@ -15,8 +15,11 @@
 package read
 
 import (
+	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,26 +101,9 @@ func startsWith(bytes []byte, prefix []byte) bool {
 	return true
 }
 
-// sniffImageMime inspects magic bytes, falling back to the extension mime.
-// port of src/tools/read.ts:sniffImageMime
-func sniffImageMime(filePath string, ext string) (string, bool) {
-	if ext == ".svg" {
-		mime, ok := imageMIME[ext]
-		return mime, ok
-	}
-	extensionMime, hasExtensionMime := imageMIME[ext]
-	handle, err := os.Open(filePath)
-	if err != nil {
-		return extensionMime, hasExtensionMime
-	}
-	defer handle.Close()
-
-	buffer := make([]byte, 16)
-	bytesRead, readErr := handle.Read(buffer)
-	if readErr != nil && readErr != io.EOF {
-		return extensionMime, hasExtensionMime
-	}
-	bytes := buffer[:bytesRead]
+// detectImageMagic inspects image magic bytes.
+// port of src/tools/read.ts:detectImageMagic
+func detectImageMagic(bytes []byte) (string, bool) {
 	if startsWith(bytes, []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}) {
 		return "image/png", true
 	}
@@ -129,6 +115,37 @@ func sniffImageMime(filePath string, ext string) (string, bool) {
 	}
 	if len(bytes) >= 12 && startsWith(bytes, []byte{0x52, 0x49, 0x46, 0x46}) && startsWith(bytes[8:], []byte{0x57, 0x45, 0x42, 0x50}) {
 		return "image/webp", true
+	}
+	return "", false
+}
+
+// readHeader reads up to maxBytes from the start of a file, returning an
+// empty slice when the file cannot be read (the normal read path reports it).
+// port of src/tools/read.ts:readHeader
+func readHeader(filePath string, maxBytes int) []byte {
+	handle, err := os.Open(filePath)
+	if err != nil {
+		return []byte{}
+	}
+	defer handle.Close()
+	buffer := make([]byte, maxBytes)
+	bytesRead, readErr := handle.Read(buffer)
+	if readErr != nil && readErr != io.EOF {
+		return []byte{}
+	}
+	return buffer[:bytesRead]
+}
+
+// sniffImageMime inspects magic bytes, falling back to the extension mime.
+// port of src/tools/read.ts:sniffImageMime
+func sniffImageMime(filePath string, ext string) (string, bool) {
+	if ext == ".svg" {
+		mime, ok := imageMIME[ext]
+		return mime, ok
+	}
+	extensionMime, hasExtensionMime := imageMIME[ext]
+	if mime, ok := detectImageMagic(readHeader(filePath, 16)); ok {
+		return mime, true
 	}
 	return extensionMime, hasExtensionMime
 }
@@ -160,33 +177,21 @@ func decodeUTF8Strict(bytes []byte) (string, bool) {
 	return strings.TrimPrefix(string(bytes), bom), true
 }
 
-// isBinaryFile detects binary content: known binary extensions short-circuit;
-// otherwise the first 4 KB are sniffed for a NUL byte or a high ratio of
-// non-printable bytes.
-// port of src/tools/read.ts:isBinaryFile
-func isBinaryFile(filePath string, ext string) bool {
+// isBinaryHeader detects binary content from one 4 KB header read. Known
+// binary extensions short-circuit; otherwise a NUL byte or a high ratio of
+// non-printable bytes marks the file binary.
+// port of src/tools/read.ts:isBinaryHeader
+func isBinaryHeader(bytes []byte, ext string) bool {
 	if _, ok := binaryExtensions[ext]; ok {
 		return true
 	}
-
-	handle, err := os.Open(filePath)
-	if err != nil {
-		return false
-	}
-	defer handle.Close()
-
-	buffer := make([]byte, 4096)
-	bytesRead, readErr := handle.Read(buffer)
-	if readErr != nil && readErr != io.EOF {
-		return false
-	}
-	if bytesRead == 0 {
+	if len(bytes) == 0 {
 		return false
 	}
 
 	nonPrintable := 0
-	for i := 0; i < bytesRead; i++ {
-		byteValue := buffer[i]
+	for i := 0; i < len(bytes); i++ {
+		byteValue := bytes[i]
 		if byteValue == 0 {
 			return true
 		}
@@ -195,7 +200,221 @@ func isBinaryFile(filePath string, ext string) bool {
 			nonPrintable++
 		}
 	}
-	return float64(nonPrintable)/float64(bytesRead) > 0.3
+	return float64(nonPrintable)/float64(len(bytes)) > 0.3
+}
+
+func isIncompleteUTF8Tail(tail []byte) bool {
+	length := len(tail)
+	if length == 0 || length > 3 {
+		return false
+	}
+	b0 := tail[0]
+	if b0 >= 0xC2 && b0 <= 0xDF {
+		return length == 1
+	}
+	if b0 >= 0xE0 && b0 <= 0xEF {
+		if length > 2 {
+			return false
+		}
+		if length == 2 {
+			b1 := tail[1]
+			if b1 < 0x80 || b1 > 0xBF {
+				return false
+			}
+			if b0 == 0xE0 && b1 < 0xA0 {
+				return false
+			}
+			if b0 == 0xED && b1 > 0x9F {
+				return false
+			}
+		}
+		return true
+	}
+	if b0 >= 0xF0 && b0 <= 0xF4 {
+		if length > 3 {
+			return false
+		}
+		if length >= 2 {
+			b1 := tail[1]
+			if b1 < 0x80 || b1 > 0xBF {
+				return false
+			}
+			if b0 == 0xF0 && b1 < 0x90 {
+				return false
+			}
+			if b0 == 0xF4 && b1 > 0x8F {
+				return false
+			}
+		}
+		if length == 3 {
+			b2 := tail[2]
+			if b2 < 0x80 || b2 > 0xBF {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// validateUTF8Chunk validates a raw chunk while carrying an incomplete UTF-8
+// prefix across chunk boundaries.
+func validateUTF8Chunk(chunk []byte, pending []byte) ([]byte, bool) {
+	data := chunk
+	if len(pending) > 0 {
+		data = append(append([]byte{}, pending...), chunk...)
+	}
+	if utf8.Valid(data) {
+		return nil, true
+	}
+	maxTail := 3
+	if len(data) < maxTail {
+		maxTail = len(data)
+	}
+	for take := 1; take <= maxTail; take++ {
+		tail := data[len(data)-take:]
+		if isIncompleteUTF8Tail(tail) && utf8.Valid(data[:len(data)-take]) {
+			carried := append([]byte{}, tail...)
+			return carried, true
+		}
+	}
+	return nil, false
+}
+
+// readBoundedSlice streams a large file, validates strict UTF-8, hashes the
+// raw bytes, and keeps only the selected lines (clipped/capped) instead of
+// decoding and splitting the entire file.
+// port of src/tools/read.ts:readBoundedSlice
+func readBoundedSlice(filePath string, offset float64, limit float64) (string, selectResult, error) {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return "", selectResult{}, err
+	}
+	defer file.Close()
+
+	hasher := sha256.New()
+	reader := bufio.NewReaderSize(file, 64*1024)
+	start := math.Max(0, offset-1)
+	endExclusive := start + limit
+	raw := make([]string, 0, 16)
+	bytes := 0
+	truncatedByBytes := false
+	byteCap := false
+	totalLines := 0
+	lineIndex := 0
+	lastEndedWithNewline := false
+	selectionFinished := false
+	hasMoreLines := false
+	var pending []byte
+	chunkBuf := make([]byte, 64*1024)
+
+	processLine := func(lineBytes []byte) error {
+		if lineIndex == 0 && len(lineBytes) >= 3 && lineBytes[0] == 0xEF && lineBytes[1] == 0xBB && lineBytes[2] == 0xBF {
+			lineBytes = lineBytes[3:]
+		}
+		if !utf8.Valid(lineBytes) {
+			return errors.New("File is not valid UTF-8: " + filePath)
+		}
+		idx := float64(lineIndex)
+		if idx >= start && idx < endExclusive && !byteCap {
+			line := string(lineBytes)
+			if utf16Len(line) > maxLineLength {
+				line = utf16Prefix(line, maxLineLength) + "..."
+			}
+			size := len(line)
+			if len(raw) > 0 {
+				size++
+			}
+			if bytes+size > maxBytes {
+				truncatedByBytes = true
+				byteCap = true
+			} else {
+				bytes += size
+				raw = append(raw, line)
+			}
+		}
+		totalLines++
+		lineIndex++
+		return nil
+	}
+
+	for {
+		if selectionFinished {
+			n, readErr := reader.Read(chunkBuf)
+			if n > 0 {
+				chunk := chunkBuf[:n]
+				hasher.Write(chunk)
+				carried, ok := validateUTF8Chunk(chunk, pending)
+				if !ok {
+					return "", selectResult{}, errors.New("File is not valid UTF-8: " + filePath)
+				}
+				pending = carried
+			}
+			if readErr != nil {
+				if readErr == io.EOF {
+					if len(pending) > 0 {
+						return "", selectResult{}, errors.New("File is not valid UTF-8: " + filePath)
+					}
+					break
+				}
+				return "", selectResult{}, readErr
+			}
+			continue
+		}
+
+		data, readErr := reader.ReadBytes('\n')
+		if len(data) > 0 {
+			hasher.Write(data)
+			lineBytes := data
+			lineEndedWithNewline := false
+			if lineBytes[len(lineBytes)-1] == '\n' {
+				lineBytes = lineBytes[:len(lineBytes)-1]
+				lastEndedWithNewline = true
+				lineEndedWithNewline = true
+			} else {
+				lastEndedWithNewline = false
+			}
+			if err := processLine(lineBytes); err != nil {
+				return "", selectResult{}, err
+			}
+			if byteCap {
+				selectionFinished = true
+			} else if float64(lineIndex) >= endExclusive {
+				selectionFinished = true
+				if lineEndedWithNewline {
+					hasMoreLines = true
+				}
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				if len(data) == 0 && (totalLines == 0 || lastEndedWithNewline) {
+					if err := processLine([]byte{}); err != nil {
+						return "", selectResult{}, err
+					}
+				}
+				break
+			}
+			return "", selectResult{}, readErr
+		}
+	}
+
+	startValue := 0
+	if start <= float64(math.MaxInt32) {
+		startValue = int(start)
+	}
+	lastReadLine := startValue + len(raw)
+	contentHash := hex.EncodeToString(hasher.Sum(nil))
+	if len(raw) == 0 && offset != 1 {
+		return contentHash, selectResult{body: "", lastReadLine: lastReadLine, truncated: false, truncatedByBytes: truncatedByBytes}, nil
+	}
+	body := strings.Join(raw, "\n")
+	return contentHash, selectResult{
+		body:             body,
+		lastReadLine:     lastReadLine,
+		truncated:        hasMoreLines || lastReadLine < totalLines || truncatedByBytes,
+		truncatedByBytes: truncatedByBytes,
+	}, nil
 }
 
 // suggestPaths builds a "did you mean" hint for a missing path.
@@ -426,7 +645,14 @@ var Tool = types.ToolDefinition{
 // returned as an isError result.
 // port of src/tools/read.ts:readTool.handler
 func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, error) {
-	filePath, isPath := args["file_path"].(string)
+	rawPath, hasPath := args["file_path"]
+	if !hasPath || rawPath == nil {
+		if rawAlias, ok := args["path"]; ok {
+			rawPath = rawAlias
+			hasPath = true
+		}
+	}
+	filePath, isPath := rawPath.(string)
 	if !isPath || strings.TrimSpace(filePath) == "" {
 		return errorResult("file_path must be a non-empty string. Retry cave__read with file_path, not path."), nil
 	}
@@ -450,7 +676,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		sessionID = jsString(raw)
 	}
 
-	ext := nodeExtname(filePath)
+	ext := jsre.ToLowerJS(nodeExtname(filePath))
 	mediaDeliveryKey := "media:" + orUnknown(ext)
 
 	fileStat, statErr := os.Stat(filePath)
@@ -460,7 +686,26 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		}
 	}
 
-	if imageMime, isImage := sniffImageMime(filePath, ext); isImage {
+	_, isImageExt := imageMIME[ext]
+	imageMime := ""
+	isImage := false
+	isPdf := ext == ".pdf"
+	var headerBytes []byte
+	hasHeader := false
+
+	if isImageExt {
+		imageMime, isImage = sniffImageMime(filePath, ext)
+	} else if ext == "" {
+		headerBytes = readHeader(filePath, 4096)
+		hasHeader = true
+		if mime, ok := detectImageMagic(headerBytes); ok {
+			imageMime, isImage = mime, true
+		} else if startsWith(headerBytes, []byte{0x25, 0x50, 0x44, 0x46, 0x2d}) {
+			isPdf = true
+		}
+	}
+
+	if isImage {
 		imageError := func(err error) types.ToolResult {
 			return errorResult("Error reading image: " + nodeErrorMessage(err))
 		}
@@ -486,7 +731,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 			if err != nil {
 				return imageError(err), nil
 			}
-			updateFileCache(ctx, filePath, sessionID, mediaDeliveryKey, svgHash, mtimeMillis(imageStat), utf16Len(svg), []byte(svg))
+			updateFileCache(ctx, filePath, sessionID, mediaDeliveryKey, svgHash, mtimeMillis(imageStat), utf16Len(svg), nil)
 			return textResult(svg), nil
 		}
 
@@ -495,11 +740,11 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 			return imageError(err), nil
 		}
 		data := base64.StdEncoding.EncodeToString(buffer)
-		updateFileCache(ctx, filePath, sessionID, mediaDeliveryKey, compression.HashContent(buffer), mtimeMillis(imageStat), len(data), buffer)
+		updateFileCache(ctx, filePath, sessionID, mediaDeliveryKey, compression.HashContent(buffer), mtimeMillis(imageStat), len(data), nil)
 		return types.ToolResult{Content: []types.Content{types.Image(data, imageMime)}}, nil
 	}
 
-	if ext == ".pdf" {
+	if isPdf {
 		pdfError := func(err error) types.ToolResult {
 			return errorResult("Error reading PDF: " + nodeErrorMessage(err))
 		}
@@ -520,12 +765,20 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 			return pdfError(err), nil
 		}
 		blob := base64.StdEncoding.EncodeToString(buffer)
-		updateFileCache(ctx, filePath, sessionID, mediaDeliveryKey, compression.HashContent(buffer), mtimeMillis(pdfStat), len(blob), buffer)
+		updateFileCache(ctx, filePath, sessionID, mediaDeliveryKey, compression.HashContent(buffer), mtimeMillis(pdfStat), len(blob), nil)
 		return types.ToolResult{Content: []types.Content{types.ResourceBlock("file://"+filePath, "application/pdf", blob)}}, nil
 	}
 
-	// Guard every text path against binary content.
-	if isBinaryFile(filePath, ext) {
+	// Guard every text path against binary content. Reuse the extensionless
+	// header read and do a single 4 KB open for other non-binary extensions.
+	if !hasHeader {
+		if _, isBinaryExt := binaryExtensions[ext]; isBinaryExt {
+			headerBytes = []byte{}
+		} else {
+			headerBytes = readHeader(filePath, 4096)
+		}
+	}
+	if isBinaryHeader(headerBytes, ext) {
 		return errorResult("Cannot read binary file: " + filePath), nil
 	}
 
@@ -533,8 +786,10 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 	// received is snapshotted: answer with a diff when it changed. Checked
 	// before the recently-edited bypass on purpose — a diff is lossless, and
 	// re-reading right after an edit is where it saves the most.
+	hadPrevSnapshot := false
 	if mode == "full" && offset == 1 && !lineNumbers && !force && !compression.IsSubagentContext(ctx) {
 		if previous := compression.GetSnapshot(sessionID, filePath); previous != nil {
+			hadPrevSnapshot = true
 			// Errors fall through; the normal path reports read errors.
 			if content, contentHash, err := readUtf8StrictSnapshot(filePath); err == nil {
 				if contentHash != previous.Hash {
@@ -546,7 +801,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 						if diff != nil && float64(utf16Len(*diff)) < diffMaxRatio*float64(utf16Len(content)) {
 							text := diffHeader + "\n" + *diff
 							compression.RememberSnapshot(sessionID, filePath, contentHash, content)
-							updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(text), []byte(content))
+							updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(text), nil)
 							compression.RecordRead(ctx, filePath, false, int64(utf16Len(text)))
 							return textResult(text), nil
 						}
@@ -571,7 +826,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		}
 		text := sel.body + truncationHint(sel)
 		rememberIfFull(sessionID, filePath, contentHash, content, sel, offset, lineNumbers)
-		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(text), []byte(content))
+		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(text), nil)
 		compression.RecordRead(ctx, filePath, false, int64(utf16Len(text)))
 		return textResult(text), nil
 	}
@@ -580,6 +835,29 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		stub := compression.ReadStubFor(filePath, sessionID)
 		compression.RecordRead(ctx, filePath, false, int64(utf16Len(stub)))
 		return textResult(stub), nil
+	}
+
+	useStreaming := mode == "full" && !lineNumbers && !force &&
+		!compression.IsSubagentContext(ctx) && !hadPrevSnapshot &&
+		!math.IsNaN(offset) && !math.IsInf(offset, 0) && offset == math.Trunc(offset) &&
+		!math.IsNaN(limit) && !math.IsInf(limit, 0) && limit == math.Trunc(limit) &&
+		limit > 0 && offset >= 1 &&
+		fileStat != nil && fileStat.Size() > int64(compression.MaxSnapshotFileBytes)+4
+
+	if useStreaming {
+		contentHash, sel, err := readBoundedSlice(filePath, offset, limit)
+		if err != nil {
+			return errorResult(formatReadError(err, filePath)), nil
+		}
+		if sel.body == "" && offset != 1 {
+			return errorResult(fmt.Sprintf("Offset %s is out of range", jsNumberString(offset))), nil
+		}
+		if compression.FitsBudget(sel.body, "read", maxBytes) {
+			outText := sel.body + truncationHint(sel)
+			updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(outText), nil)
+			compression.RecordRead(ctx, filePath, false, int64(utf16Len(outText)))
+			return textResult(outText), nil
+		}
 	}
 
 	content, contentHash, err := readUtf8StrictSnapshot(filePath)
@@ -595,7 +873,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		}
 		compressed := compression.ApplyBudget(ctx, output, "read")
 		wasCompressed := utf16Len(compressed) < utf16Len(output)
-		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(compressed), []byte(content))
+		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(compressed), nil)
 		compression.RecordRead(ctx, filePath, wasCompressed, int64(utf16Len(compressed)))
 		return textResult(compressed), nil
 	}
@@ -608,7 +886,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		}
 		compressed := compression.ApplyBudget(ctx, output, "read")
 		wasCompressed := utf16Len(compressed) < utf16Len(output)
-		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(compressed), []byte(content))
+		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(compressed), nil)
 		compression.RecordRead(ctx, filePath, wasCompressed, int64(utf16Len(compressed)))
 		return textResult(compressed), nil
 	}
@@ -661,14 +939,14 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 
 	if skipPipeline {
 		rememberIfFull(sessionID, filePath, contentHash, content, sel, offset, lineNumbers)
-		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(outText), []byte(content))
+		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(outText), nil)
 		compression.RecordRead(ctx, filePath, false, int64(utf16Len(outText)))
 		return textResult(outText), nil
 	}
 
 	compressed := compression.ApplyBudget(ctx, outText, "read")
 	wasCompressed := utf16Len(compressed) < utf16Len(sel.body)
-	updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(compressed), []byte(content))
+	updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(compressed), nil)
 	compression.RecordRead(ctx, filePath, wasCompressed, int64(utf16Len(compressed)))
 	return textResult(compressed), nil
 }

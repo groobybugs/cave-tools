@@ -129,7 +129,9 @@ export async function startDaemon(): Promise<void> {
           reply({ id, result: { buildId: build, pid: process.pid } });
           return;
         case "list":
-          reply({ id, result: { tools: JSON.parse(JSON.stringify(allTools)) } });
+          // JSON.stringify on the wire already snapshots the static array; no
+          // need to deep-clone it here on every request.
+          reply({ id, result: { tools: allTools } });
           return;
         case "shutdown":
           reply({ id, result: { ok: true } });

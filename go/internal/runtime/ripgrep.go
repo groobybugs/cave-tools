@@ -229,7 +229,11 @@ func RgFiles(ctx context.Context, cwd, pattern string, limit float64, hidden boo
 	if hidden {
 		args = append(args, "--hidden")
 	}
-	args = append(args, "--glob="+pattern, "--glob=!**/.git/**", ".")
+	args = append(args, "--glob="+pattern)
+	if !hidden {
+		args = append(args, "--glob=!**/.*")
+	}
+	args = append(args, "--glob=!**/.git/**", ".")
 	result := spawnBin(ctx, rg, args, cwd)
 	if result.Err != nil {
 		return findWithNode(cwd, pattern, limit, hidden), nil
@@ -352,12 +356,9 @@ func RgGrep(ctx context.Context, input RgGrepInput) (RgGrepResult, error) {
 	}, nil
 }
 
-// port of src/runtime/ripgrep.ts:readLineWindow
-//
-// line and lineContext are JS numbers. A fractional context makes `current`
-// fractional: TS then reads lines[current - 1] (an undefined array property),
-// so the text is empty and the emitted line number keeps its fraction.
-func ReadLineWindow(filePath string, line float64, lineContext float64) ([]LineWindow, error) {
+// ReadWindowLines reads and splits a file for context windows.
+// port of src/runtime/ripgrep.ts:readWindowLines
+func ReadWindowLines(filePath string) ([]string, error) {
 	content, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, err
@@ -365,8 +366,16 @@ func ReadLineWindow(filePath string, line float64, lineContext float64) ([]LineW
 	text := DecodeUTF8Replace(content)
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
-	lines := strings.Split(text, "\n")
+	return strings.Split(text, "\n"), nil
+}
 
+// LineWindowFromLines builds the context window around line from split lines.
+// port of src/runtime/ripgrep.ts:lineWindowFromLines
+//
+// line and lineContext are JS numbers. A fractional context makes `current`
+// fractional: TS then reads lines[current - 1] (an undefined array property),
+// so the text is empty and the emitted line number keeps its fraction.
+func LineWindowFromLines(lines []string, line float64, lineContext float64) []LineWindow {
 	start := math.Max(1, line-lineContext)
 	end := math.Min(float64(len(lines)), line+lineContext)
 	result := []LineWindow{}
@@ -380,7 +389,16 @@ func ReadLineWindow(filePath string, line float64, lineContext float64) ([]LineW
 		}
 		result = append(result, LineWindow{Line: current, Text: raw, Match: current == line})
 	}
-	return result, nil
+	return result
+}
+
+// port of src/runtime/ripgrep.ts:readLineWindow
+func ReadLineWindow(filePath string, line float64, lineContext float64) ([]LineWindow, error) {
+	lines, err := ReadWindowLines(filePath)
+	if err != nil {
+		return nil, err
+	}
+	return LineWindowFromLines(lines, line, lineContext), nil
 }
 
 // jsNumberString formats a float like ECMAScript Number::toString(10) for the

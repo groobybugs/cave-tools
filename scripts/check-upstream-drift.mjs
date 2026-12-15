@@ -1,26 +1,49 @@
 #!/usr/bin/env node
 // check-upstream-drift.mjs — compare cave-tools behavior constants against
-// upstream sst/opencode at a given ref (default v2.0.7).
+// upstream anomalyco/opencode at a given ref (default c2f410b9cf).
 //
-// Read-only: fetches raw files from GitHub, compares against local sources.
-// Usage: node scripts/check-upstream-drift.mjs [ref]
+// Read-only: fetches raw files from GitHub (or reads a local checkout), then
+// compares against local sources.
+// Usage: node scripts/check-upstream-drift.mjs [ref] [--local <opencode-checkout>]
 // Exit code: 0 = no drift, 1 = drift found or fetch failed.
 
-import { readFileSync } from "fs";
+import { existsSync, readFileSync, statSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 
-const ref = process.argv[2] || "v2.0.7";
-const BASE = `https://raw.githubusercontent.com/sst/opencode/${ref}/`;
+let ref = "c2f410b9cf";
+let localRoot = null;
+const args = process.argv.slice(2);
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === "--local") {
+    localRoot = args[++i] || null;
+  } else if (arg.startsWith("--local=")) {
+    localRoot = arg.slice("--local=".length);
+  } else if (!arg.startsWith("-") && existsSync(arg) && statSync(arg).isDirectory()) {
+    localRoot = arg;
+  } else {
+    ref = arg;
+  }
+}
+if (localRoot && !existsSync(localRoot)) {
+  console.error(`--local checkout not found: ${localRoot}`);
+  process.exit(1);
+}
+const BASE = `https://raw.githubusercontent.com/anomalyco/opencode/${ref}/`;
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 const upstreamCache = new Map();
 
 async function upstream(path) {
   if (!upstreamCache.has(path)) {
-    const res = await fetch(BASE + path);
-    if (!res.ok) throw new Error(`fetch ${path}: HTTP ${res.status}`);
-    upstreamCache.set(path, res.text());
+    if (localRoot) {
+      upstreamCache.set(path, readFileSync(join(localRoot, path), "utf-8"));
+    } else {
+      const res = await fetch(BASE + path);
+      if (!res.ok) throw new Error(`fetch ${path}: HTTP ${res.status}`);
+      upstreamCache.set(path, res.text());
+    }
   }
   return upstreamCache.get(path);
 }
@@ -104,7 +127,18 @@ await valueCheck("read max lines", RFS, /MAX_READ_LINES\s*=\s*([\d_]+)/, "src/to
 });
 await valueCheck("read max bytes", RFS, /MAX_READ_BYTES\s*=\s*([\d_\s*]+)/, "src/tools/read.ts", /const MAX_BYTES\s*=\s*([\d_\s*]+);/);
 await valueCheck("media ingest bytes", RFS, /MAX_MEDIA_INGEST_BYTES\s*=\s*([\d_\s*]+)/, "src/tools/read.ts", /const MAX_IMAGE_BYTES\s*=\s*([\d_\s*]+);/);
-await valueCheck("read max line length", RFS, /MAX_LINE_LENGTH\s*=\s*([\d_]+)/, "src/tools/read.ts", /const MAX_LINE_LENGTH\s*=\s*(\d+);/);
+// Upstream replaced MAX_LINE_LENGTH with EXCERPT_CHARS + oversized-line
+// metadata; cave's 2,000-char line clip is the intentional equivalent.
+await valueCheck(
+  "read excerpt chars / line clip",
+  RFS,
+  /EXCERPT_CHARS\s*=\s*([\d_]+)/,
+  "src/tools/read.ts",
+  /const MAX_LINE_LENGTH\s*=\s*(\d+);/,
+);
+await markerCheck("read oversized-line metadata", RFS, {
+  must: [/OversizedLine/],
+});
 await valueCheck("shell default timeout ms", "packages/core/src/tool/plugin/shell.ts", /DEFAULT_TIMEOUT_MS\s*=\s*([\d_\s*]+)/, "src/tools/bash.ts", /const DEFAULT_TIMEOUT\s*=\s*([\d_\s*]+);/);
 await valueCheck(
   "webfetch user agent",
@@ -121,7 +155,7 @@ await valueCheck("webfetch max timeout s", "packages/core/src/tool/plugin/webfet
 await markerCheck("edit matching tiers", "packages/core/src/tool/plugin/edit.ts", {
   must: [/findOccurrences/, /normalizeForMatch/, /findLineOccurrences/],
   mustNot: [/BlockAnchorReplacer/, /WhitespaceNormalizedReplacer/],
-  caveFile: "src/tools/replacers.ts",
+  caveFile: "src/tools/edit-match.ts",
   caveMust: [/findOccurrences/, /normalizeForMatch/, /findLineOccurrences/],
 });
 await markerCheck("glob hidden param", "packages/core/src/tool/plugin/glob.ts", {
@@ -143,6 +177,9 @@ await markerCheck("patch move support", "packages/core/src/tool/plugin/patch.ts"
   must: [/moveTarget/],
   caveFile: "src/tools/apply-patch.ts",
   caveMust: [/move/],
+});
+await markerCheck("mcp session id meta key", "packages/core/src/mcp/client.ts", {
+  must: [/["']ai\.opencode\/sessionID["']/],
 });
 
 const drifted = results.filter((r) => !r.ok);

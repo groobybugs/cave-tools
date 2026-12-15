@@ -12,52 +12,59 @@ const MAX_TOTAL_LINES = 50_000;
 export class Codebook {
   private entries: CodebookEntry[] = [];
   private patternToId = new Map<string, string>();
-  private files: { path: string; content: string }[] = [];
   private nextId = 0;
+  private totalLines = 0;
+  private docCount = 0;
+  private sealed = false;
+  private termFreq = new Map<string, number>();
+  private docFreq = new Map<string, number>();
+  private order: string[] = [];
 
   addFile(path: string, content: string): void {
-    this.files.push({ path, content });
-    if (this.files.length >= MIN_DOCUMENT_FREQUENCY) {
-      this.rebuild();
+    void path;
+    if (this.sealed) return;
+    const lines = content.split("\n");
+    if (this.totalLines + lines.length > MAX_TOTAL_LINES) {
+      this.sealed = true;
+      this.termFreq.clear();
+      this.docFreq.clear();
+      this.order = [];
+      return;
     }
-  }
+    this.totalLines += lines.length;
 
-  private rebuild(): void {
-    const totalLines = this.files.reduce(
-      (sum, f) => sum + f.content.split("\n").length,
-      0,
-    );
-    if (totalLines > MAX_TOTAL_LINES) return;
-
-    const docFreq = new Map<string, Set<number>>();
-    const termFreq = new Map<string, number>();
-
-    for (let docIdx = 0; docIdx < this.files.length; docIdx++) {
-      const { content } = this.files[docIdx];
-      const seenInDoc = new Set<string>();
-
-      for (const line of content.split("\n")) {
-        const normalized = this.normalizeLine(line);
-        if (normalized.length < MIN_PATTERN_LENGTH) continue;
-
-        termFreq.set(normalized, (termFreq.get(normalized) ?? 0) + 1);
-
-        if (!seenInDoc.has(normalized)) {
-          seenInDoc.add(normalized);
-          const docs = docFreq.get(normalized) ?? new Set();
-          docs.add(docIdx);
-          docFreq.set(normalized, docs);
+    const seenInDoc = new Set<string>();
+    for (const line of lines) {
+      const normalized = this.normalizeLine(line);
+      if (normalized.length < MIN_PATTERN_LENGTH) continue;
+      this.termFreq.set(normalized, (this.termFreq.get(normalized) ?? 0) + 1);
+      if (!seenInDoc.has(normalized)) {
+        seenInDoc.add(normalized);
+        const docs = this.docFreq.get(normalized);
+        if (docs === undefined) {
+          this.docFreq.set(normalized, 1);
+          this.order.push(normalized);
+        } else {
+          this.docFreq.set(normalized, docs + 1);
         }
       }
     }
 
+    this.docCount++;
+    if (this.docCount >= MIN_DOCUMENT_FREQUENCY) {
+      this.rebuildFromIndex();
+    }
+  }
+
+  private rebuildFromIndex(): void {
     const candidates: Array<{ pattern: string; freq: number; df: number }> = [];
-    for (const [pattern, docs] of docFreq) {
-      if (docs.size >= MIN_DOCUMENT_FREQUENCY) {
+    for (const pattern of this.order) {
+      const df = this.docFreq.get(pattern) ?? 0;
+      if (df >= MIN_DOCUMENT_FREQUENCY) {
         candidates.push({
           pattern,
-          freq: termFreq.get(pattern) ?? 0,
-          df: docs.size,
+          freq: this.termFreq.get(pattern) ?? 0,
+          df,
         });
       }
     }

@@ -3895,7 +3895,7 @@ process.exit(1);
         console.log(JSON.stringify([
           await run('bash', { command: 'ls -la' }),
           await run('bash', { command: 'vim x' }),
-          await run('webfetch', { command: 'ls' }),
+          await run('todowrite', { command: 'ls' }),
         ]));`], { encoding: "utf8", env: { ...env, XDG_CONFIG_HOME: xdg, CAVE_TOOLS_MODE: "enforce" } });
       assert.equal(oc.status, 0, oc.stderr);
       assert.deepEqual(JSON.parse(oc.stdout.trim().split("\n").pop()), [

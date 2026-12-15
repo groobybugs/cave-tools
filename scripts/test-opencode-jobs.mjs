@@ -70,6 +70,7 @@ function makeFixture(tag, mode = "off") {
   copyFileSync(sourcePlugin, path.join(pluginDir, "plugin.js"));
   copyFileSync(sourceConfig, path.join(pluginDir, "cave-tools-config.cjs"));
   writeFileSync(path.join(pluginDir, "job-notify.mjs"), notifyStub, { mode: 0o600 });
+  delete process.env.OPENCODE_CONFIG_DIR;
   process.env.XDG_CONFIG_HOME = xdg;
   process.env.CLAUDE_CONFIG_DIR = claude;
   process.env.CAVE_TOOLS_MODE = mode;
@@ -79,17 +80,20 @@ function makeFixture(tag, mode = "off") {
   };
 }
 
-function fakeCtx() {
+function fakeCtx(options = {}) {
   const hooks = new Map();
+  const session = {
+    hook: async (name, callback) => {
+      if (options.rejectHook === name) throw new Error("unknown hook: " + name);
+      hooks.set("session:" + name, callback);
+      return { dispose() {} };
+    },
+  };
+  if (typeof options.synthetic === "function") session.synthetic = options.synthetic;
   return {
     hooks,
     ctx: {
-      session: {
-        hook: async (name, callback) => {
-          hooks.set("session:" + name, callback);
-          return { dispose() {} };
-        },
-      },
+      session,
       tool: {
         hook: async (name, callback) => {
           hooks.set("tool:" + name, callback);
@@ -100,11 +104,11 @@ function fakeCtx() {
   };
 }
 
-async function setupV2(tag, mode) {
+async function setupV2(tag, mode, options = {}) {
   const fixture = makeFixture(tag, mode);
   const mod = await import(pathToFileURL(fixture.pluginPath).href);
   const notify = await import(pathToFileURL(fixture.notifyPath).href);
-  const fake = fakeCtx();
+  const fake = fakeCtx(options);
   await mod.default.setup(fake.ctx);
   return { mod, notify, hooks: fake.hooks };
 }
@@ -232,7 +236,7 @@ try {
 
     const origin = { sessionID: "ses_origin", system: [], tools: {} };
     await context(origin);
-    assert.deepEqual(origin.system, ["job j_origin finished: exit 0"]);
+    assert.deepEqual(origin.system, [{ type: "text", text: "job j_origin finished: exit 0" }]);
     assert.equal(notify.testState.drained.at(-1).sessionId, "ses_origin");
     assert.deepEqual(notify.testState.drained.at(-1).options, { waitMs: 0 });
 
@@ -242,6 +246,50 @@ try {
     assert.equal(notify.testState.drained.at(-1).sessionId, "ses_origin");
     assert.deepEqual(notify.testState.drained.at(-1).options, { waitMs: 0 });
     ok("V2 context delivers only origin-session summaries once and never waits");
+  }
+
+  // 2b. V2 experimental.idle drains completed jobs and wakes via session.synthetic.
+  {
+    const syntheticCalls = [];
+    const { hooks, notify } = await setupV2("v2-idle", "off", {
+      synthetic: async (payload) => { syntheticCalls.push(payload); },
+    });
+    notify.testState.summaries.set("opencode:ses_idle", ["job j_idle finished: exit 0"]);
+    const idle = hook(hooks, "session:experimental.idle");
+    await idle({ sessionID: "ses_idle", background: [] });
+    assert.equal(notify.testState.drained.at(-1).host, "opencode");
+    assert.equal(notify.testState.drained.at(-1).sessionId, "ses_idle");
+    assert.deepEqual(notify.testState.drained.at(-1).options, { waitMs: 0 });
+    assert.deepEqual(syntheticCalls, [
+      { sessionID: "ses_idle", text: "job j_idle finished: exit 0" },
+    ]);
+    await idle({ sessionID: "ses_idle", background: [] });
+    assert.equal(syntheticCalls.length, 1, "empty drain does not wake the session");
+    ok("V2 experimental.idle wakes session through session.synthetic");
+  }
+
+  // 2c. Unsupported synthetic or experimental.idle falls back cleanly.
+  {
+    const { hooks, notify } = await setupV2("v2-idle-no-synthetic", "off");
+    notify.testState.summaries.set("opencode:ses_nosyn", ["job j_nosyn finished: exit 0"]);
+    await hook(hooks, "session:experimental.idle")({ sessionID: "ses_nosyn", background: [] });
+    assert.equal(notify.testState.drained.length, 0, "idle leaves summaries for context when synthetic is unsupported");
+    const contextEvent = { sessionID: "ses_nosyn", system: [], tools: {} };
+    await hook(hooks, "session:context")(contextEvent);
+    assert.deepEqual(contextEvent.system, [{ type: "text", text: "job j_nosyn finished: exit 0" }]);
+
+    const fixture = makeFixture("v2-idle-reject", "off");
+    const mod = await import(pathToFileURL(fixture.pluginPath).href);
+    const notifyReject = await import(pathToFileURL(fixture.notifyPath).href);
+    const fake = fakeCtx({ rejectHook: "experimental.idle" });
+    const cleanup = await mod.default.setup(fake.ctx);
+    assert.equal(fake.hooks.has("session:experimental.idle"), false);
+    notifyReject.testState.summaries.set("opencode:ses_reject", ["job j_reject finished: exit 0"]);
+    const rejectEvent = { sessionID: "ses_reject", system: [], tools: {} };
+    await hook(fake.hooks, "session:context")(rejectEvent);
+    assert.deepEqual(rejectEvent.system, [{ type: "text", text: "job j_reject finished: exit 0" }]);
+    await cleanup();
+    ok("experimental.idle falls back cleanly when synthetic or hook registration is unsupported");
   }
 
   // 3. V1 tool.execute.after registers and system.transform drains per session.

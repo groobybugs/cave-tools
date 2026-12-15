@@ -1,5 +1,8 @@
 import type { ToolResult } from "../types.js";
 import { readFile, stat, readdir, open, realpath } from "fs/promises";
+import { createReadStream } from "fs";
+import { createHash } from "crypto";
+import { isUtf8 } from "buffer";
 import { extname, dirname, basename, join } from "path";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import {
@@ -13,7 +16,7 @@ import {
   fitsBudget,
   isSubagentContext,
 } from "../compression/utils.js";
-import { getSnapshot, rememberSnapshot } from "../compression/snapshots.js";
+import { getSnapshot, rememberSnapshot, MAX_SNAPSHOT_FILE_BYTES } from "../compression/snapshots.js";
 import { unifiedDiff } from "../compression/diff.js";
 import { formatNumberedLine, rangeChecksum, toLfLines } from "./line-range.js";
 
@@ -52,25 +55,32 @@ function startsWith(bytes: Uint8Array, prefix: number[]): boolean {
   return prefix.every((value, index) => bytes[index] === value);
 }
 
-async function sniffImageMime(filePath: string, ext: string): Promise<string | undefined> {
-  if (ext === ".svg") return IMAGE_MIME[ext];
-  const extensionMime = IMAGE_MIME[ext];
+function detectImageMagic(bytes: Uint8Array): string | undefined {
+  if (startsWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+  if (startsWith(bytes, [0xff, 0xd8, 0xff])) return "image/jpeg";
+  if (startsWith(bytes, [0x47, 0x49, 0x46, 0x38])) return "image/gif";
+  if (startsWith(bytes, [0x52, 0x49, 0x46, 0x46]) && startsWith(bytes.subarray(8), [0x57, 0x45, 0x42, 0x50])) return "image/webp";
+  return undefined;
+}
+
+async function readHeader(filePath: string, maxBytes: number): Promise<Buffer> {
   let handle;
   try {
     handle = await open(filePath, "r");
-    const buffer = Buffer.alloc(16);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    const bytes = buffer.subarray(0, bytesRead);
-    if (startsWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
-    if (startsWith(bytes, [0xff, 0xd8, 0xff])) return "image/jpeg";
-    if (startsWith(bytes, [0x47, 0x49, 0x46, 0x38])) return "image/gif";
-    if (startsWith(bytes, [0x52, 0x49, 0x46, 0x46]) && startsWith(bytes.subarray(8), [0x57, 0x45, 0x42, 0x50])) return "image/webp";
-    return extensionMime;
+    const buffer = Buffer.alloc(maxBytes);
+    const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0);
+    return buffer.subarray(0, bytesRead);
   } catch {
-    return extensionMime;
+    return Buffer.alloc(0);
   } finally {
     await handle?.close();
   }
+}
+
+async function sniffImageMime(filePath: string, ext: string): Promise<string | undefined> {
+  if (ext === ".svg") return IMAGE_MIME[ext];
+  const extensionMime = IMAGE_MIME[ext];
+  return detectImageMagic(await readHeader(filePath, 16)) ?? extensionMime;
 }
 
 async function readUtf8StrictSnapshot(
@@ -99,31 +109,213 @@ const BINARY_EXTENSIONS = new Set([
   ".ico", ".tiff", ".tif", ".heic", ".psd",
 ]);
 
-// Detect binary content. Known binary extensions short-circuit; otherwise sniff
-// the first 4 KB for a NUL byte or a high ratio of non-printable bytes.
-async function isBinaryFile(filePath: string, ext: string): Promise<boolean> {
+// Detect binary content from a single 4 KB header read. Known binary
+// extensions short-circuit; otherwise a NUL byte or a high ratio of
+// non-printable bytes marks the file binary.
+function isBinaryHeader(bytes: Uint8Array, ext: string): boolean {
   if (BINARY_EXTENSIONS.has(ext)) return true;
+  if (bytes.length === 0) return false;
 
-  let handle;
-  try {
-    handle = await open(filePath, "r");
-    const buffer = Buffer.alloc(4096);
-    const { bytesRead } = await handle.read(buffer, 0, 4096, 0);
-    if (bytesRead === 0) return false;
-
-    let nonPrintable = 0;
-    for (let i = 0; i < bytesRead; i++) {
-      const byte = buffer[i];
-      if (byte === 0) return true; // NUL byte => binary
-      // Printable: tab(9) newline(10) cr(13) and >= 32. Count the rest.
-      if (byte < 9 || (byte > 13 && byte < 32)) nonPrintable++;
-    }
-    return nonPrintable / bytesRead > 0.3;
-  } catch {
-    return false; // let the normal read path surface the real error
-  } finally {
-    await handle?.close();
+  let nonPrintable = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const byte = bytes[i]!;
+    if (byte === 0) return true; // NUL byte => binary
+    // Printable: tab(9) newline(10) cr(13) and >= 32. Count the rest.
+    if (byte < 9 || (byte > 13 && byte < 32)) nonPrintable++;
   }
+  return nonPrintable / bytes.length > 0.3;
+}
+
+function isIncompleteUtf8Tail(tail: Buffer): boolean {
+  const len = tail.length;
+  if (len === 0 || len > 3) return false;
+  const b0 = tail[0]!;
+  if (b0 >= 0xc2 && b0 <= 0xdf) return len === 1;
+  if (b0 >= 0xe0 && b0 <= 0xef) {
+    if (len > 2) return false;
+    if (len === 2) {
+      const b1 = tail[1]!;
+      if (b1 < 0x80 || b1 > 0xbf) return false;
+      if (b0 === 0xe0 && b1 < 0xa0) return false;
+      if (b0 === 0xed && b1 > 0x9f) return false;
+    }
+    return true;
+  }
+  if (b0 >= 0xf0 && b0 <= 0xf4) {
+    if (len > 3) return false;
+    if (len >= 2) {
+      const b1 = tail[1]!;
+      if (b1 < 0x80 || b1 > 0xbf) return false;
+      if (b0 === 0xf0 && b1 < 0x90) return false;
+      if (b0 === 0xf4 && b1 > 0x8f) return false;
+    }
+    if (len === 3) {
+      const b2 = tail[2]!;
+      if (b2 < 0x80 || b2 > 0xbf) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+// Bounded non-media read: streams the file, validates strict UTF-8, hashes
+// the raw bytes, and decodes only the selected lines (clipped/capped) instead
+// of decoding and splitting the entire file. Used for large files where a
+// snapshot cannot be stored.
+async function readBoundedSlice(
+  filePath: string,
+  offset: number,
+  limit: number,
+): Promise<{ contentHash: string; sel: SelectResult }> {
+  const hash = createHash("sha256");
+  const lineDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  const start = Math.max(0, offset - 1);
+  const endExclusive = start + limit;
+  const raw: string[] = [];
+  let bytes = 0;
+  let truncatedByBytes = false;
+  let byteCap = false;
+  let totalLines = 0;
+  let lineIndex = 0;
+  let selectionFinished = false;
+  let hasMoreLines = false;
+  // Enough bytes to hold the first 2,000 UTF-16 units (max 3 UTF-8 bytes
+  // each) so an oversized selected line never accumulates in memory.
+  const maxCaptureBytes = 8192;
+  let lineParts: Buffer[] = [];
+  let lineBytes = 0;
+  let lineOverflow = false;
+
+  const lineSelected = (idx: number): boolean =>
+    idx >= start && idx < endExclusive && !byteCap;
+
+  const appendLineBytes = (idx: number, part: Buffer): void => {
+    if (!lineSelected(idx) || part.length === 0) return;
+    if (lineBytes >= maxCaptureBytes) {
+      lineOverflow = true;
+      return;
+    }
+    const remaining = maxCaptureBytes - lineBytes;
+    if (part.length <= remaining) {
+      lineParts.push(part);
+      lineBytes += part.length;
+    } else {
+      lineParts.push(part.subarray(0, remaining));
+      lineBytes += remaining;
+      lineOverflow = true;
+    }
+  };
+
+  const finishLine = (idx: number): void => {
+    totalLines++;
+    if (lineSelected(idx)) {
+      let lineBuf = lineBytes > 0 ? Buffer.concat(lineParts, lineBytes) : Buffer.alloc(0);
+      if (
+        idx === 0 &&
+        lineBuf.length >= 3 &&
+        lineBuf[0] === 0xef &&
+        lineBuf[1] === 0xbb &&
+        lineBuf[2] === 0xbf
+      ) {
+        lineBuf = lineBuf.subarray(3);
+      }
+      let line = lineDecoder.decode(lineBuf);
+      if (lineOverflow || line.length > MAX_LINE_LENGTH) {
+        line = line.slice(0, MAX_LINE_LENGTH) + "...";
+      }
+      const size = Buffer.byteLength(line, "utf-8") + (raw.length > 0 ? 1 : 0);
+      if (bytes + size > MAX_BYTES) {
+        truncatedByBytes = true;
+        byteCap = true;
+      } else {
+        bytes += size;
+        raw.push(line);
+      }
+    }
+    lineParts = [];
+    lineBytes = 0;
+    lineOverflow = false;
+  };
+
+  const processBytes = (data: Buffer): void => {
+    if (selectionFinished) return;
+    let pos = 0;
+    while (pos < data.length) {
+      const nl = data.indexOf(0x0a, pos);
+      if (nl === -1) {
+        appendLineBytes(lineIndex, data.subarray(pos));
+        break;
+      }
+      appendLineBytes(lineIndex, data.subarray(pos, nl));
+      finishLine(lineIndex);
+      lineIndex++;
+      pos = nl + 1;
+      if (lineIndex >= endExclusive) {
+        selectionFinished = true;
+        hasMoreLines = true;
+        return;
+      }
+      if (byteCap) {
+        selectionFinished = true;
+        return;
+      }
+    }
+  };
+
+  try {
+    const stream = createReadStream(filePath, { highWaterMark: 2 * 1024 * 1024 });
+    let pending: Buffer = Buffer.alloc(0);
+    for await (const chunk of stream) {
+      const buffer = chunk as Buffer;
+      hash.update(buffer);
+      const data =
+        pending.length > 0
+          ? Buffer.concat([pending, buffer], pending.length + buffer.length)
+          : buffer;
+      if (isUtf8(data)) {
+        pending = Buffer.alloc(0);
+        processBytes(data);
+        continue;
+      }
+      let carried: Buffer | null = null;
+      const maxTail = Math.min(3, data.length);
+      for (let take = 1; take <= maxTail; take++) {
+        const tail = data.subarray(data.length - take);
+        if (isIncompleteUtf8Tail(tail) && isUtf8(data.subarray(0, data.length - take))) {
+          carried = Buffer.from(tail);
+          break;
+        }
+      }
+      if (!carried) throw new Error(`File is not valid UTF-8: ${filePath}`);
+      pending = carried;
+      processBytes(data.subarray(0, data.length - carried.length));
+    }
+    if (pending.length > 0) throw new Error(`File is not valid UTF-8: ${filePath}`);
+    if (!selectionFinished) finishLine(lineIndex);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("File is not valid UTF-8:")) throw error;
+    throw error;
+  }
+
+  const startValue = start <= 0x7fffffff ? Math.trunc(start) : 0;
+  const lastReadLine = startValue + raw.length;
+  if (raw.length === 0 && offset !== 1) {
+    return {
+      contentHash: hash.digest("hex"),
+      sel: { body: "", lastReadLine, truncated: false, truncatedByBytes },
+    };
+  }
+  const body = raw.join("\n");
+  return {
+    contentHash: hash.digest("hex"),
+    sel: {
+      body,
+      lastReadLine,
+      truncated:
+        hasMoreLines || lastReadLine < totalLines || truncatedByBytes,
+      truncatedByBytes,
+    },
+  };
 }
 
 // Build a "did you mean" hint for a missing path, mirroring opencode.
@@ -277,7 +469,7 @@ export const readTool: Tool & {
     required: ["file_path"],
   },
   handler: async (args) => {
-    const filePath = args.file_path;
+    const filePath = args.file_path ?? args.path;
     if (typeof filePath !== "string" || filePath.trim() === "") {
       return {
         content: [{ type: "text", text: "file_path must be a non-empty string. Retry cave__read with file_path, not path." }],
@@ -328,7 +520,18 @@ export const readTool: Tool & {
       // Let the normal file read path surface the detailed missing-path error.
     }
 
-    const imageMime = await sniffImageMime(filePath, ext);
+    const isImageExt = Object.hasOwn(IMAGE_MIME, ext);
+    let imageMime: string | undefined;
+    let isPdf = ext === ".pdf";
+    let headerBytes: Buffer | undefined;
+
+    if (isImageExt) {
+      imageMime = await sniffImageMime(filePath, ext);
+    } else if (ext === "") {
+      headerBytes = await readHeader(filePath, 4096);
+      imageMime = detectImageMagic(headerBytes);
+      if (!imageMime && startsWith(headerBytes, [0x25, 0x50, 0x44, 0x46, 0x2d])) isPdf = true;
+    }
 
     if (imageMime) {
       try {
@@ -400,7 +603,7 @@ export const readTool: Tool & {
       }
     }
 
-    if (ext === ".pdf") {
+    if (isPdf) {
       try {
         if (!force && (await isFileUnchanged(filePath, sessionId, mediaDeliveryKey))) {
           return {
@@ -457,8 +660,12 @@ export const readTool: Tool & {
       }
     }
 
-    // Guard every text path against binary content.
-    if (await isBinaryFile(filePath, ext)) {
+    // Guard every text path against binary content. Combine the header sniff
+    // (already done for extensionless files) and binary check into one open.
+    if (headerBytes === undefined && !BINARY_EXTENSIONS.has(ext)) {
+      headerBytes = await readHeader(filePath, 4096);
+    }
+    if (isBinaryHeader(headerBytes ?? Buffer.alloc(0), ext)) {
       return {
         content: [
           { type: "text", text: `Cannot read binary file: ${filePath}` },
@@ -471,9 +678,11 @@ export const readTool: Tool & {
     // received is snapshotted: answer with a diff when it changed. Checked
     // before the recently-edited bypass on purpose — a diff is lossless, and
     // re-reading right after an edit is where it saves the most.
+    let hadPrevSnapshot = false;
     if (mode === "full" && offset === 1 && !lineNumbers && !force && !isSubagentContext()) {
       const prev = getSnapshot(sessionId, filePath);
       if (prev) {
+        hadPrevSnapshot = true;
         try {
           const { content, contentHash } = await readUtf8StrictSnapshot(filePath);
           if (contentHash !== prev.hash) {
@@ -541,6 +750,45 @@ export const readTool: Tool & {
           },
         ],
       };
+    }
+
+    if (
+      mode === "full" &&
+      !lineNumbers &&
+      !force &&
+      !isSubagentContext() &&
+      !hadPrevSnapshot &&
+      Number.isInteger(offset) &&
+      Number.isInteger(limit) &&
+      limit > 0 &&
+      offset >= 1 &&
+      fileStat !== undefined &&
+      fileStat.size > MAX_SNAPSHOT_FILE_BYTES + 4
+    ) {
+      try {
+        const { contentHash, sel } = await readBoundedSlice(filePath, offset, limit);
+        if (!sel.body && offset !== 1) {
+          return { content: [{ type: "text", text: `Offset ${offset} is out of range` }], isError: true };
+        }
+        if (fitsBudget(sel.body, "read", MAX_BYTES)) {
+          const outText = sel.body + truncationHint(sel);
+          await updateFileCache(filePath, sessionId, {
+            deliveryKey: textDeliveryKey,
+            hash: contentHash,
+            mtimeMs: fileStat?.mtimeMs,
+            emittedChars: outText.length,
+          });
+          recordRead(filePath, false, outText.length);
+          return { content: [{ type: "text", text: outText }] };
+        }
+      } catch (error) {
+        return {
+          content: [
+            { type: "text", text: await formatReadError(error, filePath) },
+          ],
+          isError: true,
+        };
+      }
     }
 
     try {

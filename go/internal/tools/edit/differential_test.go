@@ -319,6 +319,11 @@ func differentialCases() []diffCase {
 			Fixture: []diffFixture{{Path: "p11.txt", Content: "src\n"}}},
 		{Name: "patch delete directory", Tool: "apply_patch", Args: map[string]any{"patchText": "*** Begin Patch\n*** Delete File: $DIR/adir\n*** End Patch"},
 			Fixture: []diffFixture{{Path: "adir/keep.txt", Content: "x\n"}}},
+		{Name: "patch environment id", Tool: "apply_patch", Args: map[string]any{"patchText": "*** Begin Patch\n*** Environment ID: remote\n*** Add File: $DIR/env.txt\n+content\n*** End Patch"}},
+		{Name: "patch environment only empty", Tool: "apply_patch", Args: map[string]any{"patchText": "*** Begin Patch\n*** Environment ID: remote\n*** End Patch"}},
+		{Name: "patch garbage hunk line", Tool: "apply_patch", Args: map[string]any{"patchText": "*** Begin Patch\n*** Update File: $DIR/g1.txt\n@@\n-old\n+new\ngarbage\n*** End Patch"},
+			Fixture: []diffFixture{{Path: "g1.txt", Content: "old\n"}}},
+		{Name: "patch garbage add line", Tool: "apply_patch", Args: map[string]any{"patchText": "*** Begin Patch\n*** Add File: $DIR/g2.txt\n+ok\nnot-plus\n*** End Patch"}},
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/groobybugs/cave-tools/go/internal/jsre"
 	rt "github.com/groobybugs/cave-tools/go/internal/runtime"
@@ -298,7 +299,10 @@ func parseJSONValue(text string) (any, bool) {
 
 // isValidJSON is JSON.parse's accept/reject decision.
 func isValidJSON(text string) bool {
-	return json.Valid([]byte(text))
+	if len(text) == 0 {
+		return json.Valid(nil)
+	}
+	return json.Valid(unsafe.Slice(unsafe.StringData(text), len(text)))
 }
 
 // jsNumberString formats a float64 like ECMAScript Number::toString(10),
@@ -579,8 +583,11 @@ func compressValue(value any, relevantKeys *keyHints, depth int) any {
 		return result
 	}
 
-	if text, ok := value.(string); ok && utf16Length(text) > maxStringLength {
-		return utf16Prefix(text, maxStringLength) + fmt.Sprintf("... (%d chars)", utf16Length(text))
+	if text, ok := value.(string); ok {
+		length := utf16Length(text)
+		if length > maxStringLength {
+			return utf16Prefix(text, maxStringLength) + fmt.Sprintf("... (%d chars)", length)
+		}
 	}
 
 	return value

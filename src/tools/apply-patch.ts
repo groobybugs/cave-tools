@@ -142,6 +142,7 @@ function parsePatchHeader(
 
     if (nextIdx < lines.length && lines[nextIdx].startsWith("*** Move to:")) {
       movePath = lines[nextIdx].slice("*** Move to:".length).trim();
+      if (!movePath) return null;
       nextIdx++;
     }
 
@@ -154,6 +155,10 @@ function parsePatchHeader(
 function parseUpdateFileChunks(lines: string[], startIdx: number): { chunks: UpdateFileChunk[]; nextIdx: number } {
   const chunks: UpdateFileChunk[] = [];
   let i = startIdx;
+  const invalidHunkLine = (index: number, line: string): Error =>
+    new Error(
+      `Invalid hunk at line ${index + 1}: '${line}' is not a valid hunk line. Lines inside a hunk must start with ' ' (context), '-' (removed), or '+' (added).`,
+    );
 
   // Backward-compatible whole-file blob: no @@ context headers. Cave extension.
   if (i < lines.length && !lines[i].startsWith("***") && !lines[i].startsWith("@@")) {
@@ -162,11 +167,6 @@ function parseUpdateFileChunks(lines: string[], startIdx: number): { chunks: Upd
     let isEndOfFile = false;
     while (i < lines.length && !lines[i].startsWith("***")) {
       const line = lines[i];
-      if (line === "*** End of File") {
-        isEndOfFile = true;
-        i++;
-        break;
-      }
       if (line.startsWith(" ")) {
         const content = line.substring(1);
         oldLines.push(content);
@@ -175,7 +175,13 @@ function parseUpdateFileChunks(lines: string[], startIdx: number): { chunks: Upd
         oldLines.push(line.substring(1));
       } else if (line.startsWith("+")) {
         newLines.push(line.substring(1));
+      } else if (line.trim() !== "") {
+        throw invalidHunkLine(i, line);
       }
+      i++;
+    }
+    if (i < lines.length && lines[i].trim() === "*** End of File") {
+      isEndOfFile = true;
       i++;
     }
     chunks.push({
@@ -200,12 +206,6 @@ function parseUpdateFileChunks(lines: string[], startIdx: number): { chunks: Upd
       while (i < lines.length && !lines[i].startsWith("@@") && !lines[i].startsWith("***")) {
         const changeLine = lines[i];
 
-        if (changeLine === "*** End of File") {
-          isEndOfFile = true;
-          i++;
-          break;
-        }
-
         if (changeLine.startsWith(" ")) {
           const content = changeLine.substring(1);
           oldLines.push(content);
@@ -214,8 +214,15 @@ function parseUpdateFileChunks(lines: string[], startIdx: number): { chunks: Upd
           oldLines.push(changeLine.substring(1));
         } else if (changeLine.startsWith("+")) {
           newLines.push(changeLine.substring(1));
+        } else if (changeLine.trim() !== "") {
+          throw invalidHunkLine(i, changeLine);
         }
 
+        i++;
+      }
+
+      if (i < lines.length && lines[i].trim() === "*** End of File") {
+        isEndOfFile = true;
         i++;
       }
 
@@ -225,8 +232,12 @@ function parseUpdateFileChunks(lines: string[], startIdx: number): { chunks: Upd
         change_context: contextLine || undefined,
         is_end_of_file: isEndOfFile || undefined,
       });
-    } else {
+    } else if (lines[i].trim() === "") {
       i++;
+    } else {
+      throw new Error(
+        `Invalid hunk at line ${i + 1}: '${lines[i]}' is not a valid hunk header. Every line in an update hunk must start with '@@' or '*** '.`,
+      );
     }
   }
 
@@ -240,6 +251,10 @@ function parseAddFileContent(lines: string[], startIdx: number): { content: stri
   while (i < lines.length && !lines[i].startsWith("***")) {
     if (lines[i].startsWith("+")) {
       content += lines[i].substring(1) + "\n";
+    } else if (lines[i].trim() !== "") {
+      throw new Error(
+        `Invalid Add File line at line ${i + 1}: expected a line starting with '+', got '${lines[i].trim()}'`,
+      );
     }
     i++;
   }
@@ -277,10 +292,20 @@ function parsePatch(patchText: string): { hunks: Hunk[] } {
   i = beginIdx + 1;
 
   while (i < endIdx) {
-    const header = parsePatchHeader(lines, i);
-    if (!header) {
+    const trimmed = lines[i].trim();
+    if (trimmed === "") {
       i++;
       continue;
+    }
+    if (trimmed.startsWith("*** Environment ID:")) {
+      i++;
+      continue;
+    }
+    const header = parsePatchHeader(lines, i);
+    if (!header) {
+      throw new Error(
+        `Invalid hunk at line ${i + 1}: '${trimmed}' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'`,
+      );
     }
 
     if (lines[i].startsWith("*** Add File:")) {
@@ -300,7 +325,9 @@ function parsePatch(patchText: string): { hunks: Hunk[] } {
       });
       i = nextIdx;
     } else {
-      i++;
+      throw new Error(
+        `Invalid hunk at line ${i + 1}: '${trimmed}' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'`,
+      );
     }
   }
 
@@ -751,11 +778,7 @@ export const applyPatchTool: Tool & { handler: (args: Record<string, unknown>) =
     } catch (error) {
       return err(`apply_patch verification failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    if (hunks.length === 0) {
-      const normalized = patchText.replace(/\r\n/g, "\n").trim();
-      if (normalized === "*** Begin Patch\n*** End Patch") return err("patch rejected: empty patch");
-      return err("apply_patch verification failed: no hunks found");
-    }
+    if (hunks.length === 0) return err("patch rejected: empty patch");
 
     let changes: PlannedChange[];
     try {

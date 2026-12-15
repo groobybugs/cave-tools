@@ -195,6 +195,9 @@ func parsePatchHeader(lines []string, startIdx int) (filePath string, movePath *
 		nextIdx = startIdx + 1
 		if nextIdx < len(lines) && strings.HasPrefix(lines[nextIdx], "*** Move to:") {
 			target := jsre.Trim(lines[nextIdx][len("*** Move to:"):])
+			if target == "" {
+				return "", nil, 0, false
+			}
 			movePath = &target
 			nextIdx++
 		}
@@ -209,9 +212,12 @@ func parsePatchHeader(lines []string, startIdx int) (filePath string, movePath *
 
 // parseUpdateFileChunks parses @@ blocks, or the whole-file legacy blob.
 // port of src/tools/apply-patch.ts:parseUpdateFileChunks
-func parseUpdateFileChunks(lines []string, startIdx int) ([]updateFileChunk, int) {
+func parseUpdateFileChunks(lines []string, startIdx int) ([]updateFileChunk, int, error) {
 	chunks := []updateFileChunk{}
 	i := startIdx
+	invalidHunkLine := func(index int, line string) error {
+		return fmt.Errorf("Invalid hunk at line %d: '%s' is not a valid hunk line. Lines inside a hunk must start with ' ' (context), '-' (removed), or '+' (added).", index+1, line)
+	}
 
 	// Backward-compatible whole-file blob: no @@ context headers. Cave extension.
 	if i < len(lines) && !strings.HasPrefix(lines[i], "***") && !strings.HasPrefix(lines[i], "@@") {
@@ -220,11 +226,6 @@ func parseUpdateFileChunks(lines []string, startIdx int) ([]updateFileChunk, int
 		isEndOfFile := false
 		for i < len(lines) && !strings.HasPrefix(lines[i], "***") {
 			line := lines[i]
-			if line == "*** End of File" {
-				isEndOfFile = true
-				i++
-				break
-			}
 			if strings.HasPrefix(line, " ") {
 				content := line[1:]
 				oldLines = append(oldLines, content)
@@ -233,11 +234,17 @@ func parseUpdateFileChunks(lines []string, startIdx int) ([]updateFileChunk, int
 				oldLines = append(oldLines, line[1:])
 			} else if strings.HasPrefix(line, "+") {
 				newLines = append(newLines, line[1:])
+			} else if jsre.Trim(line) != "" {
+				return nil, 0, invalidHunkLine(i, line)
 			}
 			i++
 		}
+		if i < len(lines) && jsre.Trim(lines[i]) == "*** End of File" {
+			isEndOfFile = true
+			i++
+		}
 		chunks = append(chunks, updateFileChunk{oldLines: oldLines, newLines: newLines, isEndOfFile: isEndOfFile})
-		return chunks, i
+		return chunks, i, nil
 	}
 
 	for i < len(lines) && !strings.HasPrefix(lines[i], "***") {
@@ -251,13 +258,6 @@ func parseUpdateFileChunks(lines []string, startIdx int) ([]updateFileChunk, int
 
 			for i < len(lines) && !strings.HasPrefix(lines[i], "@@") && !strings.HasPrefix(lines[i], "***") {
 				changeLine := lines[i]
-
-				if changeLine == "*** End of File" {
-					isEndOfFile = true
-					i++
-					break
-				}
-
 				if strings.HasPrefix(changeLine, " ") {
 					content := changeLine[1:]
 					oldLines = append(oldLines, content)
@@ -266,8 +266,14 @@ func parseUpdateFileChunks(lines []string, startIdx int) ([]updateFileChunk, int
 					oldLines = append(oldLines, changeLine[1:])
 				} else if strings.HasPrefix(changeLine, "+") {
 					newLines = append(newLines, changeLine[1:])
+				} else if jsre.Trim(changeLine) != "" {
+					return nil, 0, invalidHunkLine(i, changeLine)
 				}
+				i++
+			}
 
+			if i < len(lines) && jsre.Trim(lines[i]) == "*** End of File" {
+				isEndOfFile = true
 				i++
 			}
 
@@ -281,23 +287,27 @@ func parseUpdateFileChunks(lines []string, startIdx int) ([]updateFileChunk, int
 				changeContext: changeContext,
 				isEndOfFile:   isEndOfFile,
 			})
-		} else {
+		} else if jsre.Trim(lines[i]) == "" {
 			i++
+		} else {
+			return nil, 0, fmt.Errorf("Invalid hunk at line %d: '%s' is not a valid hunk header. Every line in an update hunk must start with '@@' or '*** '.", i+1, lines[i])
 		}
 	}
 
-	return chunks, i
+	return chunks, i, nil
 }
 
 // parseAddFileContent collects the "+" body lines of an Add File hunk.
 // port of src/tools/apply-patch.ts:parseAddFileContent
-func parseAddFileContent(lines []string, startIdx int) (string, int) {
+func parseAddFileContent(lines []string, startIdx int) (string, int, error) {
 	content := ""
 	i := startIdx
 
 	for i < len(lines) && !strings.HasPrefix(lines[i], "***") {
 		if strings.HasPrefix(lines[i], "+") {
 			content += lines[i][1:] + "\n"
+		} else if jsre.Trim(lines[i]) != "" {
+			return "", 0, fmt.Errorf("Invalid Add File line at line %d: expected a line starting with '+', got '%s'", i+1, jsre.Trim(lines[i]))
 		}
 		i++
 	}
@@ -306,7 +316,7 @@ func parseAddFileContent(lines []string, startIdx int) (string, int) {
 		content = content[:len(content)-1]
 	}
 
-	return content, i
+	return content, i, nil
 }
 
 // stripHeredoc unwraps `cat <<'EOF' ... EOF` patch text.
@@ -435,25 +445,39 @@ func parsePatch(patchText string) ([]hunk, error) {
 	i := beginIdx + 1
 
 	for i < endIdx {
-		filePath, movePath, nextIdx, ok := parsePatchHeader(lines, i)
-		if !ok {
+		trimmed := jsre.Trim(lines[i])
+		if trimmed == "" {
 			i++
 			continue
 		}
+		if strings.HasPrefix(trimmed, "*** Environment ID:") {
+			i++
+			continue
+		}
+		filePath, movePath, nextIdx, ok := parsePatchHeader(lines, i)
+		if !ok {
+			return nil, fmt.Errorf("Invalid hunk at line %d: '%s' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'", i+1, trimmed)
+		}
 
 		if strings.HasPrefix(lines[i], "*** Add File:") {
-			content, next := parseAddFileContent(lines, nextIdx)
+			content, next, err := parseAddFileContent(lines, nextIdx)
+			if err != nil {
+				return nil, err
+			}
 			hunks = append(hunks, hunk{kind: "add", path: filePath, contents: content})
 			i = next
 		} else if strings.HasPrefix(lines[i], "*** Delete File:") {
 			hunks = append(hunks, hunk{kind: "delete", path: filePath})
 			i = nextIdx
 		} else if strings.HasPrefix(lines[i], "*** Update File:") {
-			chunks, next := parseUpdateFileChunks(lines, nextIdx)
+			chunks, next, err := parseUpdateFileChunks(lines, nextIdx)
+			if err != nil {
+				return nil, err
+			}
 			hunks = append(hunks, hunk{kind: "update", path: filePath, movePath: movePath, chunks: chunks})
 			i = next
 		} else {
-			i++
+			return nil, fmt.Errorf("Invalid hunk at line %d: '%s' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'", i+1, trimmed)
 		}
 	}
 
@@ -946,11 +970,7 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 		return errResult("apply_patch verification failed: " + parseErr.Error()), nil
 	}
 	if len(hunks) == 0 {
-		normalized := jsre.Trim(reCRLF.ReplaceAllString(patchText, "\n"))
-		if normalized == "*** Begin Patch\n*** End Patch" {
-			return errResult("patch rejected: empty patch"), nil
-		}
-		return errResult("apply_patch verification failed: no hunks found"), nil
+		return errResult("patch rejected: empty patch"), nil
 	}
 
 	changes, planErr := planPatch(ctx, hunks)

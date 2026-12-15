@@ -1,4 +1,5 @@
 import { readdir, stat, realpath } from "fs/promises";
+import type { Dirent } from "fs";
 import path from "path";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { applyBudget } from "../compression/utils.js";
@@ -48,19 +49,41 @@ export const lsTool: Tool & {
     }
 
     try {
-      const entries = await readdir(dirPath);
+      const entries = await readdir(dirPath, { withFileTypes: true });
       const results: Array<{ name: string; type: "directory" | "file" }> = [];
+      const pending: Array<{ entry: Dirent; fullPath: string }> = [];
       for (const entry of entries) {
-        const fullPath = path.join(dirPath, entry);
-        try {
-          const target = await realpath(fullPath);
-          if (!containsPath(dirPath, target)) continue;
-          const entryStat = await stat(fullPath);
-          if (entryStat.isDirectory()) results.push({ name: `${entry}/`, type: "directory" });
-          else if (entryStat.isFile()) results.push({ name: entry, type: "file" });
-        } catch {
-          // Skip entries that disappeared or cannot be statted.
+        // dirPath is already canonical (resolveExistingDirectory realpaths it),
+        // so non-symlink children cannot escape it and their Dirent type is
+        // authoritative. Symlinks and unknown dirent types take the slow path.
+        if (!entry.isSymbolicLink() && (entry.isDirectory() || entry.isFile())) {
+          if (entry.isDirectory()) results.push({ name: `${entry.name}/`, type: "directory" });
+          else results.push({ name: entry.name, type: "file" });
+        } else {
+          pending.push({ entry, fullPath: path.join(dirPath, entry.name) });
         }
+      }
+
+      if (pending.length > 0) {
+        let next = 0;
+        const worker = async (): Promise<void> => {
+          while (true) {
+            const index = next++;
+            if (index >= pending.length) return;
+            const { entry, fullPath } = pending[index]!;
+            try {
+              const target = await realpath(fullPath);
+              if (!containsPath(dirPath, target)) continue;
+              const entryStat = await stat(fullPath);
+              if (entryStat.isDirectory()) results.push({ name: `${entry.name}/`, type: "directory" });
+              else if (entryStat.isFile()) results.push({ name: entry.name, type: "file" });
+            } catch {
+              // Skip entries that disappeared or cannot be statted.
+            }
+          }
+        };
+        const workers = Math.min(32, pending.length);
+        await Promise.all(Array.from({ length: workers }, () => worker()));
       }
       results.sort((a, b) =>
         a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1,

@@ -68,6 +68,9 @@ def _file_path(args):
     return ""
 
 
+_REGISTRY_CACHE = {"mtime_ns": None, "size": None, "entries": set()}
+
+
 def _was_read_via_cave(path):
     if not path:
         return False
@@ -76,8 +79,24 @@ def _was_read_via_cave(path):
         st = os.lstat(registry)
         if not stat.S_ISREG(st.st_mode):
             return False
-        with open(registry, "r", encoding="utf-8", errors="replace") as fh:
-            return any(line.strip() == path for line in fh)
+        mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))
+        if _REGISTRY_CACHE["mtime_ns"] != mtime_ns or _REGISTRY_CACHE["size"] != st.st_size:
+            with open(registry, "r", encoding="utf-8", errors="replace") as fh:
+                entries = set()
+                for line in fh:
+                    trimmed = line.strip()
+                    if not trimmed:
+                        continue
+                    entries.add(trimmed)
+                    entries.add(os.path.normpath(trimmed))
+            _REGISTRY_CACHE["mtime_ns"] = mtime_ns
+            _REGISTRY_CACHE["size"] = st.st_size
+            _REGISTRY_CACHE["entries"] = entries
+        entries = _REGISTRY_CACHE["entries"]
+        return any(
+            candidate in entries
+            for candidate in (path, os.path.normpath(path), os.path.abspath(path))
+        )
     except Exception:
         return False
 

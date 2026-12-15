@@ -55,7 +55,7 @@ export async function loadTool(name: string): Promise<ToolDefinition> {
 // Path params made absolute against the caller's cwd, so cache, snapshot and
 // edit-registry keys never depend on which client (or cwd) made the call.
 const PATH_PARAMS: Record<string, string[]> = {
-  cave__read: ["file_path"],
+  cave__read: ["file_path", "path"],
   cave__write: ["file_path"],
   cave__edit: ["file_path"],
   cave__grep: ["path"],

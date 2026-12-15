@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/groobybugs/cave-tools/go/internal/compression"
@@ -68,25 +70,71 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 		return errorResult("Cannot read directory: " + readdirErrorMessage(err, dirPath)), nil
 	}
 	results := make([]entry, 0, len(entries))
+	type pendingEntry struct {
+		directoryEntry os.DirEntry
+		fullPath       string
+	}
+	var pending []pendingEntry
 	for _, directoryEntry := range entries {
-		fullPath := filepath.Join(dirPath, directoryEntry.Name())
-		target, err := realpath(fullPath)
-		if err != nil {
+		mode := directoryEntry.Type()
+		if mode&os.ModeSymlink == 0 {
+			switch {
+			case mode.IsDir():
+				results = append(results, entry{name: directoryEntry.Name() + "/", isDirectory: true})
+			case mode.IsRegular():
+				results = append(results, entry{name: directoryEntry.Name(), isDirectory: false})
+			}
 			continue
 		}
-		if !rt.ContainsPath(dirPath, target) {
-			continue
+		pending = append(pending, pendingEntry{
+			directoryEntry: directoryEntry,
+			fullPath:       filepath.Join(dirPath, directoryEntry.Name()),
+		})
+	}
+	if len(pending) > 0 {
+		workers := 32
+		if len(pending) < workers {
+			workers = len(pending)
 		}
-		info, err := os.Stat(fullPath)
-		if err != nil {
-			// Skip entries that disappeared or cannot be statted.
-			continue
+		localResults := make([][]entry, workers)
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for worker := 0; worker < workers; worker++ {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				var out []entry
+				for {
+					index := int(next.Add(1) - 1)
+					if index >= len(pending) {
+						break
+					}
+					item := pending[index]
+					target, err := realpath(item.fullPath)
+					if err != nil {
+						continue
+					}
+					if !rt.ContainsPath(dirPath, target) {
+						continue
+					}
+					info, err := os.Stat(item.fullPath)
+					if err != nil {
+						// Skip entries that disappeared or cannot be statted.
+						continue
+					}
+					switch {
+					case info.IsDir():
+						out = append(out, entry{name: item.directoryEntry.Name() + "/", isDirectory: true})
+					case info.Mode().IsRegular():
+						out = append(out, entry{name: item.directoryEntry.Name(), isDirectory: false})
+					}
+				}
+				localResults[worker] = out
+			}(worker)
 		}
-		switch {
-		case info.IsDir():
-			results = append(results, entry{name: directoryEntry.Name() + "/", isDirectory: true})
-		case info.Mode().IsRegular():
-			results = append(results, entry{name: directoryEntry.Name(), isDirectory: false})
+		wg.Wait()
+		for _, local := range localResults {
+			results = append(results, local...)
 		}
 	}
 	sortEntries(results)
@@ -135,9 +183,12 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 // already returns entries sorted by filename, so names the collator ties on
 // (NFC/NFD pairs, ignorables) keep the bytewise order Node's scandir produced.
 func sortEntries(entries []entry) {
-	rt.SortStableByLocale(entries, func(value entry) string { return value.name })
 	sort.SliceStable(entries, func(i, j int) bool {
-		return entries[i].isDirectory && !entries[j].isDirectory
+		left, right := entries[i], entries[j]
+		if left.isDirectory != right.isDirectory {
+			return left.isDirectory
+		}
+		return rt.LocaleCompare(left.name, right.name) < 0
 	})
 }
 

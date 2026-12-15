@@ -110,6 +110,7 @@ interface SessionRow {
 }
 
 interface ToolRow {
+  pid: number;
   tool_name: string;
   calls: number;
   raw_chars: number;
@@ -118,6 +119,7 @@ interface ToolRow {
 }
 
 interface BounceRow {
+  pid: number;
   extension: string;
   total_reads: number;
   bounces: number;
@@ -181,6 +183,87 @@ export function dbPath(): string {
 }
 
 let db: Database.Database | null = null;
+
+interface PreparedStatements {
+  upsertSession: Database.Statement;
+  deleteToolStats: Database.Statement;
+  insertToolStats: Database.Statement;
+  deleteBounceStats: Database.Statement;
+  insertBounceStats: Database.Statement;
+  listSessionsAll: Database.Statement;
+  listSessionsActive: Database.Statement;
+  selectToolStatsAll: Database.Statement;
+  selectBounceStatsAll: Database.Statement;
+  markSessionEnded: Database.Statement;
+  selectBaseline: Database.Statement;
+  selectEndedSessions: Database.Statement;
+  registerReadPath: Database.Statement;
+}
+
+const preparedByDb = new WeakMap<Database.Database, PreparedStatements>();
+
+function statementsFor(conn: Database.Database): PreparedStatements {
+  let stmts = preparedByDb.get(conn);
+  if (!stmts) {
+    stmts = {
+      upsertSession: conn.prepare(`
+        INSERT INTO sessions (
+          pid, session_start, updated_at, ended_at,
+          cache_hits, cache_misses, files_tracked,
+          total_calls, raw_chars, compressed_chars, compression_saved_chars,
+          dedup_saved_chars, saved_chars,
+          rtk_rewrites, rtk_already_wrapped, rtk_passthrough,
+          total_bounces, total_wasted_chars, budgets_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(pid) DO UPDATE SET
+          session_start = excluded.session_start,
+          updated_at = excluded.updated_at,
+          ended_at = COALESCE(sessions.ended_at, excluded.ended_at),
+          cache_hits = excluded.cache_hits,
+          cache_misses = excluded.cache_misses,
+          files_tracked = excluded.files_tracked,
+          total_calls = excluded.total_calls,
+          raw_chars = excluded.raw_chars,
+          compressed_chars = excluded.compressed_chars,
+          compression_saved_chars = excluded.compression_saved_chars,
+          dedup_saved_chars = excluded.dedup_saved_chars,
+          saved_chars = excluded.saved_chars,
+          rtk_rewrites = excluded.rtk_rewrites,
+          rtk_already_wrapped = excluded.rtk_already_wrapped,
+          rtk_passthrough = excluded.rtk_passthrough,
+          total_bounces = excluded.total_bounces,
+          total_wasted_chars = excluded.total_wasted_chars,
+          budgets_json = excluded.budgets_json
+      `),
+      deleteToolStats: conn.prepare("DELETE FROM tool_stats WHERE pid = ?"),
+      insertToolStats: conn.prepare(`
+        INSERT INTO tool_stats (pid, tool_name, calls, raw_chars, compressed_chars, saved_chars)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `),
+      deleteBounceStats: conn.prepare("DELETE FROM bounce_stats WHERE pid = ?"),
+      insertBounceStats: conn.prepare(`
+        INSERT INTO bounce_stats (pid, extension, total_reads, bounces, wasted_chars)
+        VALUES (?, ?, ?, ?, ?)
+      `),
+      listSessionsAll: conn.prepare("SELECT * FROM sessions ORDER BY updated_at DESC"),
+      listSessionsActive: conn.prepare(
+        "SELECT * FROM sessions WHERE ended_at IS NULL ORDER BY updated_at DESC",
+      ),
+      selectToolStatsAll: conn.prepare("SELECT * FROM tool_stats"),
+      selectBounceStatsAll: conn.prepare("SELECT * FROM bounce_stats"),
+      markSessionEnded: conn.prepare(
+        "UPDATE sessions SET ended_at = ? WHERE pid = ? AND ended_at IS NULL",
+      ),
+      selectBaseline: conn.prepare("SELECT * FROM lifetime_baseline WHERE id = 1"),
+      selectEndedSessions: conn.prepare("SELECT * FROM sessions WHERE ended_at IS NOT NULL"),
+      registerReadPath: conn.prepare(
+        "INSERT INTO read_registry (path, hash, last_read_at) VALUES (?, ?, ?) ON CONFLICT(path) DO UPDATE SET hash = COALESCE(excluded.hash, read_registry.hash), last_read_at = excluded.last_read_at",
+      ),
+    };
+    preparedByDb.set(conn, stmts);
+  }
+  return stmts;
+}
 
 function emptyLifetime(): LifetimeStats {
   return {
@@ -516,33 +599,10 @@ function parseBudgets(json: string): Record<string, BudgetConfig> {
 }
 
 function rowToStats(
-  conn: Database.Database,
   row: SessionRow,
+  byTool: Record<string, ToolSavings>,
+  byExtension: Record<string, BounceStats>,
 ): PersistedStats & { endedAt: number | null } {
-  const tools = conn
-    .prepare("SELECT * FROM tool_stats WHERE pid = ?")
-    .all(row.pid) as ToolRow[];
-  const bounces = conn
-    .prepare("SELECT * FROM bounce_stats WHERE pid = ?")
-    .all(row.pid) as BounceRow[];
-  const byTool: Record<string, ToolSavings> = {};
-  for (const tool of tools) {
-    byTool[tool.tool_name] = {
-      calls: tool.calls,
-      rawChars: tool.raw_chars,
-      compressedChars: tool.compressed_chars,
-      savedChars: tool.saved_chars,
-    };
-  }
-  const byExtension: Record<string, BounceStats> = {};
-  for (const bounce of bounces) {
-    byExtension[bounce.extension] = {
-      totalReads: bounce.total_reads,
-      bounces: bounce.bounces,
-      wastedChars: bounce.wasted_chars,
-    };
-  }
-
   return {
     pid: row.pid,
     sessionStart: row.session_start,
@@ -587,35 +647,8 @@ function upsertSessionStatsWithDb(
   stats: PersistedStats,
   endedAt: number | null,
 ): void {
-  conn.prepare(`
-    INSERT INTO sessions (
-      pid, session_start, updated_at, ended_at,
-      cache_hits, cache_misses, files_tracked,
-      total_calls, raw_chars, compressed_chars, compression_saved_chars,
-      dedup_saved_chars, saved_chars,
-      rtk_rewrites, rtk_already_wrapped, rtk_passthrough,
-      total_bounces, total_wasted_chars, budgets_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(pid) DO UPDATE SET
-      session_start = excluded.session_start,
-      updated_at = excluded.updated_at,
-      ended_at = COALESCE(sessions.ended_at, excluded.ended_at),
-      cache_hits = excluded.cache_hits,
-      cache_misses = excluded.cache_misses,
-      files_tracked = excluded.files_tracked,
-      total_calls = excluded.total_calls,
-      raw_chars = excluded.raw_chars,
-      compressed_chars = excluded.compressed_chars,
-      compression_saved_chars = excluded.compression_saved_chars,
-      dedup_saved_chars = excluded.dedup_saved_chars,
-      saved_chars = excluded.saved_chars,
-      rtk_rewrites = excluded.rtk_rewrites,
-      rtk_already_wrapped = excluded.rtk_already_wrapped,
-      rtk_passthrough = excluded.rtk_passthrough,
-      total_bounces = excluded.total_bounces,
-      total_wasted_chars = excluded.total_wasted_chars,
-      budgets_json = excluded.budgets_json
-  `).run(
+  const stmts = statementsFor(conn);
+  stmts.upsertSession.run(
     stats.pid,
     stats.sessionStart,
     stats.updatedAt,
@@ -637,22 +670,14 @@ function upsertSessionStatsWithDb(
     JSON.stringify(stats.budgets),
   );
 
-  conn.prepare("DELETE FROM tool_stats WHERE pid = ?").run(stats.pid);
-  const toolStmt = conn.prepare(`
-    INSERT INTO tool_stats (pid, tool_name, calls, raw_chars, compressed_chars, saved_chars)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `);
+  stmts.deleteToolStats.run(stats.pid);
   for (const [name, tool] of Object.entries(stats.savings.byTool)) {
-    toolStmt.run(stats.pid, name, tool.calls, tool.rawChars, tool.compressedChars, tool.savedChars);
+    stmts.insertToolStats.run(stats.pid, name, tool.calls, tool.rawChars, tool.compressedChars, tool.savedChars);
   }
 
-  conn.prepare("DELETE FROM bounce_stats WHERE pid = ?").run(stats.pid);
-  const bounceStmt = conn.prepare(`
-    INSERT INTO bounce_stats (pid, extension, total_reads, bounces, wasted_chars)
-    VALUES (?, ?, ?, ?, ?)
-  `);
+  stmts.deleteBounceStats.run(stats.pid);
   for (const [ext, bounce] of Object.entries(stats.bounces.byExtension)) {
-    bounceStmt.run(stats.pid, ext, bounce.totalReads, bounce.bounces, bounce.wastedChars);
+    stmts.insertBounceStats.run(stats.pid, ext, bounce.totalReads, bounce.bounces, bounce.wastedChars);
   }
 }
 
@@ -664,20 +689,42 @@ export function upsertSessionStats(stats: PersistedStats): void {
 
 export function listSessionStats(includeEnded = true): Array<PersistedStats & { endedAt: number | null }> {
   const conn = openDb();
-  const rows = conn
-    .prepare(
-      includeEnded
-        ? "SELECT * FROM sessions ORDER BY updated_at DESC"
-        : "SELECT * FROM sessions WHERE ended_at IS NULL ORDER BY updated_at DESC",
-    )
-    .all() as SessionRow[];
-  return rows.map((row) => rowToStats(conn, row));
+  const stmts = statementsFor(conn);
+  const rows = (includeEnded ? stmts.listSessionsAll : stmts.listSessionsActive).all() as SessionRow[];
+  const toolsByPid = new Map<number, Record<string, ToolSavings>>();
+  for (const tool of stmts.selectToolStatsAll.all() as ToolRow[]) {
+    let byTool = toolsByPid.get(tool.pid);
+    if (!byTool) {
+      byTool = {};
+      toolsByPid.set(tool.pid, byTool);
+    }
+    byTool[tool.tool_name] = {
+      calls: tool.calls,
+      rawChars: tool.raw_chars,
+      compressedChars: tool.compressed_chars,
+      savedChars: tool.saved_chars,
+    };
+  }
+  const bouncesByPid = new Map<number, Record<string, BounceStats>>();
+  for (const bounce of stmts.selectBounceStatsAll.all() as BounceRow[]) {
+    let byExtension = bouncesByPid.get(bounce.pid);
+    if (!byExtension) {
+      byExtension = {};
+      bouncesByPid.set(bounce.pid, byExtension);
+    }
+    byExtension[bounce.extension] = {
+      totalReads: bounce.total_reads,
+      bounces: bounce.bounces,
+      wastedChars: bounce.wasted_chars,
+    };
+  }
+  return rows.map((row) =>
+    rowToStats(row, toolsByPid.get(row.pid) ?? {}, bouncesByPid.get(row.pid) ?? {}),
+  );
 }
 
 export function markSessionEnded(pid: number, endedAt = Date.now()): boolean {
-  const result = openDb()
-    .prepare("UPDATE sessions SET ended_at = ? WHERE pid = ? AND ended_at IS NULL")
-    .run(endedAt, pid);
+  const result = statementsFor(openDb()).markSessionEnded.run(endedAt, pid);
   return result.changes > 0;
 }
 
@@ -703,15 +750,11 @@ function lifetimeFromRow(row: LifetimeRow | undefined): LifetimeStats {
 }
 
 export function getLifetimeStats(): LifetimeStats {
-  const conn = openDb();
+  const stmts = statementsFor(openDb());
   const baseline = lifetimeFromRow(
-    conn.prepare("SELECT * FROM lifetime_baseline WHERE id = 1").get() as
-      | LifetimeRow
-      | undefined,
+    stmts.selectBaseline.get() as LifetimeRow | undefined,
   );
-  const ended = conn
-    .prepare("SELECT * FROM sessions WHERE ended_at IS NOT NULL")
-    .all() as SessionRow[];
+  const ended = stmts.selectEndedSessions.all() as SessionRow[];
   for (const row of ended) {
     baseline.bankedSessions += 1;
     baseline.calls += row.total_calls;
@@ -734,11 +777,7 @@ export function getLifetimeStats(): LifetimeStats {
 
 export function registerReadPath(path: string, hash?: string): void {
   try {
-    openDb()
-      .prepare(
-        "INSERT INTO read_registry (path, hash, last_read_at) VALUES (?, ?, ?) ON CONFLICT(path) DO UPDATE SET hash = COALESCE(excluded.hash, read_registry.hash), last_read_at = excluded.last_read_at",
-      )
-      .run(path, hash ?? null, Date.now());
+    statementsFor(openDb()).registerReadPath.run(path, hash ?? null, Date.now());
   } catch {
     // Advisory registry; missing/locked DB must not fail reads.
   }

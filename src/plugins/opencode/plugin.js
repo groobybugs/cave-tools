@@ -50,6 +50,8 @@ const config = loadConfig();
 const { getDefaultMode, safeWriteFlag, readFlag, VALID_MODES, bashWrapSkipReason, wrapBashCommand, bashFilterSkipReason, runCaveFilter } = config;
 
 function opencodeConfigDir() {
+  const explicit = process.env.OPENCODE_CONFIG_DIR;
+  if (explicit && explicit.trim()) return explicit.trim();
   if (process.env.XDG_CONFIG_HOME) {
     return path.join(process.env.XDG_CONFIG_HOME, 'opencode');
   }
@@ -58,6 +60,7 @@ function opencodeConfigDir() {
 
 const flagPath = path.join(opencodeConfigDir(), '.cave-tools-active');
 let reloadToolRegistry = null;
+let lastRegistryHidden = false;
 // V1 has no per-request tool catalog. V2 sets this from the context hook so a
 // native read is not blocked before its Cave replacement is actually offered.
 let sawContextTools = false;
@@ -94,6 +97,32 @@ function nativeFilterHealthPrompt() {
 function readRegistryPath() {
   const claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
   return path.join(claudeDir, 'cave-tools', 'read-registry.txt');
+}
+
+let readRegistryCache = { mtimeMs: -1, size: -1, entries: null };
+
+function readRegistryEntries() {
+  const reg = readRegistryPath();
+  try {
+    const st = lstatSync(reg);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    if (readRegistryCache.entries &&
+        readRegistryCache.mtimeMs === st.mtimeMs &&
+        readRegistryCache.size === st.size) {
+      return readRegistryCache.entries;
+    }
+    const entries = new Set();
+    for (const line of readFileSync(reg, 'utf8').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      entries.add(trimmed);
+      entries.add(path.normalize(trimmed));
+    }
+    readRegistryCache = { mtimeMs: st.mtimeMs, size: st.size, entries };
+    return entries;
+  } catch (e) {
+    return null;
+  }
 }
 
 function reinforcementLine(mode) {
@@ -160,10 +189,11 @@ function parseModeChange(promptRaw) {
   return null;
 }
 
-function applyModeChange(mode) {
+async function applyModeChange(mode) {
   if (!mode) return;
   // Persist explicit off so execution guards cannot fall back to enforce.
   safeWriteFlag(flagPath, mode);
+  await syncRegistryHiding(mode);
 }
 
 function handleSessionCreated() {
@@ -180,7 +210,9 @@ function normalizeBuiltin(tool) {
   if (t === 'read' || t === 'read_file' || t === 'readfile') return 'read';
   if (t === 'grep') return 'grep';
   if (t === 'glob' || t === 'list' || t === 'list_dir' || t === 'listdir') return 'glob';
-  if (t === 'edit' || t === 'write' || t === 'apply_patch' || t === 'search_replace' || t === 'multiedit' || t === 'write_file') return 'edit';
+  if (t === 'edit' || t === 'patch' || t === 'write' || t === 'apply_patch' || t === 'search_replace' || t === 'multiedit' || t === 'write_file') return 'edit';
+  if (t === 'webfetch' || t === 'web_fetch' || t === 'web-fetch') return 'webfetch';
+  if (t === 'websearch' || t === 'web_search' || t === 'web-search') return 'websearch';
   if (t === 'bash' || t === 'shell') return 'bash';
   return t;
 }
@@ -204,15 +236,13 @@ function isImagePath(fp) {
 
 function wasReadViaCave(fp) {
   if (!fp) return false;
-  const reg = readRegistryPath();
-  try {
-    const st = lstatSync(reg);
-    if (st.isSymbolicLink() || !st.isFile()) return false;
-    const body = readFileSync(reg, 'utf8');
-    return body.split('\n').some((line) => line.trim() === fp);
-  } catch (e) {
-    return false;
+  const entries = readRegistryEntries();
+  if (!entries) return false;
+  const candidates = new Set([fp, path.normalize(fp), path.resolve(fp)]);
+  for (const candidate of candidates) {
+    if (entries.has(candidate)) return true;
   }
+  return false;
 }
 
 function denyMessage(tool) {
@@ -223,6 +253,10 @@ function denyMessage(tool) {
       return 'Use cave__grep instead of grep — optimized drop-in (ripgrep + line budgets).';
     case 'glob':
       return 'Use cave__find or cave__ls instead of glob/list — optimized drop-in.';
+    case 'webfetch':
+      return 'Use cave__webfetch instead of webfetch — optimized drop-in (filtered markdown + caching).';
+    case 'websearch':
+      return 'Use cave__websearch instead of websearch — optimized drop-in (filtered results).';
     case 'edit':
       return 'STRICT: cave__read this file first before editing — keeps dedup cache coherent.';
     default:
@@ -236,6 +270,11 @@ const NATIVE_TO_CAVE = Object.freeze({
   patch: 'cave__apply_patch',
   apply_patch: 'cave__apply_patch',
   read: 'cave__read',
+  grep: 'cave__grep',
+  glob: ['cave__find', 'cave__ls'],
+  list: ['cave__ls', 'cave__find'],
+  webfetch: 'cave__webfetch',
+  websearch: 'cave__websearch',
 });
 
 const MAX_ERROR_FIELDS = 5;
@@ -251,9 +290,16 @@ function isCaveToolName(toolName) {
     /^mcp__cave-tools__cave__[A-Za-z0-9_]+$/.test(id);
 }
 
+function replacementCandidates(replacement) {
+  return Array.isArray(replacement) ? replacement : [replacement];
+}
+
 function caveReplacement(tools, replacement) {
-  for (const id of [replacement, 'cave-tools_' + replacement, 'mcp__cave-tools__' + replacement]) {
-    if (hasOwn(tools, id) && tools[id] != null) return id;
+  for (const candidate of replacementCandidates(replacement)) {
+    if (!candidate) continue;
+    for (const id of [candidate, 'cave-tools_' + candidate, 'mcp__cave-tools__' + candidate]) {
+      if (hasOwn(tools, id) && tools[id] != null) return id;
+    }
   }
   return null;
 }
@@ -284,9 +330,13 @@ function listedToolIds(editor) {
 }
 
 function replacementListed(ids, replacement) {
-  return ids.has(replacement) ||
-    ids.has('cave-tools_' + replacement) ||
-    ids.has('mcp__cave-tools__' + replacement);
+  for (const candidate of replacementCandidates(replacement)) {
+    if (!candidate) continue;
+    if (ids.has(candidate) ||
+        ids.has('cave-tools_' + candidate) ||
+        ids.has('mcp__cave-tools__' + candidate)) return true;
+  }
+  return false;
 }
 
 // Context-hook deletion only changes that prompt's tool map. Execution uses the
@@ -298,7 +348,9 @@ function noteGenerationTools(tools) {
   if (tools && typeof tools === 'object' && !Array.isArray(tools)) {
     if (caveReplacement(tools, 'cave__read')) ready.add('read');
     if (caveReplacement(tools, 'cave__grep')) ready.add('grep');
-    if (caveReplacement(tools, 'cave__find') || caveReplacement(tools, 'cave__ls')) ready.add('glob');
+    if (caveReplacement(tools, NATIVE_TO_CAVE.glob)) ready.add('glob');
+    if (caveReplacement(tools, 'cave__webfetch')) ready.add('webfetch');
+    if (caveReplacement(tools, 'cave__websearch')) ready.add('websearch');
   }
   generationReady = ready;
 }
@@ -311,6 +363,23 @@ function hideReplacedNatives(editor, mode) {
     if (!replacementListed(ids, NATIVE_TO_CAVE[native])) continue;
     try { editor.remove(native); } catch (e) {}
   }
+}
+
+function hidesNatives(mode) {
+  return mode === 'enforce' || mode === 'strict';
+}
+
+async function syncRegistryHiding(mode) {
+  const desired = hidesNatives(mode);
+  if (lastRegistryHidden === desired) return;
+  if (!reloadToolRegistry) {
+    lastRegistryHidden = desired;
+    return;
+  }
+  try {
+    await reloadToolRegistry();
+    lastRegistryHidden = desired;
+  } catch (e) {}
 }
 
 function missingTargetMessage(toolName) {
@@ -359,7 +428,7 @@ function parseValidationIssues(body) {
 }
 
 function compactInputValidationError(event) {
-  if (!event || event.status !== 'error') return;
+  if (!event || event.status !== 'error' || event.codemode === true) return;
   const error = event.error;
   if (!error || typeof error !== 'object' || typeof error.message !== 'string') return;
   const tool = String(event.tool || '');
@@ -375,7 +444,12 @@ function compactInputValidationError(event) {
   const footerAt = message.lastIndexOf(footer);
   if (footerAt < argsAt || message.slice(footerAt + footer.length).trim()) return;
 
-  const { issues, total } = parseValidationIssues(message.slice(header.length, argsAt));
+  const expectedMarker = '\n\nExpected input: ';
+  const expectedAt = message.indexOf(expectedMarker, header.length);
+  const hasExpected = expectedAt >= 0 && expectedAt < argsAt;
+  const expectedBlock = hasExpected ? message.slice(expectedAt, argsAt) : '';
+  const issuesEnd = hasExpected ? expectedAt : argsAt;
+  const { issues, total } = parseValidationIssues(message.slice(header.length, issuesEnd));
   const lines = issues.map((issue) => '- ' + issue.field + ': ' + issue.reason);
   if (total > issues.length) {
     const more = total - issues.length;
@@ -392,7 +466,7 @@ function compactInputValidationError(event) {
   } else {
     next = 'Fix the arguments and call the tool again.';
   }
-  const compact = header + (lines.length ? lines.join('\n') : '- argument: Invalid value') + '\n\n' + next;
+  const compact = header + (lines.length ? lines.join('\n') : '- argument: Invalid value') + expectedBlock + '\n\n' + next;
   if (compact.length >= message.length) return;
   try { error.message = compact; } catch (e) {}
 }
@@ -409,7 +483,7 @@ function pushSystem(event, text) {
   if (!event || !text) return;
   if (Array.isArray(event.system)) {
     const last = event.system[event.system.length - 1];
-    if (event.system.length === 0 || typeof last === 'string') {
+    if (typeof last === 'string') {
       event.system.push(text);
       return;
     }
@@ -443,11 +517,20 @@ function denyBuiltin(toolName, args) {
       if (sawContextTools && !generationReady.has('glob')) return;
       throw new Error(denyMessage('glob'));
     }
+    if (tool === 'webfetch') {
+      if (sawContextTools && !generationReady.has('webfetch')) return;
+      throw new Error(denyMessage('webfetch'));
+    }
+    if (tool === 'websearch') {
+      if (sawContextTools && !generationReady.has('websearch')) return;
+      throw new Error(denyMessage('websearch'));
+    }
   }
 
   if (active === 'strict' && tool === 'edit') {
     // Legacy patch aliases carry their targets inside patchText, not path.
-    if (String(toolName || '').toLowerCase() === 'apply_patch') return;
+    const rawTool = String(toolName || '').toLowerCase();
+    if (rawTool === 'apply_patch' || rawTool === 'patch') return;
     const fp = extractFilePath(args);
     if (!fp) throw new Error(missingTargetMessage(toolName));
     if (wasReadViaCave(fp)) return;
@@ -478,6 +561,7 @@ function wrapBuiltinBash(toolName, args, sessionId) {
 // <bash_metadata> block, V2's "[showing lines …; full output saved to …]".
 const BASH_TRAILERS = [
   /\n*<bash_metadata>[\s\S]*<\/bash_metadata>\s*$/,
+  /\n*\[(?:part of )?[^\]]*cut(?:\s*\([^)]*\))?;\s*full output saved to [^\]]*\]\s*$/,
   /\n*\[showing lines [^\]\n]*full output saved to [^\]\n]*\]\s*$/,
 ];
 
@@ -519,19 +603,37 @@ function filterV2BashResult(event) {
   const result = event.result;
   if (!result || input.background === true) return;
   const out = result.output && typeof result.output === 'object' ? result.output : null;
-  if (out && out.status === 'running') return;
+  if ((result.metadata && result.metadata.status === 'running') || (out && out.status === 'running')) return;
   const parts = Array.isArray(result.content) ? result.content : null;
   // Only all-text content; anything else (images, files) is left as is.
   if (parts && (parts.length === 0 || !parts.every((p) => p && p.type === 'text' && typeof p.text === 'string'))) return;
-  const text = out && typeof out.output === 'string'
-    ? out.output
-    : parts ? parts.map((p) => p.text).join('\n') : result.content;
+  let bodyPartIndex = -1;
+  let text;
+  if (out && typeof out.output === 'string') {
+    text = out.output;
+    if (parts) {
+      bodyPartIndex = parts.findIndex((p) => p.text === out.output);
+      if (bodyPartIndex < 0) bodyPartIndex = 0;
+    }
+  } else if (parts) {
+    bodyPartIndex = 0;
+    text = parts[0].text;
+  } else {
+    text = result.content;
+  }
+  if (typeof text !== 'string') return;
   const next = filterBashText(text, input.command, event.sessionID || event.sessionId);
   if (next === null) return;
   const updated = { ...result };
   if (out && typeof out.output === 'string') updated.output = { ...out, output: next };
-  if (parts) updated.content = [{ ...parts[0], text: next }];
-  else if (typeof result.content === 'string') updated.content = next;
+  if (parts) {
+    const nextParts = parts.slice();
+    const index = bodyPartIndex < 0 ? 0 : bodyPartIndex;
+    nextParts[index] = { ...nextParts[index], text: next };
+    updated.content = nextParts;
+  } else if (typeof result.content === 'string') {
+    updated.content = next;
+  }
   event.result = updated;
 }
 
@@ -597,6 +699,13 @@ async function noteStartedJob(host, sessionId, toolName, output) {
   }
 }
 
+function jobSummariesText(summaries) {
+  if (!Array.isArray(summaries)) return '';
+  return summaries
+    .filter((summary) => typeof summary === 'string' && summary.trim())
+    .join('\n\n');
+}
+
 async function pushCompletedJobs(host, sessionId, event) {
   if (!sessionId || !event) return;
   let summaries;
@@ -605,10 +714,7 @@ async function pushCompletedJobs(host, sessionId, event) {
   } catch (e) {
     return;
   }
-  if (!Array.isArray(summaries)) return;
-  const text = summaries
-    .filter((summary) => typeof summary === 'string' && summary.trim())
-    .join('\n\n');
+  const text = jobSummariesText(summaries);
   if (text) pushSystem(event, text);
 }
 
@@ -629,7 +735,7 @@ function v1HookMap() {
       for (const part of output.parts) {
         if (part && part.type === 'text' && part.text) {
           const change = parseModeChange(part.text);
-          if (change) applyModeChange(change);
+          if (change) await applyModeChange(change);
         }
       }
     },
@@ -689,6 +795,7 @@ export const CaveToolsPlugin = async (_ctx) => {
 
 async function setup(ctx) {
   handleSessionCreated();
+  lastRegistryHidden = false;
 
   const registrations = [];
   const remember = (reg) => {
@@ -705,33 +812,53 @@ async function setup(ctx) {
   }
 
   if (ctx && ctx.session && typeof ctx.session.hook === 'function') {
-    remember(await ctx.session.hook('prompt', (event) => {
+    remember(await ctx.session.hook('prompt', async (event) => {
       const change = parseModeChange(promptText(event));
-      if (change) applyModeChange(change);
+      if (change) await applyModeChange(change);
     }));
 
     remember(await ctx.session.hook('context', async (event) => {
       await pushCompletedJobs('opencode', hookSessionId(event), event);
       const active = readFlag(flagPath);
+      await syncRegistryHiding(active || 'off');
       if (!active || active === 'off') return;
-      if ((active === 'enforce' || active === 'strict') && reloadToolRegistry) {
-        try { await reloadToolRegistry(); } catch (e) {}
-      }
       noteGenerationTools(event && event.tools);
       filterNativeTools(event, active);
       pushSystem(event, reinforcementLine(active));
     }));
 
-    remember(await ctx.session.hook('compaction', (event) => {
+    remember(await ctx.session.hook('compaction', async (event) => {
+      await pushCompletedJobs('opencode', hookSessionId(event), event);
       const active = readFlag(flagPath);
-      if (active && active !== 'off') {
-        pushSystem(
-          event,
-          reinforcementLine(active) +
-            '\nCave-tools AGENTS.md rules still apply after compaction; native shell stays the default.'
-        );
-      }
+      await syncRegistryHiding(active || 'off');
+      if (!active || active === 'off') return;
+      noteGenerationTools(event && event.tools);
+      filterNativeTools(event, active);
+      pushSystem(
+        event,
+        reinforcementLine(active) +
+          '\nCave-tools AGENTS.md rules still apply after compaction; native shell stays the default.'
+      );
     }));
+
+    try {
+      remember(await ctx.session.hook('experimental.idle', async (event) => {
+        const sessionID = hookSessionId(event);
+        if (!sessionID) return;
+        if (typeof ctx.session.synthetic !== 'function') return;
+        let summaries;
+        try {
+          summaries = await drainJobs('opencode', sessionID, { waitMs: 0 });
+        } catch (e) {
+          return;
+        }
+        const text = jobSummariesText(summaries);
+        if (!text) return;
+        try {
+          await ctx.session.synthetic({ sessionID, text });
+        } catch (e) {}
+      }));
+    } catch (e) {}
   }
 
   if (ctx && ctx.tool && typeof ctx.tool.hook === 'function') {
@@ -775,13 +902,17 @@ async function setup(ctx) {
     })();
   }
 
-  return () => {
+  return async () => {
     if (abort) {
       try { abort(); } catch (e) {}
     }
-    for (const reg of registrations) {
-      try { void reg.dispose(); } catch (e) {}
-    }
+    await Promise.allSettled(registrations.map((reg) => {
+      try {
+        return reg.dispose();
+      } catch (e) {
+        return undefined;
+      }
+    }));
   };
 }
 

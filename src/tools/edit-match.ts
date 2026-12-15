@@ -57,6 +57,7 @@ export type EditResult =
     };
 
 const crlf = "\r\n";
+const MAX_ALIGN_CELLS = 4_000_000;
 
 /** One-char-to-one-char punctuation/space normalization; offsets stay valid. */
 export const normalizeForMatch = (value: string): string =>
@@ -133,8 +134,13 @@ export function findLineOccurrences(content: string, search: string): EditSpan[]
 
 /** The dominant line ending in text, or fallback when there is none/tie. */
 export function lineEnding(text: string, fallback: string): string {
-  const crlfCount = text.split(crlf).length - 1;
-  const lfCount = text.split("\n").length - 1 - crlfCount;
+  let crlfCount = 0;
+  let lfCount = 0;
+  for (let index = 0; index < text.length; index++) {
+    if (text.charCodeAt(index) !== 10) continue;
+    if (index > 0 && text.charCodeAt(index - 1) === 13) crlfCount++;
+    else lfCount++;
+  }
   if (crlfCount === lfCount) return fallback;
   return crlfCount > lfCount ? crlf : "\n";
 }
@@ -145,6 +151,9 @@ export function lineEnding(text: string, fallback: string): string {
  * undefined for lines with no counterpart.
  */
 export function alignLines(before: string[], after: string[]): (number | undefined)[] {
+  if ((before.length + 1) * (after.length + 1) > MAX_ALIGN_CELLS) {
+    return new Array<number | undefined>(after.length).fill(undefined);
+  }
   const width = after.length + 1;
   const table = new Uint32Array((before.length + 1) * width);
   for (let i = before.length - 1; i >= 0; i--)
@@ -225,11 +234,14 @@ export function matchView(
   oldString: string,
   newString: string,
 ): { matches: EditSpan[]; replace: (match: EditSpan) => string } {
-  const view = source.replaceAll(crlf, "\n");
-  const removed = [...source.matchAll(/\r\n/g)].map((match, index) => (match.index ?? 0) - index);
-  const fileEnding = lineEnding(source, "\n");
-  const search = oldString.replaceAll(crlf, "\n");
-  const replacement = newString.replaceAll(crlf, "\n");
+  const hasCR = source.includes("\r");
+  const view = hasCR ? source.replaceAll(crlf, "\n") : source;
+  const removed = hasCR
+    ? [...source.matchAll(/\r\n/g)].map((match, index) => (match.index ?? 0) - index)
+    : [];
+  const fileEnding = hasCR ? lineEnding(source, "\n") : "\n";
+  const search = oldString.includes("\r") ? oldString.replaceAll(crlf, "\n") : oldString;
+  const replacement = newString.includes("\r") ? newString.replaceAll(crlf, "\n") : newString;
   const exact = findOccurrences(view, search);
   // These one-to-one mappings preserve offsets into the LF view.
   const unicode = exact.length > 0 ? [] : findOccurrences(normalizeForMatch(view), normalizeForMatch(search));

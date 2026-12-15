@@ -358,7 +358,6 @@ try {
     { file_path: 7 },
     { file_path: "" },
     { file_path: " \t\n" },
-    { path: shapeFile },
   ];
   for (const [i, args] of invalidReadShapes.entries()) {
     const result = await readTool.handler(args);
@@ -368,6 +367,9 @@ try {
   const normalRead = await readTool.handler({ file_path: shapeFile });
   equal(normalRead.isError, undefined, `normal read unchanged: ${text(normalRead)}`);
   assert.match(text(normalRead), /shape payload/);
+  const pathAliasRead = await readTool.handler({ path: shapeFile, force: true });
+  equal(pathAliasRead.isError, undefined, `path alias read: ${text(pathAliasRead)}`);
+  assert.match(text(pathAliasRead), /shape payload/);
 
   const aliasFile = fixture("alias-edit.txt", "alpha\nbeta\n");
   const aliasError = await rejectsUnchanged(aliasFile, { path: aliasFile, old_string: "alpha", new_string: "ALPHA" });

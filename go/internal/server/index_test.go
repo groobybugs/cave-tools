@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/groobybugs/cave-tools/go/internal/statusline"
 )
 
@@ -484,6 +486,73 @@ func TestMCPPipeProfileAndSessionMeta(t *testing.T) {
 		if name == "cave__configure" || name == "cave__compress" || name == "cave__status" {
 			t.Fatalf("standard profile lists hidden %v", name)
 		}
+	}
+}
+
+func TestSessionIDFromMeta(t *testing.T) {
+	cases := []struct {
+		name string
+		meta mcp.Meta
+		want string
+	}{
+		{name: "namespaced only", meta: mcp.Meta{"ai.opencode/sessionID": "namespaced"}, want: "namespaced"},
+		{name: "legacy only", meta: mcp.Meta{"sessionID": "legacy"}, want: "legacy"},
+		{
+			name: "both prefers namespaced",
+			meta: mcp.Meta{"ai.opencode/sessionID": "namespaced", "sessionID": "legacy"},
+			want: "namespaced",
+		},
+		{name: "neither", meta: mcp.Meta{}, want: "default"},
+		{name: "nil meta", meta: nil, want: "default"},
+		{
+			name: "null namespaced falls back to legacy",
+			meta: mcp.Meta{"ai.opencode/sessionID": nil, "sessionID": "legacy"},
+			want: "legacy",
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			if got := sessionIDFromMeta(test.meta); got != test.want {
+				t.Fatalf("sessionIDFromMeta(%#v) = %q, want %q", test.meta, got, test.want)
+			}
+		})
+	}
+}
+
+func TestMCPPipeNamespacedSessionMeta(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CAVE_TOOLS_DATA_DIR", filepath.Join(dir, "data"))
+	t.Setenv("CAVE_TOOLS_DAEMON", "0")
+	t.Setenv("CAVE_TOOLS_PROFILE", "full")
+	pipe := startMCPPipe(t)
+	pipe.initialize(t)
+
+	path := filepath.Join(dir, "session.txt")
+	if err := os.WriteFile(path, []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readWith := func(id int, meta map[string]any) string {
+		call := pipe.call(t, id, "tools/call", map[string]any{
+			"name":      "cave__read",
+			"arguments": map[string]any{"file_path": path},
+			"_meta":     meta,
+		})
+		return firstText(t, call["result"].(map[string]any))
+	}
+
+	if got := readWith(2, map[string]any{"ai.opencode/sessionID": "ns-1"}); got != "one\n" {
+		t.Fatalf("first namespaced read = %q", got)
+	}
+	if got := readWith(3, map[string]any{"ai.opencode/sessionID": "ns-1"}); !strings.Contains(got, "session ns-1") {
+		t.Fatalf("namespaced session did not dedup: %q", got)
+	}
+	// Both keys present: the namespaced key wins over legacy.
+	if got := readWith(4, map[string]any{"ai.opencode/sessionID": "ns-1", "sessionID": "legacy-x"}); !strings.Contains(got, "session ns-1") {
+		t.Fatalf("namespaced key did not win over legacy: %q", got)
+	}
+	// Legacy key alone remains a distinct session and reads fresh.
+	if got := readWith(5, map[string]any{"sessionID": "legacy-x"}); got != "one\n" {
+		t.Fatalf("legacy session was not separate: %q", got)
 	}
 }
 

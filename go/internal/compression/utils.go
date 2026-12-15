@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/groobybugs/cave-tools/go/internal/jsre"
@@ -1399,9 +1398,37 @@ func TruncateLongOutput(text string) string {
 // is JS `undefined`. Unpaired surrogates serialize as U+FFFD, like Node
 // writing UTF-8.
 func jsStringSlice(s string, start float64, end *float64) string {
-	units := utf16.Encode([]rune(s))
-	begin, final := jsSliceBounds(len(units), start, end)
-	return string(utf16.Decode(units[begin:final]))
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		begin, final := jsSliceBounds(len(s), start, end)
+		return s[begin:final]
+	}
+	begin, final := jsSliceBounds(utf16Length(s), start, end)
+	var out strings.Builder
+	units := 0
+	for i := 0; i < len(s) && units < final; {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		width := 1
+		if r > 0xFFFF {
+			width = 2
+		}
+		if begin < final && units < final && units+width > begin {
+			if units >= begin && units+width <= final {
+				out.WriteRune(r)
+			} else {
+				out.WriteRune('\uFFFD')
+			}
+		}
+		units += width
+		i += size
+	}
+	return out.String()
 }
 
 // jsNumberToString mirrors ECMAScript Number::toString(10), which is what
@@ -1464,7 +1491,8 @@ func jsNumberToString(value float64) string {
 // boundaries unless a single line is larger than the cap.
 // port of src/compression/utils.ts:truncateChars
 func TruncateChars(text string, maxChars float64, headLines float64, tailLines float64) string {
-	if float64(utf16Length(text)) <= maxChars {
+	textLen := utf16Length(text)
+	if float64(textLen) <= maxChars {
 		return text
 	}
 	keep := math.Max(0, maxChars-charMarkerReserve)
@@ -1479,28 +1507,52 @@ func TruncateChars(text string, maxChars float64, headLines float64, tailLines f
 
 	h := 0
 	used := 0.0
-	for h < n && used+float64(utf16Length(lines[h])+1) <= headBudget {
-		used += float64(utf16Length(lines[h]) + 1)
+	headBreakLen := -1
+	for h < n {
+		lineLen := utf16Length(lines[h])
+		if !(used+float64(lineLen+1) <= headBudget) {
+			headBreakLen = lineLen
+			break
+		}
+		used += float64(lineLen + 1)
 		h++
 	}
 	t := n
 	used = 0
-	for t-1 >= h && used+float64(utf16Length(lines[t-1])+1) <= tailBudget {
-		used += float64(utf16Length(lines[t-1]) + 1)
+	tailBreakLen := -1
+	for t-1 >= h {
+		lineLen := utf16Length(lines[t-1])
+		if !(used+float64(lineLen+1) <= tailBudget) {
+			tailBreakLen = lineLen
+			break
+		}
+		used += float64(lineLen + 1)
 		t--
 	}
 
 	head := strings.Join(lines[:h], "\n")
 	tail := strings.Join(lines[t:], "\n")
-	if h == 0 && float64(utf16Length(lines[0])) > maxChars {
-		head = jsStringSlice(lines[0], 0, &headBudget)
+	if h == 0 {
+		lineLen := headBreakLen
+		if lineLen < 0 {
+			lineLen = utf16Length(lines[0])
+		}
+		if float64(lineLen) > maxChars {
+			head = jsStringSlice(lines[0], 0, &headBudget)
+		}
 	}
-	if t == n && float64(utf16Length(lines[n-1])) > maxChars {
-		start := -tailBudget
-		tail = jsStringSlice(lines[n-1], start, nil)
+	if t == n {
+		lineLen := tailBreakLen
+		if lineLen < 0 {
+			lineLen = utf16Length(lines[n-1])
+		}
+		if float64(lineLen) > maxChars {
+			start := -tailBudget
+			tail = jsStringSlice(lines[n-1], start, nil)
+		}
 	}
 
-	dropped := float64(utf16Length(text)) - float64(utf16Length(head)) - float64(utf16Length(tail))
+	dropped := float64(textLen) - float64(utf16Length(head)) - float64(utf16Length(tail))
 	marker := "... (" + jsNumberToString(dropped) + " chars truncated) ..."
 	parts := make([]string, 0, 3)
 	for _, part := range []string{head, marker, tail} {
@@ -1569,13 +1621,14 @@ func BudgetedText(text string, toolName string) string {
 func ApplyBudget(ctx context.Context, text string, toolName string) string {
 	rawLength := utf16Length(text)
 	result := BudgetedText(text, toolName)
+	resultLength := utf16Length(result)
 	utilsMu.Lock()
 	bucket := statsBucketLocked(ctx)
 	tool := bucket.savingsByTool[toolName]
 	tool.Calls++
 	tool.RawChars += int64(rawLength)
-	tool.CompressedChars += int64(utf16Length(result))
-	tool.SavedChars += int64(max(0, rawLength-utf16Length(result)))
+	tool.CompressedChars += int64(resultLength)
+	tool.SavedChars += int64(max(0, rawLength-resultLength))
 	bucket.savingsByTool[toolName] = tool
 	persistStatsLocked(ctx)
 	utilsMu.Unlock()
@@ -1618,7 +1671,8 @@ func stripJSONInsignificantWhitespace(input string) string {
 // is not JSON or is already compact.
 // port of src/compression/utils.ts:compactJson
 func CompactJSON(text string) *string {
-	if utf16Length(text) > maxStructuredInputBytes {
+	textLen := utf16Length(text)
+	if textLen > maxStructuredInputBytes {
 		return nil
 	}
 	trimmed := jsre.TrimStart(text)
@@ -1630,7 +1684,7 @@ func CompactJSON(text string) *string {
 		return nil
 	}
 	compact := stripJSONInsignificantWhitespace(text)
-	if utf16Length(compact) < utf16Length(text) {
+	if utf16Length(compact) < textLen {
 		return &compact
 	}
 	return nil
@@ -1640,7 +1694,8 @@ func CompactJSON(text string) *string {
 // JSON or the result is not smaller.
 // port of src/compression/utils.ts:compactJsonl
 func CompactJSONL(text string) *string {
-	if utf16Length(text) > maxStructuredInputBytes {
+	textLen := utf16Length(text)
+	if textLen > maxStructuredInputBytes {
 		return nil
 	}
 	lines := strings.Split(text, "\n")
@@ -1659,7 +1714,7 @@ func CompactJSONL(text string) *string {
 		return nil
 	}
 	compact := strings.Join(out, "\n")
-	if utf16Length(compact) < utf16Length(text) {
+	if utf16Length(compact) < textLen {
 		return &compact
 	}
 	return nil

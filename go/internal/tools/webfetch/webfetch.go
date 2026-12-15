@@ -38,9 +38,14 @@ type webFetchInput struct {
 	redactSecrets bool
 }
 
-// maxRedirects is Node fetch's redirect limit (undici follows 20 hops and
-// fails the request that would need a 21st).
-const maxRedirects = 20
+// maxRedirects matches the manual redirect cap in src/tools/webfetch.ts.
+const maxRedirects = 10
+
+// redirectError carries a redirect-policy failure through net/http's
+// CheckRedirect wrapper so fetchBounded can surface it verbatim.
+type redirectError struct{ message string }
+
+func (e *redirectError) Error() string { return e.message }
 
 // acceptEncoding is the set Node fetch advertises. Brotli is decoded on the
 // response side, but "br" is deliberately not advertised (Node fetch does not
@@ -58,13 +63,26 @@ func doRequest(request *http.Request) (*http.Response, error) {
 	return client.Do(request)
 }
 
-// checkRedirect mirrors Node fetch: at most twenty followed redirects, and
-// Authorization is dropped when a hop changes origin (scheme, host or port).
+// checkRedirect enforces the redirect limit and validates each hop: only
+// http/https targets without credentials are allowed, and Authorization is
+// dropped when a hop changes origin (scheme, host or port).
 func checkRedirect(request *http.Request, via []*http.Request) error {
 	if len(via) > maxRedirects {
-		return errors.New("redirect count exceeded")
+		return &redirectError{message: fmt.Sprintf("Too many redirects (more than %d)", maxRedirects)}
 	}
-	if len(via) > 0 && !sameOrigin(via[len(via)-1].URL, request.URL) {
+	target := request.URL
+	if target.Scheme != "http" && target.Scheme != "https" {
+		return &redirectError{message: "URL must start with http:// or https://"}
+	}
+	if target.User != nil {
+		username := target.User.Username()
+		password, _ := target.User.Password()
+		if username != "" || password != "" {
+			return &redirectError{message: "URL must not include credentials"}
+		}
+		target.User = nil
+	}
+	if len(via) > 0 && !sameOrigin(via[len(via)-1].URL, target) {
 		request.Header.Del("Authorization")
 	}
 	return nil
@@ -180,10 +198,7 @@ func fetchBounded(ctx context.Context, url string, headers map[string]string, ti
 		username := user.Username()
 		password, _ := user.Password()
 		if username != "" || password != "" {
-			return fetchResult{}, fmt.Errorf(
-				"Request cannot be constructed from a URL that includes credentials: %s",
-				request.URL.String(),
-			)
+			return fetchResult{}, errors.New("URL must not include credentials")
 		}
 		// Node accepts empty userinfo but sends no Authorization header;
 		// net/http would otherwise build one.
@@ -202,6 +217,10 @@ func fetchBounded(ctx context.Context, url string, headers map[string]string, ti
 	if err != nil {
 		if errors.Is(requestCtx.Err(), context.DeadlineExceeded) {
 			return fetchResult{}, fmt.Errorf("Request timed out after %ds", timeoutSeconds)
+		}
+		var redirectErr *redirectError
+		if errors.As(err, &redirectErr) {
+			return fetchResult{}, errors.New(redirectErr.message)
 		}
 		// Node's fetch reports every transport-level failure as "fetch failed".
 		return fetchResult{}, errFetchFailed
@@ -268,6 +287,31 @@ func readBoundedBody(body io.Reader) ([]byte, error) {
 		return nil, errResponseTooLarge
 	}
 	return buffer, nil
+}
+
+// hasURLCredentials reports whether a URL carries a non-empty username or
+// password (empty userinfo like http://@host is allowed).
+func hasURLCredentials(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.User == nil {
+		return false
+	}
+	username := parsed.User.Username()
+	password, _ := parsed.User.Password()
+	return username != "" || password != ""
+}
+
+// capUtf8Bytes truncates text to at most maxBytes UTF-8 bytes without
+// splitting a multibyte character.
+func capUtf8Bytes(text string, maxBytes int) string {
+	if len(text) <= maxBytes {
+		return text
+	}
+	end := maxBytes
+	for end > 0 && end < len(text) && text[end]&0xC0 == 0x80 {
+		end--
+	}
+	return text[:end]
 }
 
 // isTextualMime reports whether a MIME type is safe to decode as text.
@@ -618,6 +662,9 @@ func handler(ctx context.Context, args map[string]any) (types.ToolResult, error)
 	if !schemeRE.MatchString(input.url) {
 		return errorResult("URL must start with http:// or https://"), nil
 	}
+	if hasURLCredentials(input.url) {
+		return errorResult("URL must not include credentials"), nil
+	}
 	url := input.url
 
 	headers := map[string]string{
@@ -645,8 +692,9 @@ func handler(ctx context.Context, args map[string]any) (types.ToolResult, error)
 
 	mime := strings.ToLower(jsre.Trim(strings.Split(result.contentType, ";")[0]))
 
-	// Upstream opencode 2.0 rejects images instead of attaching them.
-	if strings.HasPrefix(mime, "image/") {
+	// Upstream opencode 2.0 rejects images instead of attaching them, except
+	// SVG which is textual XML and follows the +xml text path below.
+	if strings.HasPrefix(mime, "image/") && mime != "image/svg+xml" {
 		return failure(url, fmt.Errorf("Unsupported fetched image content type: %s", mime)), nil
 	}
 	if !isTextualMime(mime) {
@@ -668,9 +716,11 @@ func handler(ctx context.Context, args map[string]any) (types.ToolResult, error)
 		output = content
 	}
 
+	output = capUtf8Bytes(output, maxResponseBytes)
 	if input.redactSecrets {
 		output = compression.RedactSecrets(output)
 	}
+	output = capUtf8Bytes(output, maxResponseBytes)
 	full := output
 	output = compression.ApplyBudget(ctx, output, "web")
 	handle := compression.ArchiveHandle(full, output, "webfetch:"+url)

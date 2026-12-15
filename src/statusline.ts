@@ -11,6 +11,7 @@ import {
 import {
   mkdirSync,
   writeFileSync,
+  readFileSync,
   lstatSync,
   realpathSync,
   statSync,
@@ -113,10 +114,7 @@ function pruneDeadSessions(): void {
 }
 
 /** Aggregate lifetime + visible-session stats without the rtk probe/by-tool table. */
-export function buildStatusCore(): StatusCore {
-  pruneDeadSessions();
-  const lifetime = lifetimeStats();
-  const sessions = sessionStats(false);
+function aggregateStatusCore(sessions: ReturnType<typeof sessionStats>, lifetime: ReturnType<typeof lifetimeStats>): StatusCore {
   const liveSessions = sessions.filter((s) => isProcessAlive(s.pid));
   const visibleSessions = liveSessions.length > 0 ? liveSessions : sessions;
   const latestSession = visibleSessions
@@ -195,13 +193,25 @@ export function buildStatusCore(): StatusCore {
   };
 }
 
+// Exposed for the CLI/tool summary (prunes dead sessions by default).
+export function buildStatusCore(options: { prune?: boolean } = {}): StatusCore {
+  if (options.prune !== false) pruneDeadSessions();
+  const lifetime = lifetimeStats();
+  const sessions = sessionStats(false);
+  return aggregateStatusCore(sessions, lifetime);
+}
+
 export async function buildStatusSummary(): Promise<StatusSummary> {
-  const core = buildStatusCore();
+  pruneDeadSessions();
+  const lifetime = lifetimeStats();
+  const allSessions = sessionStats(true);
+  const activeSessions = allSessions.filter((s) => s.endedAt === null);
+  const core = aggregateStatusCore(activeSessions, lifetime);
   const rtkAvailable = await isRtkAvailable();
 
   // Aggregate by-tool from all sessions (live + ended) for the breakdown table.
   const byToolMap = new Map<string, ToolBreakdown>();
-  for (const s of sessionStats(true)) {
+  for (const s of allSessions) {
     const tools = s.savings?.byTool ?? {};
     for (const [name, t] of Object.entries(tools)) {
       const cur = byToolMap.get(name) ?? {
@@ -241,7 +251,9 @@ export function formatStatuslineSuffix(
 
 /** Badge text the CLI would write for the current DB state. */
 export function buildStatuslineSuffix(): string {
-  return formatStatuslineSuffix(buildStatusCore());
+  // Badge refresh is a background read: don't run dead-session pruning or
+  // writes from the debounced emitter / statusline script path.
+  return formatStatuslineSuffix(buildStatusCore({ prune: false }));
 }
 
 // Symlink-safe, atomic write of the statusline suffix file: the new content
@@ -273,6 +285,11 @@ export function writeStatuslineSuffix(suffix: string): void {
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       if (code !== "ENOENT") return;
+    }
+    try {
+      if (readFileSync(realPath, "utf8") === suffix) return;
+    } catch {
+      // Missing or unreadable existing badge: fall through to the atomic write.
     }
     const tempPath = join(
       realDir,

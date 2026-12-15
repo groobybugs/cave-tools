@@ -503,7 +503,7 @@ export const editTool: Tool & {
       if ("nonUnique" in single && single.nonUnique) {
         return err("old_string is not unique (2+ matches). Add more context or set replace_all.");
       }
-      if (content.includes(newString)) {
+      if (newString !== oldString && content.includes(newString)) {
         return err("old_string not found — new_string already present, edit already applied?");
       }
       return err(`${"error" in single ? single.error : "edit failed"}${findClosestLineHint(content, oldString)}`);

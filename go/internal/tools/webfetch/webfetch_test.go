@@ -95,6 +95,10 @@ func newFixtureServer(t *testing.T) *httptest.Server {
 		w.Header().Set("content-type", "image/png")
 		_, _ = w.Write([]byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a})
 	})
+	mux.HandleFunc("/svg", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("content-type", "image/svg+xml")
+		_, _ = w.Write([]byte("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"))
+	})
 	mux.HandleFunc("/bin", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "application/octet-stream")
 		_, _ = w.Write([]byte{0x00, 0x01, 0x02, 0x03})
@@ -536,6 +540,14 @@ func TestHandlerRejectsBinaryAndImages(t *testing.T) {
 	}
 	if got := resultText(t, binRes); !strings.Contains(got, "Unsupported fetched file content type") {
 		t.Fatalf("text = %q", got)
+	}
+
+	svgRes := run(t, map[string]any{"url": server.URL + "/svg", "format": "text"})
+	if svgRes.IsError {
+		t.Fatalf("svg must be accepted as text: %s", resultText(t, svgRes))
+	}
+	if got := resultText(t, svgRes); !strings.Contains(got, "<svg") {
+		t.Fatalf("svg text = %q", got)
 	}
 }
 

@@ -376,6 +376,10 @@ func openDB() (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	// SQLite serialises writes anyway; a single pooled connection avoids
+	// connection churn/pragma validation and lock contention between handles.
+	conn.SetMaxOpenConns(1)
+	conn.SetMaxIdleConns(1)
 	// Force the first connection so the WAL pragma runs and the sidecar files
 	// exist before we tighten them, like TS's db.pragma("journal_mode = WAL").
 	if err := conn.Ping(); err != nil {
@@ -839,44 +843,15 @@ func parseBudgets(raw string) map[string]BudgetConfig {
 	return budgets
 }
 
+// statsFromParts assembles one session row from its pre-fetched child maps.
 // port of src/storage/db.ts:rowToStats
-func rowToStats(conn queryer, row sessionRow) (SessionStatsRow, error) {
-	tools, err := conn.Query("SELECT tool_name, calls, raw_chars, compressed_chars, saved_chars FROM tool_stats WHERE pid = ?", row.pid)
-	if err != nil {
-		return SessionStatsRow{}, err
+func statsFromParts(row sessionRow, byTool map[string]ToolSavings, byExtension map[string]BounceStats) SessionStatsRow {
+	if byTool == nil {
+		byTool = map[string]ToolSavings{}
 	}
-	defer func() { _ = tools.Close() }()
-	byTool := map[string]ToolSavings{}
-	for tools.Next() {
-		var name string
-		var tool ToolSavings
-		if err := tools.Scan(&name, &tool.Calls, &tool.RawChars, &tool.CompressedChars, &tool.SavedChars); err != nil {
-			return SessionStatsRow{}, err
-		}
-		byTool[name] = tool
+	if byExtension == nil {
+		byExtension = map[string]BounceStats{}
 	}
-	if err := tools.Err(); err != nil {
-		return SessionStatsRow{}, err
-	}
-
-	bounces, err := conn.Query("SELECT extension, total_reads, bounces, wasted_chars FROM bounce_stats WHERE pid = ?", row.pid)
-	if err != nil {
-		return SessionStatsRow{}, err
-	}
-	defer func() { _ = bounces.Close() }()
-	byExtension := map[string]BounceStats{}
-	for bounces.Next() {
-		var ext string
-		var bounce BounceStats
-		if err := bounces.Scan(&ext, &bounce.TotalReads, &bounce.Bounces, &bounce.WastedChars); err != nil {
-			return SessionStatsRow{}, err
-		}
-		byExtension[ext] = bounce
-	}
-	if err := bounces.Err(); err != nil {
-		return SessionStatsRow{}, err
-	}
-
 	hitRate := 0.0
 	if row.cacheHits+row.cacheMisses > 0 {
 		hitRate = float64(row.cacheHits) / float64(row.cacheHits+row.cacheMisses)
@@ -918,7 +893,7 @@ func rowToStats(conn queryer, row sessionRow) (SessionStatsRow, error) {
 			},
 		},
 		EndedAt: nullInt64Ptr(row.endedAt),
-	}, nil
+	}
 }
 
 // port of src/storage/db.ts:upsertSessionStatsWithDb
@@ -1046,22 +1021,80 @@ func ListSessionStats(includeEnded bool) ([]SessionStatsRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
 
-	stats := []SessionStatsRow{}
+	sessionRows := []sessionRow{}
 	for rows.Next() {
 		row, err := scanSessionRow(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		converted, err := rowToStats(conn, row)
-		if err != nil {
-			return nil, err
-		}
-		stats = append(stats, converted)
+		sessionRows = append(sessionRows, row)
 	}
-	if err := rows.Err(); err != nil {
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
 		return nil, err
+	}
+
+	// Bulk-fetch both child tables so N sessions cost 3 queries total (not
+	// 1 + 2N), and close each result set before the next query because the
+	// pool is intentionally limited to one connection.
+	toolRows, err := conn.Query("SELECT pid, tool_name, calls, raw_chars, compressed_chars, saved_chars FROM tool_stats")
+	if err != nil {
+		return nil, err
+	}
+	toolsByPid := map[int64]map[string]ToolSavings{}
+	for toolRows.Next() {
+		var pid int64
+		var name string
+		var tool ToolSavings
+		if err := toolRows.Scan(&pid, &name, &tool.Calls, &tool.RawChars, &tool.CompressedChars, &tool.SavedChars); err != nil {
+			_ = toolRows.Close()
+			return nil, err
+		}
+		byTool := toolsByPid[pid]
+		if byTool == nil {
+			byTool = map[string]ToolSavings{}
+			toolsByPid[pid] = byTool
+		}
+		byTool[name] = tool
+	}
+	err = toolRows.Err()
+	_ = toolRows.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	bounceRows, err := conn.Query("SELECT pid, extension, total_reads, bounces, wasted_chars FROM bounce_stats")
+	if err != nil {
+		return nil, err
+	}
+	bouncesByPid := map[int64]map[string]BounceStats{}
+	for bounceRows.Next() {
+		var pid int64
+		var ext string
+		var bounce BounceStats
+		if err := bounceRows.Scan(&pid, &ext, &bounce.TotalReads, &bounce.Bounces, &bounce.WastedChars); err != nil {
+			_ = bounceRows.Close()
+			return nil, err
+		}
+		byExt := bouncesByPid[pid]
+		if byExt == nil {
+			byExt = map[string]BounceStats{}
+			bouncesByPid[pid] = byExt
+		}
+		byExt[ext] = bounce
+	}
+	err = bounceRows.Err()
+	_ = bounceRows.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	stats := make([]SessionStatsRow, 0, len(sessionRows))
+	for _, row := range sessionRows {
+		stats = append(stats, statsFromParts(row, toolsByPid[row.pid], bouncesByPid[row.pid]))
 	}
 	return stats, nil
 }

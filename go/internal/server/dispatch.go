@@ -54,7 +54,7 @@ var sessionTools = map[string]struct{}{
 // edit-registry keys never depend on which client (or cwd) made the call.
 // port of src/dispatch.ts:PATH_PARAMS
 var pathParams = map[string][]string{
-	"cave__read":  {"file_path"},
+	"cave__read":  {"file_path", "path"},
 	"cave__write": {"file_path"},
 	"cave__edit":  {"file_path"},
 	"cave__grep":  {"path"},

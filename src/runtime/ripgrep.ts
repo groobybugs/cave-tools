@@ -113,6 +113,7 @@ export async function rgFiles(cwd: string, pattern: string, limit: number, hidde
     "--files",
     ...(hidden ? ["--hidden"] : []),
     `--glob=${pattern}`,
+    ...(hidden ? [] : ["--glob=!**/.*"]),
     "--glob=!**/.git/**",
     ".",
   ];
@@ -180,9 +181,16 @@ export async function rgGrep(input: {
   return { matches: matches.slice(0, input.limit), truncated: matches.length > input.limit || result.code === 2 };
 }
 
-export async function readLineWindow(filePath: string, line: number, context: number): Promise<Array<{ line: number; text: string; match: boolean }>> {
+export async function readWindowLines(filePath: string): Promise<string[]> {
   const content = await readFile(filePath, "utf-8");
-  const lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  return content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+}
+
+export function lineWindowFromLines(
+  lines: string[],
+  line: number,
+  context: number,
+): Array<{ line: number; text: string; match: boolean }> {
   const start = Math.max(1, line - context);
   const end = Math.min(lines.length, line + context);
   const result: Array<{ line: number; text: string; match: boolean }> = [];
@@ -191,4 +199,8 @@ export async function readLineWindow(filePath: string, line: number, context: nu
     result.push({ line: current, text: raw.length > 500 ? `${raw.slice(0, 500)}... (truncated)` : raw, match: current === line });
   }
   return result;
+}
+
+export async function readLineWindow(filePath: string, line: number, context: number): Promise<Array<{ line: number; text: string; match: boolean }>> {
+  return lineWindowFromLines(await readWindowLines(filePath), line, context);
 }

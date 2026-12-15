@@ -596,7 +596,61 @@ func spawnError(command string, err error) error {
 	return err
 }
 
+// CachedEnvFromEnviron converts os.Environ() only when the raw environment
+// snapshot changed. The returned map is shared and must be treated as
+// read-only. Comparing the raw slice detects t.Setenv mutations safely.
+func CachedEnvFromEnviron(environ []string) map[string]string {
+	cachedEnv.mu.Lock()
+	defer cachedEnv.mu.Unlock()
+	if cachedEnv.env != nil && sameEnvironSlice(cachedEnv.environ, environ) {
+		return cachedEnv.env
+	}
+	cachedEnv.environ = append(cachedEnv.environ[:0], environ...)
+	cachedEnv.env = EnvFromEnviron(environ)
+	return cachedEnv.env
+}
+
+func sameEnvironSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+var cachedEnv struct {
+	mu      sync.Mutex
+	environ []string
+	env     map[string]string
+}
+
+// envSliceCache reuses the sorted []string form for repeated spawns with the
+// same environment contents. Deterministic key order is preserved.
+var envSliceCache struct {
+	mu    sync.Mutex
+	env   map[string]string
+	slice []string
+}
+
 func envSlice(env map[string]string) []string {
+	envSliceCache.mu.Lock()
+	defer envSliceCache.mu.Unlock()
+	if envSliceCache.env != nil && len(envSliceCache.env) == len(env) {
+		same := true
+		for key, value := range env {
+			if cached, ok := envSliceCache.env[key]; !ok || cached != value {
+				same = false
+				break
+			}
+		}
+		if same && envSliceCache.slice != nil {
+			return envSliceCache.slice
+		}
+	}
 	keys := make([]string, 0, len(env))
 	for key := range env {
 		keys = append(keys, key)
@@ -606,5 +660,11 @@ func envSlice(env map[string]string) []string {
 	for _, key := range keys {
 		values = append(values, key+"="+env[key])
 	}
+	snapshot := make(map[string]string, len(env))
+	for key, value := range env {
+		snapshot[key] = value
+	}
+	envSliceCache.env = snapshot
+	envSliceCache.slice = values
 	return values
 }

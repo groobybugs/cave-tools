@@ -925,11 +925,17 @@ func TestReadValidationAndSchema(t *testing.T) {
 	ctx := resetState(t)
 	for i, args := range []map[string]any{
 		{}, {"file_path": nil}, {"file_path": 42}, {"file_path": true},
-		{"file_path": []any{"a"}}, {"file_path": ""}, {"file_path": " \t\n"}, {"path": "/tmp/a"},
+		{"file_path": []any{"a"}}, {"file_path": ""}, {"file_path": " \t\n"},
 	} {
 		result := callRead(t, ctx, args)
 		if !result.IsError || resultText(t, result) != want {
 			t.Fatalf("case %d (%#v): isError=%v text=%q", i, args, result.IsError, resultText(t, result))
 		}
+	}
+	aliasFile := filepath.Join(fixtureRoot(t), "path-alias.txt")
+	mustWrite(t, aliasFile, "alias payload\n")
+	result := callRead(t, ctx, map[string]any{"path": aliasFile})
+	if result.IsError || !strings.Contains(resultText(t, result), "alias payload") {
+		t.Fatalf("path alias read: isError=%v text=%q", result.IsError, resultText(t, result))
 	}
 }

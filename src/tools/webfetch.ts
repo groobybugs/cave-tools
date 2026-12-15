@@ -5,6 +5,8 @@ import { archiveHandle } from "../compression/archive.js";
 import { redactSecrets } from "../compression/redact.js";
 
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024; // 5MB
+const MAX_REDIRECTS = 10;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const DEFAULT_TIMEOUT_SECONDS = 30;
 const MAX_TIMEOUT_SECONDS = 120;
 
@@ -60,6 +62,22 @@ interface FetchResult {
   contentType: string;
 }
 
+async function cancelResponseBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Ignore bodies that are already consumed or locked.
+  }
+}
+
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
 async function fetchBounded(
   url: string,
   headers: Record<string, string>,
@@ -68,27 +86,65 @@ async function fetchBounded(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutSeconds * 1000);
   try {
-    const response = await fetch(url, {
-      method: "GET",
-      headers,
-      signal: controller.signal,
-    });
+    let currentUrl = url;
+    let currentHeaders = headers;
+    let redirects = 0;
+    while (true) {
+      const response = await fetch(currentUrl, {
+        method: "GET",
+        headers: currentHeaders,
+        signal: controller.signal,
+        redirect: "manual",
+      });
 
-    // Cloudflare bot challenge: caller retries with honest UA.
-    if (isCloudflareChallenge(response)) throw new CloudflareChallengeError();
+      // Cloudflare bot challenge: caller retries with honest UA.
+      if (isCloudflareChallenge(response)) {
+        await cancelResponseBody(response);
+        throw new CloudflareChallengeError();
+      }
 
-    if (!response.ok) throw new Error(`Request failed with status ${response.status}`);
+      const location = response.headers.get("location");
+      if (REDIRECT_STATUSES.has(response.status) && location) {
+        await cancelResponseBody(response);
+        if (redirects >= MAX_REDIRECTS) {
+          throw new Error(`Too many redirects (more than ${MAX_REDIRECTS})`);
+        }
+        let next: URL;
+        try {
+          next = new URL(location, currentUrl);
+        } catch {
+          throw new Error(`Failed to parse URL from ${location}`);
+        }
+        if (next.protocol !== "http:" && next.protocol !== "https:") {
+          throw new Error("URL must start with http:// or https://");
+        }
+        if (next.username || next.password) {
+          throw new Error("URL must not include credentials");
+        }
+        next.hash = "";
+        if (!sameOrigin(currentUrl, next.href)) {
+          currentHeaders = { ...currentHeaders };
+          delete currentHeaders.Authorization;
+          delete currentHeaders.authorization;
+        }
+        currentUrl = next.href;
+        redirects++;
+        continue;
+      }
 
-    const declared = response.headers.get("content-length");
-    const parsed = declared ? Number.parseInt(declared, 10) : undefined;
-    if (parsed !== undefined && Number.isSafeInteger(parsed) && parsed > MAX_RESPONSE_BYTES) {
-      throw new Error("Response too large (exceeds 5MB limit)");
+      if (!response.ok) throw new Error(`Request failed with status ${response.status}`);
+
+      const declared = response.headers.get("content-length");
+      const parsed = declared ? Number.parseInt(declared, 10) : undefined;
+      if (parsed !== undefined && Number.isSafeInteger(parsed) && parsed > MAX_RESPONSE_BYTES) {
+        throw new Error("Response too large (exceeds 5MB limit)");
+      }
+      const buffer = await readBoundedBody(response);
+      return {
+        buffer,
+        contentType: response.headers.get("content-type") || "",
+      };
     }
-    const buffer = await readBoundedBody(response);
-    return {
-      buffer,
-      contentType: response.headers.get("content-type") || "",
-    };
   } catch (error) {
     if (error instanceof CloudflareChallengeError) throw error;
     if (error instanceof Error && error.name === "AbortError") {
@@ -98,6 +154,14 @@ async function fetchBounded(
   } finally {
     clearTimeout(timer);
   }
+}
+
+function capUtf8Bytes(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, "utf-8");
+  if (bytes.length <= maxBytes) return text;
+  let end = maxBytes;
+  while (end > 0 && end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString("utf-8");
 }
 
 async function readBoundedBody(response: Response): Promise<ArrayBuffer> {
@@ -380,6 +444,17 @@ export const webfetchTool: Tool & {
         isError: true,
       };
     }
+    try {
+      const parsed = new URL(input.url);
+      if (parsed.username || parsed.password) {
+        return {
+          content: [{ type: "text", text: "URL must not include credentials" }],
+          isError: true,
+        };
+      }
+    } catch {
+      // Let fetchBounded surface the URL parse error.
+    }
     const url = input.url;
 
     const headers: Record<string, string> = {
@@ -403,8 +478,9 @@ export const webfetchTool: Tool & {
 
       const mime = result.contentType.split(";")[0]?.trim().toLowerCase() || "";
 
-      // Upstream opencode 2.0 rejects images instead of attaching them.
-      if (mime.startsWith("image/")) {
+      // Upstream opencode 2.0 rejects images instead of attaching them, except SVG
+      // which is textual XML and follows the +xml text path below.
+      if (mime.startsWith("image/") && mime !== "image/svg+xml") {
         throw new Error(`Unsupported fetched image content type: ${mime}`);
       }
       if (!isTextualMime(mime)) {
@@ -421,7 +497,9 @@ export const webfetchTool: Tool & {
         output = result.contentType.includes("text/html") ? convertHtmlToMarkdown(content) : content;
       }
 
+      output = capUtf8Bytes(output, MAX_RESPONSE_BYTES);
       if (input.redact_secrets) output = redactSecrets(output);
+      output = capUtf8Bytes(output, MAX_RESPONSE_BYTES);
       const full = output;
       output = applyBudget(output, "web");
       const handle = await archiveHandle(full, output, `webfetch:${url}`);

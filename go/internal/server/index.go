@@ -166,11 +166,14 @@ func usesModernProtocol(req mcp.Request) bool {
 // enabled (nil falls back), then the process profile filter.
 // port of src/index.ts:server.setRequestHandler(ListToolsRequestSchema)
 func listToolsForRequest(ctx context.Context) []types.ToolDefinition {
-	tools := ListedTools()
+	var tools []types.ToolDefinition
 	if daemon.DaemonEnabled() {
 		if remote, err := daemon.GetDaemonClient().List(ctx); err == nil && remote != nil {
 			tools = FilterByProfile(remote, func(tool types.ToolDefinition) string { return tool.Name })
 		}
+	}
+	if tools == nil {
+		tools = ListedTools()
 	}
 	if tools == nil {
 		return []types.ToolDefinition{}
@@ -190,7 +193,7 @@ func callToolForRequest(ctx context.Context, req mcp.Request) (mcp.Result, error
 		}
 	}
 	sessionID := sessionIDFromMeta(params.Meta)
-	args, state, argsErr := decodeCallArguments(params.Arguments)
+	args, state, cleanArgs, argsErr := decodeCallArgumentsDetailed(params.Arguments)
 	if argsErr != nil {
 		return nil, argsErr
 	}
@@ -199,9 +202,9 @@ func callToolForRequest(ctx context.Context, req mcp.Request) (mcp.Result, error
 		call := &callruntime.CallContext{
 			SessionID: sessionID,
 			Cwd:       processCwd(),
-			Env:       callruntime.EnvFromEnviron(os.Environ()),
+			Env:       callruntime.CachedEnvFromEnviron(os.Environ()),
 		}
-		outcome, err := daemon.GetDaemonClient().Call(ctx, params.Name, args, call)
+		outcome, err := daemon.GetDaemonClient().CallRaw(ctx, params.Name, args, cleanArgs, call)
 		if err != nil {
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: err.Error()}
 		}
@@ -209,7 +212,10 @@ func callToolForRequest(ctx context.Context, req mcp.Request) (mcp.Result, error
 			return toolCallResult(outcome.Result), nil
 		}
 	}
-	result, err := callTool(ctx, params.Name, args, &callruntime.CallContext{SessionID: sessionID}, state)
+	result, err := callTool(ctx, params.Name, args, &callruntime.CallContext{
+		SessionID: sessionID,
+		Env:       callruntime.CachedEnvFromEnviron(os.Environ()),
+	}, state)
 	if err != nil {
 		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: err.Error()}
 	}
@@ -225,16 +231,19 @@ func toolCallResult(result types.ToolResult) *mcpToolCallResult {
 	return &mcpToolCallResult{ResultBase: mcp.ResultBase{Meta: result.Meta}, Content: content, IsError: result.IsError}
 }
 
-// sessionIDFromMeta mirrors String(_meta?.sessionID ?? "default").
+// sessionIDFromMeta mirrors String(_meta?.["ai.opencode/sessionID"] ??
+// _meta?.sessionID ?? "default").
 func sessionIDFromMeta(meta mcp.Meta) string {
 	if meta == nil {
 		return "default"
 	}
-	value, ok := meta["sessionID"]
-	if !ok || value == nil {
-		return "default"
+	if value, ok := meta["ai.opencode/sessionID"]; ok && value != nil {
+		return jsString(value)
 	}
-	return jsString(value)
+	if value, ok := meta["sessionID"]; ok && value != nil {
+		return jsString(value)
+	}
+	return "default"
 }
 
 // decodeCallArguments distinguishes an absent arguments value from an explicit
@@ -242,35 +251,107 @@ func sessionIDFromMeta(meta mcp.Meta) string {
 // TS's MCP SDK validates `arguments` as z.record() before dispatch, so a
 // present non-record value is rejected with the same zod message.
 func decodeCallArguments(raw json.RawMessage) (map[string]any, argsState, error) {
+	args, state, _, err := decodeCallArgumentsDetailed(raw)
+	return args, state, err
+}
+
+// decodeCallArgumentsDetailed also returns the raw JSON bytes when they are
+// already safe to forward to the daemon (finite numbers, no -0), avoiding the
+// recursive jsjson.StringifyValue copy on the common clean path.
+func decodeCallArgumentsDetailed(raw json.RawMessage) (map[string]any, argsState, json.RawMessage, error) {
 	if len(raw) == 0 {
-		return nil, argsUndefined, nil
+		return nil, argsUndefined, nil, nil
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return nil, argsUndefined, nil
+		return nil, argsUndefined, nil, nil
 	}
 	switch trimmed[0] {
 	case 'n':
-		return nil, argsPresent, zodArgumentsError("null")
+		return nil, argsPresent, nil, zodArgumentsError("null")
 	case '[':
-		return nil, argsPresent, zodArgumentsError("array")
+		return nil, argsPresent, nil, zodArgumentsError("array")
 	case '"':
-		return nil, argsPresent, zodArgumentsError("string")
+		return nil, argsPresent, nil, zodArgumentsError("string")
 	case 't', 'f':
-		return nil, argsPresent, zodArgumentsError("boolean")
+		return nil, argsPresent, nil, zodArgumentsError("boolean")
 	case '{':
 		parsed, err := jsjson.Parse(string(trimmed))
 		if err != nil {
-			return map[string]any{}, argsPresent, nil
+			return map[string]any{}, argsPresent, nil, nil
 		}
 		args, ok := parsed.(map[string]any)
 		if !ok || args == nil {
-			return map[string]any{}, argsPresent, nil
+			return map[string]any{}, argsPresent, nil, nil
 		}
-		return args, argsPresent, nil
+		var clean json.RawMessage
+		if rawJSONCleanForDaemon(trimmed) {
+			clean = json.RawMessage(trimmed)
+		}
+		return args, argsPresent, clean, nil
 	default:
-		return nil, argsPresent, zodArgumentsError("number")
+		return nil, argsPresent, nil, zodArgumentsError("number")
 	}
+}
+
+// rawJSONCleanForDaemon reports whether every JSON number is already a finite,
+// non-negative-zero value (what JSON.stringify would emit unchanged). Strings
+// are skipped so ordinary text payloads stay on the no-copy path.
+func rawJSONCleanForDaemon(raw []byte) bool {
+	inString := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			continue
+		}
+		if c == '-' || (c >= '0' && c <= '9') {
+			negative := c == '-'
+			if negative {
+				i++
+				if i >= len(raw) {
+					return false
+				}
+				if raw[i] == '0' {
+					return false
+				}
+			}
+			digits := 0
+			for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+				digits++
+				i++
+			}
+			if digits > 300 {
+				return false
+			}
+			if i < len(raw) && raw[i] == '.' {
+				i++
+				for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+					i++
+				}
+			}
+			if i < len(raw) && (raw[i] == 'e' || raw[i] == 'E') {
+				return false
+			}
+			i--
+		}
+	}
+	return true
 }
 
 // zodArgumentsError reproduces the TS MCP SDK's zod issue JSON for a
@@ -301,30 +382,41 @@ func zodArgumentsError(received string) error {
 func StartServer(ctx context.Context, version string, stdin io.Reader, stdout, stderr io.Writer) error {
 	// A pending badge write must land when the transport closes.
 	defer statusline.Flush()
-	// With the daemon, housekeeping runs there; this process stays thin.
-	if !daemon.DaemonEnabled() {
-		// Probe env once so unknown Claude Code / subagent keys log at boot.
-		compression.IsSubagentContext(context.Background())
-		compression.PruneDeadSessions()
-		_, _ = callruntime.PruneJobs()
-		// Archive retention (24h), fire-and-forget like TS: a large first-run
-		// backlog must not delay startup.
-		go func() {
-			defer func() { _ = recover() }()
-			compression.CleanupArchives()
-		}()
-	}
 	server := newMCPServer(version)
 	transport := &mcp.IOTransport{
 		Reader: io.NopCloser(stdin),
 		Writer: nopWriteCloser{stdout},
 	}
 	fmt.Fprintln(stderr, bootLine)
-	if err := server.Run(ctx, transport); err != nil {
+	// With the daemon, housekeeping runs there; this process stays thin.
+	// Schedule housekeeping after setting up the transport so initialize and
+	// tools/list never wait behind DB opens, migration or directory scans.
+	var housekeepingDone <-chan struct{}
+	if !daemon.DaemonEnabled() {
+		done := make(chan struct{})
+		housekeepingDone = done
+		go func() {
+			defer close(done)
+			defer func() { _ = recover() }()
+			// Probe env once so unknown Claude Code / subagent keys log at boot.
+			compression.IsSubagentContext(context.Background())
+			compression.PruneDeadSessions()
+			_, _ = callruntime.PruneJobs()
+			// Archive retention (24h), fire-and-forget like TS.
+			compression.CleanupArchives()
+		}()
+	}
+	runErr := server.Run(ctx, transport)
+	// Wait for housekeeping on exit so tests and callers can remove their data
+	// directory without racing a late DB/directory scan.
+	if housekeepingDone != nil {
+		<-housekeepingDone
+	}
+	if runErr != nil {
 		if ctx != nil && ctx.Err() != nil {
 			return nil
 		}
-		return err
+		return runErr
 	}
 	return nil
 }

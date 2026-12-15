@@ -220,8 +220,19 @@ case "$TOOL" in
     [ -z "$FPATH" ] && exit 0
     REGISTRY="$CLAUDE_DIR/cave-tools/read-registry.txt"
     [ -L "$REGISTRY" ] && exit 0
-    if [ -f "$REGISTRY" ] && grep -qxF "$FPATH" "$REGISTRY" 2>/dev/null; then
-      exit 0  # File was previously read via cave__read — safe to edit
+    if [ -f "$REGISTRY" ]; then
+      if grep -qxF "$FPATH" "$REGISTRY" 2>/dev/null; then
+        exit 0  # File was previously read via cave__read — safe to edit
+      fi
+      case "$FPATH" in
+        /*) ;;
+        *)
+          ABS_FPATH=$(realpath -m -- "$FPATH" 2>/dev/null || printf '%s/%s' "$PWD" "$FPATH")
+          if grep -qxF "$ABS_FPATH" "$REGISTRY" 2>/dev/null; then
+            exit 0
+          fi
+          ;;
+      esac
     fi
     deny "STRICT: cave__read this file first before editing — keeps dedup cache coherent."
     ;;

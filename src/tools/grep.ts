@@ -5,7 +5,7 @@ import type { ToolResult } from "../types.js";
 import { applyBudget } from "../compression/utils.js";
 import { collapseRepetition } from "../compression/repetition.js";
 import { archiveHandle } from "../compression/archive.js";
-import { readLineWindow, rgGrep } from "../runtime/ripgrep.js";
+import { lineWindowFromLines, readWindowLines, rgGrep } from "../runtime/ripgrep.js";
 import { getCwd } from "../runtime/context.js";
 
 const DEFAULT_LIMIT = 100;
@@ -52,10 +52,24 @@ export const grepTool: Tool & {
     required: ["pattern"],
   },
   handler: async (args) => {
+    if (
+      args.pattern === undefined ||
+      args.pattern === null ||
+      String(args.pattern).trim() === ""
+    ) {
+      return {
+        content: [{ type: "text" as const, text: "Error: pattern must be a non-empty string" }],
+        isError: true,
+      };
+    }
     const pattern = String(args.pattern);
     const searchDir = args.path ? String(args.path) : ".";
-    const glob = args.glob ? String(args.glob) : undefined;
-    const ignoreCase = args.ignoreCase === true;
+    const globArg = args.glob ?? args.include;
+    const glob = globArg ? String(globArg) : undefined;
+    const ignoreCase =
+      args.ignoreCase !== undefined
+        ? args.ignoreCase === true
+        : args.caseSensitive === false;
     const literal = args.literal === true;
     const contextValue =
       typeof args.context === "number" && args.context > 0 ? args.context : 0;
@@ -135,6 +149,7 @@ async function formatMatches(
   let currentFile = "";
   let fileLineCount = 0;
   let fileOverflow = 0;
+  const linesCache = new Map<string, string[]>();
 
   const flushOverflow = () => {
     if (fileOverflow > 0 && currentFile) {
@@ -167,7 +182,12 @@ async function formatMatches(
       continue;
     }
     try {
-      for (const item of await readLineWindow(absolute, match.line, contextValue)) {
+      let lines = linesCache.get(absolute);
+      if (!lines) {
+        lines = await readWindowLines(absolute);
+        linesCache.set(absolute, lines);
+      }
+      for (const item of lineWindowFromLines(lines, match.line, contextValue)) {
         if (item.text.includes("... (truncated)")) linesTruncated = true;
         pushLine(
           relative,

@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/groobybugs/cave-tools/go/internal/jsre"
 )
@@ -29,13 +30,6 @@ const maxEntries = 50
 // port of src/compression/codebook.ts:MAX_TOTAL_LINES
 const maxTotalLines = 50_000
 
-// codebookFile is one file fed to the codebook.
-// port of src/compression/codebook.ts:Codebook.files
-type codebookFile struct {
-	Path    string
-	Content string
-}
-
 // Codebook learns lines shared by at least three files and replaces them with
 // short references.
 // port of src/compression/codebook.ts:Codebook
@@ -43,75 +37,78 @@ type Codebook struct {
 	mu          sync.Mutex
 	entries     []codebookEntry
 	patternToID map[string]string
-	files       []codebookFile
 	nextID      int
+	totalLines  int
+	docCount    int
+	sealed      bool
+	termFreq    map[string]int
+	docFreq     map[string]int
+	order       []string
 }
 
 // AddFile feeds one file into the codebook; the third file triggers a rebuild.
 // port of src/compression/codebook.ts:addFile
 func (c *Codebook) AddFile(path string, content string) {
+	_ = path
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.files = append(c.files, codebookFile{Path: path, Content: content})
-	if len(c.files) >= minDocumentFrequency {
-		c.rebuild()
-	}
-}
-
-// rebuild recomputes the entries from every file seen so far.
-// port of src/compression/codebook.ts:rebuild
-func (c *Codebook) rebuild() {
-	totalLines := 0
-	for _, f := range c.files {
-		totalLines += len(strings.Split(f.Content, "\n"))
-	}
-	if totalLines > maxTotalLines {
+	if c.sealed {
 		return
 	}
+	lines := strings.Split(content, "\n")
+	if c.totalLines+len(lines) > maxTotalLines {
+		c.sealed = true
+		c.termFreq = nil
+		c.docFreq = nil
+		c.order = nil
+		return
+	}
+	c.totalLines += len(lines)
+	if c.termFreq == nil {
+		c.termFreq = make(map[string]int)
+		c.docFreq = make(map[string]int)
+	}
 
-	docFreq := make(map[string]map[int]struct{})
-	termFreq := make(map[string]int)
-	var patternsInOrder []string
-
-	for docIdx := 0; docIdx < len(c.files); docIdx++ {
-		content := c.files[docIdx].Content
-		seenInDoc := make(map[string]struct{})
-
-		for _, line := range strings.Split(content, "\n") {
-			normalized := normalizeLine(line)
-			if utf16Length(normalized) < minPatternLength {
-				continue
-			}
-
-			termFreq[normalized]++
-
-			if _, seen := seenInDoc[normalized]; !seen {
-				seenInDoc[normalized] = struct{}{}
-				docs, ok := docFreq[normalized]
-				if !ok {
-					docs = make(map[int]struct{})
-					docFreq[normalized] = docs
-					patternsInOrder = append(patternsInOrder, normalized)
-				}
-				docs[docIdx] = struct{}{}
+	seenInDoc := make(map[string]struct{})
+	for _, line := range lines {
+		normalized := normalizeLine(line)
+		if utf16Length(normalized) < minPatternLength {
+			continue
+		}
+		c.termFreq[normalized]++
+		if _, seen := seenInDoc[normalized]; !seen {
+			seenInDoc[normalized] = struct{}{}
+			if _, exists := c.docFreq[normalized]; exists {
+				c.docFreq[normalized]++
+			} else {
+				c.docFreq[normalized] = 1
+				c.order = append(c.order, normalized)
 			}
 		}
 	}
+	c.docCount++
+	if c.docCount >= minDocumentFrequency {
+		c.rebuildFromIndex()
+	}
+}
 
+// rebuildFromIndex recomputes the top entries from the incremental frequency
+// index without retaining or rescanning prior file contents.
+func (c *Codebook) rebuildFromIndex() {
 	type candidate struct {
 		pattern string
 		freq    int
 		df      int
 	}
-	candidates := make([]candidate, 0, len(patternsInOrder))
-	for _, pattern := range patternsInOrder {
-		docs := docFreq[pattern]
-		if len(docs) >= minDocumentFrequency {
+	candidates := make([]candidate, 0, len(c.order))
+	for _, pattern := range c.order {
+		df := c.docFreq[pattern]
+		if df >= minDocumentFrequency {
 			candidates = append(candidates, candidate{
 				pattern: pattern,
-				freq:    termFreq[pattern],
-				df:      len(docs),
+				freq:    c.termFreq[pattern],
+				df:      df,
 			})
 		}
 	}
@@ -228,6 +225,16 @@ func containsString(items []string, want string) bool {
 // utf16Length is JavaScript's String.prototype.length: UTF-16 code units.
 // TS counts code units, not bytes or runes.
 func utf16Length(s string) int {
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return len(s)
+	}
 	n := 0
 	for _, r := range s {
 		if r > 0xFFFF {

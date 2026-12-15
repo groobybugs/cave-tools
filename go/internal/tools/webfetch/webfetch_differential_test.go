@@ -139,13 +139,12 @@ func (c *testCapture) snapshot() []capturedHTTP {
 	return append([]capturedHTTP(nil), c.requests...)
 }
 
-// TestHandlerRedirectLimitMatchesNodeFetch proves the default net/http limit
-// (10) is not Node fetch's 20. Node follows twenty redirects and fails on the
-// twenty-first with "fetch failed".
+// TestHandlerRedirectLimitMatchesNodeFetch proves the manual redirect cap
+// follows ten redirects and rejects the eleventh hop with a clear error.
 func TestHandlerRedirectLimitMatchesNodeFetch(t *testing.T) {
 	server := newFixtureServer(t)
 
-	for _, redirects := range []int{12, 20} {
+	for _, redirects := range []int{1, 10} {
 		result := run(t, map[string]any{
 			"url":     fmt.Sprintf("%s/chain?n=%d", server.URL, redirects),
 			"timeout": float64(5),
@@ -158,16 +157,18 @@ func TestHandlerRedirectLimitMatchesNodeFetch(t *testing.T) {
 		}
 	}
 
-	result := run(t, map[string]any{
-		"url":     server.URL + "/chain?n=21",
-		"timeout": float64(5),
-	})
-	if !result.IsError {
-		t.Fatalf("21 redirects: expected isError, got %q", resultText(t, result))
-	}
-	want := fmt.Sprintf("Unable to fetch %s/chain?n=21: fetch failed", server.URL)
-	if got := resultText(t, result); got != want {
-		t.Fatalf("21 redirects: text = %q, want %q", got, want)
+	for _, redirects := range []int{11, 20} {
+		result := run(t, map[string]any{
+			"url":     fmt.Sprintf("%s/chain?n=%d", server.URL, redirects),
+			"timeout": float64(5),
+		})
+		if !result.IsError {
+			t.Fatalf("%d redirects: expected isError, got %q", redirects, resultText(t, result))
+		}
+		want := fmt.Sprintf("Unable to fetch %s/chain?n=%d: Too many redirects (more than 10)", server.URL, redirects)
+		if got := resultText(t, result); got != want {
+			t.Fatalf("%d redirects: text = %q, want %q", redirects, got, want)
+		}
 	}
 }
 
@@ -690,9 +691,8 @@ func TestGzipBodyErrors(t *testing.T) {
 	}
 }
 
-// TestURLUserInfoCredentials mirrors Node fetch: nonempty username/password is
-// rejected before any request; empty userinfo is allowed and sends no
-// Authorization header.
+// TestURLUserInfoCredentials: nonempty username/password is rejected before
+// any request; empty userinfo is allowed and sends no Authorization header.
 func TestURLUserInfoCredentials(t *testing.T) {
 	type observation struct {
 		authorization string
@@ -722,7 +722,7 @@ func TestURLUserInfoCredentials(t *testing.T) {
 			if !result.IsError {
 				t.Fatalf("expected isError, got %q", resultText(t, result))
 			}
-			want := "Unable to fetch " + url + ": Request cannot be constructed from a URL that includes credentials: " + url
+			want := "URL must not include credentials"
 			if got := resultText(t, result); got != want {
 				t.Fatalf("text = %q, want %q", got, want)
 			}

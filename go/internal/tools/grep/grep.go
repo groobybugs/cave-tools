@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/groobybugs/cave-tools/go/internal/compression"
+	"github.com/groobybugs/cave-tools/go/internal/jsre"
 	rt "github.com/groobybugs/cave-tools/go/internal/runtime"
 	"github.com/groobybugs/cave-tools/go/internal/types"
 )
@@ -33,16 +34,31 @@ var Tool = types.ToolDefinition{
 // handle is the cave__grep handler.
 // port of src/tools/grep.ts:grepTool.handler
 func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) {
-	pattern := jsArgString(args, "pattern")
+	rawPattern, hasPattern := args["pattern"]
+	if !hasPattern || rawPattern == nil || jsre.Trim(jsString(rawPattern)) == "" {
+		return errorResult("Error: pattern must be a non-empty string"), nil
+	}
+	pattern := jsString(rawPattern)
 	searchDir := "."
 	if raw, ok := args["path"]; ok && jsTruthy(raw) {
 		searchDir = jsString(raw)
 	}
-	glob := ""
-	if raw, ok := args["glob"]; ok && jsTruthy(raw) {
-		glob = jsString(raw)
+	globArg := any(nil)
+	if raw, ok := args["glob"]; ok && raw != nil {
+		globArg = raw
+	} else if raw, ok := args["include"]; ok {
+		globArg = raw
 	}
-	ignoreCase := isTrue(args["ignoreCase"])
+	glob := ""
+	if globArg != nil && jsTruthy(globArg) {
+		glob = jsString(globArg)
+	}
+	ignoreCase := false
+	if raw, present := args["ignoreCase"]; present {
+		ignoreCase = raw == true
+	} else if raw, present := args["caseSensitive"]; present {
+		ignoreCase = raw == false
+	}
 	literal := isTrue(args["literal"])
 	contextValue := 0.0
 	if raw, ok := args["context"]; ok {
@@ -149,6 +165,7 @@ func formatMatches(matches []rt.GrepMatch, cwd, searchPath string, contextValue 
 		outputLines: []string{},
 		allLines:    []string{},
 	}
+	linesCache := map[string][]string{}
 
 	for _, match := range matches {
 		absolute := resolvePath(cwd, match.Path)
@@ -163,12 +180,17 @@ func formatMatches(matches []rt.GrepMatch, cwd, searchPath string, contextValue 
 			f.pushLine(relative, relative+":"+strconv.FormatInt(match.Line, 10)+": "+match.Text)
 			continue
 		}
-		window, err := rt.ReadLineWindow(absolute, float64(match.Line), contextValue)
-		if err != nil {
-			f.pushLine(relative, relative+":"+strconv.FormatInt(match.Line, 10)+": "+match.Text)
-			continue
+		lines, cached := linesCache[absolute]
+		if !cached {
+			loaded, err := rt.ReadWindowLines(absolute)
+			if err != nil {
+				f.pushLine(relative, relative+":"+strconv.FormatInt(match.Line, 10)+": "+match.Text)
+				continue
+			}
+			lines = loaded
+			linesCache[absolute] = lines
 		}
-		for _, item := range window {
+		for _, item := range rt.LineWindowFromLines(lines, float64(match.Line), contextValue) {
 			if strings.Contains(item.Text, "... (truncated)") {
 				f.linesTruncated = true
 			}

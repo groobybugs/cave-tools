@@ -23,6 +23,9 @@ type RedactPattern struct {
 type redactRule struct {
 	pattern     RedactPattern
 	replacement string
+	// anchored matches the same pattern only at offset 0 of its input so a
+	// candidate position can be tested without rescanning the suffix.
+	anchored *regexp.Regexp
 	// required lists substrings every regex match must begin with. A missing
 	// needle means the rule cannot match; a present one can still be a false
 	// positive, so the regex still decides the actual match.
@@ -37,119 +40,179 @@ type redactRule struct {
 	separator bool
 }
 
-// matchStart returns the earliest offset where the rule's regex could begin.
-// ok is false when no required prefix occurs, so the rule cannot match.
-func (rule redactRule) matchStart(input string) (start int, ok bool) {
-	if len(rule.required) == 0 {
-		return 0, true
+// redactNeedle is one prefilter entry: a required literal prefix for a rule.
+type redactNeedle struct {
+	rule      int
+	text      string
+	second    byte
+	fold      bool
+	separator bool
+}
+
+const maxRedactRules = 16
+
+var (
+	redactNeedles   []redactNeedle
+	redactExactInit [256][]int
+	redactFoldInit  [256][]int
+)
+
+// initRedactPrefilter indexes every rule's required needles by first byte so
+// one pass over the input can reject all non-matching rules and find the
+// earliest candidate offset for the rest.
+func initRedactPrefilter() {
+	if len(patterns) > maxRedactRules {
+		panic("redact patterns exceed maxRedactRules")
 	}
-	earliest := -1
-	for _, needle := range rule.required {
-		index := -1
-		if rule.fold {
-			var found int
-			var fallback bool
-			if rule.separator {
-				found, fallback = indexFoldASCIISeparator(input, needle)
+	for i := range patterns {
+		patterns[i].anchored = regexp.MustCompile(`\A(?:` + patterns[i].pattern.Regex.String() + `)`)
+	}
+	for ruleIndex, rule := range patterns {
+		for _, needle := range rule.required {
+			if needle == "" {
+				continue
+			}
+			var second byte
+			if len(needle) > 1 {
+				second = needle[1]
+			}
+			id := len(redactNeedles)
+			redactNeedles = append(redactNeedles, redactNeedle{
+				rule:      ruleIndex,
+				text:      needle,
+				second:    second,
+				fold:      rule.fold,
+				separator: rule.separator,
+			})
+			if rule.fold {
+				key := int(lowerASCIIByte(needle[0]))
+				redactFoldInit[key] = append(redactFoldInit[key], id)
 			} else {
-				found, fallback = indexFoldASCII(input, needle)
+				key := int(needle[0])
+				redactExactInit[key] = append(redactExactInit[key], id)
 			}
-			if fallback {
-				return 0, true
-			}
-			index = found
-		} else {
-			index = strings.Index(input, needle)
-		}
-		if index >= 0 && (earliest < 0 || index < earliest) {
-			earliest = index
 		}
 	}
-	if earliest < 0 {
-		return 0, false
-	}
-	return earliest, true
 }
 
-// indexFoldASCII returns the byte offset of needle under ASCII case folding.
-// needle must be lower-case ASCII. fallback is true when a non-ASCII byte is
-// reached before a match, so the caller must use the full regex instead of
-// risking a false negative from Go's Unicode case folding.
-func indexFoldASCII(input, needle string) (index int, fallback bool) {
-	n := len(needle)
-	if n == 0 {
-		return 0, false
+func init() {
+	initRedactPrefilter()
+}
+
+// scanRedactStarts fills earliest and candidate offsets for every rule in one
+// left-to-right byte pass. It returns whether the input contains a non-ASCII
+// byte; when it does, folded rules fall back to scanning from offset 0 through
+// the full Unicode regex (matching the old indexFoldASCII fallback semantics).
+func scanRedactStarts(input string, earliest *[maxRedactRules]int, candidates *[maxRedactRules][]int, fromRule int) bool {
+	for i := range earliest {
+		earliest[i] = -1
 	}
+	for i := range candidates {
+		candidates[i] = candidates[i][:0]
+	}
+	sawNonASCII := false
 	for i := 0; i < len(input); i++ {
 		c := input[i]
 		if c >= utf8.RuneSelf {
-			return 0, true
-		}
-		if i+n > len(input) || lowerASCIIByte(c) != needle[0] {
+			sawNonASCII = true
 			continue
 		}
-		j := 1
-		for ; j < n; j++ {
-			c = input[i+j]
-			if c >= utf8.RuneSelf {
-				return 0, true
+		if ids := redactExactInit[c]; len(ids) > 0 {
+			var c2 byte
+			hasSecond := i+1 < len(input)
+			if hasSecond {
+				c2 = input[i+1]
 			}
-			if lowerASCIIByte(c) != needle[j] {
-				break
+			for _, id := range ids {
+				needle := &redactNeedles[id]
+				if needle.rule < fromRule {
+					continue
+				}
+				if needle.second != 0 && (!hasSecond || c2 != needle.second) {
+					continue
+				}
+				if !hasExactNeedleAt(input, i, needle.text) {
+					continue
+				}
+				if needle.separator && !hasSeparatorAt(input, i+len(needle.text)) {
+					continue
+				}
+				if earliest[needle.rule] < 0 {
+					earliest[needle.rule] = i
+				}
+				candidates[needle.rule] = append(candidates[needle.rule], i)
 			}
 		}
-		if j == n {
-			return i, false
+		lower := lowerASCIIByte(c)
+		if ids := redactFoldInit[lower]; len(ids) > 0 {
+			if sawNonASCII || i+1 >= len(input) {
+				continue
+			}
+			c2 := input[i+1]
+			if c2 >= utf8.RuneSelf {
+				continue
+			}
+			l2 := lowerASCIIByte(c2)
+			for _, id := range ids {
+				needle := &redactNeedles[id]
+				if needle.rule < fromRule {
+					continue
+				}
+				if needle.second != 0 && l2 != needle.second {
+					continue
+				}
+				if !hasFoldNeedleAt(input, i, needle.text) {
+					continue
+				}
+				if needle.separator && !hasSeparatorAt(input, i+len(needle.text)) {
+					continue
+				}
+				if earliest[needle.rule] < 0 {
+					earliest[needle.rule] = i
+				}
+				candidates[needle.rule] = append(candidates[needle.rule], i)
+			}
 		}
 	}
-	return -1, false
+	if sawNonASCII {
+		for ruleIndex, rule := range patterns {
+			if rule.fold {
+				earliest[ruleIndex] = 0
+			}
+		}
+	}
+	return sawNonASCII
 }
 
-// indexFoldASCIISeparator is indexFoldASCII plus the rule's mandatory
-// `\s*[=:]` suffix. It returns the first needle occurrence that is followed by
-// JS ASCII whitespace and '=' or ':'; non-ASCII input defers to the regex.
-func indexFoldASCIISeparator(input, needle string) (index int, fallback bool) {
-	n := len(needle)
-	if n == 0 {
-		return 0, false
+func hasExactNeedleAt(input string, at int, needle string) bool {
+	end := at + len(needle)
+	return end <= len(input) && input[at:end] == needle
+}
+
+func hasFoldNeedleAt(input string, at int, needle string) bool {
+	end := at + len(needle)
+	if end > len(input) {
+		return false
 	}
-	for i := 0; i < len(input); i++ {
-		c := input[i]
-		if c >= utf8.RuneSelf {
-			return 0, true
-		}
-		if i+n > len(input) || lowerASCIIByte(c) != needle[0] {
-			continue
-		}
-		j := 1
-		for ; j < n; j++ {
-			c = input[i+j]
-			if c >= utf8.RuneSelf {
-				return 0, true
-			}
-			if lowerASCIIByte(c) != needle[j] {
-				break
-			}
-		}
-		if j != n {
-			continue
-		}
-		k := i + n
-		for k < len(input) {
-			c = input[k]
-			if c >= utf8.RuneSelf {
-				return 0, true
-			}
-			if !isJSASCIISpace(c) {
-				break
-			}
-			k++
-		}
-		if k < len(input) && (input[k] == '=' || input[k] == ':') {
-			return i, false
+	for k := 0; k < len(needle); k++ {
+		c := input[at+k]
+		if c >= utf8.RuneSelf || lowerASCIIByte(c) != needle[k] {
+			return false
 		}
 	}
-	return -1, false
+	return true
+}
+
+func hasSeparatorAt(input string, at int) bool {
+	k := at
+	for k < len(input) {
+		c := input[k]
+		if c >= utf8.RuneSelf || !isJSASCIISpace(c) {
+			break
+		}
+		k++
+	}
+	return k < len(input) && (input[k] == '=' || input[k] == ':')
 }
 
 // isJSASCIISpace reports the ASCII subset of JavaScript's \s.
@@ -293,31 +356,79 @@ var redactionCount atomic.Int64
 func RedactSecrets(input string) string {
 	result := input
 
-	for _, rule := range patterns {
-		start, possible := rule.matchStart(result)
+	var earliest [maxRedactRules]int
+	var candidates [maxRedactRules][]int
+	nonASCII := scanRedactStarts(result, &earliest, &candidates, 0)
+	dirty := false
+	for ruleIndex, rule := range patterns {
+		if dirty {
+			nonASCII = scanRedactStarts(result, &earliest, &candidates, ruleIndex)
+			dirty = false
+		}
+		possible := earliest[ruleIndex] >= 0
+		start := earliest[ruleIndex]
+		if len(rule.required) == 0 {
+			possible = true
+			start = 0
+		} else if rule.fold && nonASCII {
+			possible = true
+			start = 0
+		}
 		if !possible {
 			continue
 		}
 		regex := rule.pattern.Regex
-		matches := regex.FindAllStringSubmatchIndex(result[start:], -1)
+		var matches [][]int
+		if len(rule.required) > 0 && !(rule.fold && nonASCII) {
+			lastEnd := 0
+			for _, pos := range candidates[ruleIndex] {
+				if pos < lastEnd {
+					continue
+				}
+				match := rule.anchored.FindStringSubmatchIndex(result[pos:])
+				if match == nil {
+					continue
+				}
+				for i, index := range match {
+					if index >= 0 {
+						match[i] = index + pos
+					}
+				}
+				matches = append(matches, match)
+				lastEnd = match[1]
+			}
+		} else {
+			matches = regex.FindAllStringSubmatchIndex(result[start:], -1)
+			for _, match := range matches {
+				for i, index := range match {
+					if index >= 0 {
+						match[i] = index + start
+					}
+				}
+			}
+		}
 		if len(matches) == 0 {
 			continue
 		}
 		var replaced strings.Builder
+		replaced.Grow(len(result))
 		last := 0
+		changed := false
 		for _, match := range matches {
-			for i, index := range match {
-				if index >= 0 {
-					match[i] = index + start
-				}
-			}
 			redactionCount.Add(1)
 			replaced.WriteString(result[last:match[0]])
-			replaced.Write(regex.ExpandString(nil, rule.replacement, result, match))
+			expanded := regex.ExpandString(nil, rule.replacement, result, match)
+			if string(expanded) != result[match[0]:match[1]] {
+				changed = true
+			}
+			replaced.Write(expanded)
 			last = match[1]
 		}
 		replaced.WriteString(result[last:])
-		result = replaced.String()
+		if changed {
+			result = replaced.String()
+			dirty = true
+		}
 	}
 
 	return result

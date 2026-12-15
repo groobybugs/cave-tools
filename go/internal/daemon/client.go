@@ -401,6 +401,17 @@ type callRequestContext struct {
 // Call runs one tool through the daemon.
 // port of src/daemon-client.ts:DaemonClient.call
 func (c *DaemonClient) Call(ctx context.Context, tool string, args map[string]any, call *runtime.CallContext) (CallOutcome, error) {
+	return c.callWithRawArgs(ctx, tool, args, nil, call)
+}
+
+// CallRaw is Call with raw JSON arguments that are already known clean (finite
+// numbers, no -0), letting the daemon request marshal them directly instead of
+// deep-copying through jsjson.StringifyValue.
+func (c *DaemonClient) CallRaw(ctx context.Context, tool string, args map[string]any, rawArgs json.RawMessage, call *runtime.CallContext) (CallOutcome, error) {
+	return c.callWithRawArgs(ctx, tool, args, rawArgs, call)
+}
+
+func (c *DaemonClient) callWithRawArgs(ctx context.Context, tool string, args map[string]any, rawArgs json.RawMessage, call *runtime.CallContext) (CallOutcome, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return CallOutcome{}, err
@@ -425,18 +436,24 @@ func (c *DaemonClient) Call(ctx context.Context, tool string, args map[string]an
 		wd, _ := os.Getwd()
 		requestCtx.SessionID = "default"
 		requestCtx.Cwd = wd
-		requestCtx.Env = runtime.EnvFromEnviron(os.Environ())
+		requestCtx.Env = runtime.CachedEnvFromEnviron(os.Environ())
 	}
 	if requestCtx.Cwd == "" {
 		requestCtx.Cwd, _ = os.Getwd()
 	}
 
-	payload := map[string]any{
-		"tool": tool,
+	var encodedArgs any
+	if len(rawArgs) > 0 {
+		encodedArgs = rawArgs
+	} else {
 		// TS writes args through JSON.stringify: NaN and ±Infinity become
 		// null on the wire. Copy them instead of mutating the caller's map so
 		// an in-process fallback still sees the decoded values.
-		"args": jsjson.StringifyValue(args),
+		encodedArgs = jsjson.StringifyValue(args)
+	}
+	payload := map[string]any{
+		"tool": tool,
+		"args": encodedArgs,
 		"ctx":  requestCtx,
 	}
 	reply, err := c.request(conn, "call", payload, 0)

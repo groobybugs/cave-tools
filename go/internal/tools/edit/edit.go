@@ -557,7 +557,7 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 			if single.NonUnique {
 				return errResult("old_string is not unique (2+ matches). Add more context or set replace_all."), nil
 			}
-			if strings.Contains(content, newString) {
+			if newString != oldString && strings.Contains(content, newString) {
 				return errResult("old_string not found — new_string already present, edit already applied?"), nil
 			}
 			message := single.Error
