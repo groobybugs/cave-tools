@@ -44,8 +44,9 @@ function fixtureRoot() {
   return root;
 }
 
-function makeHome() {
-  const home = fixtureRoot();
+function makeHome(label) {
+  const root = fixtureRoot();
+  const home = label ? join(root, label) : root;
   const bin = join(home, "bin");
   mkdirSync(bin, { recursive: true });
   for (const tool of ["rg", "fd"]) {
@@ -455,6 +456,82 @@ function testCursorRulesPreserveUserAndSymlink() {
   console.log("ok - Cursor rules preserve unrelated, user-modified, and symlink paths");
 }
 
+function writeNodeFixture(filePath, major, version, marker) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const mark = marker ? `printf 'x\\n' > ${JSON.stringify(marker)}\n` : "";
+  writeFileSync(filePath, `#!/bin/sh
+${mark}if [ "$1" = "-p" ]; then
+  echo ${major}
+else
+  echo ${version}
+fi
+`);
+  chmodSync(filePath, 0o755);
+}
+
+function testCaveNodeLauncherResolution() {
+  if (process.platform === "win32") {
+    console.log("ok - cave-node launcher test skipped on win32");
+    return;
+  }
+  const { home, bin } = makeHome("home with space");
+  const launcher = join(home, ".local", "bin", "cave-node");
+  const oldBin = join(home, "old node bin");
+  writeNodeFixture(join(oldBin, "node"), 10, "v10.0.0");
+
+  const dry = runScript(INSTALLER, home, bin, ["--agent", "cursor", "--dry-run"]);
+  assert.equal(dry.status, 0, `${dry.stderr}\n${dry.stdout}`);
+  assert.equal(existsSync(launcher), false, "dry-run does not create cave-node");
+  assert.match(dry.stdout, /dry-run: would create launcher .*cave-node/);
+  const dryAgain = runScript(INSTALLER, home, bin, ["--agent", "cursor", "--dry-run"]);
+  assert.equal(dryAgain.status, 0, `${dryAgain.stderr}\n${dryAgain.stdout}`);
+  assert.equal(existsSync(launcher), false, "repeated dry-run does not create cave-node");
+
+  const first = runScript(INSTALLER, home, bin, ["--agent", "cursor"]);
+  assert.equal(first.status, 0, `${first.stderr}\n${first.stdout}`);
+  const installed = readFileSync(launcher, "utf8");
+  const quotedExec = `'${process.execPath.replace(/'/g, `'\\''`)}'`;
+  assert.ok(installed.startsWith("#!/bin/sh\n"), "cave-node is a POSIX sh shim");
+  assert.ok(installed.includes(`INSTALL_NODE=${quotedExec}`), "captured execPath is shell-quoted");
+  assert.equal(spawnSync("/bin/sh", ["-n", launcher], { encoding: "utf8" }).status, 0, "shim parses under /bin/sh");
+  const second = runScript(INSTALLER, home, bin, ["--agent", "cursor"]);
+  assert.equal(second.status, 0, `${second.stderr}\n${second.stdout}`);
+  assert.equal(readFileSync(launcher, "utf8"), installed, "launcher install is byte-idempotent");
+
+  const env = { HOME: home, PATH: `${oldBin}:${join(home, ".local", "bin")}:/usr/bin:/bin` };
+  const run = spawnSync(launcher, ["-v"], { cwd: home, env, encoding: "utf8", timeout: 30000 });
+  assert.equal(run.status, 0, `${run.stderr}\n${run.stdout}`);
+  assert.equal(run.stdout.trim(), process.version, "ignores old PATH node and uses installed node");
+  const major = Number(run.stdout.trim().replace(/^v/, "").split(".")[0]);
+  assert.ok(Number.isFinite(major) && major >= 20, `cave-node requires node >=20, got ${run.stdout.trim()}`);
+
+  // Prune the captured install node: absolute PATH fallback must skip relative,
+  // working-directory, and self-referential nodes.
+  const broken = join(home, ".local", "bin", "broken launcher");
+  writeFileSync(broken, installed.replace(/^INSTALL_NODE=.*$/m, "INSTALL_NODE='/nonexistent/node'"));
+  chmodSync(broken, 0o755);
+  const validBin = join(home, "valid node bin");
+  writeNodeFixture(join(validBin, "node"), 20, "v20.9.0");
+  const relativeMarker = join(home, "relative.marker");
+  writeNodeFixture(join(home, "relative node bin", "node"), 20, "v20.111.0", relativeMarker);
+  const cwdMarker = join(home, "cwd.marker");
+  writeNodeFixture(join(home, "node"), 20, "v20.333.0", cwdMarker);
+  const selfDir = join(home, "self bin");
+  mkdirSync(selfDir, { recursive: true });
+  symlinkSync(broken, join(selfDir, "node"));
+  const fallbackEnv = {
+    HOME: home,
+    PWD: home,
+    PATH: `relative node bin:${home}:${selfDir}:${validBin}:/usr/bin:/bin`,
+  };
+  const fallback = spawnSync(broken, ["-v"], { cwd: home, env: fallbackEnv, encoding: "utf8", timeout: 30000 });
+  assert.equal(fallback.status, 0, `${fallback.stderr}\n${fallback.stdout}`);
+  assert.equal(fallback.stdout.trim(), "v20.9.0", "absolute PATH fallback selected; unsafe entries skipped");
+  assert.equal(existsSync(relativeMarker), false, "relative PATH node rejected");
+  assert.equal(existsSync(cwdMarker), false, "working-dir PATH node rejected");
+  console.log("ok - cave-node resolves installed/PATH node, skips old/relative/cwd/self, dry-run and idempotent");
+}
+
 try {
   testFreshInstallAndIdempotence();
   testMergeDryRunAndUninstallPreservesUnrelated();
@@ -465,6 +542,7 @@ try {
   testCursorRulesUninstallIdempotentAndDiscipline();
   testCursorDisciplineLegacyExactOnly();
   testCursorRulesPreserveUserAndSymlink();
+  testCaveNodeLauncherResolution();
   console.log("cursor job install tests passed");
 } finally {
   for (const root of fixtures) {

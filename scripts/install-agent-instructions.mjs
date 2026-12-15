@@ -824,24 +824,70 @@ const TS_ROUTED_TOOL_PATTERN = TS_ROUTED_TOOLS.join('|');
 const CAVE_NODE_SHIM = `#!/bin/sh
 ${LAUNCHER_MARKER} — resolve a node >=20 regardless of PATH order or nvm churn.
 NVM_DIR="\${NVM_DIR:-$HOME/.nvm}"
+INSTALL_NODE=${posixShellQuote(process.execPath)}
+SELF=${posixShellQuote(CAVE_NODE_LAUNCHER)}
 DEFAULT=$(cat "$NVM_DIR/alias/default" 2>/dev/null)
 case "$DEFAULT" in
   v*) ;;
   ?*) DEFAULT="v$DEFAULT" ;;
 esac
 
-for cand in \\
-  "$NVM_DIR/versions/node/$DEFAULT/bin/node" \\
-  $(ls -d "$NVM_DIR"/versions/node/v* 2>/dev/null | sort -V -r) \\
-  /usr/bin/node \\
-  /usr/local/bin/node
-do
-  [ -d "$cand" ] && cand="$cand/bin/node"
-  [ -x "$cand" ] || continue
-  major=$("$cand" -p 'process.versions.node.split(".")[0]' 2>/dev/null) || continue
-  [ "$major" -ge 20 ] 2>/dev/null || continue
-  exec "$cand" "$@"
+try_node() {
+  cave_cand="$1"
+  shift
+  [ -d "$cave_cand" ] && cave_cand="$cave_cand/bin/node"
+  case "$cave_cand" in
+    "$SELF"|"$0") return 1 ;;
+  esac
+  if [ "$cave_cand" -ef "$SELF" ] 2>/dev/null || [ "$cave_cand" -ef "$0" ] 2>/dev/null; then
+    return 1
+  fi
+  [ -x "$cave_cand" ] || return 1
+  cave_major=$("$cave_cand" -p 'process.versions.node.split(".")[0]' 2>/dev/null) || return 1
+  case "$cave_major" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$cave_major" -ge 20 ] 2>/dev/null || return 1
+  exec "$cave_cand" "$@"
+}
+
+try_node "$NVM_DIR/versions/node/$DEFAULT/bin/node" "$@"
+
+nvm_versions=$(ls -d "$NVM_DIR"/versions/node/v* 2>/dev/null | sort -V -r)
+if [ -n "$nvm_versions" ]; then
+  OLD_IFS=$IFS
+  set -f
+  IFS='
+'
+  for cave_cand in $nvm_versions; do
+    IFS=$OLD_IFS
+    try_node "$cave_cand" "$@"
+    IFS='
+'
+  done
+  IFS=$OLD_IFS
+  set +f
+fi
+
+try_node "$INSTALL_NODE" "$@"
+
+OLD_IFS=$IFS
+set -f
+IFS=:
+for cave_dir in \${PATH:-}; do
+  IFS=$OLD_IFS
+  case "$cave_dir" in
+    /*) ;;
+    *) continue ;;
+  esac
+  [ "$cave_dir" -ef . ] 2>/dev/null && continue
+  try_node "$cave_dir/node" "$@"
 done
+IFS=$OLD_IFS
+set +f
+
+try_node /usr/bin/node "$@"
+try_node /usr/local/bin/node "$@"
 
 echo "cave-node: no node >=20 found" >&2
 exit 1
