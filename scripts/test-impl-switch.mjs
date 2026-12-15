@@ -173,7 +173,7 @@ async function testResolutionModule() {
   // Routing rule shared with the POSIX shim generator.
   assert.deepEqual(
     [...mod.TS_ROUTED_COMMANDS],
-    ["mcp", "webfetch", "websearch"],
+    ["mcp", "doctor", "webfetch", "websearch"],
     "canonical TS-routed command list",
   );
   assert.deepEqual(
@@ -685,8 +685,8 @@ function testLauncherShim() {
   // The shim carries the same TS-routed first arguments as src/impl-switch.ts,
   // decided before the Go exec (bare invocation included).
   assert.match(shim, /if \[ "\$#" -eq 0 \]; then\n  cave_tools_use_go=0/, "bare invocation stays in TS");
-  const routedCase = shim.indexOf("mcp|webfetch|websearch) cave_tools_use_go=0");
-  assert.ok(routedCase > 0, "shim routes mcp/webfetch/websearch to TS");
+  const routedCase = shim.indexOf("mcp|doctor|webfetch|websearch) cave_tools_use_go=0");
+  assert.ok(routedCase > 0, "shim routes mcp/doctor/webfetch/websearch to TS");
   assert.ok(routedCase < goExec, "TS routing precedes the Go exec");
   const toolCase = shim.indexOf("tool)\n      case \"${2:-}\" in");
   assert.ok(toolCase > 0, "shim inspects the second token after `tool`");

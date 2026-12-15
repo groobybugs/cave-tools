@@ -180,6 +180,16 @@ cave-tools help grep                  # params generated from the tool schema
 
 Normal agents on Claude Code / opencode do **not** need to spell out `cave-tools bash`: their native shell already uses the CLI post-filter below. Explicit CLI is most useful for scripts, hosts without MCP, or MCP fallback. Each invocation pays CLI startup; persistent MCP does not.
 
+### Doctor
+
+```bash
+cave-tools doctor          # human-readable static audit
+cave-tools doctor --json   # machine-readable report
+cave-tools doctor --help
+```
+
+Read-only static audit of installed Claude Code, Codex, OpenCode (v1/v2), and Cursor config: MCP registration, host-specific managed guidance, job hooks/plugin files, and stale hidden-helper recommendations in managed blocks. Each host reports `healthy`, `missing`, `stale`, `unsupported`, `unreadable`, or `not-installed`; Claude's job-notify check reports `skipped` because Claude Tasks cannot be verified statically. Exit `0` clean, `1` findings, `2` usage error. Static only: no network, no config execution, no writes, no `--fix`.
+
 ### Usage analysis
 
 ```bash

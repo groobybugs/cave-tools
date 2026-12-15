@@ -49,6 +49,7 @@ const DEDICATED_SUITE = [
   { name: "cursor-job-install", script: "scripts/test-cursor-job-install.mjs" },
   { name: "cursor-job-notify", script: "scripts/test-cursor-job-notify.mjs" },
   { name: "guidance-profiles", script: "scripts/test-guidance-profiles.mjs" },
+  { name: "doctor", script: "scripts/test-doctor.mjs" },
   { name: "adoption-bench", script: "scripts/test-adoption-bench.mjs" },
 ];
 
