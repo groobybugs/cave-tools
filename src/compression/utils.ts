@@ -153,6 +153,15 @@ interface StatsBucket {
   sessionStart: number;
   cacheHits: number;
   cacheMisses: number;
+  // Separate dedup diagnostics (in-memory only; never persisted). Scoped to
+  // the shouldForceFull decision point in cave__read: coldFirst = plain read
+  // with no cache entry for the session, forcedBypassed = force-full path
+  // delivered full text, repeatedMiss = entry existed but no exact delivery
+  // since the last edit, hit = stub returned under force-full.
+  dedupColdFirst: number;
+  dedupForcedBypassed: number;
+  dedupRepeatedMiss: number;
+  dedupHit: number;
   dedupSavedChars: number;
   /** Output chars avoided by line-range/move edits (no old_string echo). */
   rangeEchoSavedChars: number;
@@ -173,6 +182,10 @@ function newBucket(pid: number): StatsBucket {
     sessionStart: Date.now(),
     cacheHits: 0,
     cacheMisses: 0,
+    dedupColdFirst: 0,
+    dedupForcedBypassed: 0,
+    dedupRepeatedMiss: 0,
+    dedupHit: 0,
     dedupSavedChars: 0,
     rangeEchoSavedChars: 0,
     rangeEditCount: 0,
@@ -218,6 +231,76 @@ export { READ_STUB };
 
 const recentReads = new Map<string, BounceEvent[]>();
 const recentlyEdited = new Map<string, number>();
+
+// sessionId -> filePath -> deliveryKey -> seqCounter at delivery time. Lets
+// cave__read tell "this exact representation was delivered after the last
+// recorded edit" apart from a pre-edit delivery, so the first read after an
+// edit stays fresh even when the content hash is unchanged.
+const deliverySeqs = new Map<string, Map<string, Map<string, number>>>();
+
+function noteDelivery(sessionId: string, filePath: string, deliveryKey: string): void {
+  let byFile = deliverySeqs.get(sessionId);
+  if (!byFile) {
+    byFile = new Map();
+    deliverySeqs.set(sessionId, byFile);
+  }
+  let byKey = byFile.get(filePath);
+  if (!byKey) {
+    byKey = new Map();
+    byFile.set(filePath, byKey);
+  }
+  byKey.set(deliveryKey, seqCounter);
+}
+
+/** True when this session already received this exact delivery key at or
+ *  after the last recorded edit seq for the file (or no edit was recorded). */
+export function hasDeliveredSinceLastEdit(
+  filePath: string,
+  sessionId: string = DEFAULT_SESSION,
+  deliveryKey: string = DEFAULT_DELIVERY_KEY,
+): boolean {
+  const seq = deliverySeqs.get(sessionId)?.get(filePath)?.get(deliveryKey);
+  if (seq === undefined) return false;
+  const editSeq = recentlyEdited.get(filePath);
+  return editSeq === undefined || seq >= editSeq;
+}
+
+/** True when the session has any cache entry for the file (diagnostic aid). */
+export function hasCacheEntry(
+  filePath: string,
+  sessionId: string = DEFAULT_SESSION,
+): boolean {
+  return fileCache.get(sessionId)?.has(filePath) ?? false;
+}
+
+export type DedupDiagnosticKind = "coldFirst" | "forcedBypassed" | "repeatedMiss" | "hit";
+
+export interface DedupDiagnostics {
+  coldFirst: number;
+  forcedBypassed: number;
+  repeatedMiss: number;
+  hit: number;
+}
+
+/** Record one dedup diagnostic at the shouldForceFull decision point.
+ *  Diagnostics are in-memory only and never touch the legacy counters. */
+export function recordDedupDiagnostic(kind: DedupDiagnosticKind): void {
+  const bucket = statsBucket();
+  if (kind === "coldFirst") bucket.dedupColdFirst++;
+  else if (kind === "forcedBypassed") bucket.dedupForcedBypassed++;
+  else if (kind === "repeatedMiss") bucket.dedupRepeatedMiss++;
+  else bucket.dedupHit++;
+}
+
+export function getDedupDiagnostics(): DedupDiagnostics {
+  const bucket = statsBucket();
+  return {
+    coldFirst: bucket.dedupColdFirst,
+    forcedBypassed: bucket.dedupForcedBypassed,
+    repeatedMiss: bucket.dedupRepeatedMiss,
+    hit: bucket.dedupHit,
+  };
+}
 
 const BOUNCE_WINDOW = 5;
 const EDIT_FORCE_WINDOW = 10;
@@ -478,11 +561,19 @@ export async function updateFileCache(
     emittedChars = budgetedText(text, "read").length;
   }
   const deliveryKey = update.deliveryKey ?? DEFAULT_DELIVERY_KEY;
+  if (existing && existing.hash !== hash) {
+    // New content: pre-change delivery seqs no longer describe this hash.
+    deliverySeqs.get(sessionId)?.get(filePath)?.clear();
+  }
   if (!deliveries.has(deliveryKey) && deliveries.size >= MAX_DELIVERIES_PER_FILE) {
     const oldest = deliveries.keys().next().value;
-    if (oldest !== undefined) deliveries.delete(oldest);
+    if (oldest !== undefined) {
+      deliveries.delete(oldest);
+      deliverySeqs.get(sessionId)?.get(filePath)?.delete(oldest);
+    }
   }
   deliveries.set(deliveryKey, emittedChars ?? 0);
+  noteDelivery(sessionId, filePath, deliveryKey);
   sessionMap.set(filePath, {
     hash,
     mtime,
@@ -514,6 +605,7 @@ export function markFullDelivered(
   const entry = fileCache.get(sessionId)?.get(filePath);
   if (entry && !entry.deliveries.has(DEFAULT_DELIVERY_KEY)) {
     entry.deliveries.set(DEFAULT_DELIVERY_KEY, 0);
+    noteDelivery(sessionId, filePath, DEFAULT_DELIVERY_KEY);
   }
 }
 
@@ -536,6 +628,9 @@ export function invalidateFileCache(filePath: string): void {
   for (const sessionMap of fileCache.values()) {
     sessionMap.delete(filePath);
   }
+  for (const byFile of deliverySeqs.values()) {
+    byFile.delete(filePath);
+  }
   void persistStats();
 }
 
@@ -545,6 +640,7 @@ export function getCacheStats(): {
   total: number;
   hitRate: number;
   filesTracked: number;
+  diagnostics: DedupDiagnostics;
 } {
   const total = statsBucket().cacheHits + statsBucket().cacheMisses;
   return {
@@ -553,6 +649,7 @@ export function getCacheStats(): {
     total,
     hitRate: total > 0 ? statsBucket().cacheHits / total : 0,
     filesTracked: trackedFileCount(),
+    diagnostics: getDedupDiagnostics(),
   };
 }
 
@@ -588,6 +685,7 @@ export function efficiencyMeter(percent: number, width = 24): string {
 
 export function resetCache(): void {
   fileCache.clear();
+  deliverySeqs.clear();
   resetSnapshots();
   void persistStats();
 }
@@ -595,6 +693,10 @@ export function resetCache(): void {
 export async function resetStats(): Promise<void> {
   statsBucket().cacheHits = 0;
   statsBucket().cacheMisses = 0;
+  statsBucket().dedupColdFirst = 0;
+  statsBucket().dedupForcedBypassed = 0;
+  statsBucket().dedupRepeatedMiss = 0;
+  statsBucket().dedupHit = 0;
   statsBucket().dedupSavedChars = 0;
   statsBucket().rangeEchoSavedChars = 0;
   statsBucket().rangeEditCount = 0;

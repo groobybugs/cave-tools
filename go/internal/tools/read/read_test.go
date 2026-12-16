@@ -939,3 +939,131 @@ func TestReadValidationAndSchema(t *testing.T) {
 		t.Fatalf("path alias read: isError=%v text=%q", result.IsError, resultText(t, result))
 	}
 }
+
+// forceBounceRate drives the .txt bounce rate to 2/4 = 0.5 so
+// compression.ShouldForceFull is true for every .txt file.
+func forceBounceRate(ctx context.Context, dir string) {
+	for _, name := range []string{"dummy-a.txt", "dummy-b.txt"} {
+		dummy := filepath.Join(dir, name)
+		compression.RecordRead(ctx, dummy, true, 50)
+		compression.RecordRead(ctx, dummy, false, 500)
+	}
+}
+
+func isStubText(text string) bool {
+	return strings.HasPrefix(text, "<file unchanged since read #")
+}
+
+// TestForceFullDedupExactRepeat proves exact unchanged plain-full repeats
+// stub even when shouldForceFull (bounce rate) is true, while explicit
+// force still delivers full text. Mirrors scripts/test-cache-reuse.mjs A.
+func TestForceFullDedupExactRepeat(t *testing.T) {
+	ctx := resetState(t)
+	dir := fixtureRoot(t)
+	file := filepath.Join(dir, "a.txt")
+	body := "alpha body\nline two\nline three\n"
+	mustWrite(t, file, body)
+	forceBounceRate(ctx, dir)
+	if !compression.ShouldForceFull(ctx, file) {
+		t.Fatal("precondition: ShouldForceFull should be true (bounce rate)")
+	}
+	if got := resultText(t, callRead(t, ctx, map[string]any{"file_path": file})); got != body {
+		t.Fatalf("first forced read: %q", got)
+	}
+	if got := resultText(t, callRead(t, ctx, map[string]any{"file_path": file})); !isStubText(got) {
+		t.Fatalf("exact repeat under force-full should stub, got %q", got)
+	}
+	if got := resultText(t, callRead(t, ctx, map[string]any{"file_path": file})); !isStubText(got) {
+		t.Fatalf("second exact repeat under force-full should stub, got %q", got)
+	}
+	if got := resultText(t, callRead(t, ctx, map[string]any{"file_path": file, "force": true})); got != body {
+		t.Fatalf("explicit force should deliver full body, got %q", got)
+	}
+	diag := compression.GetDedupDiagnostics(ctx)
+	if diag.ColdFirst < 1 || diag.ForcedBypassed < 1 || diag.Hit < 2 {
+		t.Fatalf("diagnostics = %+v, want coldFirst>=1 forcedBypassed>=1 hit>=2", diag)
+	}
+	legacy := compression.GetCacheStats(ctx)
+	if legacy.Hits != 2 {
+		t.Fatalf("legacy hits = %d, want 2 (only real stubs)", legacy.Hits)
+	}
+}
+
+// TestForceFullRecentEditFirstFreshThenStubs mirrors test-cache-reuse.mjs B/G:
+// the first read after a recorded edit is fresh even when content is
+// unchanged and a prior delivery exists; repeats of that post-edit delivery
+// stub. Diagnostic classification is asserted exactly.
+func TestForceFullRecentEditFirstFreshThenStubs(t *testing.T) {
+	ctx := resetState(t)
+	dir := fixtureRoot(t)
+	file := filepath.Join(dir, "b.txt")
+	body := "recent edit body\n"
+	mustWrite(t, file, body)
+	if got := resultText(t, callRead(t, ctx, map[string]any{"file_path": file})); got != body {
+		t.Fatalf("first read: %q", got)
+	}
+	compression.RecordEdit(ctx, file)
+	if !compression.ShouldForceFull(ctx, file) {
+		t.Fatal("precondition: recent edit should force full")
+	}
+	if got := resultText(t, callRead(t, ctx, map[string]any{"file_path": file})); got != body || isStubText(got) {
+		t.Fatalf("first read after edit must be fresh full, got %q", got)
+	}
+	if got := resultText(t, callRead(t, ctx, map[string]any{"file_path": file})); !isStubText(got) {
+		t.Fatalf("repeat of post-edit delivery should stub, got %q", got)
+	}
+	diag := compression.GetDedupDiagnostics(ctx)
+	want := compression.DedupDiagnostics{ColdFirst: 0, ForcedBypassed: 1, RepeatedMiss: 1, Hit: 1}
+	if diag != want {
+		t.Fatalf("diagnostics = %+v, want %+v", diag, want)
+	}
+	legacy := compression.GetCacheStats(ctx)
+	if legacy.Hits != 1 || legacy.Misses != 2 || legacy.Total != 3 {
+		t.Fatalf("legacy = %+v, want hits=1 misses=2 total=3", legacy)
+	}
+}
+
+// TestForceFullPreservesRangesNumberedAndSessions mirrors
+// test-cache-reuse.mjs C/D: distinct ranges first-deliver, numbered views
+// never stub via the plain-full path, other sessions stay isolated.
+func TestForceFullPreservesRangesNumberedAndSessions(t *testing.T) {
+	ctx := resetState(t)
+	dir := fixtureRoot(t)
+	file := filepath.Join(dir, "c.txt")
+	lines := make([]string, 0, 10)
+	for i := 1; i <= 10; i++ {
+		lines = append(lines, fmt.Sprintf("line %d", i))
+	}
+	body := strings.Join(lines, "\n") + "\n"
+	mustWrite(t, file, body)
+	forceBounceRate(ctx, dir)
+
+	if got := resultText(t, callRead(t, ctx, map[string]any{"file_path": file})); got != body {
+		t.Fatalf("default full read: %q", got)
+	}
+	rangeRead := resultText(t, callRead(t, ctx, map[string]any{"file_path": file, "offset": 3, "limit": 2}))
+	if isStubText(rangeRead) || !strings.Contains(rangeRead, "line 3") || !strings.Contains(rangeRead, "line 4") || strings.Contains(rangeRead, "line 5") {
+		t.Fatalf("distinct range first delivery: %q", rangeRead)
+	}
+	if got := resultText(t, callRead(t, ctx, map[string]any{"file_path": file, "offset": 3, "limit": 2})); !isStubText(got) {
+		t.Fatalf("exact repeat of delivered range should stub, got %q", got)
+	}
+	numbered := resultText(t, callRead(t, ctx, map[string]any{"file_path": file, "line_numbers": true}))
+	if isStubText(numbered) || !strings.Contains(numbered, "cave_edit_meta") {
+		t.Fatalf("numbered view must deliver numbered full, got %q", numbered)
+	}
+	forceBounceRate(ctx, dir) // restore rate >= 0.3: numbered repeat decided under force-full
+	numberedRepeat := resultText(t, callRead(t, ctx, map[string]any{"file_path": file, "line_numbers": true}))
+	// Forced-block numbered bodies carry line tags but (pre-existing) may
+	// lack the cave_edit_meta footer; invariant: numbered full, never stub.
+	if isStubText(numberedRepeat) || !strings.Contains(numberedRepeat, "line 1") {
+		t.Fatalf("numbered repeat under force-full must stay numbered full, got %q", numberedRepeat)
+	}
+	other := resultText(t, callRead(t, ctx, map[string]any{"file_path": file, "__sessionId": "force-session-b"}))
+	if isStubText(other) || other != body {
+		t.Fatalf("other session first read must be full, got %q", other)
+	}
+	if got := resultText(t, callRead(t, ctx, map[string]any{"file_path": file, "__sessionId": "force-session-b"})); !isStubText(got) {
+		t.Fatalf("other session repeat should stub, got %q", got)
+	}
+}

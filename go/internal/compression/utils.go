@@ -100,6 +100,12 @@ var (
 	// port of src/compression/utils.ts:seqCounter
 	seqCounter int64
 
+	// deliverySeqs is sessionID -> filePath -> deliveryKey -> seqCounter at
+	// delivery time (port of TS deliverySeqs). It lets the read tool tell
+	// "delivered after the last recorded edit" from a pre-edit delivery, so
+	// the first read after an edit stays fresh even if the hash is unchanged.
+	deliverySeqs = map[string]map[string]map[string]int64{}
+
 	// port of src/compression/utils.ts:localBucket
 	localBucket = newBucket(int64(os.Getpid()))
 	// port of src/compression/utils.ts:clientBuckets
@@ -226,10 +232,19 @@ type FileCacheUpdate struct {
 // daemon client process (keyed by CallContext.ClientPID).
 // port of src/compression/utils.ts:StatsBucket
 type StatsBucket struct {
-	PID                 int64
-	SessionStart        int64
-	cacheHits           int64
-	cacheMisses         int64
+	PID          int64
+	SessionStart int64
+	cacheHits    int64
+	cacheMisses  int64
+	// Separate dedup diagnostics (in-memory only; never persisted). Scoped
+	// to the ShouldForceFull decision point: coldFirst = plain read with no
+	// cache entry for the session, forcedBypassed = force-full path
+	// delivered full text, repeatedMiss = entry existed but no exact
+	// delivery since the last edit, hit = stub returned under force-full.
+	dedupColdFirst      int64
+	dedupForcedBypassed int64
+	dedupRepeatedMiss   int64
+	dedupHit            int64
 	dedupSavedChars     int64
 	rangeEchoSavedChars int64
 	rangeEditCount      int64
@@ -622,6 +637,109 @@ func mtimeMsMillis(info os.FileInfo) float64 {
 	return float64(info.ModTime().UnixNano()) / 1e6
 }
 
+// noteDeliveryLocked records the current seqCounter for one delivery.
+// Callers must hold utilsMu.
+// port of src/compression/utils.ts:noteDelivery
+func noteDeliveryLocked(sessionID string, filePath string, deliveryKey string) {
+	byFile, ok := deliverySeqs[sessionID]
+	if !ok {
+		byFile = map[string]map[string]int64{}
+		deliverySeqs[sessionID] = byFile
+	}
+	byKey, ok := byFile[filePath]
+	if !ok {
+		byKey = map[string]int64{}
+		byFile[filePath] = byKey
+	}
+	byKey[deliveryKey] = seqCounter
+}
+
+// HasDeliveredSinceLastEdit reports whether this session already received
+// this exact delivery key at or after the last recorded edit seq for the
+// file (or no edit was recorded).
+// port of src/compression/utils.ts:hasDeliveredSinceLastEdit
+func HasDeliveredSinceLastEdit(filePath string, sessionID string, deliveryKey string) bool {
+	utilsMu.Lock()
+	defer utilsMu.Unlock()
+	byFile, ok := deliverySeqs[sessionID]
+	if !ok {
+		return false
+	}
+	seq, ok := byFile[filePath][deliveryKey]
+	if !ok {
+		return false
+	}
+	editSeq, edited := recentlyEdited[filePath]
+	return !edited || seq >= editSeq
+}
+
+// HasCacheEntry reports whether the session has any cache entry for the file.
+// port of src/compression/utils.ts:hasCacheEntry
+func HasCacheEntry(filePath string, sessionID string) bool {
+	utilsMu.Lock()
+	defer utilsMu.Unlock()
+	sessionMap, ok := fileCache[sessionID]
+	if !ok {
+		return false
+	}
+	_, ok = sessionMap[filePath]
+	return ok
+}
+
+// DedupDiagnosticKind classifies one shouldForceFull decision outcome.
+// port of src/compression/utils.ts:DedupDiagnosticKind
+type DedupDiagnosticKind string
+
+const (
+	DedupColdFirst      DedupDiagnosticKind = "coldFirst"
+	DedupForcedBypassed DedupDiagnosticKind = "forcedBypassed"
+	DedupRepeatedMiss   DedupDiagnosticKind = "repeatedMiss"
+	DedupHit            DedupDiagnosticKind = "hit"
+)
+
+// DedupDiagnostics holds the separate in-memory dedup counters. They are
+// never written to the stats DB and never alter the legacy hit/miss counts.
+// port of src/compression/utils.ts:DedupDiagnostics
+type DedupDiagnostics struct {
+	ColdFirst      int64 `json:"coldFirst"`
+	ForcedBypassed int64 `json:"forcedBypassed"`
+	RepeatedMiss   int64 `json:"repeatedMiss"`
+	Hit            int64 `json:"hit"`
+}
+
+// RecordDedupDiagnostic records one dedup diagnostic at the
+// shouldForceFull decision point.
+// port of src/compression/utils.ts:recordDedupDiagnostic
+func RecordDedupDiagnostic(ctx context.Context, kind DedupDiagnosticKind) {
+	utilsMu.Lock()
+	defer utilsMu.Unlock()
+	bucket := statsBucketLocked(ctx)
+	switch kind {
+	case DedupColdFirst:
+		bucket.dedupColdFirst++
+	case DedupForcedBypassed:
+		bucket.dedupForcedBypassed++
+	case DedupRepeatedMiss:
+		bucket.dedupRepeatedMiss++
+	case DedupHit:
+		bucket.dedupHit++
+	}
+}
+
+// GetDedupDiagnostics returns the separate in-memory dedup counters.
+// port of src/compression/utils.ts:getDedupDiagnostics
+func GetDedupDiagnostics(ctx context.Context) DedupDiagnostics {
+	utilsMu.Lock()
+	defer utilsMu.Unlock()
+	bucket := statsBucketLocked(ctx)
+	return DedupDiagnostics{
+		ColdFirst:      bucket.dedupColdFirst,
+		ForcedBypassed: bucket.dedupForcedBypassed,
+		RepeatedMiss:   bucket.dedupRepeatedMiss,
+		Hit:            bucket.dedupHit,
+	}
+}
+
 // IsFileUnchanged reports whether this session already delivered this exact
 // representation of an unchanged file.
 // port of src/compression/utils.ts:isFileUnchanged
@@ -736,10 +854,22 @@ func UpdateFileCache(ctx context.Context, filePath string, sessionID string, upd
 	} else {
 		deliveriesForFile = newDeliveries()
 	}
+	if existing != nil && existing.hash != hash {
+		// New content: pre-change delivery seqs no longer describe this hash.
+		if byFile, ok := deliverySeqs[sessionID]; ok {
+			delete(byFile, filePath)
+		}
+	}
 	if !deliveriesForFile.has(deliveryKey) && deliveriesForFile.size() >= maxDeliveriesPerFile {
+		if deliveriesForFile.size() > 0 {
+			if byFile, ok := deliverySeqs[sessionID]; ok {
+				delete(byFile[filePath], deliveriesForFile.order[0])
+			}
+		}
 		deliveriesForFile.deleteOldest()
 	}
 	deliveriesForFile.set(deliveryKey, emittedChars)
+	noteDeliveryLocked(sessionID, filePath, deliveryKey)
 	sessionMap[filePath] = &cacheEntry{
 		hash:       hash,
 		mtime:      *mtime,
@@ -771,6 +901,7 @@ func MarkFullDelivered(filePath string, sessionID string) {
 	entry, ok := sessionMap[filePath]
 	if ok && !entry.deliveries.has(DefaultDeliveryKey) {
 		entry.deliveries.set(DefaultDeliveryKey, 0)
+		noteDeliveryLocked(sessionID, filePath, DefaultDeliveryKey)
 	}
 }
 
@@ -798,6 +929,9 @@ func InvalidateFileCache(ctx context.Context, filePath string) {
 	utilsMu.Lock()
 	for _, sessionMap := range fileCache {
 		delete(sessionMap, filePath)
+	}
+	for _, byFile := range deliverySeqs {
+		delete(byFile, filePath)
 	}
 	persistStatsLocked(ctx)
 	utilsMu.Unlock()
@@ -899,6 +1033,7 @@ func EfficiencyMeter(percent float64, width ...int) string {
 func ResetCache(ctx context.Context) {
 	utilsMu.Lock()
 	fileCache = map[string]map[string]*cacheEntry{}
+	deliverySeqs = map[string]map[string]map[string]int64{}
 	ResetSnapshots()
 	persistStatsLocked(ctx)
 	utilsMu.Unlock()
@@ -911,6 +1046,10 @@ func ResetStats(ctx context.Context) {
 	bucket := statsBucketLocked(ctx)
 	bucket.cacheHits = 0
 	bucket.cacheMisses = 0
+	bucket.dedupColdFirst = 0
+	bucket.dedupForcedBypassed = 0
+	bucket.dedupRepeatedMiss = 0
+	bucket.dedupHit = 0
 	bucket.dedupSavedChars = 0
 	bucket.rangeEchoSavedChars = 0
 	bucket.rangeEditCount = 0

@@ -812,6 +812,22 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 	}
 
 	if compression.ShouldForceFull(ctx, filePath) {
+		// Dedup under force-full: an exact plain-full repeat may stub when
+		// this session already received this exact delivery (mode/offset/
+		// limit/numbered key) since the last recorded edit, and the file is
+		// unchanged. Explicit force, numbered views, other modes,
+		// subagents, first-after-edit reads, and never-delivered ranges
+		// keep the full delivery below. Diagnostics are separate from the
+		// legacy hit/miss counts.
+		plainFullText := mode == "full" && !lineNumbers
+		if !force && plainFullText && !compression.IsSubagentContext(ctx) &&
+			compression.HasDeliveredSinceLastEdit(filePath, sessionID, textDeliveryKey) &&
+			compression.IsFileUnchanged(ctx, filePath, sessionID, textDeliveryKey) {
+			compression.RecordDedupDiagnostic(ctx, compression.DedupHit)
+			stub := compression.ReadStubFor(filePath, sessionID)
+			compression.RecordRead(ctx, filePath, false, int64(utf16Len(stub)))
+			return textResult(stub), nil
+		}
 		content, contentHash, err := readUtf8StrictSnapshot(filePath)
 		if err != nil {
 			return errorResult(formatReadError(err, filePath)), nil
@@ -825,6 +841,14 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 			return errorResult(fmt.Sprintf("Offset %s is out of range", jsNumberString(offset))), nil
 		}
 		text := sel.body + truncationHint(sel)
+		if !force && plainFullText && !compression.IsSubagentContext(ctx) {
+			if compression.HasCacheEntry(filePath, sessionID) {
+				compression.RecordDedupDiagnostic(ctx, compression.DedupRepeatedMiss)
+			} else {
+				compression.RecordDedupDiagnostic(ctx, compression.DedupColdFirst)
+			}
+		}
+		compression.RecordDedupDiagnostic(ctx, compression.DedupForcedBypassed)
 		rememberIfFull(sessionID, filePath, contentHash, content, sel, offset, lineNumbers)
 		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(text), nil)
 		compression.RecordRead(ctx, filePath, false, int64(utf16Len(text)))

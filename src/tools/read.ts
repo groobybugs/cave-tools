@@ -11,6 +11,9 @@ import {
   applyBudget,
   recordRead,
   shouldForceFull,
+  hasDeliveredSinceLastEdit,
+  hasCacheEntry,
+  recordDedupDiagnostic,
   readStubFor,
   hashContent,
   fitsBudget,
@@ -711,12 +714,46 @@ export const readTool: Tool & {
     }
 
     if (shouldForceFull(filePath)) {
+      // Dedup under force-full: an exact plain-full repeat may stub when
+      // this session already received this exact delivery (mode/offset/
+      // limit/numbered key) since the last recorded edit, and the file is
+      // unchanged. Explicit force, numbered views, other modes, subagents,
+      // first-after-edit reads, and never-delivered ranges keep the full
+      // delivery below. Diagnostics are separate from legacy hit/miss counts.
+      const plainFullText = mode === "full" && !lineNumbers;
+      if (
+        !force &&
+        plainFullText &&
+        !isSubagentContext() &&
+        hasDeliveredSinceLastEdit(filePath, sessionId, textDeliveryKey) &&
+        (await isFileUnchanged(filePath, sessionId, textDeliveryKey))
+      ) {
+        recordDedupDiagnostic("hit");
+        const stub = readStubFor(filePath, sessionId);
+        recordRead(filePath, false, stub.length);
+        return {
+          content: [
+            {
+              type: "text",
+              text: stub,
+            },
+          ],
+        };
+      }
       try {
           const { content, contentHash } = await readUtf8StrictSnapshot(filePath);
           const lines = content.split("\n");
           const sel = selectLines(lines, offset, limit, lineNumbers);
           if (!sel.body && offset !== 1) return { content: [{ type: "text", text: `Offset ${offset} is out of range` }], isError: true };
           const text = sel.body + truncationHint(sel);
+          if (!force && plainFullText && !isSubagentContext()) {
+            if (hasCacheEntry(filePath, sessionId)) {
+              recordDedupDiagnostic("repeatedMiss");
+            } else {
+              recordDedupDiagnostic("coldFirst");
+            }
+          }
+          recordDedupDiagnostic("forcedBypassed");
           rememberIfFull(sessionId, filePath, contentHash, content, sel, offset, lineNumbers);
         await updateFileCache(filePath, sessionId, {
           deliveryKey: textDeliveryKey,
