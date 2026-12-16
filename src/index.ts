@@ -7,8 +7,10 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { filterByProfile } from "./profile.js";
 import { daemonEnabled, getDaemonClient } from "./daemon-client.js";
+import { detectMetricsHost, recordCallMetric } from "./call-metrics.js";
 import { scheduleStatuslineEmit, flushStatuslineEmit } from "./statusline.js";
 import { readFileSync } from "fs";
+import { performance } from "perf_hooks";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 
@@ -89,7 +91,43 @@ async function handleCallTool(request: {
 }
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const result = await handleCallTool(request);
+  // Time the actual tools/call response exactly once, here at the MCP layer:
+  // the daemon path (handleCallTool -> daemon client) and the local fallback
+  // both funnel through this handler, while the daemon server itself calls
+  // dispatch directly and never re-enters this handler. A returned isError
+  // result counts as a failed call; a thrown error is recorded before it is
+  // rethrown unchanged. Recording is fail-open and writes allowlisted fields
+  // only.
+  const startedAt = performance.now();
+  const elapsedMs = () => Math.max(0, performance.now() - startedAt);
+  const host = detectMetricsHost(
+    process.env,
+    request.params?._meta,
+    typeof server.getClientVersion === "function" ? server.getClientVersion()?.name : undefined,
+  );
+  const toolName = request.params?.name;
+  let result: Awaited<ReturnType<typeof handleCallTool>>;
+  try {
+    result = await handleCallTool(request);
+  } catch (error) {
+    recordCallMetric({
+      version: packageVersion,
+      host,
+      runtime: "ts",
+      tool: toolName,
+      ok: false,
+      ms: elapsedMs(),
+    });
+    throw error;
+  }
+  recordCallMetric({
+    version: packageVersion,
+    host,
+    runtime: "ts",
+    tool: toolName,
+    ok: result.isError !== true,
+    ms: elapsedMs(),
+  });
   // The statusline badge reads aggregated stats from SQLite; keep it fresh in
   // this process instead of spawning `status --emit-statusline` per tool call.
   // Debounced and fire-and-forget so it never delays or fails the response.

@@ -122,15 +122,29 @@ func newMCPServer(version string) *mcp.Server {
 				}
 				return res, nil
 			case "tools/call":
-				result, err := callToolMaybeTask(ctx, req)
+				// Time the actual tools/call response exactly once here at
+				// the MCP layer. The daemon path funnels through this same
+				// middleware in the thin client (the daemon server calls
+				// dispatch directly), so daemon-backed calls are recorded
+				// once too. The one exception is an in-memory task handle:
+				// that response is not the completed call, so the task
+				// finisher records when the underlying call finishes.
+				params, _ := req.GetParams().(*mcp.CallToolParamsRaw)
+				state, metricCtx := newCallMetricState(ctx, version, metaFromCallParams(params), toolNameFromCallParams(params), callHostClientName(req))
+				result, err := callToolMaybeTask(metricCtx, req)
 				if err == nil {
 					if r, ok := result.(*mcpToolCallResult); ok && r != nil && usesModernProtocol(req) {
 						r.ResultType = completeResultType
+					}
+					if !isPendingInMemoryTaskResult(result) {
+						state.record(result, err)
 					}
 					// Keep the statusline badge fresh in-process instead of
 					// spawning `status --emit-statusline` per tool call.
 					// Debounced and off the response path.
 					statusline.Schedule()
+				} else {
+					state.record(result, err)
 				}
 				return result, err
 			default:

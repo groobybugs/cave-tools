@@ -306,6 +306,11 @@ type callOutcome struct {
 
 // callToolMaybeTask runs a tools/call, turning it into a task when the
 // request allows it and the call outlives the threshold.
+//
+// Call timing: only real middleware traffic is recorded. The middleware
+// records completed direct responses; the finisher below records tasks
+// (the handle response deliberately does not) using the middleware state
+// carried in ctx, when present.
 func callToolMaybeTask(ctx context.Context, req mcp.Request) (mcp.Result, error) {
 	params, _ := req.GetParams().(*mcp.CallToolParamsRaw)
 	if !tasksEnabled() || params == nil || !requestDeclaresTasks(params.Meta) {
@@ -342,8 +347,14 @@ func callToolMaybeTask(ctx context.Context, req mcp.Request) (mcp.Result, error)
 	record := tasks.create(sessionIDFromMeta(params.Meta), cancel)
 	// Snapshot before the finisher runs so the handle always says "working".
 	wire, _ := tasks.snapshotFor(record.id, record.sessionID)
+	state := callMetricStateFromContext(ctx)
 	go func() {
 		outcome := <-done
+		// Record the completed call (not the task handle) before the task
+		// becomes observable as finished through tasks/get.
+		if state != nil {
+			state.record(outcome.result, outcome.err)
+		}
 		tasks.finish(record, outcome.result, outcome.err)
 		cancel()
 	}()

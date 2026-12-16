@@ -43,10 +43,23 @@ const (
 	jobTaskSigHexLen   = sha256.Size * 2
 )
 
+// isPendingInMemoryTaskResult reports whether a tools/call response is an
+// in-memory task handle whose underlying call is still running. Such a
+// handle is not a completed call: the task finisher records the metric
+// when the call actually finishes. Job-backed bash_start handles carry a
+// jobId and represent a completed cave__bash_start call (the job itself
+// runs on), so they are recorded when returned.
+func isPendingInMemoryTaskResult(result mcp.Result) bool {
+	handle, ok := result.(*createTaskResult)
+	return ok && handle != nil && handle.JobID == ""
+}
+
 // callBashStartAsTask runs the normal cave__bash_start dispatch once. A
 // successfully started job is returned as a task handle tied to its jobId;
 // immediate start failures and capability-key failures keep the normal start
-// result (which still carries jobId for manual recovery).
+// result (which still carries jobId for manual recovery). Timing is the
+// middleware's: this handle represents a completed dispatch, so the
+// middleware records it exactly once when it is returned.
 func callBashStartAsTask(ctx context.Context, req mcp.Request, params *mcp.CallToolParamsRaw) (mcp.Result, error) {
 	result, err := callToolForRequest(ctx, req)
 	if err != nil {
