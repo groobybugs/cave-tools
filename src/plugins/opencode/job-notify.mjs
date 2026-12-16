@@ -4,11 +4,14 @@
 import {
   chmodSync,
   closeSync,
+  constants,
   existsSync,
+  fchmodSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   renameSync,
   statSync,
@@ -20,6 +23,8 @@ import {
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 
 const VALID_HOSTS = new Set(["codex", "opencode", "cursor"]);
 // Exact tool names only. Substring/suffix lookalikes are rejected.
@@ -44,6 +49,27 @@ const IS_WIN = process.platform === "win32";
 const OWNED_RECORD_PATTERN = /^[0-9a-f]{64}\.json$/;
 const OWNED_LOCK_PATTERN = /^[0-9a-f]{64}\.json\.lock$/;
 const OWNED_TEMP_PATTERN = /^\.[0-9a-f]{64}\.json\.\d+\.[0-9a-f]{8}\.tmp$/;
+const METRICS_HOSTS = new Set(["codex", "opencode", "cursor", "claude", "unknown"]);
+const METRICS_EVENTS = new Set(["call", "register", "drain", "notify"]);
+const METRICS_RUNTIMES = new Set(["ts", "go", "hook"]);
+const METRICS_KEYS = new Set([
+  "ts",
+  "version",
+  "host",
+  "runtime",
+  "event",
+  "ok",
+  "ms",
+  "tool",
+  "lagMs",
+]);
+const METRICS_RUNTIME = "hook";
+const METRICS_FALLBACK_VERSION = "0.7.0";
+const METRICS_PACKAGE_NAME = "@groobybugs/cave-tools";
+const METRICS_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const METRICS_FILE_PATTERN = /^\d{4}-\d{2}-\d{2}\.jsonl$/;
+const METRICS_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+let metricsVersionCache;
 
 function caveToolsDataDir() {
   const raw = process.env.CAVE_TOOLS_DATA_DIR;
@@ -82,6 +108,250 @@ function notificationsDisabled() {
 function failuresOnly() {
   const raw = process.env.CAVE_TOOLS_JOB_NOTIFY_MODE;
   return typeof raw === "string" && raw.trim().toLowerCase() === "failures";
+}
+
+function metricsDisabled() {
+  const raw = process.env.CAVE_TOOLS_METRICS;
+  return typeof raw === "string" && raw.trim().toLowerCase() === "off";
+}
+
+function metricsDir() {
+  const raw = process.env.CAVE_TOOLS_METRICS_DIR;
+  const override = typeof raw === "string" ? raw.trim() : "";
+  // Default follows the data dir (homedir/.cache/cave-tools unless overridden),
+  // so data-dir-isolated test harnesses also isolate metrics logs.
+  return override || join(caveToolsDataDir(), "metrics");
+}
+
+function ensureMetricsDir(dir) {
+  try {
+    let stat;
+    try {
+      stat = lstatSync(dir);
+    } catch (error) {
+      if (!error || error.code !== "ENOENT") return false;
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+      } catch (mkdirError) {
+        if (!mkdirError || mkdirError.code !== "EEXIST") return false;
+      }
+      stat = lstatSync(dir);
+    }
+    // Never chmod an existing dir and never follow a symlinked metrics dir.
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function metricHost(host) {
+  return typeof host === "string" && METRICS_HOSTS.has(host) ? host : "unknown";
+}
+
+function resolveMetricsVersion() {
+  if (metricsVersionCache !== undefined) return metricsVersionCache;
+  let version = METRICS_FALLBACK_VERSION;
+  try {
+    let dir = dirname(fileURLToPath(import.meta.url));
+    for (let depth = 0; depth < 5; depth += 1) {
+      try {
+        const parsed = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+        if (
+          parsed &&
+          parsed.name === METRICS_PACKAGE_NAME &&
+          typeof parsed.version === "string" &&
+          METRICS_VERSION_PATTERN.test(parsed.version)
+        ) {
+          version = parsed.version;
+          break;
+        }
+      } catch {
+        // Try the parent directory, then the immutable fallback.
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    // Standalone installs without the root package use the fallback.
+  }
+  metricsVersionCache = version;
+  return version;
+}
+
+function metricsDateString(ts) {
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+function isValidMetricsDate(date) {
+  const year = Number(date.slice(0, 4));
+  const month = Number(date.slice(5, 7));
+  const day = Number(date.slice(8, 10));
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  return (
+    parsed.getUTCFullYear() === year &&
+    parsed.getUTCMonth() === month - 1 &&
+    parsed.getUTCDate() === day
+  );
+}
+
+function isOwnMetricLog(target, date) {
+  let fd;
+  try {
+    fd = openSync(target, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+    const buffer = Buffer.alloc(4096);
+    const bytes = readSync(fd, buffer, 0, buffer.length, 0);
+    if (bytes <= 0) return false;
+    const line = buffer.subarray(0, bytes).toString("utf8").split("\n")[0];
+    const parsed = JSON.parse(line);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    for (const key of Object.keys(parsed)) {
+      if (!METRICS_KEYS.has(key)) return false;
+    }
+    if (
+      typeof parsed.ts !== "number" ||
+      !Number.isFinite(parsed.ts) ||
+      parsed.ts <= 0 ||
+      metricsDateString(parsed.ts) !== date
+    ) {
+      return false;
+    }
+    if (
+      typeof parsed.version !== "string" ||
+      !METRICS_VERSION_PATTERN.test(parsed.version) ||
+      !METRICS_HOSTS.has(parsed.host) ||
+      !METRICS_RUNTIMES.has(parsed.runtime) ||
+      !METRICS_EVENTS.has(parsed.event) ||
+      typeof parsed.ok !== "boolean" ||
+      typeof parsed.ms !== "number" ||
+      !Number.isFinite(parsed.ms) ||
+      parsed.ms < 0
+    ) {
+      return false;
+    }
+    if (
+      "tool" in parsed &&
+      (typeof parsed.tool !== "string" ||
+        parsed.tool.length === 0 ||
+        parsed.tool.length > 128)
+    ) {
+      return false;
+    }
+    if (
+      "lagMs" in parsed &&
+      (typeof parsed.lagMs !== "number" ||
+        !Number.isFinite(parsed.lagMs) ||
+        parsed.lagMs < 0)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Best effort close.
+      }
+    }
+  }
+}
+
+function cleanupOldMetricLogs(dir, nowTs) {
+  const cutoff = metricsDateString(nowTs - METRICS_RETENTION_MS);
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!METRICS_FILE_PATTERN.test(name)) continue;
+      const date = name.slice(0, 10);
+      if (date >= cutoff || !isValidMetricsDate(date)) continue;
+      const target = join(dir, name);
+      try {
+        const stat = lstatSync(target);
+        if (!stat.isFile() || stat.isSymbolicLink()) continue;
+        if (!isOwnMetricLog(target, date)) continue;
+        unlinkSync(target);
+      } catch {
+        // Best effort retention cleanup.
+      }
+    }
+  } catch {
+    // Missing or unreadable metrics dir is not an error for the host.
+  }
+}
+
+function recordMetric(input) {
+  try {
+    if (metricsDisabled()) return;
+    if (!input || !METRICS_EVENTS.has(input.event)) return;
+    const ts = Date.now();
+    const ms =
+      typeof input.ms === "number" && Number.isFinite(input.ms) && input.ms >= 0
+        ? input.ms
+        : 0;
+    const record = {
+      ts,
+      version: resolveMetricsVersion(),
+      host: metricHost(input.host),
+      runtime: METRICS_RUNTIME,
+      event: input.event,
+      ok: input.ok === true,
+      ms,
+    };
+    if (
+      input.event === "register" &&
+      typeof input.tool === "string" &&
+      BASH_START_TOOLS.has(input.tool)
+    ) {
+      record.tool = "cave__bash_start";
+    }
+    if (
+      input.event === "notify" &&
+      typeof input.lagMs === "number" &&
+      Number.isFinite(input.lagMs) &&
+      input.lagMs >= 0
+    ) {
+      record.lagMs = input.lagMs;
+    }
+    const dir = metricsDir();
+    if (!ensureMetricsDir(dir)) return;
+    const filePath = join(dir, `${metricsDateString(ts)}.jsonl`);
+    let existed = false;
+    try {
+      const stat = lstatSync(filePath);
+      existed = true;
+      if (!stat.isFile() || stat.isSymbolicLink()) return;
+    } catch (error) {
+      if (!error || error.code !== "ENOENT") return;
+    }
+    const flags =
+      constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_APPEND |
+      (constants.O_NOFOLLOW || 0);
+    const fd = openSync(filePath, flags, 0o600);
+    try {
+      if (!IS_WIN) {
+        try {
+          fchmodSync(fd, 0o600);
+        } catch {
+          // Best effort permission tightening.
+        }
+      }
+      writeSync(fd, `${JSON.stringify(record)}\n`);
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // Best effort close.
+      }
+    }
+    if (!existed) cleanupOldMetricLogs(dir, ts);
+  } catch {
+    // Metrics are fail-open and must never break the host hook.
+  }
 }
 
 function validHost(host) {
@@ -456,10 +726,11 @@ function formatSummary(jobId, result) {
   return `cave job ${jobId} exited with exit code ${code}${signal}`;
 }
 
-async function drainOnce(recordPath, lockTimeoutMs = 0) {
+async function drainOnce(recordPath, lockTimeoutMs = 0, host = "unknown") {
+  const startedAt = performance.now();
   const lockPath = `${recordPath}.lock`;
   const acquired = await acquireLock(lockPath, lockTimeoutMs);
-  if (!acquired) return { summaries: [], pendingCount: 1 };
+  if (!acquired) return { summaries: [], pendingCount: 1, ok: false };
 
   try {
     const loaded = readPendingRecord(recordPath);
@@ -469,7 +740,7 @@ async function drainOnce(recordPath, lockTimeoutMs = 0) {
       } catch {
         // Best effort for corrupt/abandoned records.
       }
-      return { summaries: [], pendingCount: 0 };
+      return { summaries: [], pendingCount: 0, ok: false };
     }
     if (loaded.entries.length === 0) {
       try {
@@ -477,7 +748,7 @@ async function drainOnce(recordPath, lockTimeoutMs = 0) {
       } catch {
         // Best effort for an empty record.
       }
-      return { summaries: [], pendingCount: 0 };
+      return { summaries: [], pendingCount: 0, ok: true };
     }
 
     const now = Date.now();
@@ -485,6 +756,8 @@ async function drainOnce(recordPath, lockTimeoutMs = 0) {
     const fileStale = loaded.mtimeMs < cutoff;
     const remaining = [];
     const summaries = [];
+    const notifyEndedAts = [];
+    let sawInvalidSidecar = false;
     let changed = false;
 
     for (const entry of loaded.entries) {
@@ -500,15 +773,40 @@ async function drainOnce(recordPath, lockTimeoutMs = 0) {
       changed = true;
       if (sidecar.state === "invalid") {
         // Poisoned or malformed sidecars are dropped without notifying.
+        sawInvalidSidecar = true;
         continue;
       }
       if (!failuresOnly() || resultFailed(sidecar.result)) {
         summaries.push(formatSummary(entry.jobId, sidecar.result));
+        notifyEndedAts.push(sidecar.result.endedAt);
       }
     }
 
     if (changed) writePendingRecord(recordPath, remaining);
-    return { summaries, pendingCount: remaining.length };
+    if (notifyEndedAts.length > 0) {
+      const producedAt = Date.now();
+      const elapsedMs = performance.now() - startedAt;
+      for (const endedAt of notifyEndedAts) {
+        const lagMs =
+          typeof endedAt === "number" &&
+          Number.isFinite(endedAt) &&
+          endedAt <= producedAt
+            ? producedAt - endedAt
+            : undefined;
+        recordMetric({
+          host: metricHost(host),
+          event: "notify",
+          ok: true,
+          ms: elapsedMs,
+          lagMs,
+        });
+      }
+    }
+    return {
+      summaries,
+      pendingCount: remaining.length,
+      ok: !sawInvalidSidecar,
+    };
   } finally {
     releaseLock(lockPath);
   }
@@ -521,7 +819,7 @@ function parseWaitMs(options) {
   return Math.min(Math.floor(raw), MAX_WAIT_MS);
 }
 
-export async function registerJob(host, sessionId, toolName, output) {
+async function registerJobInner(host, sessionId, toolName, output) {
   try {
     if (notificationsDisabled()) return false;
     if (!validHost(host) || !validSession(sessionId) || !validTool(toolName)) {
@@ -563,9 +861,36 @@ export async function registerJob(host, sessionId, toolName, output) {
   }
 }
 
-export async function drainJobs(host, sessionId, options = {}) {
+export async function registerJob(host, sessionId, toolName, output) {
+  const startedAt = performance.now();
+  const recordRegister = validTool(toolName) && !notificationsDisabled();
+  let ok = false;
   try {
-    if (!validHost(host) || !validSession(sessionId)) return [];
+    ok = (await registerJobInner(host, sessionId, toolName, output)) === true;
+  } catch {
+    ok = false;
+  }
+  if (recordRegister) {
+    recordMetric({
+      host: metricHost(host),
+      event: "register",
+      ok,
+      ms: performance.now() - startedAt,
+      tool: "cave__bash_start",
+    });
+  }
+  return ok;
+}
+
+async function drainJobsInner(host, sessionId, options = {}, state) {
+  const noteDrainResult = (result) => {
+    if (result && result.ok === false) state.ok = false;
+  };
+  try {
+    if (!validHost(host) || !validSession(sessionId)) {
+      state.ok = false;
+      return [];
+    }
     if (notificationsDisabled()) return [];
     const waitMs = parseWaitMs(options);
     const dir = pendingDir();
@@ -575,16 +900,22 @@ export async function drainJobs(host, sessionId, options = {}) {
     let recordStat;
     try {
       recordStat = lstatSync(recordPath);
-    } catch {
+    } catch (error) {
+      if (!error || error.code !== "ENOENT") state.ok = false;
       return [];
     }
-    if (!recordStat.isFile()) return [];
+    if (!recordStat.isFile()) {
+      state.ok = false;
+      return [];
+    }
 
     const first = await drainOnce(
       recordPath,
       waitMs > 0 ? Math.min(waitMs, LOCK_WAIT_MS) : 0,
+      host,
     );
     if (first.summaries.length > 0 || first.pendingCount === 0 || waitMs <= 0) {
+      noteDrainResult(first);
       return first.summaries;
     }
 
@@ -653,11 +984,18 @@ export async function drainJobs(host, sessionId, options = {}) {
           LOCK_WAIT_MS,
           Math.max(0, deadline - Date.now()),
         );
-        const drained = await drainOnce(recordPath, lockTimeout);
-        if (drained.summaries.length > 0) return drained.summaries;
-        if (drained.pendingCount === 0) return [];
+        const drained = await drainOnce(recordPath, lockTimeout, host);
+        if (drained.summaries.length > 0) {
+          noteDrainResult(drained);
+          return drained.summaries;
+        }
+        if (drained.pendingCount === 0) {
+          noteDrainResult(drained);
+          return [];
+        }
       }
-      const final = await drainOnce(recordPath, 0);
+      const final = await drainOnce(recordPath, 0, host);
+      noteDrainResult(final);
       return final.summaries;
     } finally {
       if (watcher) {
@@ -669,6 +1007,27 @@ export async function drainJobs(host, sessionId, options = {}) {
       }
     }
   } catch {
+    state.ok = false;
     return [];
   }
+}
+
+export async function drainJobs(host, sessionId, options = {}) {
+  const startedAt = performance.now();
+  const state = { ok: true };
+  let summaries = [];
+  try {
+    summaries = await drainJobsInner(host, sessionId, options, state);
+  } catch {
+    summaries = [];
+    state.ok = false;
+  }
+  if (!Array.isArray(summaries)) summaries = [];
+  recordMetric({
+    host: metricHost(host),
+    event: "drain",
+    ok: state.ok === true,
+    ms: performance.now() - startedAt,
+  });
+  return summaries;
 }

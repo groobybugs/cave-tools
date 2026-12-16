@@ -7,12 +7,14 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -30,6 +32,8 @@ const originalEnv = {
   dataDir: process.env.CAVE_TOOLS_DATA_DIR,
   notify: process.env.CAVE_TOOLS_JOB_NOTIFY,
   mode: process.env.CAVE_TOOLS_JOB_NOTIFY_MODE,
+  metrics: process.env.CAVE_TOOLS_METRICS,
+  metricsDir: process.env.CAVE_TOOLS_METRICS_DIR,
 };
 
 function createRoot() {
@@ -52,15 +56,42 @@ function fixture() {
   const dataDir = join(base, "data");
   const jobsDir = join(dataDir, "jobs");
   const pendingDir = join(dataDir, "job-notify");
+  const metricsDir = join(base, "metrics");
   mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
   delete process.env.CAVE_TOOLS_JOB_NOTIFY;
   delete process.env.CAVE_TOOLS_JOB_NOTIFY_MODE;
+  delete process.env.CAVE_TOOLS_METRICS;
   process.env.CAVE_TOOLS_DATA_DIR = dataDir;
+  process.env.CAVE_TOOLS_METRICS_DIR = metricsDir;
   return {
     base,
     dataDir,
     jobsDir,
     pendingDir,
+    metricsDir,
+    metricsFile(date = new Date().toISOString().slice(0, 10)) {
+      return join(metricsDir, `${date}.jsonl`);
+    },
+    readMetrics() {
+      if (!existsSync(metricsDir)) return [];
+      const out = [];
+      for (const name of readdirSync(metricsDir).sort()) {
+        if (!name.endsWith(".jsonl")) continue;
+        const text = readFileSync(join(metricsDir, name), "utf8");
+        for (const line of text.split("\n")) {
+          if (line.length > 0) out.push(JSON.parse(line));
+        }
+      }
+      return out;
+    },
+    readMetricsText() {
+      if (!existsSync(metricsDir)) return "";
+      return readdirSync(metricsDir)
+        .sort()
+        .filter((name) => name.endsWith(".jsonl"))
+        .map((name) => readFileSync(join(metricsDir, name), "utf8"))
+        .join("");
+    },
     logPath(jobId) {
       return join(jobsDir, `${jobId}.log`);
     },
@@ -897,6 +928,432 @@ test("stale cleanup runs only on registration and only for owned hashed names", 
   }
 });
 
+function assertMetricShape(record, expectedKeys) {
+  assert.deepEqual(Object.keys(record), expectedKeys);
+  assert.equal(typeof record.ts, "number");
+  assert.ok(Number.isFinite(record.ts) && record.ts > 0);
+  assert.equal(typeof record.version, "string");
+  assert.ok(["codex", "opencode", "cursor", "claude", "unknown"].includes(record.host));
+  assert.equal(record.runtime, "hook");
+  assert.ok(["call", "register", "drain", "notify"].includes(record.event));
+  assert.equal(typeof record.ok, "boolean");
+  assert.ok(
+    typeof record.ms === "number" && Number.isFinite(record.ms) && record.ms >= 0,
+  );
+}
+
+test("metrics register drain and notify use shared schema without leaking content", async () => {
+  const f = fixture();
+  const session = "SECRET_METRICS_SESSION";
+  const jobId = "jmetrics1";
+  const endedAt = Date.now() - 1500;
+  assert.equal(
+    await registerJob(
+      "opencode",
+      session,
+      "cave__bash_start",
+      startOutput(jobId, f.writeLog(jobId, "SECRET_METRICS_LOG"), "SECRET_METRICS_CMD"),
+    ),
+    true,
+  );
+  f.writeResult(jobId, { exitCode: 0, endedAt });
+  const summaries = await drainJobs("opencode", session);
+  assert.equal(summaries.length, 1);
+  assert.deepEqual(await drainJobs("opencode", session), []);
+
+  const records = f.readMetrics();
+  assert.deepEqual(
+    records.map((record) => record.event),
+    ["register", "notify", "drain", "drain"],
+  );
+  const [register, notify, drain, emptyDrain] = records;
+  const trueVersion = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
+  for (const record of records) {
+    assert.equal(record.version, trueVersion);
+    assert.equal(record.host, "opencode");
+    assert.equal(record.ok, true);
+  }
+  assertMetricShape(register, ["ts", "version", "host", "runtime", "event", "ok", "ms", "tool"]);
+  assert.equal(register.tool, "cave__bash_start");
+  assertMetricShape(notify, ["ts", "version", "host", "runtime", "event", "ok", "ms", "lagMs"]);
+  assert.ok(notify.lagMs >= 1500, `lagMs too small: ${notify.lagMs}`);
+  assert.ok(notify.lagMs < 15000, `lagMs implausible: ${notify.lagMs}`);
+  assertMetricShape(drain, ["ts", "version", "host", "runtime", "event", "ok", "ms"]);
+  assertMetricShape(emptyDrain, ["ts", "version", "host", "runtime", "event", "ok", "ms"]);
+
+  const text = f.readMetricsText();
+  for (const secret of [
+    "SECRET_METRICS_SESSION",
+    "SECRET_METRICS_CMD",
+    "SECRET_METRICS_LOG",
+    jobId,
+    f.dataDir,
+    f.metricsDir,
+  ]) {
+    assert.equal(text.includes(secret), false, `metrics leaked: ${secret}`);
+  }
+  if (process.platform !== "win32") {
+    assert.equal(statSync(f.metricsDir).mode & 0o077, 0);
+    for (const name of readdirSync(f.metricsDir)) {
+      assert.equal(statSync(join(f.metricsDir, name)).mode & 0o077, 0);
+    }
+  }
+});
+
+test("metrics drain records empty and error outcomes and register records failures", async () => {
+  const f = fixture();
+
+  assert.deepEqual(await drainJobs("opencode", "never-registered"), []);
+  let records = f.readMetrics();
+  assert.equal(records.length, 1);
+  assertMetricShape(records[0], ["ts", "version", "host", "runtime", "event", "ok", "ms"]);
+  assert.equal(records[0].event, "drain");
+  assert.equal(records[0].ok, true);
+
+  assert.deepEqual(await drainJobs("bogus-host", "s"), []);
+  assert.deepEqual(await drainJobs("opencode", ""), []);
+  records = f.readMetrics();
+  assert.equal(records[1].host, "unknown");
+  assert.equal(records[1].ok, false);
+  assert.equal(records[2].host, "opencode");
+  assert.equal(records[2].ok, false);
+
+  const goodJob = "jmetbad1";
+  const goodLog = f.writeLog(goodJob, "x");
+  assert.equal(
+    await registerJob("opencode", "s", "cave__bash_start", mcpOutput("garbage")),
+    false,
+  );
+  assert.equal(
+    await registerJob(
+      "opencode",
+      "s",
+      "cave__bash_start_extra",
+      startOutput(goodJob, goodLog),
+    ),
+    false,
+  );
+  assert.equal(
+    await registerJob("claude", "s", "cave__bash_start", startOutput(goodJob, goodLog)),
+    false,
+  );
+  records = f.readMetrics();
+  // The cave__bash_start_extra lookalike is a non-start call: no register metric.
+  const failures = records.slice(3);
+  assert.equal(failures.length, 2);
+  assertMetricShape(failures[0], ["ts", "version", "host", "runtime", "event", "ok", "ms", "tool"]);
+  assert.equal(failures[0].event, "register");
+  assert.equal(failures[0].ok, false);
+  assert.equal(failures[0].tool, "cave__bash_start");
+  assertMetricShape(failures[1], ["ts", "version", "host", "runtime", "event", "ok", "ms", "tool"]);
+  assert.equal(failures[1].host, "claude");
+  assert.equal(failures[1].ok, false);
+
+  const beforeDisabled = f.readMetrics().length;
+  process.env.CAVE_TOOLS_JOB_NOTIFY = "off";
+  assert.equal(
+    await registerJob(
+      "opencode",
+      "s",
+      "cave__bash_start",
+      startOutput(goodJob, goodLog),
+    ),
+    false,
+  );
+  delete process.env.CAVE_TOOLS_JOB_NOTIFY;
+  assert.equal(f.readMetrics().length, beforeDisabled);
+
+  const aliasJob = "jmetalias";
+  assert.equal(
+    await registerJob(
+      "codex",
+      "alias-session",
+      "cave-tools_cave__bash_start",
+      startOutput(aliasJob, f.writeLog(aliasJob, "x")),
+    ),
+    true,
+  );
+  records = f.readMetrics();
+  assert.equal(records.at(-1).tool, "cave__bash_start");
+  assert.equal(records.at(-1).host, "codex");
+
+  const corruptJob = "jmetcorr1";
+  assert.equal(
+    await registerJob(
+      "opencode",
+      "corrupt-session",
+      "cave__bash_start",
+      startOutput(corruptJob, f.writeLog(corruptJob, "x")),
+    ),
+    true,
+  );
+  const recordFile = pendingFiles(f.pendingDir).find((name) => name.endsWith(".json"));
+  writeFileSync(join(f.pendingDir, recordFile), "{broken", { mode: 0o600 });
+  const beforeCorrupt = f.readMetrics().length;
+  assert.deepEqual(await drainJobs("opencode", "corrupt-session"), []);
+  records = f.readMetrics();
+  assert.equal(records.length, beforeCorrupt + 1);
+  assert.equal(records.at(-1).event, "drain");
+  assert.equal(records.at(-1).ok, false);
+
+  const poisonJob = "jmetpois1";
+  assert.equal(
+    await registerJob(
+      "opencode",
+      "poison-session",
+      "cave__bash_start",
+      startOutput(poisonJob, f.writeLog(poisonJob, "x")),
+    ),
+    true,
+  );
+  writeFileSync(f.resultPath(poisonJob), "{not json", { mode: 0o600 });
+  const beforePoison = f.readMetrics().length;
+  assert.deepEqual(await drainJobs("opencode", "poison-session"), []);
+  records = f.readMetrics();
+  assert.equal(records.length, beforePoison + 1);
+  assert.equal(records.at(-1).event, "drain");
+  assert.equal(records.at(-1).ok, false);
+  assert.equal(records.filter((record) => record.event === "notify").length, 0);
+});
+
+test("metrics off disables recording and notify lag omitted when completion unknown", async () => {
+  const f = fixture();
+  process.env.CAVE_TOOLS_METRICS = " OFF ";
+  const jobId = "jmetoff1";
+  assert.equal(
+    await registerJob(
+      "opencode",
+      "off-session",
+      "cave__bash_start",
+      startOutput(jobId, f.writeLog(jobId, "x")),
+    ),
+    true,
+  );
+  f.writeResult(jobId, { exitCode: 0, endedAt: Date.now() - 10 });
+  assert.equal((await drainJobs("opencode", "off-session")).length, 1);
+  assert.equal(existsSync(f.metricsDir), false);
+
+  delete process.env.CAVE_TOOLS_METRICS;
+  const futureJob = "jmetlag1";
+  assert.equal(
+    await registerJob(
+      "opencode",
+      "lag-session",
+      "cave__bash_start",
+      startOutput(futureJob, f.writeLog(futureJob, "x")),
+    ),
+    true,
+  );
+  f.writeResult(futureJob, { exitCode: 0, endedAt: Date.now() + 60000 });
+  assert.equal((await drainJobs("opencode", "lag-session")).length, 1);
+  const notify = f.readMetrics().find((record) => record.event === "notify");
+  assert.ok(notify);
+  assertMetricShape(notify, ["ts", "version", "host", "runtime", "event", "ok", "ms"]);
+  assert.equal("lagMs" in notify, false);
+});
+
+test("metrics notify only when a summary is produced in failures-only mode", async () => {
+  const f = fixture();
+  process.env.CAVE_TOOLS_JOB_NOTIFY_MODE = "failures";
+  assert.equal(
+    await registerJob(
+      "opencode",
+      "filter-metrics",
+      "cave__bash_start",
+      startOutput("jmetok01", f.writeLog("jmetok01", "x")),
+    ),
+    true,
+  );
+  assert.equal(
+    await registerJob(
+      "opencode",
+      "filter-metrics",
+      "cave__bash_start",
+      startOutput("jmetfail", f.writeLog("jmetfail", "x")),
+    ),
+    true,
+  );
+  f.writeResult("jmetok01", { exitCode: 0, endedAt: Date.now() - 5 });
+  f.writeResult("jmetfail", { exitCode: 2, endedAt: Date.now() - 5 });
+  const summaries = await drainJobs("opencode", "filter-metrics");
+  assert.equal(summaries.length, 1);
+  const records = f.readMetrics();
+  assert.equal(records.filter((record) => record.event === "notify").length, 1);
+  assert.equal(records.at(-1).event, "drain");
+  assert.equal(records.at(-1).ok, true);
+  delete process.env.CAVE_TOOLS_JOB_NOTIFY_MODE;
+});
+
+test("metrics cleanup on first creation removes only old dated logs and refuses symlinked daily file", async () => {
+  const f = fixture();
+  mkdirSync(f.metricsDir, { recursive: true, mode: 0o700 });
+  const today = new Date();
+  const dateDaysAgo = (days) =>
+    new Date(
+      Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - days),
+    )
+      .toISOString()
+      .slice(0, 10);
+  const metricLine = (date) =>
+    `${JSON.stringify({
+      ts: Date.parse(`${date}T00:00:00.000Z`) + 1000,
+      version: "0.7.0",
+      host: "opencode",
+      runtime: "hook",
+      event: "drain",
+      ok: true,
+      ms: 0,
+    })}\n`;
+  const old31 = join(f.metricsDir, `${dateDaysAgo(31)}.jsonl`);
+  const exact30 = join(f.metricsDir, `${dateDaysAgo(30)}.jsonl`);
+  const recent29 = join(f.metricsDir, `${dateDaysAgo(29)}.jsonl`);
+  const invalidDate = join(f.metricsDir, "2026-99-99.jsonl");
+  const unrelated = join(f.metricsDir, "notes.txt");
+  const arbitraryJunk = join(f.metricsDir, `${dateDaysAgo(35)}.jsonl`);
+  const arbitraryMismatched = join(f.metricsDir, `${dateDaysAgo(36)}.jsonl`);
+  for (const [path, date] of [
+    [old31, dateDaysAgo(31)],
+    [exact30, dateDaysAgo(30)],
+    [recent29, dateDaysAgo(29)],
+  ]) {
+    writeFileSync(path, metricLine(date), { mode: 0o600 });
+  }
+  writeFileSync(invalidDate, "keep\n", { mode: 0o600 });
+  writeFileSync(unrelated, "keep\n", { mode: 0o600 });
+  writeFileSync(arbitraryJunk, "user-data\n", { mode: 0o600 });
+  writeFileSync(arbitraryMismatched, metricLine(dateDaysAgo(0)), { mode: 0o600 });
+  let symlinkedOld = null;
+  let symlinkTarget = null;
+  if (process.platform !== "win32") {
+    symlinkTarget = join(f.base, "outside-old.jsonl");
+    writeFileSync(symlinkTarget, "target-content\n", { mode: 0o600 });
+    symlinkedOld = join(f.metricsDir, `${dateDaysAgo(40)}.jsonl`);
+    symlinkSync(symlinkTarget, symlinkedOld);
+  }
+
+  assert.equal(
+    await registerJob(
+      "opencode",
+      "retention-session",
+      "cave__bash_start",
+      startOutput("jmetret1", f.writeLog("jmetret1", "x")),
+    ),
+    true,
+  );
+  assert.equal(existsSync(old31), false);
+  assert.equal(existsSync(exact30), true);
+  assert.equal(existsSync(recent29), true);
+  assert.equal(existsSync(invalidDate), true);
+  assert.equal(existsSync(unrelated), true);
+  assert.equal(existsSync(arbitraryJunk), true);
+  assert.equal(existsSync(arbitraryMismatched), true);
+  if (symlinkedOld) {
+    assert.equal(lstatSync(symlinkedOld).isSymbolicLink(), true);
+    assert.equal(readFileSync(symlinkTarget, "utf8"), "target-content\n");
+  }
+
+  const old32 = join(f.metricsDir, `${dateDaysAgo(32)}.jsonl`);
+  writeFileSync(old32, metricLine(dateDaysAgo(32)), { mode: 0o600 });
+  assert.equal(
+    await registerJob(
+      "opencode",
+      "retention-session",
+      "cave__bash_start",
+      startOutput("jmetret2", f.writeLog("jmetret2", "x")),
+    ),
+    true,
+  );
+  assert.equal(existsSync(old32), true, "cleanup must run only on first creation");
+
+  if (process.platform !== "win32") {
+    const f2 = fixture();
+    mkdirSync(f2.metricsDir, { recursive: true, mode: 0o700 });
+    const target = join(f2.base, "daily-target.jsonl");
+    writeFileSync(target, "ORIGINAL\n", { mode: 0o600 });
+    const dailyLink = f2.metricsFile();
+    symlinkSync(target, dailyLink);
+    assert.equal(
+      await registerJob(
+        "opencode",
+        "symlink-session",
+        "cave__bash_start",
+        startOutput("jmetsym1", f2.writeLog("jmetsym1", "x")),
+      ),
+      true,
+    );
+    assert.equal(readFileSync(target, "utf8"), "ORIGINAL\n");
+    assert.equal(lstatSync(dailyLink).isSymbolicLink(), true);
+  }
+});
+
+test("metrics dir override is never chmodded or followed and default follows data dir", async () => {
+  const f = fixture();
+  mkdirSync(f.metricsDir, { recursive: true, mode: 0o755 });
+  if (process.platform !== "win32") chmodSync(f.metricsDir, 0o755);
+  assert.equal(
+    await registerJob(
+      "opencode",
+      "dir-session",
+      "cave__bash_start",
+      startOutput("jmetdir1", f.writeLog("jmetdir1", "x")),
+    ),
+    true,
+  );
+  assert.ok(f.readMetrics().length >= 1);
+  if (process.platform !== "win32") {
+    assert.equal(statSync(f.metricsDir).mode & 0o777, 0o755);
+  }
+
+  if (process.platform !== "win32") {
+    const f2 = fixture();
+    const realDir = join(f2.base, "real-metrics");
+    mkdirSync(realDir, { recursive: true, mode: 0o700 });
+    const linkDir = join(f2.base, "metrics-link");
+    symlinkSync(realDir, linkDir);
+    process.env.CAVE_TOOLS_METRICS_DIR = linkDir;
+    assert.equal(
+      await registerJob(
+        "opencode",
+        "link-session",
+        "cave__bash_start",
+        startOutput("jmetdir2", f2.writeLog("jmetdir2", "x")),
+      ),
+      true,
+    );
+    assert.deepEqual(readdirSync(realDir), []);
+    assert.equal(lstatSync(linkDir).isSymbolicLink(), true);
+    process.env.CAVE_TOOLS_METRICS_DIR = f2.metricsDir;
+  }
+
+  const f3 = fixture();
+  delete process.env.CAVE_TOOLS_METRICS_DIR;
+  assert.equal(
+    await registerJob(
+      "opencode",
+      "default-session",
+      "cave__bash_start",
+      startOutput("jmetdir3", f3.writeLog("jmetdir3", "x")),
+    ),
+    true,
+  );
+  f3.writeResult("jmetdir3", { exitCode: 0, endedAt: Date.now() - 1 });
+  assert.equal((await drainJobs("opencode", "default-session")).length, 1);
+  const defaultMetricsDir = join(f3.dataDir, "metrics");
+  assert.equal(existsSync(f3.metricsDir), false);
+  const defaultFiles = readdirSync(defaultMetricsDir);
+  assert.equal(defaultFiles.length, 1);
+  assert.match(defaultFiles[0], /^\d{4}-\d{2}-\d{2}\.jsonl$/);
+  const defaultRecords = readFileSync(join(defaultMetricsDir, defaultFiles[0]), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(
+    defaultRecords.map((record) => record.event),
+    ["register", "notify", "drain"],
+  );
+  process.env.CAVE_TOOLS_METRICS_DIR = f3.metricsDir;
+});
+
 let passed = 0;
 let failed = 0;
 try {
@@ -920,6 +1377,10 @@ try {
   else process.env.CAVE_TOOLS_JOB_NOTIFY = originalEnv.notify;
   if (originalEnv.mode === undefined) delete process.env.CAVE_TOOLS_JOB_NOTIFY_MODE;
   else process.env.CAVE_TOOLS_JOB_NOTIFY_MODE = originalEnv.mode;
+  if (originalEnv.metrics === undefined) delete process.env.CAVE_TOOLS_METRICS;
+  else process.env.CAVE_TOOLS_METRICS = originalEnv.metrics;
+  if (originalEnv.metricsDir === undefined) delete process.env.CAVE_TOOLS_METRICS_DIR;
+  else process.env.CAVE_TOOLS_METRICS_DIR = originalEnv.metricsDir;
   try {
     rmSync(ROOT_TMP, { recursive: true, force: true });
   } catch (error) {
