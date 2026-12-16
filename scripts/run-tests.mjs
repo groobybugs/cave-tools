@@ -27,6 +27,9 @@ import { fileURLToPath } from "node:url";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const DEDICATED_SUITE = [
+  { name: "metrics", script: "scripts/test-metrics.mjs" },
+  { name: "call-metrics", script: "scripts/test-call-metrics.mjs" },
+  { name: "cache-reuse", script: "scripts/test-cache-reuse.mjs" },
   { name: "edit-reliability", script: "scripts/test-edit-reliability.mjs" },
   { name: "edit-schema", script: "scripts/test-edit-schema.mjs" },
   { name: "opencode-invocation", script: "scripts/test-opencode-invocation.mjs" },

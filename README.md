@@ -201,6 +201,29 @@ pnpm run usage -- --source opencode --db /path/to/opencode.db --json
 
 Reports classify shell calls as `native-shell`, `mcp-bash`, `cli-bash`, or `cli-filter`, with calls, errors, results, and returned characters. `native-shell` includes calls whether their output was automatically post-filtered or not; the hook is not a separate model call. OpenCode reads its SQLite DB read-only and reports tool/route usage only, not synthetic LLM token totals.
 
+### Local metrics report
+
+```bash
+node scripts/metrics.mjs               # text report, last 7 UTC days (today included)
+node scripts/metrics.mjs --days 30     # 1..30 UTC days
+node scripts/metrics.mjs --days 1 --json
+node scripts/test-metrics.mjs          # tests (synthetic temp dirs only)
+```
+
+The report is read-only and local (recording/writing is handled by the runtimes, not this script). It aggregates counts by day, version, host, runtime, tool, event, and combined version/tool (`byVersionTool`, keys `version:tool`); successes and errors; p50/p95/p99 wall durations (`ms`) and notify lag (`lagMs`); and successful `bash_status` polls per successful `bash_start` (both bare `bash_status`/`bash_start` and `cave__`-prefixed names count; failed starts and failed polls are excluded, and the ratio is `n/a` when there are no successful starts). Per-tool counts/latency, the starts/polls counts, and `byVersionTool` consider only `event=call` records — `register`/`notify`/`drain` records carrying a tool name still count in the overall and by-day/version/host/runtime/event totals, but not per-tool. Within `byVersionTool`, durations (p50/p95/p99, also exposed as `successDurations`) are computed from successful call records only, for per-version/tool comparisons; all other totals are unchanged. A produced notify summary does not erase polls that happened — a host proxy/plugin path that still polls is counted, so the ratio is observed behavior, not proof a poll was avoidable. `notify` means a summary was produced, not that delivery was confirmed. Percentiles use the nearest-rank method. Files are selected by their `YYYY-MM-DD.jsonl` filename in the UTC window; records are bucketed by the UTC date of their own `ts`. Missing files, malformed lines, invalid records, blank lines, oversized lines (>8192 chars), and symlinked files are tolerated, skipped, and counted — never fatal (exit `2` is usage error only).
+
+Data lives in `$CAVE_TOOLS_METRICS_DIR`, `$CAVE_TOOLS_DATA_DIR/metrics`, or `~/.cache/cave-tools/metrics` (first configured path wins) as daily UTC JSONL files. The immutable record schema is:
+
+```json
+{ "ts": 0, "version": "0.7.0", "host": "codex", "runtime": "ts", "event": "call", "ok": true, "ms": 12, "tool": "cave__bash", "lagMs": 5 }
+```
+
+`ts` is epoch milliseconds; `version` is the true package version when known; `host` is one of `codex|opencode|cursor|claude|unknown`; `runtime` is `ts|go|hook`; `event` is `call|register|drain|notify`; `ok` is boolean; `ms` is a nonnegative wall duration; optional `tool` is a bare safe identifier (`read`, `bash_status`, `cave__grep`, … — no paths, arguments, or free-form content); optional `lagMs` is a nonnegative notify lag (completion to summary produced, not confirmed delivery) when the writer knows it. Records with unknown keys or out-of-allowlist values are invalid and skipped. No identifiers, arguments, user paths, or content are recorded.
+
+Opt out of recording with `CAVE_TOOLS_METRICS=off` (runtimes that write these files then record nothing; this read-only report still reads existing files — delete the metrics directory to erase them).
+
+Limitations: reporting covers only local files written under the schema above (other runtimes must implement the same contract); notify lag is present only when a writer recorded it and measures to summary produced, not confirmed delivery; percentiles are exact up to 8192 duration samples per bucket and reservoir-sampled beyond that (logs are streamed, with capped line length, lines per file, and distinct dimension keys, so a hostile or corrupt log cannot blow up memory); clock skew moves records between day buckets; and counts reflect recorded events only, not unrecorded native/host-side calls.
+
 ### Native shell integration
 
 Agents keep their own shell tool (background jobs, permission UI); cave-tools compresses what it prints. Native shell is the default for ordinary commands on hooked hosts; use `cave__bash` for RTK pre-rewrite or guaranteed failure compression.
