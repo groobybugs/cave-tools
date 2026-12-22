@@ -1,0 +1,554 @@
+namespace host
+
+pub const VERSION: str = "0.7.0"
+pub const DEFAULT_MAX_BYTES: u64 = 102400
+pub const DEFAULT_MAX_LINES: u64 = 2000
+pub const DEFAULT_FORCE_KILL_MS: u64 = 3000
+
+pub struct RunOptions {
+    pub cwd: str
+    pub timeout_ms: i64
+    pub shell: str
+    pub max_bytes: u64
+    pub max_lines: u64
+    pub force_kill_after_ms: u64
+    pub stdin_bytes: Option<Vec<u8>>
+    pub cancel_after_ms: i64
+}
+
+pub struct RunResult {
+    pub stdout: str
+    pub stderr: str
+    pub output: str
+    pub exit_code: Option<i64>
+    pub signal: Option<str>
+    pub timed_out: bool
+    pub stdout_truncated: bool
+    pub stderr_truncated: bool
+}
+
+pub struct RunError {
+    pub message: str
+}
+
+pub fn options() -> RunOptions {
+    RunOptions {
+        cwd: "",
+        timeout_ms: 0,
+        shell: "",
+        max_bytes: 0,
+        max_lines: 0,
+        force_kill_after_ms: 0,
+        stdin_bytes: std.Option<Vec<u8>>.None,
+        cancel_after_ms: -1,
+    }
+}
+
+pub fn compact_output(stdout: str, stderr: str) -> str {
+    if stdout != "" && stderr != "" {
+        return "$stdout\n\nstderr:\n$stderr"
+    }
+    if stderr != "" {
+        return "stderr:\n$stderr"
+    }
+    if stdout != "" {
+        return stdout.clone()
+    }
+    "(no output)"
+}
+
+priv fn capture_notice(stdout_truncated: bool, stderr_truncated: bool) -> Option<str> {
+    if stdout_truncated && stderr_truncated {
+        return .Some("[stdout and stderr capture truncated at the in-memory safety limit]")
+    }
+    if stdout_truncated {
+        return .Some("[stdout capture truncated at the in-memory safety limit]")
+    }
+    if stderr_truncated {
+        return .Some("[stderr capture truncated at the in-memory safety limit]")
+    }
+    .None
+}
+
+pub fn decode_utf8_replace(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn tail_utf8_safe(raw: str, max_lines: u64, max_bytes: u64) -> str {
+    let lines: str = raw.clone()
+    if max_lines > 0 {
+        let all = raw.split("\n")
+        if all.len() > max_lines {
+            let kept = Vec.new<str>()
+            for i in all.len() - max_lines..all.len() {
+                kept.push(all[i].clone())
+            }
+            lines = std.text.join(kept, "\n")
+        }
+    }
+    if lines.len() <= max_bytes {
+        return lines
+    }
+    let end = lines.len()
+    let cursor = end - max_bytes
+    while cursor < end && (lines.byte(cursor) & 0xc0u8) == 0x80u8 {
+        cursor += 1
+    }
+    lines[cursor..end].clone()
+}
+
+struct Capture {
+    max_bytes: u64,
+    max_lines: u64,
+    keep: u64,
+    chunks: Vec<Vec<u8>>,
+    head: u64,
+    used: u64,
+    cut: bool,
+}
+
+fn new_capture(max_bytes: u64, max_lines: u64) -> Capture {
+    Capture {
+        max_bytes,
+        max_lines,
+        keep: max_bytes * 2,
+        chunks: Vec.new<Vec<u8>>(),
+        head: 0,
+        used: 0,
+        cut: false,
+    }
+}
+
+const CAPTURE_CHUNK_BYTES: u64 = 32768
+
+fn Capture.push_piece(mut c: Capture, chunk: [u8]) {
+    let data = chunk
+    if data.len() > c.keep {
+        let start = data.len() - c.keep
+        data = data[start..data.len()]
+        c.cut = true
+    }
+    c.chunks.push(data.to_vec())
+    c.used += data.len()
+    while c.used > c.keep && c.head < c.chunks.len() {
+        c.used -= c.chunks[c.head].len()
+        c.chunks[c.head] = Vec.new<u8>()
+        c.head += 1
+        c.cut = true
+    }
+    if c.head == c.chunks.len() && c.head > 0 {
+        c.chunks.clear()
+        c.head = 0
+    }
+}
+
+fn Capture.push(mut c: Capture, chunk: [u8]) {
+    let at: u64 = 0
+    let total = chunk.len()
+    while at < total {
+        let next = if total - at > CAPTURE_CHUNK_BYTES { at + CAPTURE_CHUNK_BYTES } else { total }
+        c.push_piece(chunk[at..next])
+        at = next
+    }
+}
+
+fn Capture.finalize(c: Capture) -> (str, bool) {
+    let raw = std.bytes.Bytes.with_capacity(c.used)
+    for i in c.head..c.chunks.len() {
+        raw.push_bytes(c.chunks[i].view_of())
+    }
+    let decoded = decode_utf8_replace(raw.view_of())
+    (tail_utf8_safe(decoded, c.max_lines, c.max_bytes), c.cut)
+}
+
+fn spawn_error_text(shell: str, kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => "spawn $shell ENOENT",
+        std.sys.IoKind.Denied => "spawn $shell EACCES",
+        _ => kind.message(),
+    }
+}
+
+fn signal_number_name(signal: u8) -> str {
+    match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        10 => "SIGUSR1",
+        11 => "SIGSEGV",
+        12 => "SIGUSR2",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        17 => "SIGCHLD",
+        18 => "SIGCONT",
+        19 => "SIGSTOP",
+        20 => "SIGTSTP",
+        21 => "SIGTTIN",
+        22 => "SIGTTOU",
+        23 => "SIGURG",
+        24 => "SIGXCPU",
+        25 => "SIGXFSZ",
+        26 => "SIGVTALRM",
+        27 => "SIGPROF",
+        28 => "SIGWINCH",
+        29 => "SIGIO",
+        31 => "SIGSYS",
+        _ => {
+            let out = "SIG"
+            out.push_u64(signal.to_u64())
+            out
+        },
+    }
+}
+
+fn send_group_signal(pid: u32, sig: i32) needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.kill(-pid.to_i32(), sig)
+}
+
+fn spawn_child(
+    cmd: std.sys.Command,
+    opts: std.sys.SpawnOptions,
+    shell: str,
+) -> std.Result<std.sys.IoChild, RunError> needs { std.sys.Process } {
+    try {
+        std.Result.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { kind, path: _ } => std.Result.Err(RunError { message: spawn_error_text(shell, kind) }),
+    }
+}
+
+const BACKOFF_INITIAL_NS: u64 = 50000
+const BACKOFF_MAX_NS: u64 = 10000000
+const STDIN_BACKOFF_MAX_NS: u64 = 1000000
+
+fn poll_stdout(mut child: std.sys.IoChild, mut cap: Capture, mut chunk: std.bytes.Bytes) -> i32 {
+    chunk.clear()
+    let got: Option<u64> = try {
+        std.Option<u64>.Some(child.read_stdout_within(mut chunk, 0u64)?)
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .TimedOut { std.Option<u64>.None } else { std.Option<u64>.Some(0u64) }
+        },
+    }
+    match got {
+        .None => 0,
+        .Some(0) => 2,
+        .Some(_) => {
+            cap.push(chunk.view_of())
+            1
+        },
+    }
+}
+
+fn poll_stderr(mut child: std.sys.IoChild, mut cap: Capture, mut chunk: std.bytes.Bytes) -> i32 {
+    chunk.clear()
+    let got: Option<u64> = try {
+        std.Option<u64>.Some(child.read_stderr_within(mut chunk, 0u64)?)
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .TimedOut { std.Option<u64>.None } else { std.Option<u64>.Some(0u64) }
+        },
+    }
+    match got {
+        .None => 0,
+        .Some(0) => 2,
+        .Some(_) => {
+            cap.push(chunk.view_of())
+            1
+        },
+    }
+}
+
+pub fn run_command(
+    command: str,
+    options: RunOptions,
+) -> RunResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { RunError } {
+    if command == "" {
+        fail RunError { message: "The argument 'file' cannot be empty. Received ''" }
+    }
+    let shell = if options.shell == "" { "/bin/sh" } else { options.shell.clone() }
+    let max_bytes = if options.max_bytes == 0 { DEFAULT_MAX_BYTES } else { options.max_bytes }
+    let max_lines = if options.max_lines == 0 { DEFAULT_MAX_LINES } else { options.max_lines }
+    let grace_ms = if options.force_kill_after_ms == 0 { DEFAULT_FORCE_KILL_MS } else { options.force_kill_after_ms }
+
+    let cmd = std.sys.command(shell)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    if options.cwd != "" {
+        std.sys.in_dir(mut cmd, options.cwd)
+    }
+
+    let has_stdin = options.stdin_bytes is .Some
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: if has_stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawned = spawn_child(cmd, spawn_opts, shell)
+    let child = match spawned {
+        .Ok(value) => value,
+        .Err(error) => fail error,
+    }
+
+    let stdin_payload: Vec<u8> = match options.stdin_bytes {
+        .Some(bytes) => bytes.clone(),
+        .None => Vec.new<u8>(),
+    }
+    let stdin_total = stdin_payload.len()
+    let stdin_offset: u64 = 0
+    let stdin_done = !has_stdin
+    let stdin_closed = false
+    if !has_stdin {
+        child.close_stdin()
+        stdin_closed = true
+    }
+
+    let stdout_cap = new_capture(max_bytes, max_lines)
+    let stderr_cap = new_capture(max_bytes, max_lines)
+    let out_chunk = std.bytes.Bytes.with_capacity(65536)
+    let err_chunk = std.bytes.Bytes.with_capacity(65536)
+
+    let pid = child.pid()
+    let start_ns = std.sys.Clock.now()
+    let timeout_deadline: Option<u64> = if options.timeout_ms > 0 {
+        .Some(start_ns + options.timeout_ms.to_u64() * 1000000u64)
+    } else {
+        .None
+    }
+    let cancel_deadline: Option<u64> = if options.cancel_after_ms >= 0 {
+        .Some(start_ns + options.cancel_after_ms.to_u64() * 1000000u64)
+    } else {
+        .None
+    }
+    let grace_ns = grace_ms * 1000000u64
+
+    let timed_out = false
+    let term_sent = false
+    let kill_sent = false
+    let term_deadline: Option<u64> = .None
+    let stdout_eof = false
+    let stderr_eof = false
+    let exited = false
+    let write_failure = ""
+
+    let backoff_ns = BACKOFF_INITIAL_NS
+    while !(exited && stdout_eof && stderr_eof) && write_failure == "" {
+        let now = std.sys.Clock.now()
+        if !term_sent && !kill_sent {
+            if timeout_deadline is .Some(deadline) {
+                if now >= deadline {
+                    timed_out = true
+                    send_group_signal(pid, 15i32)
+                    term_sent = true
+                    term_deadline = .Some(now + grace_ns)
+                }
+            }
+            if !term_sent && cancel_deadline is .Some(deadline) {
+                if now >= deadline {
+                    send_group_signal(pid, 15i32)
+                    term_sent = true
+                    term_deadline = .Some(now + grace_ns)
+                }
+            }
+        }
+        if term_sent && !kill_sent && term_deadline is .Some(deadline) {
+            if now >= deadline {
+                send_group_signal(pid, 9i32)
+                kill_sent = true
+            }
+        }
+
+        let progress = false
+
+        if !stdin_done {
+            let can_write = true
+            while can_write && stdin_offset < stdin_total {
+                let slice = stdin_payload.view_of()[stdin_offset..stdin_total]
+                let written: std.Result<u64, std.sys.IoError> = try {
+                    std.Result<u64, std.sys.IoError>.Ok(child.write_some(slice)?)
+                } catch {
+                    e => std.Result<u64, std.sys.IoError>.Err(e),
+                }
+                match written {
+                    .Ok(n) => {
+                        if n == 0 {
+                            can_write = false
+                        } else {
+                            stdin_offset += n
+                            progress = true
+                        }
+                        if stdin_offset >= stdin_total { can_write = false }
+                    },
+                    .Err(error) => match error {
+                        std.sys.IoError { kind, path: _ } => {
+                            if kind is std.sys.IoKind.WouldBlock {
+                                can_write = false
+                            } else if kind is std.sys.IoKind.BrokenPipe {
+                                stdin_offset = stdin_total
+                                can_write = false
+                                progress = true
+                            } else {
+                                write_failure = kind.message()
+                                can_write = false
+                            }
+                        },
+                    },
+                }
+            }
+            if stdin_offset >= stdin_total && !stdin_closed {
+                child.close_stdin()
+                stdin_closed = true
+                stdin_done = true
+                progress = true
+            }
+        }
+
+        if !stdout_eof {
+            let read_state = poll_stdout(mut child, mut stdout_cap, mut out_chunk)
+            if read_state == 1 {
+                progress = true
+            } else if read_state == 2 {
+                stdout_eof = true
+                progress = true
+            }
+        }
+        if !stderr_eof {
+            let read_state = poll_stderr(mut child, mut stderr_cap, mut err_chunk)
+            if read_state == 1 {
+                progress = true
+            } else if read_state == 2 {
+                stderr_eof = true
+                progress = true
+            }
+        }
+
+        if !exited {
+            let waited = try {
+                std.Result<std.Option<std.sys.Exit>, std.sys.IoError>.Ok(child.try_wait()?)
+            } catch {
+                e => std.Result<std.Option<std.sys.Exit>, std.sys.IoError>.Err(e),
+            }
+            match waited {
+                .Ok(state) => {
+                    if state is .Some(_) {
+                        exited = true
+                        progress = true
+                    }
+                },
+                .Err(_) => {
+                    exited = true
+                    progress = true
+                },
+            }
+        }
+
+        if progress {
+            backoff_ns = BACKOFF_INITIAL_NS
+        } else {
+            let mut_sleep = backoff_ns
+            let max_sleep = if stdin_done { BACKOFF_MAX_NS } else { STDIN_BACKOFF_MAX_NS }
+            if mut_sleep > max_sleep { mut_sleep = max_sleep }
+            if !term_sent && !kill_sent {
+                if timeout_deadline is .Some(deadline) {
+                    if deadline > now && deadline - now < mut_sleep { mut_sleep = deadline - now }
+                }
+                if !term_sent && cancel_deadline is .Some(deadline) {
+                    if deadline > now && deadline - now < mut_sleep { mut_sleep = deadline - now }
+                }
+            }
+            if term_sent && !kill_sent && term_deadline is .Some(deadline) {
+                if deadline > now && deadline - now < mut_sleep { mut_sleep = deadline - now }
+            }
+            if mut_sleep > 0 {
+                std.time.sleep(std.time.nanos(mut_sleep))
+            }
+            backoff_ns = backoff_ns * 2
+            if backoff_ns > BACKOFF_MAX_NS { backoff_ns = BACKOFF_MAX_NS }
+        }
+    }
+
+    if write_failure != "" {
+        child.abort()
+        fail RunError { message: write_failure }
+    }
+
+    let exit: std.sys.Exit = try {
+        child.close_exit()?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown,
+    }
+    let exit_code: Option<i64> = match exit {
+        std.sys.Exit.Code { code } => .Some(code.to_i64()),
+        _ => .None,
+    }
+    let signal: Option<str> = match exit {
+        std.sys.Exit.Signal { number } => .Some(signal_number_name(number)),
+        _ => .None,
+    }
+    let (out_str, out_cut) = stdout_cap.finalize()
+    let (err_str, err_cut) = stderr_cap.finalize()
+    RunResult {
+        stdout: out_str.clone(),
+        stderr: err_str.clone(),
+        output: compact_output(out_str, err_str),
+        exit_code,
+        signal,
+        timed_out,
+        stdout_truncated: out_cut,
+        stderr_truncated: err_cut,
+    }
+}
+
+pub struct DetachSpec {
+    pub command: str,
+    pub cwd: str,
+    pub shell: str,
+    pub log_path: str,
+}
+
+priv fn spawn_detached(spec: DetachSpec) -> u32 needs { std.sys.Process } fails { RunError } {
+    if spec.command == "" {
+        fail RunError { message: "The argument 'file' cannot be empty. Received ''" }
+    }
+    let shell = if spec.shell == "" { "/bin/sh" } else { spec.shell.clone() }
+    let cmd = std.sys.command(shell)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, spec.command)
+    if spec.cwd != "" {
+        std.sys.in_dir(mut cmd, spec.cwd)
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: spec.log_path.clone(), append: true },
+        stderr: std.sys.Stream.File { path: spec.log_path.clone(), append: true },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawned = spawn_child(cmd, spawn_opts, shell)
+    let child = match spawned {
+        .Ok(value) => value,
+        .Err(error) => fail error,
+    }
+    let detached = child.detach()
+    match detached {
+        .Ok(pid) => pid,
+        .Err(std.sys.IoDetachError { child, error }) => {
+            child.abort()
+            let message = match error {
+                std.sys.IoError { kind, path: _ } => kind.message(),
+            }
+            fail RunError { message }
+        },
+    }
+}

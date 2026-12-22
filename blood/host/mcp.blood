@@ -1,0 +1,649 @@
+namespace host
+
+pub const BOOT_LINE: str = "Cave Tools MCP server running on stdio"
+pub const SERVER_NAME: str = "cave-tools"
+pub const LATEST_PROTOCOL: str = "2025-11-25"
+
+pub const BASH_TOOL_SCHEMA: str = r#"{"name":"cave__bash","description":"Shell with RTK pre-rewrite, secret redaction, output budget, and failure compression. Prefer native shell when auto-filtered or interactive; use this for RTK or guaranteed failure compression. Long jobs: cave__bash_start. Never prefix rtk yourself.","inputSchema":{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"},"description":{"type":"string","description":"5-10 word summary"},"workdir":{"type":"string","description":"Use instead of cd"},"timeout":{"type":"number","description":"ms; 0 disables, max 600000","default":120000},"allowFailure":{"type":"boolean","description":"Return non-zero exits as text, not errors","default":false},"redact_secrets":{"type":"boolean","default":true}},"required":["command","description"]}}"#
+
+pub struct Frame {
+    pub is_request: bool,
+    pub id_json: str,
+    pub method: str,
+    pub has_params: bool,
+    pub params_kind: i32,
+    pub params_raw: str,
+    pub protocol_version: str,
+    pub tool_name: str,
+    pub args_kind: i32,
+    pub args_received: str,
+    pub has_command: bool,
+    pub has_cmd: bool,
+    pub command: str,
+    pub workdir: str,
+    pub has_timeout: bool,
+    pub timeout: f64,
+    pub timeout_display: str,
+    pub timeout_display_raw: str,
+    pub allow_failure: bool,
+}
+
+pub struct BashOutcome {
+    pub text: str,
+    pub is_error: bool,
+}
+
+fn empty_frame() -> Frame {
+    Frame {
+        is_request: false,
+        id_json: "",
+        method: "",
+        has_params: false,
+        params_kind: 0,
+        params_raw: "",
+        protocol_version: "",
+        tool_name: "",
+        args_kind: 0,
+        args_received: "",
+        has_command: false,
+        has_cmd: false,
+        command: "undefined",
+        workdir: "",
+        has_timeout: false,
+        timeout: 120000.0,
+        timeout_display: "120000",
+        timeout_display_raw: "",
+        allow_failure: false,
+    }
+}
+
+pub fn js_number_string(x: f64) -> str {
+    if x != x {
+        return "NaN"
+    }
+    if x - x != 0.0 {
+        if x > 0.0 { return "Infinity" }
+        return "-Infinity"
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    s
+}
+
+fn js_string_node(node: std.json.DocNode) -> str {
+    match node.kind() {
+        std.json.Kind.Str => node.as_str() ?? "",
+        std.json.Kind.Null => "null",
+        std.json.Kind.Bool => if node.as_bool() ?? false { "true" } else { "false" },
+        std.json.Kind.Number => {
+            let raw = std.bytes.to_str(node.raw_bytes()) ?? ""
+            let num = node.as_f64()
+            match num {
+                .Some(value) => js_number_string(value),
+                .None => {
+                    if raw.contains("e") || raw.contains("E") {
+                        "Infinity"
+                    } else {
+                        raw
+                    }
+                },
+            }
+        },
+        std.json.Kind.Array => "",
+        std.json.Kind.Object => "[object Object]",
+    }
+}
+
+fn string_to_number(text: str) -> f64 {
+    let s = std.text.trim(text)
+    if s == "" {
+        return 0.0
+    }
+    if s == "Infinity" || s == "+Infinity" {
+        return 1.0 / 0.0
+    }
+    if s == "-Infinity" {
+        return -1.0 / 0.0
+    }
+    try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => 0.0 / 0.0,
+    }
+}
+
+fn js_number_node(node: std.json.DocNode) -> f64 {
+    match node.kind() {
+        std.json.Kind.Number => node.as_f64() ?? {
+            let raw = std.bytes.to_str(node.raw_bytes()) ?? ""
+            string_to_number(raw)
+        },
+        std.json.Kind.Str => string_to_number(node.as_str() ?? ""),
+        std.json.Kind.Null => 0.0,
+        std.json.Kind.Bool => if node.as_bool() ?? false { 1.0 } else { 0.0 },
+        _ => 0.0 / 0.0,
+    }
+}
+
+fn js_truthy_node(node: std.json.DocNode) -> bool {
+    match node.kind() {
+        std.json.Kind.Null => false,
+        std.json.Kind.Bool => node.as_bool() ?? false,
+        std.json.Kind.Str => (node.as_str() ?? "") != "",
+        std.json.Kind.Number => {
+            let n = js_number_node(node)
+            n != 0.0 && n == n
+        },
+        _ => true,
+    }
+}
+
+fn id_node_to_json(node: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    match node.kind() {
+        std.json.Kind.Str => {
+            let s = node.as_str() ?? ""
+            std.json.push_str(mut out, s)
+        },
+        std.json.Kind.Number => out.push_bytes(node.raw_bytes()),
+        std.json.Kind.Null => out.push_str("null"),
+        std.json.Kind.Bool => {
+            if node.as_bool() ?? false { out.push_str("true") } else { out.push_str("false") }
+        },
+        _ => out.push_str("null"),
+    }
+    std.bytes.to_str(out.view_of()) ?? "null"
+}
+
+pub fn parse_frame(line: str) -> Option<Frame> {
+    let raw = std.bytes.of_str(line)
+    let doc_opt: Option<std.json.Doc> = try {
+        std.Option.Some(std.json.Doc.parse_bytes(raw)?)
+    } catch {
+        std.json.Bad { .. } => std.Option.None,
+    }
+    let doc = match move doc_opt {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .None
+    }
+    if root.get("jsonrpc") is .None {
+        return .None
+    }
+    let frame = empty_frame()
+    let id_opt = root.get("id")
+    match id_opt {
+        .Some(node) => {
+            frame.is_request = true
+            frame.id_json = id_node_to_json(node)
+        },
+        .None => {
+            frame.is_request = false
+            frame.id_json = ""
+        },
+    }
+    let method_opt = root.get("method")
+    match method_opt {
+        .Some(node) => {
+            frame.method = node.as_str() ?? ""
+        },
+        .None => return .Some(empty_frame()),
+    }
+    let params_opt = root.get("params")
+    match params_opt {
+        .Some(params) => {
+            frame.has_params = true
+            match params.kind() {
+                std.json.Kind.Object => {
+                    frame.params_kind = 1
+                    match params.get("protocolVersion") {
+                        .Some(node) => frame.protocol_version = node.as_str() ?? "",
+                        .None => frame.protocol_version = "",
+                    }
+                    match params.get("name") {
+                        .Some(node) => frame.tool_name = node.as_str() ?? "",
+                        .None => frame.tool_name = "",
+                    }
+                    let args_opt = params.get("arguments")
+                    match args_opt {
+                        .Some(args) => {
+                            match args.kind() {
+                                std.json.Kind.Object => {
+                                    frame.args_kind = 1
+                                    let command_opt = args.get("command")
+                                    match command_opt {
+                                        .Some(node) => {
+                                            frame.has_command = true
+                                            frame.command = js_string_node(node)
+                                        },
+                                        .None => {
+                                            frame.has_command = false
+                                            frame.command = "undefined"
+                                        },
+                                    }
+                                    frame.has_cmd = args.get("cmd") is .Some(_)
+                                    let workdir_opt = args.get("workdir")
+                                    match workdir_opt {
+                                        .Some(node) => {
+                                            if js_truthy_node(node) {
+                                                frame.workdir = js_string_node(node)
+                                            }
+                                        },
+                                        .None => frame.workdir = "",
+                                    }
+                                    let timeout_opt = args.get("timeout")
+                                    match timeout_opt {
+                                        .Some(node) => {
+                                            frame.has_timeout = true
+                                            frame.timeout = js_number_node(node)
+                                            frame.timeout_display = js_string_node(node)
+                                            frame.timeout_display_raw = node.as_str() ?? ""
+                                        },
+                                        .None => {
+                                            frame.has_timeout = false
+                                            frame.timeout = 120000.0
+                                        },
+                                    }
+                                    let allow_opt = args.get("allowFailure")
+                                    match allow_opt {
+                                        .Some(node) => {
+                                            if node.kind() is std.json.Kind.Bool {
+                                                frame.allow_failure = node.as_bool() ?? false
+                                            }
+                                        },
+                                        .None => frame.allow_failure = false,
+                                    }
+                                },
+                                std.json.Kind.Null => {
+                                    frame.args_kind = 2
+                                    frame.args_received = "null"
+                                },
+                                std.json.Kind.Array => {
+                                    frame.args_kind = 2
+                                    frame.args_received = "array"
+                                },
+                                std.json.Kind.Str => {
+                                    frame.args_kind = 2
+                                    frame.args_received = "string"
+                                },
+                                std.json.Kind.Bool => {
+                                    frame.args_kind = 2
+                                    frame.args_received = "boolean"
+                                },
+                                std.json.Kind.Number => {
+                                    frame.args_kind = 2
+                                    frame.args_received = "number"
+                                },
+                            }
+                        },
+                        .None => {
+                            frame.args_kind = 0
+                        },
+                    }
+                },
+                std.json.Kind.Null => {
+                    frame.params_kind = 2
+                    frame.params_raw = "null"
+                },
+                _ => {
+                    frame.params_kind = 3
+                    frame.params_raw = std.bytes.to_str(params.raw_bytes()) ?? "null"
+                },
+            }
+        },
+        .None => {
+            frame.has_params = false
+            frame.params_kind = 0
+        },
+    }
+    .Some(frame)
+}
+
+fn write_locked(lock: Shared<Mutex<()>>, bytes: [u8]) needs { std.sys.Stdio } {
+    Shared.with_mutex(lock) { mut _guard =>
+        std.sys.Stdio.write_out(bytes) ?? ()
+    }
+}
+
+fn quote_json_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    std.json.push_str(mut out, text)
+    std.bytes.to_str(out.view_of()) ?? "\"\""
+}
+
+fn error_response(id_json: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    if id_json == "" { out.push_str("null") } else { out.push_str(id_json) }
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}\n")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ok_response(id_json: str, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    if id_json == "" { out.push_str("null") } else { out.push_str(id_json) }
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_str("}\n")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn zod_arguments_message(received: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("[\n  {\n    \"expected\": \"record\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"arguments\"\n    ],\n    \"message\": \"Invalid input: expected record, received ")
+    out.push_str(received)
+    out.push_str("\"\n  }\n]")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn initialize_result(requested: str) -> str {
+    let version = if requested == "2024-11-05" || requested == "2025-03-26" ||
+        requested == "2025-06-18" || requested == "2025-11-25" {
+        requested.clone()
+    } else {
+        LATEST_PROTOCOL.clone()
+    }
+    "{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"$version\",\"serverInfo\":{\"name\":\"$SERVER_NAME\",\"version\":\"$VERSION\"}}"
+}
+
+fn tools_list_result() -> str {
+    "{\"tools\":[$BASH_TOOL_SCHEMA]}"
+}
+
+fn launch_failure(command: str, message: str, allow_failure: bool) -> BashOutcome {
+    let text = "Command failed to launch\nOriginal command: $command\nExecuted command: $command\nMessage: $message"
+    BashOutcome { text, is_error: !allow_failure }
+}
+
+fn path_error_message(err: std.sys.IoError, workdir: str) -> str {
+    match err {
+        std.sys.IoError { kind, path: _ } => {
+            match kind {
+                std.sys.IoKind.NotFound => "ENOENT: no such file or directory, stat '$workdir'",
+                std.sys.IoKind.Denied => "EACCES: permission denied, stat '$workdir'",
+                std.sys.IoKind.NotDir => "ENOTDIR: not a directory, stat '$workdir'",
+                std.sys.IoKind.Other { code } => "ENOENT: no such file or directory, stat '$workdir'",
+                _ => kind.message(),
+            }
+        },
+    }
+}
+
+fn execute_bash(frame: Frame) -> BashOutcome needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    if !frame.has_command && frame.has_cmd {
+        return BashOutcome {
+            text: "Missing required key \"command\". Use \"command\", not \"cmd\"; aliases are not accepted.",
+            is_error: true,
+        }
+    }
+    let command = frame.command.clone()
+    let timeout_value = frame.timeout
+    if frame.has_timeout {
+        if timeout_value != timeout_value || timeout_value - timeout_value != 0.0 || timeout_value < 0.0 {
+            return BashOutcome {
+                text: "Invalid timeout value: ${frame.timeout_display}. Timeout must be a non-negative number.",
+                is_error: true,
+            }
+        }
+        if timeout_value > 600000.0 {
+            return BashOutcome {
+                text: "Invalid timeout value: ${frame.timeout_display}. Timeout must be <= 600000ms.",
+                is_error: true,
+            }
+        }
+    }
+    let cwd = frame.workdir.clone()
+    if cwd != "" {
+        let stat_result = try {
+            std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat(cwd)?)
+        } catch {
+            e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e),
+        }
+        match stat_result {
+            .Ok(info) => {
+                if !(info.kind is std.sys.FileKind.Dir) {
+                    return launch_failure(command, "Not a directory: $cwd", frame.allow_failure)
+                }
+            },
+            .Err(error) => {
+                return launch_failure(command, path_error_message(error, cwd), frame.allow_failure)
+            },
+        }
+    }
+    let timeout_ms: i64 = if timeout_value > 0.0 {
+        let floored = timeout_value.to_i64()
+        if floored < 1 { 1 } else { floored }
+    } else {
+        0
+    }
+    let opts = options()
+    opts.cwd = cwd
+    opts.timeout_ms = timeout_ms
+    opts.max_bytes = 102400
+    opts.max_lines = 2000
+    opts.force_kill_after_ms = 3000
+    let result_opt = try {
+        std.Result<RunResult, RunError>.Ok(run_command(command, opts)?)
+    } catch {
+        RunError { message } => std.Result<RunResult, RunError>.Err(RunError { message }),
+    }
+    let result = match result_opt {
+        .Ok(value) => value,
+        .Err(error) => return launch_failure(command, error.message, frame.allow_failure),
+    }
+    let exit_failed = result.timed_out ||
+        (if result.exit_code is .Some(code) { code != 0 } else { false }) ||
+        (result.signal is .Some(_))
+    let capture_note = match capture_notice(result.stdout_truncated, result.stderr_truncated) {
+        .Some(note) => "\n\n$note",
+        .None => "",
+    }
+    let exit_note = if result.timed_out {
+        "\n\n[timed out after ${js_number_string(timeout_value)}ms - process group killed]"
+    } else if result.signal is .Some(sig) {
+        "\n\n[killed by signal $sig]"
+    } else if result.exit_code is .Some(code) {
+        if code != 0 { "\n\n[exit: $code]" } else { "" }
+    } else {
+        ""
+    }
+    BashOutcome {
+        text: "${result.output}${capture_note}${exit_note}",
+        is_error: exit_failed && !frame.allow_failure,
+    }
+}
+
+fn bash_result_json(outcome: BashOutcome) -> str {
+    let out = std.bytes.Bytes.with_capacity(outcome.text.len() + 64)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, outcome.text)
+    out.push_str("}]")
+    if outcome.is_error {
+        out.push_str(",\"isError\":true")
+    }
+    out.push_str("}")
+    std.bytes.to_str(out.view_of()) ?? "{}"
+}
+
+fn execute_tool_call(frame: Frame) -> str needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    if frame.params_kind == 0 {
+        return error_response(frame.id_json, -32600, "invalid request: missing required \"params\"")
+    }
+    if frame.params_kind == 2 {
+        return error_response(frame.id_json, -32600, "handling 'tools/call': invalid request: missing required \"params\"")
+    }
+    if frame.params_kind == 3 {
+        let quoted = quote_json_text(frame.params_raw)
+        return error_response(frame.id_json, -32602, "handling 'tools/call': invalid params: unmarshaling $quoted into a *mcp.CallToolParamsRaw: json: cannot unmarshal $quoted into Go value of type mcp.CallToolParamsRaw")
+    }
+    if frame.args_kind == 2 {
+        return error_response(frame.id_json, -32603, zod_arguments_message(frame.args_received))
+    }
+    if frame.tool_name != "cave__bash" {
+        return error_response(frame.id_json, -32603, "Unknown tool: ${frame.tool_name}")
+    }
+    if frame.args_kind == 0 {
+        return error_response(frame.id_json, -32603, "Cannot read properties of undefined (reading 'command')")
+    }
+    let outcome = execute_bash(frame)
+    ok_response(frame.id_json, bash_result_json(outcome))
+}
+
+fn worker_one(
+    move lock: Shared<Mutex<()>>,
+    move rx: std.sync.Receiver<str>,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let got: Option<str> = try {
+        std.Option.Some(rx.recv()?)
+    } catch {
+        std.sync.ChannelClosed { .. } => std.Option.None,
+    }
+    match got {
+        .Some(line) => {
+            let parsed = parse_frame(line)
+            match parsed {
+                .Some(frame) => {
+                    if frame.is_request {
+                        let response = execute_tool_call(frame)
+                        write_locked(lock, std.bytes.of_str(response))
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    rx.release()
+    Shared.release_mutex(move lock)
+}
+
+fn handle_line_main(
+    lock: Shared<Mutex<()>>,
+    session_ready: bool,
+    move line: str,
+) -> (bool, bool, str, Option<str>) needs { std.sys.Stdio } {
+    let trimmed = std.text.trim(line)
+    if trimmed == "" {
+        return (session_ready, false, "", std.Option<str>.None)
+    }
+    let parsed = parse_frame(line)
+    let frame = match parsed {
+        .Some(value) => value,
+        .None => return (session_ready, true, "invalid JSON-RPC message", std.Option<str>.None),
+    }
+    if !frame.is_request {
+        return (session_ready, false, "", std.Option<str>.None)
+    }
+    if frame.method == "initialize" {
+        let response = ok_response(frame.id_json, initialize_result(frame.protocol_version))
+        write_locked(lock, std.bytes.of_str(response))
+        return (true, false, "", std.Option<str>.None)
+    }
+    if frame.method == "ping" {
+        let response = ok_response(frame.id_json, "{}")
+        write_locked(lock, std.bytes.of_str(response))
+        return (session_ready, false, "", std.Option<str>.None)
+    }
+    if frame.method == "tools/list" {
+        if !session_ready {
+            let response = error_response(frame.id_json, 0, "method \"tools/list\" is invalid during session initialization")
+            write_locked(lock, std.bytes.of_str(response))
+            return (session_ready, false, "", std.Option<str>.None)
+        }
+        let response = ok_response(frame.id_json, tools_list_result())
+        write_locked(lock, std.bytes.of_str(response))
+        return (session_ready, false, "", std.Option<str>.None)
+    }
+    if frame.method == "tools/call" {
+        if !session_ready {
+            let response = error_response(frame.id_json, 0, "method \"tools/call\" is invalid during session initialization")
+            write_locked(lock, std.bytes.of_str(response))
+            return (session_ready, false, "", std.Option<str>.None)
+        }
+        return (session_ready, false, "", std.Option<str>.Some(line))
+    }
+    let message = "method not found: \"${frame.method}\""
+    let response = error_response(frame.id_json, -32601, message)
+    write_locked(lock, std.bytes.of_str(response))
+    (session_ready, false, "", std.Option<str>.None)
+}
+
+pub fn mcp_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Stdio.eprintln(BOOT_LINE)
+    let lock = Shared.new_mutex(())
+    let ch = std.sync.Channel.unbounded<str>()
+    let sink = ch.sink()
+    let code = 0
+    std.sync.Channel.with_receiver(ch) { rx =>
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let pending = std.bytes.Bytes.with_capacity(8192)
+            let eof = false
+            let fatal = false
+            let session_ready = false
+            let fatal_message = ""
+            while !eof && !fatal {
+                let n = try {
+                    std.sys.Stdio.read_in(mut pending)?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                if n == 0 {
+                    eof = true
+                } else {
+                    let pos = 0
+                    let limit = pending.len()
+                    let mut_line_end = std.bytes.find_byte(pending.view_of(), pos, limit, '\n')
+                    while pos < limit && mut_line_end < limit {
+                        let line_bytes = pending.view_of()[pos..mut_line_end]
+                        let line = decode_utf8_replace(line_bytes)
+                        let (next_ready, next_fatal, next_message, spawn_line) = handle_line_main(lock, session_ready, move line)
+                        session_ready = next_ready
+                        if next_fatal {
+                            fatal = true
+                            fatal_message = next_message
+                        }
+                        match spawn_line {
+                            .Some(call_line) => {
+                                let _ = sink.try_send(move call_line)
+                                let task = fork { worker_one(move lock.share(), move rx.share()) }
+                                tasks.push_linear(move task)
+                            },
+                            .None => (),
+                        }
+                        pos = mut_line_end + 1
+                        if pos < limit {
+                            mut_line_end = std.bytes.find_byte(pending.view_of(), pos, limit, '\n')
+                        } else {
+                            mut_line_end = limit
+                        }
+                    }
+                    pending.consume(pos)
+                }
+            }
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.Vec.drain_with(move tasks, { move task => {
+                std.tasks.Task.join_ok(move task)
+            } })
+            if fatal {
+                std.sys.Stdio.eprintln("Fatal error: $fatal_message")
+                code = 1
+            }
+        }
+    }
+    std.sync.Channel.release(move ch)
+    Shared.release_mutex(move lock)
+    code
+}

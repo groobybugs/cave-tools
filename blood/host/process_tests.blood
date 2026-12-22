@@ -1,0 +1,75 @@
+namespace host
+
+test "compact_output branches" {
+    assert compact_output("out", "err") == "out\n\nstderr:\nerr"
+    assert compact_output("", "err") == "stderr:\nerr"
+    assert compact_output("out", "") == "out"
+    assert compact_output("", "") == "(no output)"
+}
+
+test "capture_notice branches" {
+    assert (capture_notice(true, true) ?? "") == "[stdout and stderr capture truncated at the in-memory safety limit]"
+    assert (capture_notice(true, false) ?? "") == "[stdout capture truncated at the in-memory safety limit]"
+    assert (capture_notice(false, true) ?? "") == "[stderr capture truncated at the in-memory safety limit]"
+    assert capture_notice(false, false) is .None
+}
+
+test "decode_utf8_replace matches maximal subpart rules" {
+    assert decode_utf8_replace([0x63u8, 0x61u8, 0x66u8, 0xc3u8, 0xa9u8]) == "café"
+    assert decode_utf8_replace(std.bytes.of_str("hello")) == "hello"
+    assert decode_utf8_replace([0xe2u8, 0x82u8]) == "\u{fffd}"
+    assert decode_utf8_replace([0x80u8, 0x80u8]) == "\u{fffd}\u{fffd}"
+    assert decode_utf8_replace([0xffu8, 'a']) == "\u{fffd}a"
+    assert decode_utf8_replace([0xc0u8, 0x80u8]) == "\u{fffd}\u{fffd}"
+}
+
+test "tail_utf8_safe keeps lines and bytes on boundaries" {
+    assert tail_utf8_safe("a\nb\n", 10, 100) == "a\nb\n"
+    assert tail_utf8_safe("a\nb\nc\n", 2, 100) == "c\n"
+    assert tail_utf8_safe("a\nb\nc", 2, 100) == "b\nc"
+    assert tail_utf8_safe("abcdefghij", 2000, 4) == "ghij"
+    assert tail_utf8_safe("\u{00e9}", 2000, 1) == ""
+    assert tail_utf8_safe("a\nb\nc", 0, 100) == "a\nb\nc"
+}
+
+test "run_command captures streams and exit code" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let opts = options()
+        opts.timeout_ms = 5000
+        let res = run_command("echo out; echo err >&2; exit 7", opts)?
+        assert res.stdout == "out\n"
+        assert res.stderr == "err\n"
+        assert res.output == "out\n\n\nstderr:\nerr\n"
+        assert res.exit_code is .Some(7)
+        assert res.signal is .None
+        assert !res.timed_out
+    }
+}
+
+test "run_command kills timeout with SIGTERM" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let opts = options()
+        opts.timeout_ms = 100
+        let res = run_command("sleep 5", opts)?
+        assert res.timed_out
+        assert res.signal is .Some("SIGTERM")
+        assert res.exit_code is .None
+    }
+}
+
+test "run_command stdin and empty command" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let opts = options()
+        opts.timeout_ms = 5000
+        opts.stdin_bytes = .Some(std.bytes.of_str("stdin-payload"))
+        let res = run_command("cat", opts)?
+        assert res.stdout == "stdin-payload"
+        let bad = try {
+            run_command("", options())?
+            false
+        } catch {
+            RunError { message } => message == "The argument 'file' cannot be empty. Received ''",
+        }
+        assert bad
+    }
+}

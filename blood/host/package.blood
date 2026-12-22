@@ -1,0 +1,6 @@
+Package {
+    name: "host"
+    version: "0.1.0"
+    entry: "host.main"
+    ffi: Ffi { symbols: ["kill"] }
+}

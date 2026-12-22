@@ -1,0 +1,575 @@
+namespace storage
+
+pub const SCHEMA_SQL: str = r#"
+    CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS lifetime_baseline (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      banked_sessions INTEGER NOT NULL DEFAULT 0,
+      calls INTEGER NOT NULL DEFAULT 0,
+      raw_chars INTEGER NOT NULL DEFAULT 0,
+      compressed_chars INTEGER NOT NULL DEFAULT 0,
+      compression_saved_chars INTEGER NOT NULL DEFAULT 0,
+      dedup_saved_chars INTEGER NOT NULL DEFAULT 0,
+      saved_chars INTEGER NOT NULL DEFAULT 0,
+      hits INTEGER NOT NULL DEFAULT 0,
+      misses INTEGER NOT NULL DEFAULT 0,
+      rtk_rewrites INTEGER NOT NULL DEFAULT 0,
+      rtk_already_wrapped INTEGER NOT NULL DEFAULT 0,
+      rtk_passthrough INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      total_bounces INTEGER NOT NULL DEFAULT 0,
+      total_wasted_chars INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      pid INTEGER PRIMARY KEY,
+      session_start INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      cache_hits INTEGER NOT NULL DEFAULT 0,
+      cache_misses INTEGER NOT NULL DEFAULT 0,
+      files_tracked INTEGER NOT NULL DEFAULT 0,
+      total_calls INTEGER NOT NULL DEFAULT 0,
+      raw_chars INTEGER NOT NULL DEFAULT 0,
+      compressed_chars INTEGER NOT NULL DEFAULT 0,
+      compression_saved_chars INTEGER NOT NULL DEFAULT 0,
+      dedup_saved_chars INTEGER NOT NULL DEFAULT 0,
+      saved_chars INTEGER NOT NULL DEFAULT 0,
+      rtk_rewrites INTEGER NOT NULL DEFAULT 0,
+      rtk_already_wrapped INTEGER NOT NULL DEFAULT 0,
+      rtk_passthrough INTEGER NOT NULL DEFAULT 0,
+      total_bounces INTEGER NOT NULL DEFAULT 0,
+      total_wasted_chars INTEGER NOT NULL DEFAULT 0,
+      budgets_json TEXT NOT NULL DEFAULT '{}'
+    );
+
+    CREATE TABLE IF NOT EXISTS tool_stats (
+      pid INTEGER NOT NULL,
+      tool_name TEXT NOT NULL,
+      calls INTEGER NOT NULL DEFAULT 0,
+      raw_chars INTEGER NOT NULL DEFAULT 0,
+      compressed_chars INTEGER NOT NULL DEFAULT 0,
+      saved_chars INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (pid, tool_name)
+    );
+
+    CREATE TABLE IF NOT EXISTS bounce_stats (
+      pid INTEGER NOT NULL,
+      extension TEXT NOT NULL,
+      total_reads INTEGER NOT NULL DEFAULT 0,
+      bounces INTEGER NOT NULL DEFAULT 0,
+      wasted_chars INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (pid, extension)
+    );
+
+    CREATE TABLE IF NOT EXISTS read_registry (
+      path TEXT PRIMARY KEY,
+      hash TEXT,
+      last_read_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS archive_meta (
+      id TEXT PRIMARY KEY,
+      command TEXT NOT NULL,
+      size_chars INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      content_path TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_sessions_ended_at ON sessions(ended_at);
+    CREATE INDEX IF NOT EXISTS idx_archive_created_at ON archive_meta(created_at);
+
+    CREATE TABLE IF NOT EXISTS jobs (
+      job_id TEXT PRIMARY KEY,
+      pid INTEGER NOT NULL,
+      session_id TEXT NOT NULL DEFAULT 'default',
+      command TEXT NOT NULL,
+      workdir TEXT,
+      started_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      exit_code INTEGER,
+      signal TEXT,
+      state TEXT NOT NULL DEFAULT 'running',
+      log_path TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_jobs_started_at ON jobs(started_at);
+  "#
+
+pub const SESSION_COLUMNS: str = "pid, session_start, updated_at, ended_at, cache_hits, cache_misses, files_tracked, total_calls, raw_chars, compressed_chars, compression_saved_chars, dedup_saved_chars, saved_chars, rtk_rewrites, rtk_already_wrapped, rtk_passthrough, total_bounces, total_wasted_chars, budgets_json"
+
+pub const JOB_COLUMNS: str = "job_id, pid, session_id, command, workdir, started_at, ended_at, exit_code, signal, state, log_path"
+
+pub const LIFETIME_COLUMNS: str = "banked_sessions, calls, raw_chars, compressed_chars, compression_saved_chars, dedup_saved_chars, saved_chars, hits, misses, rtk_rewrites, rtk_already_wrapped, rtk_passthrough, updated_at, total_bounces, total_wasted_chars"
+
+@derive(Copy)
+pub struct ToolSavings {
+    pub calls: i64,
+    pub raw_chars: i64,
+    pub compressed_chars: i64,
+    pub saved_chars: i64,
+}
+
+@derive(Copy)
+pub struct RtkStats {
+    pub rewrites: i64,
+    pub already_wrapped: i64,
+    pub passthrough: i64,
+}
+
+@derive(Copy)
+pub struct BudgetConfig {
+    pub max_lines: f64,
+    pub head_lines: f64,
+    pub tail_lines: f64,
+    pub max_chars: Option<f64>,
+}
+
+@derive(Copy)
+pub struct BounceStats {
+    pub total_reads: i64,
+    pub bounces: i64,
+    pub wasted_chars: i64,
+}
+
+@derive(Copy)
+pub struct CacheStats {
+    pub hits: i64,
+    pub misses: i64,
+    pub total: i64,
+    pub hit_rate: f64,
+    pub files_tracked: i64,
+}
+
+pub struct SavingsStats {
+    pub total_calls: i64,
+    pub raw_chars: i64,
+    pub compressed_chars: i64,
+    pub compression_saved_chars: i64,
+    pub dedup_saved_chars: i64,
+    pub saved_chars: i64,
+    pub estimated_tokens_saved: i64,
+    pub by_tool: Map<str, ToolSavings>,
+}
+
+pub struct BounceSummary {
+    pub total_bounces: i64,
+    pub total_wasted_chars: i64,
+    pub by_extension: Map<str, BounceStats>,
+}
+
+pub struct PersistedStats {
+    pub pid: i64,
+    pub session_start: i64,
+    pub updated_at: i64,
+    pub cache: CacheStats,
+    pub savings: SavingsStats,
+    pub rtk: RtkStats,
+    pub budgets: Map<str, BudgetConfig>,
+    pub bounces: BounceSummary,
+}
+
+pub struct LifetimeStats {
+    pub banked_sessions: i64,
+    pub calls: i64,
+    pub raw_chars: i64,
+    pub compressed_chars: i64,
+    pub compression_saved_chars: i64,
+    pub dedup_saved_chars: i64,
+    pub saved_chars: i64,
+    pub hits: i64,
+    pub misses: i64,
+    pub rtk_rewrites: i64,
+    pub rtk_already_wrapped: i64,
+    pub rtk_passthrough: i64,
+    pub updated_at: i64,
+    pub total_bounces: i64,
+    pub total_wasted_chars: i64,
+}
+
+pub struct ArchiveEntry {
+    pub id: str,
+    pub command: str,
+    pub size_chars: i64,
+    pub created_at: i64,
+    pub content_path: str,
+}
+
+pub struct SessionStatsRow {
+    pub stats: PersistedStats,
+    pub ended_at: Option<i64>,
+}
+
+@derive(Copy)
+pub struct ArchiveTotals {
+    pub count: i64,
+    pub total_chars: i64,
+}
+
+pub struct JobRecord {
+    pub job_id: str,
+    pub pid: i64,
+    pub session_id: str,
+    pub command: str,
+    pub workdir: Option<str>,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub signal: Option<str>,
+    pub state: str,
+    pub log_path: str,
+}
+
+@derive(Copy)
+pub struct OptionalI64 {
+    pub set: bool,
+    pub value: Option<i64>,
+}
+
+pub struct OptionalStr {
+    pub set: bool,
+    pub value: Option<str>,
+}
+
+pub struct JobUpdate {
+    pub state: str,
+    pub ended_at: OptionalI64,
+    pub exit_code: OptionalI64,
+    pub signal: OptionalStr,
+}
+
+pub fn some_i64(value: i64) -> OptionalI64 {
+    OptionalI64 { set: true, value: .Some(value) }
+}
+
+pub fn null_i64() -> OptionalI64 {
+    OptionalI64 { set: true, value: .None }
+}
+
+pub fn unset_i64() -> OptionalI64 {
+    OptionalI64 { set: false, value: .None }
+}
+
+pub fn some_str(value: str) -> OptionalStr {
+    OptionalStr { set: true, value: .Some(value.clone()) }
+}
+
+pub fn null_str() -> OptionalStr {
+    OptionalStr { set: true, value: .None }
+}
+
+pub fn unset_str() -> OptionalStr {
+    OptionalStr { set: false, value: .None }
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let raw = std.sys.Env.var("CAVE_TOOLS_DATA_DIR") ?? ""
+    let trimmed = raw.trim()
+    if trimmed.len() > 0 {
+        trimmed
+    } else {
+        std.path.join(home, ".cache/cave-tools")
+    }
+}
+
+pub fn db_path() -> str needs { std.sys.Env } {
+    std.path.join(data_dir(), "cave-tools.db")
+}
+
+pub fn sessions_dir() -> str needs { std.sys.Env } {
+    std.path.join(data_dir(), "sessions")
+}
+
+pub fn lifetime_file() -> str needs { std.sys.Env } {
+    std.path.join(data_dir(), "lifetime.json")
+}
+
+pub fn archive_dir() -> str needs { std.sys.Env } {
+    std.path.join(data_dir(), "archives")
+}
+
+pub fn jobs_dir() -> str needs { std.sys.Env } {
+    std.path.join(data_dir(), "jobs")
+}
+
+pub fn read_registry_file() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let configured = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    let base = if configured.len() > 0 { configured } else { std.path.join(home, ".claude") }
+    std.path.join(base, "cave-tools/read-registry.txt")
+}
+
+priv fn cell_value(r: bsqlite.RowSet, row: u64, col: u64) -> view bsqlite.OwnedVal fails { bsqlite.Error } {
+    let .Some(cell) = r.cell(row, col) else { fail bsqlite.Error.Mismatch }
+    cell
+}
+
+priv fn val_i64(v: view bsqlite.OwnedVal) -> i64 fails { bsqlite.Error } {
+    match v {
+        bsqlite.OwnedVal.Int(x) => x,
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn val_opt_i64(v: view bsqlite.OwnedVal) -> Option<i64> fails { bsqlite.Error } {
+    match v {
+        bsqlite.OwnedVal.Null => .None,
+        bsqlite.OwnedVal.Int(x) => .Some(x),
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn val_str(v: view bsqlite.OwnedVal) -> str fails { bsqlite.Error } {
+    match v {
+        bsqlite.OwnedVal.Text(b) => std.text.from_utf8_lossy(b),
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn val_opt_str(v: view bsqlite.OwnedVal) -> Option<str> fails { bsqlite.Error } {
+    match v {
+        bsqlite.OwnedVal.Null => .None,
+        bsqlite.OwnedVal.Text(b) => .Some(std.text.from_utf8_lossy(b)),
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn row_i64(r: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { bsqlite.Error } {
+    val_i64(cell_value(r, row, col)?)?
+}
+
+priv fn row_opt_i64(r: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> fails { bsqlite.Error } {
+    val_opt_i64(cell_value(r, row, col)?)?
+}
+
+priv fn row_str(r: bsqlite.RowSet, row: u64, col: u64) -> str fails { bsqlite.Error } {
+    val_str(cell_value(r, row, col)?)?
+}
+
+priv fn row_opt_str(r: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { bsqlite.Error } {
+    val_opt_str(cell_value(r, row, col)?)?
+}
+
+priv fn finish_statement(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(e) => fail e,
+        .WrongOwner(back) => {
+            match bsqlite.Statement.release_closed(move back) {
+                .None => fail bsqlite.Error.Usage,
+                .Some(still) => {
+                    finish_statement(move still, mut db)?
+                    fail bsqlite.Error.Usage
+                }
+            }
+        }
+    }
+}
+
+pub fn pragma_text(mut db: bsqlite.Database, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare(sql)?
+    let out = ""
+    let ran = try {
+        match st.step(mut db)? {
+            .Row => {
+                let v = st.column(0)?
+                match v {
+                    bsqlite.OwnedVal.Text(b) => { out.push(std.text.from_utf8_lossy(b)) }
+                    bsqlite.OwnedVal.Int(x) => { std.text.push_i64(mut out, x) }
+                    bsqlite.OwnedVal.Null => { out.push("NULL") }
+                    _ => {},
+                }
+            }
+            .Done => (),
+        }
+        true
+    }
+    finish_statement(move st, mut db)?
+    if ran is .Err(e) { fail e }
+    out
+}
+
+pub fn pragma_i64(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare(sql)?
+    let out = 0
+    let ran = try {
+        match st.step(mut db)? {
+            .Row => {
+                let v = st.column(0)?
+                out = val_i64(v)?
+            }
+            .Done => (),
+        }
+        true
+    }
+    finish_statement(move st, mut db)?
+    if ran is .Err(e) { fail e }
+    out
+}
+
+priv fn set_mode_if_exists(path: str, mode: u32) needs { std.sys.Fs } {
+    let exists_res = try { std.sys.Fs.exists(path)? }
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !exists { return }
+    let opened = try { std.sys.Fs.open(path, .Read)? }
+    match opened {
+        .Ok(fd) => {
+            let set_ok = try { std.sys.set_file_mode(fd, mode)?; true }
+            let close_ok = try { std.sys.Fs.close(fd)?; true }
+            let _ = set_ok
+            let _ = close_ok
+        }
+        .Err(_) => (),
+    }
+}
+
+priv fn ensure_private_file(path: str, mode: u32, zero_len: u64) needs { std.sys.Fs } {
+    let exists_res = try { std.sys.Fs.exists(path)? }
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !exists {
+        let created = try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, mode)?
+            let trunc_ok = try {
+                if zero_len > 0 {
+                    std.sys.Fs.truncate(fd, zero_len)?
+                }
+                true
+            }
+            let close_ok = try { std.sys.Fs.close(fd)?; true }
+            let _ = trunc_ok
+            let _ = close_ok
+            true
+        }
+        let _ = created
+    }
+    set_mode_if_exists(path, mode)
+}
+
+priv fn tighten_sidecars(path: str) needs { std.sys.Fs } {
+    ensure_private_file(path, 0o600, 0)
+    ensure_private_file("${path}-wal", 0o600, 0)
+    ensure_private_file("${path}-shm", 0o600, 32768)
+}
+
+pub fn open_db_at(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0 {
+        let made = try { std.sys.Fs.make_dir_all(dir)?; true }
+        if made is .Err(_) { fail bsqlite.Error.Io }
+    }
+    tighten_sidecars(path)
+    let attempts: i64 = 0
+    loop {
+        let opened = try { bsqlite.Database.open_rw(path)? }
+        let db = match opened {
+            .Ok(d) => d,
+            .Err(e) => {
+                if e == bsqlite.Error.Busy && attempts < 1000 {
+                    attempts = attempts + 1i64
+                    std.time.sleep(std.time.millis(5))
+                    continue
+                }
+                fail e
+            }
+        }
+        bsqlite.Database.set_busy_timeout(mut db, std.time.millis(5000))
+        let setup = try {
+            let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000")?
+            let _ = db.exec(SCHEMA_SQL)?
+            true
+        }
+        match setup {
+            .Ok(_) => {
+                tighten_sidecars(path)
+                break db
+            }
+            .Err(e) => {
+                bsqlite.Database.close(move db)
+                if e == bsqlite.Error.Busy && attempts < 1000 {
+                    attempts = attempts + 1i64
+                    std.time.sleep(std.time.millis(5))
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+}
+
+pub fn open_db() -> bsqlite.Database needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let data = data_dir()
+    let jobs = jobs_dir()
+    let archives = archive_dir()
+    let prep = try {
+        std.sys.Fs.make_dir_all(data)?
+        true
+    }
+    if prep is .Err(_) { fail bsqlite.Error.Io }
+    set_mode_if_exists(data, 0o700)
+    set_mode_if_exists(jobs, 0o700)
+    set_mode_if_exists(archives, 0o700)
+    let path = db_path()
+    let attempts: i64 = 0
+    loop {
+        let db = open_db_at(path)?
+        let migrated = try {
+            migrate_legacy_data(mut db)?
+            true
+        }
+        match migrated {
+            .Ok(_) => {
+                tighten_sidecars(path)
+                break db
+            }
+            .Err(e) => {
+                bsqlite.Database.close(move db)
+                if e == bsqlite.Error.Busy && attempts < 1000 {
+                    attempts = attempts + 1i64
+                    std.time.sleep(std.time.millis(5))
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+}
+
+pub fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    migrate_legacy_data(mut db)?
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u00")
+            let hi = b / 16u8
+            let lo = b % 16u8
+            out.push_byte(hex_digit(hi))
+            out.push_byte(hex_digit(lo))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}

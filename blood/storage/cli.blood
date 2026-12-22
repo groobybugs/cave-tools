@@ -1,0 +1,639 @@
+namespace storage
+
+priv fn hex_encode(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte(hex_lo(b / 16u8))
+        out.push_byte(hex_lo(b % 16u8))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_lo(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn str_hex(s: str) -> str {
+    hex_encode(std.bytes.of_str(s))
+}
+
+priv fn opt_i64_text(v: Option<i64>) -> str {
+    match v {
+        .Some(x) => "I${x}",
+        .None => "N",
+    }
+}
+
+priv fn opt_str_text(v: Option<str>) -> str {
+    match v {
+        .Some(s) => "S${str_hex(s)}",
+        .None => "N",
+    }
+}
+
+priv fn f64_text(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "null" }
+    if v == v.trunc() && v >= -9007199254740992.0 && v <= 9007199254740992.0 {
+        "${v.to_i64()}"
+    } else {
+        std.text.show(v)
+    }
+}
+
+priv fn append_cell(mut out: str, v: view bsqlite.OwnedVal) {
+    match v {
+        bsqlite.OwnedVal.Null => out.push("N"),
+        bsqlite.OwnedVal.Int(x) => out.push("I${x}"),
+        bsqlite.OwnedVal.Real(r) => out.push("R${f64_text(r)}"),
+        bsqlite.OwnedVal.Text(b) => { out.push("T"); out.push(hex_encode(b)) },
+        bsqlite.OwnedVal.Blob(b) => { out.push("B"); out.push(hex_encode(b)) },
+    }
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s))?
+}
+
+priv fn dump_query(mut db: bsqlite.Database, label: str, sql: str) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let rows = db.query_params(sql, [])?
+    for i in 0..rows.len() {
+        let .Some(row) = rows.get(i) else { continue }
+        let line = ""
+        line.push(label)
+        line.push("\t")
+        let n = row.vals.len()
+        for c in 0..n {
+            if c > 0 { line.push("\t") }
+            append_cell(mut line, row.vals[c])
+        }
+        line.push("\n")
+        write_stdout(line)?
+    }
+}
+
+pub fn cmd_dump() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let jm = pragma_text(mut db, "PRAGMA journal_mode")?
+    write_stdout("pragma\tjournal_mode\t${jm}\n")?
+    let sync = pragma_i64(mut db, "PRAGMA synchronous")?
+    write_stdout("pragma\tsynchronous\t${sync}\n")?
+    let busy = pragma_i64(mut db, "PRAGMA busy_timeout")?
+    write_stdout("pragma\tbusy_timeout\t${busy}\n")?
+    let uv = pragma_i64(mut db, "PRAGMA user_version")?
+    write_stdout("pragma\tuser_version\t${uv}\n")?
+    dump_query(mut db, "schema", "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")?
+    dump_query(mut db, "meta", "SELECT key, value FROM meta ORDER BY key")?
+    dump_query(mut db, "lifetime_baseline", "SELECT id, banked_sessions, calls, raw_chars, compressed_chars, compression_saved_chars, dedup_saved_chars, saved_chars, hits, misses, rtk_rewrites, rtk_already_wrapped, rtk_passthrough, updated_at, total_bounces, total_wasted_chars FROM lifetime_baseline ORDER BY id")?
+    dump_query(mut db, "sessions", "SELECT ${SESSION_COLUMNS} FROM sessions ORDER BY pid")?
+    dump_query(mut db, "tool_stats", "SELECT pid, tool_name, calls, raw_chars, compressed_chars, saved_chars FROM tool_stats ORDER BY pid, tool_name")?
+    dump_query(mut db, "bounce_stats", "SELECT pid, extension, total_reads, bounces, wasted_chars FROM bounce_stats ORDER BY pid, extension")?
+    dump_query(mut db, "read_registry", "SELECT path, hash, last_read_at FROM read_registry ORDER BY path")?
+    dump_query(mut db, "archive_meta", "SELECT id, command, size_chars, created_at, content_path FROM archive_meta ORDER BY id")?
+    dump_query(mut db, "jobs", "SELECT ${JOB_COLUMNS} FROM jobs ORDER BY job_id")?
+}
+
+priv fn large_text() -> str {
+    let b = std.bytes.Bytes.new()
+    for _i in 0..1048600u64 {
+        b.push_byte(65u8)
+    }
+    b.push_str("large-尾")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fixture_session_a() -> PersistedStats {
+    let by_tool = Map.new<str, ToolSavings>()
+    by_tool.insert("cave__read", ToolSavings { calls: 5, raw_chars: 500, compressed_chars: 200, saved_chars: 300 })
+    by_tool.insert("cave__grep", ToolSavings { calls: 4, raw_chars: 400, compressed_chars: 200, saved_chars: 200 })
+    by_tool.insert("", ToolSavings { calls: 0, raw_chars: 0, compressed_chars: 0, saved_chars: 0 })
+    by_tool.insert("工具", ToolSavings { calls: 1, raw_chars: 2, compressed_chars: 3, saved_chars: 4 })
+    let budgets = Map.new<str, BudgetConfig>()
+    budgets.insert("cave__read", BudgetConfig { max_lines: 2000.0, head_lines: 800.0, tail_lines: 800.0, max_chars: .Some(4000.0) })
+    budgets.insert("", BudgetConfig { max_lines: 0.0, head_lines: 0.0, tail_lines: 0.0, max_chars: .None })
+    budgets.insert("工具", BudgetConfig { max_lines: 12.7, head_lines: 2.5, tail_lines: 1.25, max_chars: .Some(-5.5) })
+    budgets.insert("noMax", BudgetConfig { max_lines: 100.0, head_lines: 40.0, tail_lines: 40.0, max_chars: .None })
+    let by_ext = Map.new<str, BounceStats>()
+    by_ext.insert(".ts", BounceStats { total_reads: 2, bounces: 1, wasted_chars: 25 })
+    by_ext.insert("", BounceStats { total_reads: 0, bounces: 0, wasted_chars: 0 })
+    by_ext.insert(".日本", BounceStats { total_reads: 1, bounces: 2, wasted_chars: 3 })
+    PersistedStats {
+        pid: 101,
+        session_start: 1700000000100,
+        updated_at: 1700000000200,
+        cache: CacheStats { hits: 3, misses: 1, total: 4, hit_rate: 0.75, files_tracked: 2 },
+        savings: SavingsStats {
+            total_calls: 9,
+            raw_chars: 900,
+            compressed_chars: 400,
+            compression_saved_chars: 300,
+            dedup_saved_chars: 200,
+            saved_chars: 500,
+            estimated_tokens_saved: 125,
+            by_tool: by_tool,
+        },
+        rtk: RtkStats { rewrites: 2, already_wrapped: 1, passthrough: 3 },
+        budgets: budgets,
+        bounces: BounceSummary {
+            total_bounces: 1,
+            total_wasted_chars: 25,
+            by_extension: by_ext,
+        },
+    }
+}
+
+priv fn fixture_session_b() -> PersistedStats {
+    let by_tool = Map.new<str, ToolSavings>()
+    let budgets = Map.new<str, BudgetConfig>()
+    let by_ext = Map.new<str, BounceStats>()
+    PersistedStats {
+        pid: 9007199254740993,
+        session_start: 9223372036854775000,
+        updated_at: 1700000000300,
+        cache: CacheStats { hits: 4000000001, misses: 7, total: 4000000008, hit_rate: 0.0, files_tracked: 3000000000 },
+        savings: SavingsStats {
+            total_calls: 9000000000,
+            raw_chars: 50000000000,
+            compressed_chars: 40000000000,
+            compression_saved_chars: 10000000000,
+            dedup_saved_chars: 20000000000,
+            saved_chars: 1234567890123,
+            estimated_tokens_saved: 0,
+            by_tool: by_tool,
+        },
+        rtk: RtkStats { rewrites: 5000000000, already_wrapped: 4000000001, passthrough: 3000000002 },
+        budgets: budgets,
+        bounces: BounceSummary {
+            total_bounces: 4000000003,
+            total_wasted_chars: 5000000004,
+            by_extension: by_ext,
+        },
+    }
+}
+
+pub fn cmd_fill_fixture() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error, std.sys.IoError } {
+    let data = data_dir()
+    std.sys.Fs.make_dir_all(data)?
+    let lifetime_json = r#"{"bankedSessions":2,"calls":10,"rawChars":100,"compressedChars":40,"compressionSavedChars":5,"dedupSavedChars":7,"savedChars":60,"hits":5,"misses":1,"rtkRewrites":3,"rtkAlreadyWrapped":4,"rtkPassthrough":2,"updatedAt":1000,"totalBounces":1,"totalWastedChars":25}"#
+    std.sys.Fs.write(std.path.join(data, "lifetime.json"), std.bytes.of_str(lifetime_json))?
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let _ = db.transaction(|mut tx: bsqlite.Database| -> bool {
+        upsert_session_with_db(mut tx, fixture_session_a(), .None)?
+        upsert_session_with_db(mut tx, fixture_session_b(), .None)?
+        true
+    })?
+    let _ = mark_session_ended_at(mut db, 9007199254740993, 1700000000400)?
+    record_archive(mut db, ArchiveEntry { id: "arch-empty", command: "", size_chars: 0, created_at: 1700000000010, content_path: "" })?
+    record_archive(mut db, ArchiveEntry { id: "arch-unicode-尾", command: "seq 1 300 | grep 世界", size_chars: 5000000000, created_at: 1700000000015, content_path: "/fixture/archives/arch-unicode.txt" })?
+    record_archive(mut db, ArchiveEntry { id: "arch-large", command: large_text(), size_chars: 1234567890123, created_at: 1700000000020, content_path: "/fixture/archives/arch-large.txt" })?
+    insert_job(mut db, JobRecord {
+        job_id: "job-null",
+        pid: 77,
+        session_id: "s1",
+        command: "",
+        workdir: .None,
+        started_at: 9223372036854775001,
+        ended_at: .None,
+        exit_code: .None,
+        signal: .None,
+        state: "running",
+        log_path: "",
+    })?
+    insert_job(mut db, JobRecord {
+        job_id: "job-unicode-尾",
+        pid: 78,
+        session_id: "s2",
+        command: "echo 'héllo 世界' && sleep 1",
+        workdir: .Some("/tmp/work/日本語"),
+        started_at: 1700000000500,
+        ended_at: .Some(1700000000600),
+        exit_code: .Some(137),
+        signal: .Some("SIGKILL"),
+        state: "exited",
+        log_path: "/tmp/job-尾.log",
+    })?
+    insert_job(mut db, JobRecord {
+        job_id: "job-empty-workdir",
+        pid: 79,
+        session_id: "s1",
+        command: "",
+        workdir: .Some(""),
+        started_at: 1700000000510,
+        ended_at: .None,
+        exit_code: .None,
+        signal: .None,
+        state: "killed",
+        log_path: "",
+    })?
+    register_read_path_at(mut db, "/tmp/unicode-尾.ts", .Some("deadbeef"), 1700000000700)?
+    register_read_path_at(mut db, "/tmp/no-hash.ts", .None, 1700000000710)?
+    register_read_path_at(mut db, "/tmp/empty-hash.ts", .Some(""), 1700000000720)?
+    register_read_path_at(mut db, "", .Some("e3b0c442"), 1700000000730)?
+}
+
+pub fn cmd_init() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    bsqlite.Database.close(move db)
+}
+
+pub fn cmd_peek_jobs() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let db = bsqlite.Database.open(db_path())?
+    let result = try {
+        let rs = db.query_params("SELECT job_id FROM jobs ORDER BY job_id", [])?
+        let out = ""
+        for i in 0..rs.len() {
+            out.push(row_str(rs, i, 0)?)
+            out.push("\n")
+        }
+        out
+    }
+    bsqlite.Database.close(move db)
+    match result {
+        .Ok(out) => write_stdout(out)?,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cmd_wal_hold() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA wal_autocheckpoint=0")?
+    let _ = db.transaction(|mut tx: bsqlite.Database| -> bool {
+        insert_job(mut tx, JobRecord {
+            job_id: "blood-committed-1", pid: 11, session_id: "wal", command: "committed-1",
+            workdir: .None, started_at: 100, ended_at: .None, exit_code: .None, signal: .None,
+            state: "running", log_path: "",
+        })?
+        insert_job(mut tx, JobRecord {
+            job_id: "blood-committed-2", pid: 12, session_id: "wal", command: "committed-2",
+            workdir: .None, started_at: 101, ended_at: .None, exit_code: .None, signal: .None,
+            state: "running", log_path: "",
+        })?
+        true
+    })?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let _ = insert_job(mut db, JobRecord {
+        job_id: "blood-uncommitted", pid: 13, session_id: "wal", command: "uncommitted",
+        workdir: .None, started_at: 102, ended_at: .None, exit_code: .None, signal: .None,
+        state: "running", log_path: "",
+    })?
+    write_stdout("READY\n")?
+    let inbuf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut inbuf)?
+        if n == 0 { break }
+    }
+    let _ = db.exec("ROLLBACK")?
+}
+
+pub fn cmd_write_many() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let args = std.os.args()
+    let prefix = args[1].clone()
+    let count = std.num.parse_i64(args[2]) ?? 0
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    write_stdout("READY\n")?
+    let gate = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut gate)?
+        if n == 0 { break }
+        let text = std.text.from_utf8_lossy(gate.view_of())
+        if text.contains("\n") { break }
+    }
+    let retries = 0
+    for i in 0..count.to_u64() {
+        let done = false
+        while !done {
+            let attempt = try {
+                insert_job(mut db, JobRecord {
+                    job_id: "${prefix}-${i}",
+                    pid: 1,
+                    session_id: "parity",
+                    command: "write-many",
+                    workdir: .None,
+                    started_at: i.to_i64(),
+                    ended_at: .None,
+                    exit_code: .None,
+                    signal: .None,
+                    state: "running",
+                    log_path: "",
+                })?
+                true
+            }
+            match attempt {
+                .Ok(_) => done = true,
+                .Err(e) => {
+                    match e {
+                        bsqlite.Error.Busy => {
+                            retries = retries + 1i64
+                            std.time.sleep(std.time.millis(5))
+                        }
+                        _ => fail e,
+                    }
+                }
+            }
+        }
+        std.time.sleep(std.time.nanos(150000))
+    }
+    write_stdout("ok writes=${count} retries=${retries}\n")?
+}
+
+pub fn cmd_crash_writer() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let args = std.os.args()
+    let tag = args[1].clone()
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA wal_autocheckpoint=0")?
+    let _ = db.transaction(|mut tx: bsqlite.Database| -> bool {
+        insert_job(mut tx, JobRecord {
+            job_id: "committed-${tag}", pid: 21, session_id: "crash", command: "committed",
+            workdir: .None, started_at: 200, ended_at: .None, exit_code: .None, signal: .None,
+            state: "running", log_path: "",
+        })?
+        true
+    })?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    for i in 0..20u64 {
+        let _ = insert_job(mut db, JobRecord {
+            job_id: "uncommitted-${tag}-${i}", pid: 22, session_id: "crash", command: "uncommitted",
+            workdir: .None, started_at: 201, ended_at: .None, exit_code: .None, signal: .None,
+            state: "running", log_path: "",
+        })?
+    }
+    write_stdout("TX ${tag}\n")?
+    let inbuf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut inbuf)?
+        if n == 0 { break }
+    }
+    let _ = db.exec("ROLLBACK")?
+}
+
+priv fn median(mut samples: Vec<u64>) -> u64 {
+    samples.sort()
+    let n = samples.len()
+    samples[n / 2]
+}
+
+pub fn cmd_bench_open_read() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let args = std.os.args()
+    let count = std.num.parse_i64(args[1]) ?? 0
+    let samples: Vec<u64> = []
+    for _i in 0..count.to_u64() {
+        let timer = std.time.Timer.start()
+        let ro = bsqlite.Database.open(db_path())?
+        let ran = try { let rows = ro.query_params("SELECT pid FROM sessions ORDER BY pid LIMIT 1", [])?; let _ = rows.len(); true }
+        bsqlite.Database.close(move ro)
+        let elapsed = timer.elapsed_ns()
+        match ran {
+            .Ok(_) => samples.push(elapsed),
+            .Err(e) => fail e,
+        }
+    }
+    let med = median(mut samples)
+    write_stdout("median_ns=${med} samples=${count}\n")?
+}
+
+pub fn cmd_bench_write_tx() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let args = std.os.args()
+    let count = std.num.parse_i64(args[1]) ?? 0
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let samples: Vec<u64> = []
+    for i in 0..count.to_u64() {
+        let timer = std.time.Timer.start()
+        let _ = db.transaction(|mut tx: bsqlite.Database| -> bool {
+            insert_job(mut tx, JobRecord {
+                job_id: "bench-${i}", pid: 31, session_id: "bench", command: "bench",
+                workdir: .None, started_at: i.to_i64(), ended_at: .None, exit_code: .None,
+                signal: .None, state: "running", log_path: "",
+            })?
+            true
+        })?
+        samples.push(timer.elapsed_ns())
+    }
+    let med = median(mut samples)
+    write_stdout("median_ns=${med} samples=${count}\n")?
+}
+
+priv fn job_line(j: JobRecord) -> str {
+    "job\t${str_hex(j.job_id)}\t${j.pid}\t${str_hex(j.session_id)}\t${str_hex(j.command)}\t${opt_str_text(j.workdir)}\t${j.started_at}\t${opt_i64_text(j.ended_at)}\t${opt_i64_text(j.exit_code)}\t${opt_str_text(j.signal)}\t${str_hex(j.state)}\t${str_hex(j.log_path)}"
+}
+
+priv fn emit_session_summary(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let sessions = list_session_stats(mut db, true)?
+    let out = ""
+    for s in sessions {
+        let p = s.stats
+        out.push("session\t${p.pid}\t${opt_i64_text(s.ended_at)}\t${p.session_start}\t${p.updated_at}\t${p.cache.hits}\t${p.cache.misses}\t${p.cache.total}\t${f64_text(p.cache.hit_rate)}\t${p.cache.files_tracked}\t${p.savings.total_calls}\t${p.savings.raw_chars}\t${p.savings.compressed_chars}\t${p.savings.compression_saved_chars}\t${p.savings.dedup_saved_chars}\t${p.savings.saved_chars}\t${p.savings.estimated_tokens_saved}\t${p.rtk.rewrites}\t${p.rtk.already_wrapped}\t${p.rtk.passthrough}\t${p.bounces.total_bounces}\t${p.bounces.total_wasted_chars}\n")
+        let tool_keys: Vec<str> = []
+        for k in p.savings.by_tool.keys_view() { tool_keys.push(k.clone()) }
+        tool_keys.sort()
+        for k in tool_keys {
+            let .Some(t) = p.savings.by_tool.lookup(k) else { continue }
+            out.push("tool\t${p.pid}\t${str_hex(k)}\t${t.calls}\t${t.raw_chars}\t${t.compressed_chars}\t${t.saved_chars}\n")
+        }
+        let budget_keys: Vec<str> = []
+        for k in p.budgets.keys_view() { budget_keys.push(k.clone()) }
+        budget_keys.sort()
+        for k in budget_keys {
+            let .Some(b) = p.budgets.lookup(k) else { continue }
+            out.push("budget\t${p.pid}\t${str_hex(k)}\t${f64_text(b.max_lines)}\t${f64_text(b.head_lines)}\t${f64_text(b.tail_lines)}\t")
+            match b.max_chars {
+                .Some(mc) => out.push(f64_text(mc)),
+                .None => out.push("N"),
+            }
+            out.push("\n")
+        }
+        let bounce_keys: Vec<str> = []
+        for k in p.bounces.by_extension.keys_view() { bounce_keys.push(k.clone()) }
+        bounce_keys.sort()
+        for k in bounce_keys {
+            let .Some(b) = p.bounces.by_extension.lookup(k) else { continue }
+            out.push("bounce\t${p.pid}\t${str_hex(k)}\t${b.total_reads}\t${b.bounces}\t${b.wasted_chars}\n")
+        }
+    }
+    let live = list_session_stats(mut db, false)?
+    for s in live {
+        out.push("live\t${s.stats.pid}\n")
+    }
+    let lt = get_lifetime_stats(mut db)?
+    out.push("lifetime\t${lt.banked_sessions}\t${lt.calls}\t${lt.raw_chars}\t${lt.compressed_chars}\t${lt.compression_saved_chars}\t${lt.dedup_saved_chars}\t${lt.saved_chars}\t${lt.hits}\t${lt.misses}\t${lt.rtk_rewrites}\t${lt.rtk_already_wrapped}\t${lt.rtk_passthrough}\t${lt.updated_at}\t${lt.total_bounces}\t${lt.total_wasted_chars}\n")
+    let archives = list_archives(mut db)?
+    for a in archives {
+        out.push("archive\t${str_hex(a.id)}\t${a.command.len}\t${a.size_chars}\t${a.created_at}\t${str_hex(a.content_path)}\n")
+    }
+    let atot = archive_stats(mut db)?
+    out.push("atot\t${atot.count}\t${atot.total_chars}\n")
+    let jobs = list_jobs(mut db, .None)?
+    for j in jobs {
+        out.push(job_line(j))
+        out.push("\n")
+    }
+    let running = list_running_jobs(mut db)?
+    for j in running {
+        out.push("running\t${str_hex(j.job_id)}\n")
+    }
+    let filtered = list_jobs(mut db, .Some("s1"))?
+    for j in filtered {
+        out.push("sessjob\t${str_hex(j.job_id)}\n")
+    }
+    let before = list_jobs_ended_before(mut db, 1700000000550)?
+    for j in before {
+        out.push("endedbefore\t${str_hex(j.job_id)}\n")
+    }
+    match get_job(mut db, "job-null")? {
+        .Some(_) => out.push("getjob\tjob-null\tfound\n"),
+        .None => out.push("getjob\tjob-null\tmissing\n"),
+    }
+    match get_job(mut db, "missing")? {
+        .Some(_) => out.push("getjob\tmissing\tfound\n"),
+        .None => out.push("getjob\tmissing\tmissing\n"),
+    }
+    write_stdout(out)?
+}
+
+pub fn cmd_api_summary() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    emit_session_summary(mut db)?
+}
+
+
+pub fn cmd_selftest_ops() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    insert_job(mut db, JobRecord {
+        job_id: "selftest-tmp", pid: 99, session_id: "selftest", command: "selftest",
+        workdir: .Some(""), started_at: 1, ended_at: .None, exit_code: .None, signal: .None,
+        state: "running", log_path: "",
+    })?
+    update_job_state(mut db, "selftest-tmp", JobUpdate {
+        state: "running",
+        ended_at: unset_i64(),
+        exit_code: unset_i64(),
+        signal: unset_str(),
+    })?
+    update_job_state(mut db, "selftest-tmp", JobUpdate {
+        state: "lost",
+        ended_at: null_i64(),
+        exit_code: null_i64(),
+        signal: null_str(),
+    })?
+    let _ = get_job(mut db, "selftest-tmp")?
+    delete_job(mut db, "selftest-tmp")?
+    delete_archive(mut db, "selftest-missing")?
+}
+
+pub fn cmd_commit_loop() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let args = std.os.args()
+    let tag = args[1].clone()
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA wal_autocheckpoint=100")?
+    write_stdout("READY\n")?
+    let i: i64 = 0
+    while i < 1000000 {
+        insert_job(mut db, JobRecord {
+            job_id: "${tag}-${i}",
+            pid: 41,
+            session_id: "crashloop",
+            command: "crash-loop",
+            workdir: .None,
+            started_at: i,
+            ended_at: .None,
+            exit_code: .None,
+            signal: .None,
+            state: "running",
+            log_path: "",
+        })?
+        i = i + 1
+    }
+}
+
+priv fn push_job_step(mut out: str, mut db: bsqlite.Database, label: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match get_job(mut db, "op1")? {
+        .Some(j) => {
+            out.push("step\t${label}\t")
+            out.push(job_line(j))
+            out.push("\n")
+        }
+        .None => {
+            out.push("step\t${label}\tmissing\n")
+        }
+    }
+}
+
+pub fn cmd_job_ops() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    insert_job(mut db, JobRecord {
+        job_id: "op1",
+        pid: 55,
+        session_id: "jobs-op",
+        command: "cmd-尾",
+        workdir: .Some("/w"),
+        started_at: 10,
+        ended_at: .Some(111),
+        exit_code: .Some(7),
+        signal: .Some("SIGTERM"),
+        state: "running",
+        log_path: "/tmp/op1.log",
+    })?
+    let out = ""
+    push_job_step(mut out, mut db, "after_insert")?
+    update_job_state(mut db, "op1", JobUpdate {
+        state: "exited",
+        ended_at: unset_i64(),
+        exit_code: unset_i64(),
+        signal: unset_str(),
+    })?
+    push_job_step(mut out, mut db, "state_only")?
+    update_job_state(mut db, "op1", JobUpdate {
+        state: "killed",
+        ended_at: null_i64(),
+        exit_code: unset_i64(),
+        signal: null_str(),
+    })?
+    push_job_step(mut out, mut db, "null_ended_signal")?
+    update_job_state(mut db, "op1", JobUpdate {
+        state: "running",
+        ended_at: some_i64(333),
+        exit_code: some_i64(9),
+        signal: some_str("SIGUSR1"),
+    })?
+    push_job_step(mut out, mut db, "set_all")?
+    update_job_state(mut db, "op1", JobUpdate {
+        state: "exited",
+        ended_at: unset_i64(),
+        exit_code: null_i64(),
+        signal: unset_str(),
+    })?
+    push_job_step(mut out, mut db, "mixed_unset_null")?
+    delete_job(mut db, "op1")?
+    push_job_step(mut out, mut db, "after_delete")?
+    delete_job(mut db, "op1")?
+    out.push("deleted_again\tok\n")
+    write_stdout(out)?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 0 { return }
+    let cmd = args[0]
+    if cmd == "init" { cmd_init()? }
+    else if cmd == "dump" { cmd_dump()? }
+    else if cmd == "fill-fixture" { cmd_fill_fixture()? }
+    else if cmd == "api-summary" { cmd_api_summary()? }
+    else if cmd == "peek-jobs" { cmd_peek_jobs()? }
+    else if cmd == "wal-hold" { cmd_wal_hold()? }
+    else if cmd == "write-many" { cmd_write_many()? }
+    else if cmd == "crash-writer" { cmd_crash_writer()? }
+    else if cmd == "bench-open-read" { cmd_bench_open_read()? }
+    else if cmd == "bench-write-tx" { cmd_bench_write_tx()? }
+    else if cmd == "selftest-ops" { cmd_selftest_ops()? }
+    else if cmd == "commit-loop" { cmd_commit_loop()? }
+    else if cmd == "job-ops" { cmd_job_ops()? }
+    else { fail bsqlite.Error.Usage }
+}

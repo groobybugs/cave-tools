@@ -1,0 +1,288 @@
+namespace host
+
+pub const BLOOD_USAGE: str = "Usage: cave-tools-blood [mcp|--version|run [options] -- <command>|detach --log PATH [--cwd DIR] -- <command>]"
+
+fn push_bool(mut out: std.bytes.Bytes, value: bool) {
+    if value {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+fn run_result_json(result: RunResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"ok\":true,\"result\":{\"stdout\":")
+    std.json.push_str(mut out, result.stdout)
+    out.push_str(",\"stderr\":")
+    std.json.push_str(mut out, result.stderr)
+    out.push_str(",\"output\":")
+    std.json.push_str(mut out, result.output)
+    out.push_str(",\"exitCode\":")
+    match result.exit_code {
+        .Some(code) => out.push_i64(code),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"signal\":")
+    match result.signal {
+        .Some(sig) => std.json.push_str(mut out, sig),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"timedOut\":")
+    push_bool(mut out, result.timed_out)
+    out.push_str(",\"stdoutTruncated\":")
+    push_bool(mut out, result.stdout_truncated)
+    out.push_str(",\"stderrTruncated\":")
+    push_bool(mut out, result.stderr_truncated)
+    out.push_str("}}\n")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn error_json(message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 32)
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}\n")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn pid_json(pid: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(48)
+    out.push_str("{\"ok\":true,\"pid\":")
+    out.push_u64(pid.to_u64())
+    out.push_str("}\n")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn write_out_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+}
+
+fn parse_i64_opt(text: str) -> Option<i64> {
+    try {
+        std.Option.Some(std.num.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } => std.Option.None,
+        std.Overflow { .. } => std.Option.None,
+    }
+}
+
+fn parse_u64_opt(text: str) -> Option<u64> {
+    try {
+        std.Option.Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => std.Option.None,
+        std.Overflow { .. } => std.Option.None,
+    }
+}
+
+fn cli_run(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Clock,
+} {
+    let opts = options()
+    let command = ""
+    let have_command = false
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            i += 1
+            let parts = Vec.new<str>()
+            while i < args.len() {
+                parts.push(args[i].clone())
+                i += 1
+            }
+            command = std.text.join(parts, " ")
+            have_command = true
+        } else if arg == "--cwd" || arg == "--shell" || arg == "--stdin" || arg == "--stdin-file" ||
+            arg == "--timeout-ms" || arg == "--max-bytes" || arg == "--max-lines" ||
+            arg == "--force-kill-after-ms" || arg == "--cancel-after-ms" {
+            if i + 1 >= args.len() {
+                write_out_line(error_json("missing value for $arg"))
+                return 1
+            }
+            let value = args[i + 1].clone()
+            if arg == "--cwd" {
+                opts.cwd = value
+            } else if arg == "--shell" {
+                opts.shell = value
+            } else if arg == "--stdin" {
+                opts.stdin_bytes = .Some(std.bytes.of_str(value))
+            } else if arg == "--stdin-file" {
+                let loaded = try {
+                    std.Result<Vec<u8>, std.sys.IoError>.Ok(std.sys.Fs.read(value)?)
+                } catch {
+                    e => std.Result<Vec<u8>, std.sys.IoError>.Err(e),
+                }
+                match loaded {
+                    .Ok(bytes) => opts.stdin_bytes = .Some(bytes),
+                    .Err(error) => {
+                        let message = match error {
+                            std.sys.IoError { kind, path: _ } => kind.message(),
+                        }
+                        write_out_line(error_json("failed to read $arg $value: $message"))
+                        return 1
+                    },
+                }
+            } else if arg == "--timeout-ms" {
+                match parse_i64_opt(value) {
+                    .Some(n) => opts.timeout_ms = n,
+                    .None => {
+                        write_out_line(error_json("invalid value for $arg: $value"))
+                        return 1
+                    },
+                }
+            } else if arg == "--max-bytes" {
+                match parse_u64_opt(value) {
+                    .Some(n) => opts.max_bytes = n,
+                    .None => {
+                        write_out_line(error_json("invalid value for $arg: $value"))
+                        return 1
+                    },
+                }
+            } else if arg == "--max-lines" {
+                match parse_u64_opt(value) {
+                    .Some(n) => opts.max_lines = n,
+                    .None => {
+                        write_out_line(error_json("invalid value for $arg: $value"))
+                        return 1
+                    },
+                }
+            } else if arg == "--force-kill-after-ms" {
+                match parse_u64_opt(value) {
+                    .Some(n) => opts.force_kill_after_ms = n,
+                    .None => {
+                        write_out_line(error_json("invalid value for $arg: $value"))
+                        return 1
+                    },
+                }
+            } else if arg == "--cancel-after-ms" {
+                match parse_i64_opt(value) {
+                    .Some(n) => opts.cancel_after_ms = n,
+                    .None => {
+                        write_out_line(error_json("invalid value for $arg: $value"))
+                        return 1
+                    },
+                }
+            }
+            i += 2
+        } else {
+            write_out_line(error_json("unknown option: $arg"))
+            return 1
+        }
+    }
+    if !have_command {
+        write_out_line(error_json("missing command after --"))
+        return 1
+    }
+    let result = try {
+        std.Result<RunResult, RunError>.Ok(run_command(command, opts)?)
+    } catch {
+        RunError { message } => std.Result<RunResult, RunError>.Err(RunError { message }),
+    }
+    match result {
+        .Ok(value) => {
+            write_out_line(run_result_json(value))
+            0
+        },
+        .Err(error) => {
+            write_out_line(error_json(error.message))
+            1
+        },
+    }
+}
+
+fn cli_detach(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Process,
+} {
+    let log_path = ""
+    let cwd = ""
+    let shell = ""
+    let command = ""
+    let have_command = false
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            i += 1
+            let parts = Vec.new<str>()
+            while i < args.len() {
+                parts.push(args[i].clone())
+                i += 1
+            }
+            command = std.text.join(parts, " ")
+            have_command = true
+        } else if arg == "--log" || arg == "--cwd" || arg == "--shell" {
+            if i + 1 >= args.len() {
+                write_out_line(error_json("missing value for $arg"))
+                return 1
+            }
+            let value = args[i + 1].clone()
+            if arg == "--log" {
+                log_path = value
+            } else if arg == "--cwd" {
+                cwd = value
+            } else {
+                shell = value
+            }
+            i += 2
+        } else {
+            write_out_line(error_json("unknown option: $arg"))
+            return 1
+        }
+    }
+    if log_path == "" {
+        write_out_line(error_json("missing --log"))
+        return 1
+    }
+    if !have_command {
+        write_out_line(error_json("missing command after --"))
+        return 1
+    }
+    let spec = DetachSpec { command, cwd, shell, log_path }
+    let result = try {
+        std.Result<u32, RunError>.Ok(spawn_detached(spec)?)
+    } catch {
+        RunError { message } => std.Result<u32, RunError>.Err(RunError { message }),
+    }
+    match result {
+        .Ok(pid) => {
+            write_out_line(pid_json(pid))
+            0
+        },
+        .Err(error) => {
+            write_out_line(error_json(error.message))
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            return mcp_main()
+        }
+        let first = args[0]
+        if first == "mcp" {
+            return mcp_main()
+        }
+        if first == "--version" {
+            write_out_line("cave-tools-blood $VERSION\n")
+            return 0
+        }
+        if first == "run" {
+            return cli_run(args)
+        }
+        if first == "detach" {
+            return cli_detach(args)
+        }
+        std.sys.Stdio.eprintln(BLOOD_USAGE)
+        2
+    }
+}

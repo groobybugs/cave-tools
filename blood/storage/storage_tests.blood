@@ -1,0 +1,119 @@
+namespace storage
+
+test "schema and pragmas match reference" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("storage-schema")?
+    defer tmp.close_quiet()
+    let db = open_db_at(std.path.join(tmp.path(), "test.db"))?
+    defer bsqlite.Database.close(move db)
+    assert pragma_text(mut db, "PRAGMA journal_mode")? == "wal"
+    assert pragma_i64(mut db, "PRAGMA synchronous")? == 1
+    assert pragma_i64(mut db, "PRAGMA busy_timeout")? == 5000
+    assert pragma_i64(mut db, "PRAGMA user_version")? == 0
+    let tables = db.query_params("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", [])?
+    assert tables.len() == 8
+    assert row_str(tables, 0, 0)? == "archive_meta"
+    assert row_str(tables, 7, 0)? == "tool_stats"
+    let indexes = db.query_params("SELECT name FROM sqlite_schema WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name", [])?
+    assert indexes.len() == 3
+    }
+}
+
+test "session archive and job roundtrip" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("storage-roundtrip")?
+    defer tmp.close_quiet()
+    let db = open_db_at(std.path.join(tmp.path(), "test.db"))?
+    defer bsqlite.Database.close(move db)
+    let by_tool = Map.new<str, ToolSavings>()
+    by_tool.insert("cave__read", ToolSavings { calls: 5, raw_chars: 500, compressed_chars: 200, saved_chars: 300 })
+    by_tool.insert("", ToolSavings { calls: 0, raw_chars: 0, compressed_chars: 0, saved_chars: 0 })
+    by_tool.insert("工具", ToolSavings { calls: 1, raw_chars: 2, compressed_chars: 3, saved_chars: 4 })
+    let budgets = Map.new<str, BudgetConfig>()
+    budgets.insert("cave__read", BudgetConfig { max_lines: 2000.0, head_lines: 800.0, tail_lines: 800.0, max_chars: .Some(4000.0) })
+    budgets.insert("工具", BudgetConfig { max_lines: 12.7, head_lines: 2.5, tail_lines: 1.25, max_chars: .Some(-5.5) })
+    let by_ext = Map.new<str, BounceStats>()
+    by_ext.insert(".ts", BounceStats { total_reads: 2, bounces: 1, wasted_chars: 25 })
+    let stats = PersistedStats {
+        pid: 101,
+        session_start: 1700000000100,
+        updated_at: 1700000000200,
+        cache: CacheStats { hits: 3, misses: 1, total: 4, hit_rate: 0.75, files_tracked: 2 },
+        savings: SavingsStats {
+            total_calls: 9, raw_chars: 900, compressed_chars: 400,
+            compression_saved_chars: 300, dedup_saved_chars: 200, saved_chars: 500,
+            estimated_tokens_saved: 125, by_tool: by_tool,
+        },
+        rtk: RtkStats { rewrites: 2, already_wrapped: 1, passthrough: 3 },
+        budgets: budgets,
+        bounces: BounceSummary { total_bounces: 1, total_wasted_chars: 25, by_extension: by_ext },
+    }
+    upsert_session_with_db(mut db, stats, .None)?
+    let rows = list_session_stats(mut db, true)?
+    assert rows.len() == 1
+    let got = rows[0].stats
+    assert got.pid == 101
+    assert got.cache.total == 4 && got.cache.hit_rate == 0.75
+    assert got.savings.estimated_tokens_saved == 125
+    let .Some(uni_tool) = got.savings.by_tool.lookup("工具") else { fail bsqlite.Error.Mismatch }
+    assert uni_tool.calls == 1
+    let .Some(empty_tool) = got.savings.by_tool.lookup("") else { fail bsqlite.Error.Mismatch }
+    assert empty_tool.saved_chars == 0
+    let .Some(cfg) = got.budgets.lookup("工具") else { fail bsqlite.Error.Mismatch }
+    assert cfg.max_lines == 12.7 && cfg.head_lines == 2.5
+    assert cfg.max_chars is .Some
+    assert list_session_stats(mut db, false)?.len() == 1
+    assert mark_session_ended_at(mut db, 101, 1700000000400)?
+    assert !(mark_session_ended_at(mut db, 101, 1700000000999)?)
+    assert list_session_stats(mut db, false)?.len() == 0
+    let live = list_session_stats(mut db, true)?
+    assert live[0].ended_at is .Some
+    let lt = get_lifetime_stats(mut db)?
+    assert lt.banked_sessions == 1 && lt.calls == 9 && lt.saved_chars == 500
+
+    record_archive(mut db, ArchiveEntry { id: "a1", command: "seq 1 3", size_chars: 12, created_at: 10, content_path: "/tmp/a1.txt" })?
+    record_archive(mut db, ArchiveEntry { id: "a2", command: "", size_chars: 0, created_at: 20, content_path: "" })?
+    let archives = list_archives(mut db)?
+    assert archives.len() == 2 && archives[0].id == "a2"
+    let atot = archive_stats(mut db)?
+    assert atot.count == 2 && atot.total_chars == 12
+    delete_archive(mut db, "a2")?
+    assert archive_stats(mut db)?.count == 1
+
+    insert_job(mut db, JobRecord {
+        job_id: "j1", pid: 7, session_id: "s1", command: "sleep 1", workdir: .None,
+        started_at: 100, ended_at: .None, exit_code: .None, signal: .None,
+        state: "running", log_path: "",
+    })?
+    insert_job(mut db, JobRecord {
+        job_id: "j2", pid: 8, session_id: "s2", command: "", workdir: .Some(""),
+        started_at: 200, ended_at: .Some(300), exit_code: .Some(137), signal: .Some("SIGKILL"),
+        state: "exited", log_path: "/tmp/j2.log",
+    })?
+    let jobs = list_jobs(mut db, .None)?
+    assert jobs.len() == 2 && jobs[0].job_id == "j2"
+    assert jobs[0].workdir is .Some
+    assert list_running_jobs(mut db)?.len() == 1
+    assert list_jobs(mut db, .Some("s1"))?.len() == 1
+    assert list_jobs_ended_before(mut db, 150)?.len() == 0
+    assert list_jobs_ended_before(mut db, 250)?.len() == 1
+    update_job_state(mut db, "j2", JobUpdate {
+        state: "killed",
+        ended_at: unset_i64(),
+        exit_code: unset_i64(),
+        signal: unset_str(),
+    })?
+    let .Some(j2) = get_job(mut db, "j2")? else { fail bsqlite.Error.Mismatch }
+    assert j2.state == "killed" && j2.exit_code is .Some && j2.signal is .Some
+    update_job_state(mut db, "j2", JobUpdate {
+        state: "lost",
+        ended_at: null_i64(),
+        exit_code: null_i64(),
+        signal: null_str(),
+    })?
+    let .Some(j2b) = get_job(mut db, "j2")? else { fail bsqlite.Error.Mismatch }
+    assert j2b.ended_at is .None && j2b.exit_code is .None && j2b.signal is .None
+    delete_job(mut db, "j1")?
+    assert get_job(mut db, "j1")? is .None
+    }
+}
