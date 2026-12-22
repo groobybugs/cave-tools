@@ -14,7 +14,7 @@ import (
 // Tool is the cave__bash_start MCP definition.
 var Tool = types.ToolDefinition{
 	Name:        "cave__bash_start",
-	Description: "Start a long command (builds, tests, installs) detached when its final output should be compressed; returns a jobId and log path immediately. Use native background shell for servers/watchers. Continue other work when notifications are enabled; otherwise poll cave__bash_status with jobId and wait<=60 (returns on exit). Stop with cave__bash_stop; never sleep-poll.",
+	Description: "Start a long command (builds, tests, installs) detached when parallelizing or surviving restarts and its final output should be compressed; returns a jobId and log path immediately. Use cave__bash (timeout<=600s) when waiting sequentially without parallel work, or native background shell for servers/watchers. Continue other work when notifications are enabled; otherwise poll cave__bash_status with jobId and wait<=300 (returns on exit). Stop with cave__bash_stop; never sleep-poll.",
 	InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run detached"},"description":{"type":"string","description":"5-10 word summary"},"workdir":{"type":"string","description":"Use instead of cd"}},"required":["command","description"]}`),
 	Handler:     handle,
 }
@@ -74,6 +74,6 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 		"pid: " + strconv.FormatInt(job.Pid, 10) + "\n" +
 		"logPath: " + job.LogPath + "\n" +
 		"\n" +
-		"With notifications enabled, continue other work. Blocked or no notifications? Poll with cave__bash_status { \"jobId\": \"" + job.JobID + "\", \"wait\": 60 } — wait returns on exit. Use tail_lines=0 for status only, or reuse next_cursor for new output only. Stop with cave__bash_stop."
+		"With notifications enabled, continue other work. Blocked or no notifications? Poll with cave__bash_status { \"jobId\": \"" + job.JobID + "\", \"wait\": 300 } — wait returns on exit. Use tail_lines=0 for status only, or reuse next_cursor for new output only. Stop with cave__bash_stop."
 	return types.ToolResult{Content: []types.Content{types.Text(text)}}, nil
 }

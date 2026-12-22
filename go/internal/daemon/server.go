@@ -8,6 +8,7 @@ package daemon
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -78,6 +79,7 @@ type daemonRequest struct {
 	Tool            json.RawMessage `json:"tool"`
 	Args            json.RawMessage `json:"args"`
 	Ctx             *callRequest    `json:"ctx"`
+	TargetID        json.RawMessage `json:"targetId"`
 }
 
 // daemonReply is one NDJSON reply. Error is a pointer so an empty error string
@@ -303,6 +305,7 @@ func (s *daemonServer) handleConn(conn net.Conn) {
 	clientID := "c" + randomHex(6)
 	var stateMu sync.Mutex
 	var clientPid *int
+	inFlightCancels := make(map[string]context.CancelFunc)
 	// Explicit CLI --session opt-in (same-uid trust): stable cli:<id> keys.
 	sessionNamespace := ""
 	var writeMu sync.Mutex
@@ -377,6 +380,13 @@ func (s *daemonServer) handleConn(conn net.Conn) {
 				SessionNamespace: namespace,
 			}
 			args := decodeArgs(req.Args)
+			callCtx, cancel := context.WithCancel(runtime.WithKillOnCancel(context.Background()))
+			key := string(bytes.TrimSpace(req.ID))
+			if key != "" {
+				stateMu.Lock()
+				inFlightCancels[key] = cancel
+				stateMu.Unlock()
+			}
 
 			s.mu.Lock()
 			s.inFlight++
@@ -387,6 +397,12 @@ func (s *daemonServer) handleConn(conn net.Conn) {
 			s.mu.Unlock()
 			go func() {
 				defer func() {
+					if key != "" {
+						stateMu.Lock()
+						delete(inFlightCancels, key)
+						stateMu.Unlock()
+					}
+					cancel()
 					s.mu.Lock()
 					s.inFlight--
 					s.touchIdleLocked()
@@ -394,7 +410,7 @@ func (s *daemonServer) handleConn(conn net.Conn) {
 				}()
 				var result types.ToolResult
 				var callErr error
-				runtime.RunWithContext(context.Background(), call, func(ctx context.Context) struct{} {
+				runtime.RunWithContext(callCtx, call, func(ctx context.Context) struct{} {
 					result, callErr = s.callTool(ctx, tool, args, call)
 					return struct{}{}
 				})
@@ -404,6 +420,21 @@ func (s *daemonServer) handleConn(conn net.Conn) {
 				}
 				reply(daemonReply{ID: req.ID, Result: result})
 			}()
+		case "cancel":
+			targetKey := string(bytes.TrimSpace(req.TargetID))
+			stateMu.Lock()
+			cancel := inFlightCancels[targetKey]
+			stateMu.Unlock()
+			found := cancel != nil
+			if found {
+				cancel()
+			}
+			if len(bytes.TrimSpace(req.ID)) > 0 {
+				reply(daemonReply{ID: req.ID, Result: struct {
+					OK        bool `json:"ok"`
+					Cancelled bool `json:"cancelled"`
+				}{OK: true, Cancelled: found}})
+			}
 		default:
 			replyError(req.ID, "unknown method: "+requestValueString(req.Method))
 		}

@@ -1662,6 +1662,7 @@ function installKiroRules() {
 
 const CURSOR_JOB_HOOK_REF = 'cursor-job-notify.mjs';
 const CURSOR_JOB_HOOK_TIMEOUT_SEC = 5;
+const CURSOR_JOB_HOOK_EVENTS = ['postToolUse', 'beforeSubmitPrompt', 'sessionStart'];
 
 function buildCursorJobHook(nodeBin) {
   const jobScript = path.join(REPO_ROOT, 'scripts', CURSOR_JOB_HOOK_REF);
@@ -1743,7 +1744,7 @@ function installCursorHooks() {
     log(`skip (invalid hooks structure): ${hooksPath} — leaving existing file unchanged`);
     return;
   }
-  for (const event of ['postToolUse', 'sessionStart']) {
+  for (const event of CURSOR_JOB_HOOK_EVENTS) {
     if (parsed.hooks[event] !== undefined && !Array.isArray(parsed.hooks[event])) {
       log(`skip (invalid ${event} structure): ${hooksPath} — leaving existing file unchanged`);
       return;
@@ -1754,7 +1755,7 @@ function installCursorHooks() {
   if (!parsed.hooks || typeof parsed.hooks !== 'object' || Array.isArray(parsed.hooks)) {
     parsed.hooks = {};
   }
-  for (const event of ['postToolUse', 'sessionStart']) {
+  for (const event of CURSOR_JOB_HOOK_EVENTS) {
     if (!Array.isArray(parsed.hooks[event])) parsed.hooks[event] = [];
     const list = parsed.hooks[event];
     const grouped = list.some((entry) => entry && typeof entry === 'object' && Array.isArray(entry.hooks));

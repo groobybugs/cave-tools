@@ -21,35 +21,38 @@ const VISIBLE = [
 ];
 
 const ROUTING = [
-  'Prefer `cave__read` over built-in read', '`cave__grep`/`cave__find`/`cave__ls` over shell search/list',
+  'Use `cave__read`/`cave__grep`/`cave__find`/`cave__ls`/`cave__websearch`/`cave__webfetch` over built-ins',
   'Read before edit', '`cave__edit` edits', '`cave__read` line_numbers=true',
   '`cave__apply_patch` multi-file', '`cave__invalidate` after outside edits',
-  'Web: `cave__websearch`/`cave__webfetch`', 'CLI: `cave-tools status`', 'never assume unlisted helpers',
-  'Never double-wrap rtk in `cave__bash`', 'explicitly start long runs via `cave__bash_start`',
-  'continue until blocked', '`cave__bash_status` (wait<=60s)', 'if blocked/unnotified',
+  'CLI: `cave-tools status`',
+  'Never double-wrap rtk in `cave__bash`', '`cave__bash_start` long runs',
+  'seq `cave__bash` timeout<=600s', 'parallel `cave__bash_start`',
+  "native-bg (wake+compressed) `cave-tools bash -- '<cmd>'`",
+  '`cave__bash_status` (wait<=300s, MCP `notifications/progress` keepalive)',
+  'only if blocked/unnotified',
   'stop `cave__bash_stop`', 'no sleep-poll',
 ];
 
 const MATRIX = {
   generic: {
-    shell: ['this host does not compress native shell output', '`cave__bash`; MCP down:', "`cave-tools bash -- '<cmd>'`", 'native interactive/streaming', 'built-ins fallback'],
-    jobs: ['no host notifications', '`cave-tools jobs` fallback if MCP down'],
+    shell: ['unfiltered native', 'interactive/streaming', 'built-ins fallback'],
+    jobs: ['MCP piggyback next `cave__*`', '`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`', '`CAVE_TOOLS_ORCA_NOTIFY=1`', '`cave-tools jobs`'],
   },
   codex: {
-    shell: ['`cave__bash` (native output unfiltered)', "`cave-tools bash -- '<cmd>'`"],
-    jobs: ['PostToolUse <=9m', 'UserPromptSubmit recovers next prompt', 'no idle wake', '`cave-tools jobs` fallback', '`CAVE_TOOLS_JOB_NOTIFY=off|failures`'],
+    shell: ['native output unfiltered'],
+    jobs: ['PostToolUse <=9m + next prompt', 'redacted', 'piggyback next `cave__*`', '`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`', 'no idle wake', '`cave-tools jobs`'],
   },
   claude: {
-    shell: ['native Bash default (PostToolUse CLI filter)', 'RTK/guaranteed failure compression', "`cave-tools bash -- '<cmd>'`"],
-    jobs: ['Claude Tasks only Go server with Tasks', '`CAVE_TOOLS_TASKS!=0`', 'no idle wake'],
+    shell: ['native Bash default (PostToolUse CLI filter)', 'RTK/failure: `cave__bash`'],
+    jobs: ['Claude Tasks only Go server Tasks', '`CAVE_TOOLS_TASKS!=0`', 'piggyback next `cave__*`', '`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`'],
   },
   opencode: {
-    shell: ['native shell is the default', 'RTK/guaranteed failure compression', "`cave-tools bash -- '<cmd>'`"],
-    jobs: ['plugin injects summaries next context (wait 0)', '`CAVE_TOOLS_JOB_NOTIFY=off|failures`'],
+    shell: ['native shell default filtered', 'RTK/failure: `cave__bash`'],
+    jobs: ['plugin next-context (wait 0)', 'V2 idle wake `session.synthetic`', 'redacted', 'piggyback next `cave__*`', '`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`'],
   },
   cursor: {
-    shell: ['`cave__bash` (native output unfiltered)', "`cave-tools bash -- '<cmd>'`"],
-    jobs: ['postToolUse/sessionStart notify MCP:cave__bash_start next turn/context, no idle wake', '`cave-tools jobs` fallback'],
+    shell: ['native output unfiltered'],
+    jobs: ['postToolUse/sessionStart/beforeSubmitPrompt drain redacted', 'piggyback next `cave__*`', '`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`', 'no idle wake', '`cave-tools jobs`'],
   },
 };
 
@@ -118,6 +121,9 @@ for (const mode of ['hint', 'enforce', 'strict', 'off']) {
   assert.match(rendered, /expected_hash\/expected_range_checksum/, `${mode}: hash proof rule`);
   assert.match(rendered, /no Plan Mode writes/, `${mode}: plan-mode protection`);
   assert.match(rendered, /^- Claude:.*unfiltered: `cave__bash`/m, `${mode}: unfiltered hosts use cave__bash`);
+  assert.match(rendered, /seq `cave__bash` timeout<=600s or `cave__bash_start`/, `${mode}: sequential vs background routing`);
+  assert.match(rendered, /`CAVE_TOOLS_JOB_PIGGYBACK=auto\|1\|0`/, `${mode}: piggyback control`);
+  assert.match(rendered, /`cave__bash_status` wait<=300s/, `${mode}: wait<=300s`);
   assert.doesNotMatch(rendered, /cave__compress|cave__configure|cave__status/, `${mode}: no hidden helpers`);
   for (const other of ['hint', 'enforce', 'strict']) {
     if (other === mode) assert.match(rendered, new RegExp(`\\*\\*${other}\\*\\*`), `${mode}: keeps active row`);
@@ -133,6 +139,16 @@ const repoBlock = renderGuidance('repo');
 assert.ok(repoBlock.startsWith('<!-- cave-tools-begin -->\n'), 'repo: marker begin');
 assert.ok(repoBlock.endsWith('<!-- cave-tools-end -->\n'), 'repo: marker end');
 assert.doesNotMatch(repoBlock, HIDDEN_HELPERS, 'repo: no hidden helpers');
+for (const phrase of [
+  'OpenCode next context + V2 idle wake (`session.synthetic`)',
+  'Cursor CLI postToolUse/sessionStart/beforeSubmitPrompt',
+  '`CAVE_TOOLS_JOB_NOTIFY_OUTPUT=off|failures` (default all)',
+  '`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`',
+  '`CAVE_TOOLS_ORCA_NOTIFY=1`',
+  '`notifications/progress` keepalive',
+  'sequential waits use `cave__bash` (`timeout<=600s`)',
+  "in native background (native idle wake + compressed output)",
+]) assert.ok(repoBlock.includes(phrase), `repo: missing ${phrase}`);
 assert.equal(renderGuidanceBody('claude'), renderGuidance('claude').replace('<!-- cave-tools-begin -->\n', '').replace('<!-- cave-tools-end -->\n', '').trimEnd(), 'guidance body strips outer markers');
 
 function extractRegion(text, begin, end, label) {

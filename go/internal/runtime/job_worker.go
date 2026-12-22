@@ -125,6 +125,8 @@ func (w *jobWorker) finish(exitCode *int64, signal *string, workerErr error) int
 	marker += "]\n"
 	w.appendLog(marker)
 
+	notifyOrcaJobDone(w.jobID, w.logPath, exitCode, signal)
+
 	if exitCode == nil {
 		w.exitCode = 1
 		return w.exitCode

@@ -27,7 +27,11 @@ import { dirname, join } from 'node:path';
 import { existsSync, unlinkSync, readFileSync, lstatSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { registerJob, drainJobs } from './job-notify.mjs';
+import * as jobNotify from './job-notify.mjs';
+
+const { registerJob, drainJobs } = jobNotify;
+const hasPendingJobs = jobNotify.hasPendingJobs;
+const watchSessionJobs = jobNotify.watchSessionJobs;
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -127,12 +131,12 @@ function readRegistryEntries() {
 
 function reinforcementLine(mode) {
   const base = 'CAVE-TOOLS MODE ACTIVE (' + mode + '). ' +
-    'Prefer cave__read/cave__grep/cave__find/cave__ls. ' +
-    'Native shell is the default (filtered); cave__bash for RTK pre-rewrite or guaranteed failure compression; MCP down: cave-tools bash -- \'<cmd>\'; no double-wrap rtk. ' +
-    'Jobs: cave__bash_start long runs; plugin injects summaries next context (wait 0); CAVE_TOOLS_JOB_NOTIFY=off|failures; poll cave__bash_status wait<=60s if blocked/unnotified; cave__bash_stop; no sleep-poll. ' +
-    '[cave: full output … at <path>]: cave__read/grep path; do not re-run. Unfiltered: cave-tools raw <cmd>. ' +
-    'CLI: cave-tools status. Read before edits. ' +
-    'cave__edit explicit file_path/old_string/new_string (never infer target); medium+ cave__read line_numbers=true + expected_hash/expected_range_checksum; delete/insert_before. ' +
+    'Prefer cave__*. ' +
+    'Native shell default (filtered); cave__bash for RTK/failure; MCP down: cave-tools bash -- \'<cmd>\'; no double-wrap rtk. ' +
+    'Jobs: cave__bash_start long runs; seq cave__bash timeout<=600s; plugin next-context summaries (wait 0); V2 idle wake; piggyback next cave__* (CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0); cave__bash_status wait<=300s (progress keepalive) if blocked/unnotified; cave__bash_stop; no sleep-poll. ' +
+    '[cave: full output … at <path>]: cave__read/grep path; do not re-run. Raw: cave-tools raw <cmd>. ' +
+    'CLI: cave-tools status. Read before edit. ' +
+    'cave__edit explicit file_path/old_string/new_string; medium+ cave__read line_numbers=true + expected_hash/expected_range_checksum; delete/insert_before. ' +
     'cave__invalidate after external edits.' +
     nativeFilterHealthPrompt();
   if (mode === 'strict') {
@@ -798,9 +802,59 @@ async function setup(ctx) {
   lastRegistryHidden = false;
 
   const registrations = [];
+  const idleSessions = new Set();
+  const sessionWatchers = new Map();
   const remember = (reg) => {
     if (reg && typeof reg.dispose === 'function') registrations.push(reg);
     return reg;
+  };
+  const canWakeIdle = !!(ctx && ctx.session && typeof ctx.session.synthetic === 'function');
+  const stopSessionWatcher = (sessionID) => {
+    const watcher = sessionWatchers.get(sessionID);
+    if (!watcher) return;
+    sessionWatchers.delete(sessionID);
+    try { watcher.stop(); } catch (e) {}
+  };
+  const ensureIdleWatcher = (sessionID) => {
+    if (!sessionID || !canWakeIdle) return;
+    if (typeof watchSessionJobs !== 'function') return;
+    if (typeof hasPendingJobs === 'function' && !hasPendingJobs('opencode', sessionID)) {
+      stopSessionWatcher(sessionID);
+      return;
+    }
+    if (sessionWatchers.has(sessionID)) stopSessionWatcher(sessionID);
+    const onReady = async () => {
+      if (!idleSessions.has(sessionID)) {
+        if (typeof hasPendingJobs === 'function' && !hasPendingJobs('opencode', sessionID)) {
+          stopSessionWatcher(sessionID);
+        }
+        return;
+      }
+      let summaries;
+      try {
+        summaries = await drainJobs('opencode', sessionID, { waitMs: 0 });
+      } catch (e) {
+        return;
+      }
+      const text = jobSummariesText(summaries);
+      if (text) {
+        idleSessions.delete(sessionID);
+        try {
+          await ctx.session.synthetic({ sessionID, text });
+        } catch (e) {}
+      }
+      if (typeof hasPendingJobs === 'function' && !hasPendingJobs('opencode', sessionID)) {
+        stopSessionWatcher(sessionID);
+      }
+    };
+    let watcher;
+    try {
+      watcher = watchSessionJobs('opencode', sessionID, onReady);
+    } catch (e) {
+      return;
+    }
+    if (!watcher || typeof watcher.stop !== 'function') return;
+    sessionWatchers.set(sessionID, watcher);
   };
   reloadToolRegistry = ctx && ctx.tool && typeof ctx.tool.reload === 'function'
     ? () => ctx.tool.reload()
@@ -813,12 +867,19 @@ async function setup(ctx) {
 
   if (ctx && ctx.session && typeof ctx.session.hook === 'function') {
     remember(await ctx.session.hook('prompt', async (event) => {
+      const sessionID = hookSessionId(event);
+      if (sessionID) idleSessions.delete(sessionID);
       const change = parseModeChange(promptText(event));
       if (change) await applyModeChange(change);
     }));
 
     remember(await ctx.session.hook('context', async (event) => {
-      await pushCompletedJobs('opencode', hookSessionId(event), event);
+      const sessionID = hookSessionId(event);
+      if (sessionID) idleSessions.delete(sessionID);
+      await pushCompletedJobs('opencode', sessionID, event);
+      if (sessionID && typeof hasPendingJobs === 'function' && !hasPendingJobs('opencode', sessionID)) {
+        stopSessionWatcher(sessionID);
+      }
       const active = readFlag(flagPath);
       await syncRegistryHiding(active || 'off');
       if (!active || active === 'off') return;
@@ -828,7 +889,12 @@ async function setup(ctx) {
     }));
 
     remember(await ctx.session.hook('compaction', async (event) => {
-      await pushCompletedJobs('opencode', hookSessionId(event), event);
+      const sessionID = hookSessionId(event);
+      if (sessionID) idleSessions.delete(sessionID);
+      await pushCompletedJobs('opencode', sessionID, event);
+      if (sessionID && typeof hasPendingJobs === 'function' && !hasPendingJobs('opencode', sessionID)) {
+        stopSessionWatcher(sessionID);
+      }
       const active = readFlag(flagPath);
       await syncRegistryHiding(active || 'off');
       if (!active || active === 'off') return;
@@ -846,40 +912,53 @@ async function setup(ctx) {
         const sessionID = hookSessionId(event);
         if (!sessionID) return;
         if (typeof ctx.session.synthetic !== 'function') return;
+        idleSessions.add(sessionID);
         let summaries;
         try {
           summaries = await drainJobs('opencode', sessionID, { waitMs: 0 });
         } catch (e) {
-          return;
+          summaries = [];
         }
         const text = jobSummariesText(summaries);
-        if (!text) return;
-        try {
-          await ctx.session.synthetic({ sessionID, text });
-        } catch (e) {}
+        if (text) {
+          idleSessions.delete(sessionID);
+          try {
+            await ctx.session.synthetic({ sessionID, text });
+          } catch (e) {}
+        }
+        if (typeof hasPendingJobs === 'function' && hasPendingJobs('opencode', sessionID)) {
+          ensureIdleWatcher(sessionID);
+        } else {
+          stopSessionWatcher(sessionID);
+        }
       }));
     } catch (e) {}
   }
 
   if (ctx && ctx.tool && typeof ctx.tool.hook === 'function') {
     remember(await ctx.tool.hook('execute.before', (event) => {
+      const sessionID = hookSessionId(event);
+      if (sessionID) idleSessions.delete(sessionID);
       const toolName = event && (event.tool || event.name);
       const args = (event && (event.input || event.args)) || {};
       denyBuiltin(toolName, args);
-      wrapBuiltinBash(toolName, args, event && (event.sessionID || event.sessionId));
+      wrapBuiltinBash(toolName, args, sessionID || (event && (event.sessionID || event.sessionId)));
     }));
 
     remember(await ctx.tool.hook('execute.after', async (event) => {
+      const sessionID = hookSessionId(event);
+      if (sessionID) idleSessions.delete(sessionID);
       const active = readFlag(flagPath);
       if (active && active !== 'off') compactInputValidationError(event);
       filterV2BashResult(event);
       if (event) {
-        await noteStartedJob(
+        const started = await noteStartedJob(
           'opencode',
-          hookSessionId(event),
+          sessionID,
           event.tool || event.name,
           jobOutputFromV2(event)
         );
+        if (started && sessionID) ensureIdleWatcher(sessionID);
       }
     }));
   }
@@ -903,6 +982,13 @@ async function setup(ctx) {
   }
 
   return async () => {
+    for (const watcher of sessionWatchers.values()) {
+      try {
+        watcher.stop();
+      } catch (e) {}
+    }
+    sessionWatchers.clear();
+    idleSessions.clear();
     if (abort) {
       try { abort(); } catch (e) {}
     }

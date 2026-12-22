@@ -148,7 +148,7 @@ function testStringOutputDrainsOnAnyToolDedupsAndKeepsLogsPrivate() {
   const ctx = makeFixture();
   const jobId = "j_success1";
   const secret = "SUPER_SECRET_RAW_LOG_TOKEN_12345";
-  const logPath = ctx.writeLog(jobId, `${secret}\nfull raw output\n`);
+  const logPath = ctx.writeLog(jobId, `token=${secret}\nfull raw output\n`);
 
   const payload = postToolUse(
     "conv_success",
@@ -176,9 +176,9 @@ function testStringOutputDrainsOnAnyToolDedupsAndKeepsLogsPrivate() {
   ));
   assert.equal(drained.status, 0, drained.stderr);
   assert.deepEqual(parseOutput(drained.stdout), {
-    additional_context: `cave job ${jobId} exited with exit code 0`,
+    additional_context: `cave job ${jobId} exited with exit code 0\ntoken=[REDACTED:API key param]\nfull raw output`,
   });
-  assert.ok(!drained.stdout.includes(secret), "raw job log must never be emitted");
+  assert.ok(!drained.stdout.includes(secret), "raw secrets in job log must be redacted");
   assert.ok(!drained.stdout.includes(logPath), "log path must never be emitted");
   assert.equal(pendingJsonFiles(ctx).length, 0);
 
@@ -222,7 +222,7 @@ function testObjectOutputSessionStartFallbackAndWrongSession() {
   });
   assert.equal(fallback.status, 0, fallback.stderr);
   assert.deepEqual(parseOutput(fallback.stdout), {
-    additional_context: `cave job ${jobId} exited with exit code 0`,
+    additional_context: `cave job ${jobId} exited with exit code 0\nraw secret object case`,
   });
 
   // generation_id alone is never a session identity.
@@ -268,7 +268,7 @@ function testConversationIdPrecedenceAndNonzero() {
   });
   assert.equal(drained.status, 0, drained.stderr);
   assert.deepEqual(parseOutput(drained.stdout), {
-    additional_context: `cave job ${jobId} exited with exit code 7`,
+    additional_context: `cave job ${jobId} exited with exit code 7\nnonzero raw log`,
   });
   console.log("ok - conversation_id precedence and nonzero exit notification");
 }
@@ -297,7 +297,7 @@ function testFailuresOnlyAndDisabledSwitches() {
     }, { env: { CAVE_TOOLS_JOB_NOTIFY_MODE: "failures" } });
     assert.equal(drained.status, 0, drained.stderr);
     assert.deepEqual(parseOutput(drained.stdout), {
-      additional_context: `cave job ${badId} exited with exit code 3`,
+      additional_context: `cave job ${badId} exited with exit code 3\nraw bad`,
     });
     assert.equal(pendingJsonFiles(ctx).length, 0);
   }
@@ -338,7 +338,25 @@ function testFailuresOnlyAndDisabledSwitches() {
     });
     assert.equal(onDrain.status, 0, onDrain.stderr);
     assert.deepEqual(parseOutput(onDrain.stdout), {
-      additional_context: `cave job ${jobId} exited with exit code 0`,
+      additional_context: `cave job ${jobId} exited with exit code 0\nraw off2`,
+    });
+
+    const headerOnlyId = "j_output_off";
+    const headerOnlyLog = ctx.writeLog(headerOnlyId, "hidden output line");
+    const headerStart = runHook(ctx, postToolUse(
+      "conv_output_off",
+      "MCP:cave__bash_start",
+      outputString(headerOnlyId, headerOnlyLog),
+    ));
+    assert.equal(headerStart.status, 0, headerStart.stderr);
+    ctx.writeResult(headerOnlyId, 0);
+    const headerDrain = runHook(ctx, {
+      hook_event_name: "sessionStart",
+      conversation_id: "conv_output_off",
+    }, { env: { CAVE_TOOLS_JOB_NOTIFY_OUTPUT: "off" } });
+    assert.equal(headerDrain.status, 0, headerDrain.stderr);
+    assert.deepEqual(parseOutput(headerDrain.stdout), {
+      additional_context: `cave job ${headerOnlyId} exited with exit code 0`,
     });
   }
   console.log("ok - failures mode and CAVE_TOOLS_JOB_NOTIFY=off switches");
@@ -393,6 +411,67 @@ function testExactAliasesRejectBroadSuffixLookalikes() {
   });
   assert.equal(pendingJsonFiles(ctx).length, allowed.length, "lookalikes never register");
   console.log("ok - exact tool aliases accepted and suffix/prefix lookalikes rejected");
+}
+
+function testBeforeSubmitPromptDrainsSameSessionAndStaysSilent() {
+  const ctx = makeFixture();
+  const jobId = "j_before_prompt";
+  const logPath = ctx.writeLog(jobId, "raw before submit prompt log");
+  const registered = runHook(ctx, postToolUse(
+    "conv_before_prompt",
+    "MCP:cave__bash_start",
+    outputString(jobId, logPath),
+  ));
+  assert.equal(registered.status, 0, registered.stderr);
+  assert.equal(registered.stdout, "");
+  ctx.writeResult(jobId, 0);
+
+  const wrong = runHook(ctx, {
+    hook_event_name: "beforeSubmitPrompt",
+    conversation_id: "conv_other",
+  });
+  assert.equal(wrong.status, 0, wrong.stderr);
+  assert.equal(wrong.stdout, "", "wrong conversation must not receive job");
+  assert.equal(pendingJsonFiles(ctx).length, 1, "wrong session leaves pending job intact");
+
+  const drained = runHook(ctx, {
+    hook_event_name: "beforeSubmitPrompt",
+    conversation_id: "conv_before_prompt",
+  });
+  assert.equal(drained.status, 0, drained.stderr);
+  assert.deepEqual(parseOutput(drained.stdout), {
+    additional_context: `cave job ${jobId} exited with exit code 0\nraw before submit prompt log`,
+  });
+  assert.ok(!drained.stdout.includes(logPath), "log path not emitted");
+  assert.equal(pendingJsonFiles(ctx).length, 0);
+
+  const empty = runHook(ctx, {
+    hook_event_name: "beforeSubmitPrompt",
+    conversation_id: "conv_before_prompt",
+  });
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.equal(empty.stdout, "", "silent when no jobs completed");
+
+  const sessionJobId = "j_before_prompt_session";
+  const sessionLog = ctx.writeLog(sessionJobId, "raw session fallback log");
+  const sessionStart = runHook(ctx, {
+    hook_event_name: "postToolUse",
+    session_id: "ses_before_prompt",
+    tool_name: "MCP:cave__bash_start",
+    tool_output: outputString(sessionJobId, sessionLog),
+  });
+  assert.equal(sessionStart.status, 0, sessionStart.stderr);
+  ctx.writeResult(sessionJobId, 2);
+  const sessionDrained = runHook(ctx, {
+    hook_event_name: "beforeSubmitPrompt",
+    session_id: "ses_before_prompt",
+  });
+  assert.equal(sessionDrained.status, 0, sessionDrained.stderr);
+  assert.deepEqual(parseOutput(sessionDrained.stdout), {
+    additional_context: `cave job ${sessionJobId} exited with exit code 2\nraw session fallback log`,
+  });
+  assert.equal(pendingJsonFiles(ctx).length, 0);
+  console.log("ok - beforeSubmitPrompt drains completed jobs for conversation_id/session_id and stays silent when empty");
 }
 
 function testMalformedInputsFailOpen() {
@@ -451,7 +530,7 @@ function testHugeUnrelatedInputStaysFastAndSilent() {
   ));
   assert.equal(drained.status, 0, drained.stderr);
   assert.deepEqual(parseOutput(drained.stdout), {
-    additional_context: `cave job ${jobId} exited with exit code 0`,
+    additional_context: `cave job ${jobId} exited with exit code 0\nraw unrelated secret`,
   });
   console.log("ok - huge unrelated input skips parsing and unrelated tools still drain safely");
 }
@@ -460,6 +539,7 @@ try {
   testStringOutputDrainsOnAnyToolDedupsAndKeepsLogsPrivate();
   testObjectOutputSessionStartFallbackAndWrongSession();
   testConversationIdPrecedenceAndNonzero();
+  testBeforeSubmitPromptDrainsSameSessionAndStaysSilent();
   testFailuresOnlyAndDisabledSwitches();
   testExactAliasesRejectBroadSuffixLookalikes();
   testMalformedInputsFailOpen();

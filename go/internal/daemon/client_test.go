@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -346,6 +347,82 @@ func TestClientListTimeout(t *testing.T) {
 	}
 	if got := fake.connectionCount(); got != 1 {
 		t.Fatalf("connections = %d, want 1", got)
+	}
+}
+
+// TestClientCancelSendsCancelRequest covers context cancellation on an
+// in-flight request: the waiter is dropped, the cancel line carries the
+// request id, and the same connection still serves later calls.
+func TestClientCancelSendsCancelRequest(t *testing.T) {
+	callSeen := make(chan float64, 1)
+	cancelSeen := make(chan float64, 1)
+	var calls atomic.Int32
+	fake, _ := startNDJSONFakeDaemon(t, func(conn net.Conn, request map[string]any) bool {
+		switch request["method"] {
+		case "hello":
+			writeFakeReply(conn, request, `"result":{"buildId":"test","pid":1}`)
+		case "call":
+			if calls.Add(1) == 1 {
+				id, _ := request["id"].(float64)
+				callSeen <- id
+				return true
+			}
+			writeFakeReply(conn, request, `"result":{"content":[{"type":"text","text":"after-cancel"}]}`)
+		case "cancel":
+			target, _ := request["targetId"].(float64)
+			cancelSeen <- target
+		}
+		return true
+	})
+	client := NewDaemonClient()
+	defer client.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	type result struct {
+		outcome CallOutcome
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		outcome, err := client.Call(ctx, "cave__fixture_shell", map[string]any{"text": "sleep 30"}, &runtime.CallContext{SessionID: "s", Cwd: "/tmp"})
+		done <- result{outcome, err}
+	}()
+	var callID float64
+	select {
+	case callID = <-callSeen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake daemon never saw call")
+	}
+	cancel()
+	select {
+	case got := <-done:
+		if !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("Call error = %v, want context.Canceled", got.err)
+		}
+		if !got.outcome.Sent {
+			t.Fatalf("outcome = %#v, want Sent=true", got.outcome)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Call did not return after cancellation")
+	}
+	select {
+	case target := <-cancelSeen:
+		if target != callID {
+			t.Fatalf("cancel targetId = %v, want %v", target, callID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake daemon never saw cancel request")
+	}
+
+	outcome, err := client.Call(context.Background(), "cave__fixture_echo", nil, &runtime.CallContext{SessionID: "s", Cwd: "/tmp"})
+	if err != nil {
+		t.Fatalf("follow-up Call: %v", err)
+	}
+	if !outcome.Sent || len(outcome.Result.Content) == 0 {
+		t.Fatalf("follow-up outcome = %#v", outcome)
+	}
+	if got := fake.connectionCount(); got != 1 {
+		t.Fatalf("connections = %d, want 1 (reuse after cancel)", got)
 	}
 }
 

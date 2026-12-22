@@ -7,6 +7,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "fs";
+import { notifyOrcaJobDone } from "./orca-notify.js";
 
 interface DurableJobResult {
   version: 1;
@@ -74,6 +75,12 @@ function finish(exitCode: number | null, signal: NodeJS.Signals | null, error?: 
     );
   } catch {
     // Structured result is authoritative when it could be written.
+  }
+
+  try {
+    notifyOrcaJobDone(jobId, logPath, exitCode, signal);
+  } catch {
+    // Orca notification is best-effort and must never change the job outcome.
   }
 
   process.exitCode = exitCode === null ? 1 : Math.max(0, Math.min(255, exitCode));

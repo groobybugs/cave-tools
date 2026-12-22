@@ -57,7 +57,7 @@ func TestToolMetadata(t *testing.T) {
 	if Tool.Annotations != nil {
 		t.Fatalf("annotations = %s, want none", Tool.Annotations)
 	}
-	const wantDescription = "Start a long command (builds, tests, installs) detached when its final output should be compressed; returns a jobId and log path immediately. Use native background shell for servers/watchers. Continue other work when notifications are enabled; otherwise poll cave__bash_status with jobId and wait<=60 (returns on exit). Stop with cave__bash_stop; never sleep-poll."
+	const wantDescription = "Start a long command (builds, tests, installs) detached when parallelizing or surviving restarts and its final output should be compressed; returns a jobId and log path immediately. Use cave__bash (timeout<=600s) when waiting sequentially without parallel work, or native background shell for servers/watchers. Continue other work when notifications are enabled; otherwise poll cave__bash_status with jobId and wait<=300 (returns on exit). Stop with cave__bash_stop; never sleep-poll."
 	if Tool.Description != wantDescription {
 		t.Fatalf("description = %q, want %q", Tool.Description, wantDescription)
 	}
@@ -91,7 +91,7 @@ func TestStartJob(t *testing.T) {
 	if logPath == nil {
 		t.Fatalf("no logPath: %q", got)
 	}
-	if !strings.Contains(got, `Poll with cave__bash_status { "jobId": "`+jobID[1]+`", "wait": 60 } — wait returns on exit.`) {
+	if !strings.Contains(got, `Poll with cave__bash_status { "jobId": "`+jobID[1]+`", "wait": 300 } — wait returns on exit.`) {
 		t.Fatalf("poll instructions = %q", got)
 	}
 

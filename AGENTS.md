@@ -1,12 +1,11 @@
 <!-- cave-tools-docs:agents-begin -->
 # Cave Tools MCP
 
-Prefer `cave__read` over built-in read; `cave__grep`/`cave__find`/`cave__ls` over shell search/list.
-Read before edit; `cave__edit` edits (range after `cave__read` line_numbers=true), `cave__apply_patch` multi-file; `cave__invalidate` after outside edits.
-Web: `cave__websearch`/`cave__webfetch`. CLI: `cave-tools status`; standard visible tools only; never assume unlisted helpers.
+Use `cave__read`/`cave__grep`/`cave__find`/`cave__ls`/`cave__websearch`/`cave__webfetch` over built-ins.
+Read before edit; `cave__edit` edits, `cave__apply_patch` multi-file (`cave__read` line_numbers=true); `cave__invalidate` after outside edits. CLI: `cave-tools status`.
 Never double-wrap rtk in `cave__bash`.
-- Shell: native Bash/shell is the default on Claude Code and opencode (auto-compressed through the CLI filter; never prefix `cave-tools`/`rtk`); elsewhere use `cave__bash`; native interactive/streaming; MCP down: `cave-tools bash -- '<cmd>'`.
-- Jobs: explicitly start long runs via `cave__bash_start`; notifications: Claude Code Tasks (Go server with Tasks + `CAVE_TOOLS_TASKS!=0`), Codex PostToolUse <=9m + next prompt, opencode next context (wait 0), Cursor CLI postToolUse/sessionStart, no idle wake; `CAVE_TOOLS_JOB_NOTIFY=off|failures` for Codex/OpenCode/Cursor; `cave-tools jobs` fallback; continue until blocked; poll `cave__bash_status` (wait<=60s) if blocked/unnotified; stop `cave__bash_stop`; no sleep-poll.
+- Shell: native Bash/shell default on Claude Code/opencode (CLI-filtered; never prefix `cave-tools`/`rtk`); elsewhere `cave__bash`; sequential waits use `cave__bash` (`timeout<=600s`) instead of polling; parallel/durable jobs `cave__bash_start`; on hosts with reactive native background shell run `cave-tools bash -- '<cmd>'` in native background (native idle wake + compressed output); native interactive/streaming; MCP down: `cave-tools bash -- '<cmd>'`.
+- `cave__bash_start` long runs; notifications: MCP piggyback on next `cave__*` tool call (`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`) for hosts without native hooks (Antigravity, Gemini CLI, Grok, Codex >9m, Cursor, etc.), opt-in Orca idle-wake bridge (`CAVE_TOOLS_ORCA_NOTIFY=1`), Claude Code Tasks (Go server with Tasks + `CAVE_TOOLS_TASKS!=0`), Codex PostToolUse <=9m + next prompt, OpenCode next context + V2 idle wake (`session.synthetic`), Cursor CLI postToolUse/sessionStart/beforeSubmitPrompt; bounded redacted output tails; `CAVE_TOOLS_JOB_NOTIFY=off|failures` for Codex/OpenCode/Cursor, `CAVE_TOOLS_JOB_NOTIFY_OUTPUT=off|failures` (default all); `cave-tools jobs` fallback; poll `cave__bash_status` (wait<=300s, MCP `notifications/progress` keepalive) only if blocked/unnotified; stop `cave__bash_stop`; no sleep-poll
 <!-- cave-tools-docs:agents-end -->
 
 ## Project notes

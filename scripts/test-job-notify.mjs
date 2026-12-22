@@ -25,13 +25,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const MODULE_PATH = resolve(ROOT, "src/plugins/opencode/job-notify.mjs");
 const MODULE_URL = pathToFileURL(MODULE_PATH).href;
-const { registerJob, drainJobs } = await import(MODULE_URL);
+const { registerJob, drainJobs, hasPendingJobs, watchSessionJobs } = await import(MODULE_URL);
 
 const STALE_MS = 24 * 60 * 60 * 1000;
 const originalEnv = {
   dataDir: process.env.CAVE_TOOLS_DATA_DIR,
   notify: process.env.CAVE_TOOLS_JOB_NOTIFY,
   mode: process.env.CAVE_TOOLS_JOB_NOTIFY_MODE,
+  output: process.env.CAVE_TOOLS_JOB_NOTIFY_OUTPUT,
   metrics: process.env.CAVE_TOOLS_METRICS,
   metricsDir: process.env.CAVE_TOOLS_METRICS_DIR,
 };
@@ -60,6 +61,7 @@ function fixture() {
   mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
   delete process.env.CAVE_TOOLS_JOB_NOTIFY;
   delete process.env.CAVE_TOOLS_JOB_NOTIFY_MODE;
+  delete process.env.CAVE_TOOLS_JOB_NOTIFY_OUTPUT;
   delete process.env.CAVE_TOOLS_METRICS;
   process.env.CAVE_TOOLS_DATA_DIR = dataDir;
   process.env.CAVE_TOOLS_METRICS_DIR = metricsDir;
@@ -166,6 +168,32 @@ function runChild(script, env) {
     child.on("error", fail);
     child.on("close", (code) => done({ code, stdout, stderr }));
   });
+}
+
+async function waitFor(predicate, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return true;
+    await new Promise((done) => setTimeout(done, 10));
+  }
+  return (await predicate()) === true;
+}
+
+async function completeJob(f, session, jobId, options = {}) {
+  const logPath = f.writeLog(jobId, options.log ?? `output for ${jobId}`);
+  assert.equal(
+    await registerJob(
+      "opencode",
+      session,
+      "cave__bash_start",
+      startOutput(jobId, logPath, options.command),
+    ),
+    true,
+  );
+  f.writeResult(jobId, options.result || {});
+  const summaries = await drainJobs("opencode", session, { waitMs: 0 });
+  assert.equal(summaries.length, 1);
+  return summaries[0];
 }
 
 const tests = [];
@@ -312,7 +340,7 @@ test("malformed inputs, mismatched pairs, and traversal are rejected", async () 
   assert.equal(pendingFiles(f.pendingDir).filter((name) => name.endsWith(".json")).length, 1);
 });
 
-test("success, failure, and signal summaries are compact and never leak logs or commands", async () => {
+test("success, failure, and signal summaries never leak commands, dataDir, or log paths", async () => {
   const f = fixture();
   const session = "summary-session";
   const specs = [
@@ -321,7 +349,7 @@ test("success, failure, and signal summaries are compact and never leak logs or 
     { jobId: "jsig0001", exitCode: null, signal: "SIGTERM", secret: "SECRET_SIG_CMD" },
   ];
   for (const spec of specs) {
-    const logPath = f.writeLog(spec.jobId, `SECRET_LOG_${spec.jobId}`);
+    const logPath = f.writeLog(spec.jobId, `output line for ${spec.jobId}`);
     assert.equal(
       await registerJob(
         "opencode",
@@ -346,6 +374,7 @@ test("success, failure, and signal summaries are compact and never leak logs or 
     assert.match(summary, /exit/i);
     assert.equal(summary.includes("SECRET_"), false);
     assert.equal(summary.includes(f.dataDir), false);
+    assert.equal(summary.includes(f.logPath(specs.find((s) => summary.includes(s.jobId)).jobId)), false);
     assert.equal(summary.includes("Background job started"), false);
     const match = /^cave job (j[a-z0-9]+) /.exec(summary);
     byJob.set(match[1], summary);
@@ -355,6 +384,325 @@ test("success, failure, and signal summaries are compact and never leak logs or 
   assert.match(byJob.get("jsig0001"), /SIGTERM/);
   assert.match(byJob.get("jsig0001"), /null/);
   assert.deepEqual(await drainJobs("opencode", session), []);
+});
+
+test("log tail is included by default, normalized, and secrets are redacted", async () => {
+  const f = fixture();
+  const session = "tail-session";
+  const jobId = "jtail001";
+  const log = [
+    "plain output line",
+    "Authorization: Bearer abcdefgh12345678",
+    "authorization: Basic dXNlcjpwYXNzd29yZA==",
+    "aws AKIA1234567890ABCDEF",
+    "api_key=apisecretvalue123",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "MIIEowIBAAKCAQEAprivatekeybody",
+    "-----END RSA PRIVATE KEY-----",
+    "github ghp_abcdefghijklmnopqrstuvwxyz",
+    "gitlab glpat-abcdefghijklmnopqrst",
+    "openai sk-abcdefghijklmnopqrstuvwx",
+    "anthropic sk-ant-abcdefghijklmnopqrstuv",
+    "npm npm_abcdefghij",
+    "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890",
+    "postgres://user:supersecret@db.local:5432/app",
+    "credential=abcdefghijklmnopqrstuvwxyz012345",
+    "final line keeps ordinary text",
+  ].join("\r\n") + "\r\n\r\n";
+  const summary = await completeJob(f, session, jobId, {
+    log,
+    command: "echo RAW_SECRET_COMMAND",
+    result: { exitCode: 0 },
+  });
+  assert.ok(summary.startsWith(`cave job ${jobId} exited with exit code 0\n`));
+  assert.ok(summary.includes("plain output line"));
+  assert.ok(summary.endsWith("final line keeps ordinary text"));
+  assert.equal(summary.includes("\r"), false);
+  for (const label of [
+    "Bearer token",
+    "Authorization header",
+    "AWS key",
+    "API key param",
+    "Private key block",
+    "GitHub token",
+    "GitLab PAT",
+    "OpenAI key",
+    "Anthropic key",
+    "npm token",
+    "JWT",
+    "Database URL",
+    "Generic long secret",
+  ]) {
+    assert.ok(summary.includes(`[REDACTED:${label}]`), `missing redaction label ${label}`);
+  }
+  for (const secret of [
+    "abcdefgh12345678",
+    "dXNlcjpwYXNzd29yZA==",
+    "AKIA1234567890ABCDEF",
+    "apisecretvalue123",
+    "MIIEowIBAAKCAQEAprivatekeybody",
+    "ghp_abcdefghijklmnopqrstuvwxyz",
+    "glpat-abcdefghijklmnopqrst",
+    "sk-abcdefghijklmnopqrstuvwx",
+    "sk-ant-abcdefghijklmnopqrstuv",
+    "npm_abcdefghij",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890",
+    "supersecret",
+    "abcdefghijklmnopqrstuvwxyz012345",
+  ]) {
+    assert.equal(summary.includes(secret), false, `secret leaked: ${secret}`);
+  }
+  assert.equal(summary.includes("RAW_SECRET_COMMAND"), false);
+  assert.equal(summary.includes(f.dataDir), false);
+  assert.equal(summary.includes(f.logPath(jobId)), false);
+  assert.equal(summary.includes("... (truncated;"), false);
+});
+
+test("log tail is bounded by bytes, lines, chars, and line length", async () => {
+  const f = fixture();
+
+  const bytesId = "jtrunc01";
+  const bytesSummary = await completeJob(f, "trunc-bytes", bytesId, {
+    log: `OLD_START\n${"x".repeat(17000)}\nNEW_END\n`,
+  });
+  assert.equal(bytesSummary.includes("OLD_START"), false);
+  assert.ok(bytesSummary.includes("NEW_END"));
+  assert.ok(
+    bytesSummary.endsWith(
+      `\n... (truncated; call cave__bash_status { "jobId": "${bytesId}" } for full output)`,
+    ),
+  );
+  assert.ok(bytesSummary.length < 2000);
+
+  const linesId = "jlines01";
+  const manyLines = Array.from(
+    { length: 30 },
+    (_, index) => `line-${String(index).padStart(2, "0")}`,
+  ).join("\n");
+  const linesSummary = await completeJob(f, "trunc-lines", linesId, { log: manyLines });
+  assert.ok(linesSummary.includes("line-10"));
+  assert.ok(linesSummary.includes("line-29"));
+  assert.equal(linesSummary.includes("line-09"), false);
+  assert.ok(linesSummary.includes("... (truncated; call cave__bash_status"));
+
+  const charsId = "jchars01";
+  const wideLines = Array.from(
+    { length: 20 },
+    (_, index) => `row-${String(index).padStart(2, "0")}-${"y".repeat(190)}`,
+  ).join("\n");
+  const charsSummary = await completeJob(f, "trunc-chars", charsId, { log: wideLines });
+  assert.ok(charsSummary.includes("row-19-"));
+  assert.equal(charsSummary.includes("row-00-"), false);
+  assert.ok(charsSummary.includes("... (truncated; call cave__bash_status"));
+  assert.ok(charsSummary.length < 1800);
+
+  const lineId = "jlongl01";
+  const lineSummary = await completeJob(f, "trunc-line", lineId, {
+    log: `${"z".repeat(300)}\nshort tail`,
+  });
+  assert.equal(lineSummary.includes("z".repeat(241)), false);
+  assert.ok(lineSummary.includes("short tail"));
+  assert.ok(lineSummary.includes("... (truncated; call cave__bash_status"));
+});
+
+test("symlink log files are ignored fail-closed", async () => {
+  const f = fixture();
+  const session = "symlink-session";
+  const jobId = "jsym0001";
+  const target = join(f.base, "outside-secret.log");
+  writeFileSync(target, "TOP_SECRET_OUTSIDE_TARGET\n", { mode: 0o600 });
+  symlinkSync(target, f.logPath(jobId));
+  assert.equal(
+    await registerJob(
+      "opencode",
+      session,
+      "cave__bash_start",
+      startOutput(jobId, f.logPath(jobId)),
+    ),
+    true,
+  );
+  f.writeResult(jobId, { exitCode: 2 });
+  const summaries = await drainJobs("opencode", session, { waitMs: 0 });
+  assert.deepEqual(summaries, [
+    `cave job ${jobId} exited with exit code 2`,
+  ]);
+  assert.equal(summaries[0].includes("TOP_SECRET_OUTSIDE_TARGET"), false);
+});
+
+test("CAVE_TOOLS_JOB_NOTIFY_OUTPUT controls tail inclusion", async () => {
+  for (const value of ["off", "0", "false"]) {
+    const f = fixture();
+    process.env.CAVE_TOOLS_JOB_NOTIFY_OUTPUT = value;
+    const jobId = "joff0001";
+    const summary = await completeJob(f, `off-${value}`, jobId, {
+      log: `hidden log ${"q".repeat(20000)}`,
+      result: { exitCode: 4 },
+    });
+    assert.equal(summary, `cave job ${jobId} exited with exit code 4`);
+  }
+
+  {
+    const f = fixture();
+    process.env.CAVE_TOOLS_JOB_NOTIFY_OUTPUT = "failures";
+    const okSummary = await completeJob(f, "failures-session", "jfsok001", {
+      log: "HIDDEN_ON_SUCCESS",
+      result: { exitCode: 0 },
+    });
+    assert.equal(okSummary, "cave job jfsok001 exited with exit code 0");
+    const failSummary = await completeJob(f, "failures-session", "jfsfail1", {
+      log: "VISIBLE_ON_FAILURE",
+      result: { exitCode: 5 },
+    });
+    assert.ok(failSummary.includes("VISIBLE_ON_FAILURE"));
+    const signalSummary = await completeJob(f, "failures-session", "jfssig01", {
+      log: "VISIBLE_ON_SIGNAL",
+      result: { exitCode: null, signal: "SIGKILL" },
+    });
+    assert.ok(signalSummary.includes("VISIBLE_ON_SIGNAL"));
+  }
+
+  for (const value of ["all", "1", "true"]) {
+    const f = fixture();
+    process.env.CAVE_TOOLS_JOB_NOTIFY_OUTPUT = value;
+    const summary = await completeJob(f, `all-${value}`, "jall0001", {
+      log: "VISIBLE_IN_ALL_MODE",
+      result: { exitCode: 0 },
+    });
+    assert.ok(summary.includes("VISIBLE_IN_ALL_MODE"));
+  }
+});
+
+test("hasPendingJobs and watchSessionJobs fire on later results and stop cleanly", async () => {
+  const f = fixture();
+  const session = "watch-session";
+  const jobId = "jwatch01";
+  assert.equal(hasPendingJobs("opencode", session), false);
+  const logPath = f.writeLog(jobId, "watch log");
+  assert.equal(
+    await registerJob("opencode", session, "cave__bash_start", startOutput(jobId, logPath)),
+    true,
+  );
+  assert.equal(hasPendingJobs("opencode", session), true);
+  assert.equal(hasPendingJobs("codex", session), false);
+  assert.equal(hasPendingJobs("opencode", "other-session"), false);
+  assert.equal(hasPendingJobs("bad-host", session), false);
+
+  let calls = 0;
+  const delivered = [];
+  const watcher = watchSessionJobs(
+    "opencode",
+    session,
+    async () => {
+      calls += 1;
+      delivered.push(...(await drainJobs("opencode", session, { waitMs: 0 })));
+    },
+    { fallbackMs: 20, maxDurationMs: 5000 },
+  );
+  await new Promise((done) => setTimeout(done, 40));
+  assert.equal(calls, 0);
+  f.writeResult(jobId, { exitCode: 0 });
+  assert.equal(
+    await waitFor(() => calls > 0 && !hasPendingJobs("opencode", session), 2000),
+    true,
+  );
+  assert.equal(calls, 1);
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0], new RegExp(`^cave job ${jobId} exited with exit code 0`));
+  watcher.stop();
+  watcher.stop();
+
+  {
+    const f2 = fixture();
+    const job2 = "jwatch02";
+    const log2 = f2.writeLog(job2, "watch log 2");
+    assert.equal(
+      await registerJob("opencode", "stopped", "cave__bash_start", startOutput(job2, log2)),
+      true,
+    );
+    let stoppedCalls = 0;
+    const stoppedWatcher = watchSessionJobs(
+      "opencode",
+      "stopped",
+      async () => { stoppedCalls += 1; },
+      { fallbackMs: 10 },
+    );
+    stoppedWatcher.stop();
+    f2.writeResult(job2, { exitCode: 0 });
+    await new Promise((done) => setTimeout(done, 80));
+    assert.equal(stoppedCalls, 0);
+    assert.equal(hasPendingJobs("opencode", "stopped"), true);
+  }
+
+  {
+    const f3 = fixture();
+    const job3 = "jwatch03";
+    const log3 = f3.writeLog(job3, "watch log 3");
+    assert.equal(
+      await registerJob("opencode", "expires", "cave__bash_start", startOutput(job3, log3)),
+      true,
+    );
+    let expiredCalls = 0;
+    const expiredWatcher = watchSessionJobs(
+      "opencode",
+      "expires",
+      async () => { expiredCalls += 1; },
+      { fallbackMs: 10, maxDurationMs: 50 },
+    );
+    await new Promise((done) => setTimeout(done, 100));
+    f3.writeResult(job3, { exitCode: 0 });
+    await new Promise((done) => setTimeout(done, 80));
+    assert.equal(expiredCalls, 0);
+    expiredWatcher.stop();
+  }
+});
+
+test("watchSessionJobs serializes onReady and rechecks after an in-flight wake", async () => {
+  const f = fixture();
+  const session = "serial-session";
+  for (const jobId of ["jserial1", "jserial2"]) {
+    const logPath = f.writeLog(jobId, `log ${jobId}`);
+    assert.equal(
+      await registerJob("opencode", session, "cave__bash_start", startOutput(jobId, logPath)),
+      true,
+    );
+  }
+  let calls = 0;
+  let active = 0;
+  let maxActive = 0;
+  let release;
+  const gate = new Promise((done) => { release = done; });
+  const watcher = watchSessionJobs(
+    "opencode",
+    session,
+    async () => {
+      calls += 1;
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        if (calls === 1) {
+          await drainJobs("opencode", session, { waitMs: 0 });
+          await gate;
+        } else {
+          await drainJobs("opencode", session, { waitMs: 0 });
+        }
+      } finally {
+        active -= 1;
+      }
+    },
+    { fallbackMs: 10, maxDurationMs: 5000 },
+  );
+  f.writeResult("jserial1", { exitCode: 0 });
+  assert.equal(await waitFor(() => calls === 1, 1000), true);
+  f.writeResult("jserial2", { exitCode: 0 });
+  await new Promise((done) => setTimeout(done, 60));
+  assert.equal(calls, 1, "onReady must not overlap while the first call is in flight");
+  release();
+  assert.equal(
+    await waitFor(() => calls === 2 && !hasPendingJobs("opencode", session), 2000),
+    true,
+  );
+  assert.equal(maxActive, 1);
+  watcher.stop();
 });
 
 test("malformed sidecars, corrupt records, and unavailable data dirs never throw", async () => {
@@ -1371,12 +1719,15 @@ try {
 } finally {
   delete process.env.CAVE_TOOLS_JOB_NOTIFY;
   delete process.env.CAVE_TOOLS_JOB_NOTIFY_MODE;
+  delete process.env.CAVE_TOOLS_JOB_NOTIFY_OUTPUT;
   if (originalEnv.dataDir === undefined) delete process.env.CAVE_TOOLS_DATA_DIR;
   else process.env.CAVE_TOOLS_DATA_DIR = originalEnv.dataDir;
   if (originalEnv.notify === undefined) delete process.env.CAVE_TOOLS_JOB_NOTIFY;
   else process.env.CAVE_TOOLS_JOB_NOTIFY = originalEnv.notify;
   if (originalEnv.mode === undefined) delete process.env.CAVE_TOOLS_JOB_NOTIFY_MODE;
   else process.env.CAVE_TOOLS_JOB_NOTIFY_MODE = originalEnv.mode;
+  if (originalEnv.output === undefined) delete process.env.CAVE_TOOLS_JOB_NOTIFY_OUTPUT;
+  else process.env.CAVE_TOOLS_JOB_NOTIFY_OUTPUT = originalEnv.output;
   if (originalEnv.metrics === undefined) delete process.env.CAVE_TOOLS_METRICS;
   else process.env.CAVE_TOOLS_METRICS = originalEnv.metrics;
   if (originalEnv.metricsDir === undefined) delete process.env.CAVE_TOOLS_METRICS_DIR;

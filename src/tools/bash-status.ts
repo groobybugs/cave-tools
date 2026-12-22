@@ -11,9 +11,10 @@ import { redactSecrets } from "../compression/redact.js";
 import { archiveHandle } from "../compression/archive.js";
 import { applyBudget, getBudget } from "../compression/utils.js";
 import type { JobRecord } from "../storage/db.js";
+import { getProgressReporter, progressIntervalMs } from "../runtime/progress.js";
 
 const DEFAULT_TAIL_LINES = 50;
-const MAX_WAIT_SECONDS = 60;
+const MAX_WAIT_SECONDS = 300;
 const TAIL_READ_BYTES = 64 * 1024;
 
 function durationMs(job: JobRecord): number {
@@ -75,7 +76,7 @@ export const bashStatusTool: Tool & {
   name: "cave__bash_status",
   annotations: { readOnlyHint: true },
   description:
-    "Check a cave__bash_start job: state, exit code, duration, log output. Omit jobId to list session jobs; pass the jobId returned by cave__bash_start to inspect one. Use wait (max 60; returns on exit) only if blocked or notifications are unavailable; tail_lines=0 is status only; reuse cursor for new output; never sleep-poll.",
+    "Check a cave__bash_start job: state, exit code, duration, log output. Omit jobId to list session jobs; pass the jobId returned by cave__bash_start to inspect one. Use wait (max 300; returns on exit) only if blocked or notifications are unavailable; tail_lines=0 is status only; reuse cursor for new output; never sleep-poll.",
   inputSchema: {
     type: "object",
     properties: {
@@ -138,7 +139,25 @@ export const bashStatusTool: Tool & {
 
     if (job.state === "running" && args.wait !== undefined) {
       const waitSeconds = Math.max(0, Math.min(MAX_WAIT_SECONDS, Number(args.wait) || 0));
-      job = (await waitForJob(jobId, waitSeconds * 1000)) ?? job;
+      const reporter = getProgressReporter();
+      if (waitSeconds > 0 && reporter) {
+        const startedAt = Date.now();
+        let remainingMs = Math.trunc(waitSeconds * 1000);
+        while (job.state === "running" && remainingMs > 0) {
+          const intervalMs = Math.max(1, Math.floor(progressIntervalMs()));
+          const sliceMs = Math.min(remainingMs, intervalMs);
+          remainingMs -= sliceMs;
+          job = (await waitForJob(jobId, sliceMs)) ?? job;
+          if (job.state !== "running" || remainingMs <= 0) break;
+          reporter(
+            (Date.now() - startedAt) / 1000,
+            waitSeconds,
+            `Waiting for cave job ${jobId}`,
+          );
+        }
+      } else {
+        job = (await waitForJob(jobId, waitSeconds * 1000)) ?? job;
+      }
     }
 
     const tailLines = nonnegativeInteger(args.tail_lines, DEFAULT_TAIL_LINES);

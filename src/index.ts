@@ -9,6 +9,8 @@ import { filterByProfile } from "./profile.js";
 import { daemonEnabled, getDaemonClient } from "./daemon-client.js";
 import { detectMetricsHost, recordCallMetric } from "./call-metrics.js";
 import { scheduleStatuslineEmit, flushStatuslineEmit } from "./statusline.js";
+import { applyJobPiggyback } from "./job-piggyback.js";
+import { runWithProgressReporter } from "./runtime/progress.js";
 import { readFileSync } from "fs";
 import { performance } from "perf_hooks";
 import { dirname, join } from "path";
@@ -106,9 +108,33 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     typeof server.getClientVersion === "function" ? server.getClientVersion()?.name : undefined,
   );
   const toolName = request.params?.name;
+  const progressToken = request.params?._meta?.progressToken;
+  const meta = request.params?._meta;
+  const sessionId = String(meta?.["ai.opencode/sessionID"] ?? meta?.sessionID ?? "default");
   let result: Awaited<ReturnType<typeof handleCallTool>>;
   try {
-    result = await handleCallTool(request);
+    if (progressToken !== undefined) {
+      result = await runWithProgressReporter(
+        (progress, total, message) => {
+          void server
+            .notification({
+              method: "notifications/progress",
+              params: { progressToken, progress, total, message },
+            })
+            .catch(() => {});
+        },
+        () => handleCallTool(request),
+      );
+    } else {
+      result = await handleCallTool(request);
+    }
+    result = applyJobPiggyback(result, {
+      sessionId,
+      toolName,
+      args: request.params?.arguments as Record<string, unknown> | undefined,
+      host,
+      env: process.env,
+    });
   } catch (error) {
     recordCallMetric({
       version: packageVersion,

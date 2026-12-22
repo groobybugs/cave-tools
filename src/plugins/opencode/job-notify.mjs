@@ -45,6 +45,49 @@ const WATCH_FALLBACK_MS = 1000;
 const NO_WATCH_FALLBACK_MS = 250;
 const MAX_WAIT_MS = 540 * 1000;
 const MAX_SIDECAR_BYTES = 64 * 1024;
+const LOG_TAIL_BYTES = 16384;
+const LOG_TAIL_MAX_LINES = 20;
+const LOG_TAIL_MAX_CHARS = 1500;
+const LOG_TAIL_MAX_LINE_CHARS = 240;
+const WATCH_SESSION_FALLBACK_MS = 1000;
+const WATCH_SESSION_NO_WATCH_MS = 500;
+const WATCH_SESSION_MAX_MS = 30 * 60 * 1000;
+const REDACT_PATTERNS = [
+  { label: "Bearer token", regex: /(bearer\s+)([a-zA-Z0-9\-_.]{8,})/gi },
+  {
+    label: "Authorization header",
+    regex: /(authorization:\s*(?:basic|bearer|token)\s+)([^\s\r\n\[]+)/gi,
+  },
+  { label: "AWS key", regex: /(AKIA[0-9A-Z]{16})/g },
+  {
+    label: "API key param",
+    regex:
+      /((?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|token|password|passwd|pwd|secret)\s*[=:]\s*)([^\s\r\n,;&"'\[]+)/gi,
+  },
+  {
+    label: "Private key block",
+    regex:
+      /(-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----)([\s\S]*?)(-----END\s+(?:RSA\s+)?PRIVATE\s+KEY-----)/g,
+  },
+  { label: "GitHub token", regex: /(gh[pousr]_[a-zA-Z0-9]{20,})/g },
+  { label: "GitLab PAT", regex: /(glpat-[A-Za-z0-9_\-]{20,})/g },
+  { label: "OpenAI key", regex: /(sk-[A-Za-z0-9]{20,})/g },
+  { label: "Anthropic key", regex: /(sk-ant-[A-Za-z0-9_\-]{20,})/g },
+  { label: "npm token", regex: /(npm_[A-Za-z0-9]{10,})/g },
+  {
+    label: "JWT",
+    regex: /(eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*)/g,
+  },
+  {
+    label: "Database URL",
+    regex: /((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s]*:)([^\s]+)(@)/g,
+  },
+  {
+    label: "Generic long secret",
+    regex:
+      /((?:key|token|secret|password|credential|auth)\s*[=:]\s*['"]?)([a-zA-Z0-9+/=\-_]{32,})(['"]?)/gi,
+  },
+];
 const IS_WIN = process.platform === "win32";
 const OWNED_RECORD_PATTERN = /^[0-9a-f]{64}\.json$/;
 const OWNED_LOCK_PATTERN = /^[0-9a-f]{64}\.json\.lock$/;
@@ -720,10 +763,121 @@ function resultFailed(result) {
   return result.signal !== null || result.exitCode !== 0;
 }
 
+function outputMode() {
+  const raw = process.env.CAVE_TOOLS_JOB_NOTIFY_OUTPUT;
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "off" || value === "0" || value === "false") return "off";
+  if (value === "failures") return "failures";
+  return "all";
+}
+
+function redactLogSecrets(input) {
+  let result = input;
+  for (const pattern of REDACT_PATTERNS) {
+    result = result.replace(pattern.regex, (...args) => {
+      const offset = args.findIndex((arg, index) => index > 0 && typeof arg === "number");
+      const groups = args.slice(1, offset);
+      if (groups.length < 2) return `[REDACTED:${pattern.label}]`;
+      const prefix = typeof groups[0] === "string" ? groups[0] : "";
+      const after = typeof groups[2] === "string" ? groups[2] : "";
+      return `${prefix}[REDACTED:${pattern.label}]${after}`;
+    });
+  }
+  return result;
+}
+
+function readBoundedLogTail(jobId) {
+  const empty = { text: "", truncated: false };
+  try {
+    if (!strictJobId(jobId)) return empty;
+    const logPath = join(jobsDir(), `${jobId}.log`);
+    let stat;
+    try {
+      stat = lstatSync(logPath);
+    } catch {
+      return empty;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0) return empty;
+
+    const byteTruncated = stat.size > LOG_TAIL_BYTES;
+    const start = Math.max(0, stat.size - LOG_TAIL_BYTES);
+    const length = Math.min(LOG_TAIL_BYTES, stat.size - start);
+    const buffer = Buffer.alloc(length);
+    let fd;
+    try {
+      fd = openSync(logPath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+      let offset = 0;
+      while (offset < length) {
+        const read = readSync(fd, buffer, offset, length - offset, start + offset);
+        if (read <= 0) break;
+        offset += read;
+      }
+      if (offset === 0) return empty;
+    } catch {
+      return empty;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Best effort close.
+        }
+      }
+    }
+
+    const redacted = redactLogSecrets(buffer.toString("utf8"));
+    const normalized = redacted.replace(/\r\n/g, "\n");
+    const rawLines = normalized.split("\n");
+    while (rawLines.length > 0 && rawLines[rawLines.length - 1].trim() === "") {
+      rawLines.pop();
+    }
+    if (rawLines.length === 0) {
+      return { text: "", truncated: byteTruncated };
+    }
+
+    let truncated = byteTruncated;
+    let lines = rawLines.map((line) => {
+      if (line.length <= LOG_TAIL_MAX_LINE_CHARS) return line;
+      truncated = true;
+      return `${line.slice(0, LOG_TAIL_MAX_LINE_CHARS - 1)}…`;
+    });
+    if (lines.length > LOG_TAIL_MAX_LINES) {
+      lines = lines.slice(-LOG_TAIL_MAX_LINES);
+      truncated = true;
+    }
+
+    const kept = [];
+    let chars = 0;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const addition = kept.length === 0 ? lines[i].length : lines[i].length + 1;
+      if (chars + addition > LOG_TAIL_MAX_CHARS) {
+        truncated = true;
+        break;
+      }
+      kept.push(lines[i]);
+      chars += addition;
+    }
+    kept.reverse();
+    return { text: kept.join("\n"), truncated };
+  } catch {
+    return empty;
+  }
+}
+
 function formatSummary(jobId, result) {
   const code = result.exitCode === null ? "null" : String(result.exitCode);
   const signal = result.signal ? ` (signal ${result.signal})` : "";
-  return `cave job ${jobId} exited with exit code ${code}${signal}`;
+  const header = `cave job ${jobId} exited with exit code ${code}${signal}`;
+  const mode = outputMode();
+  if (mode === "off") return header;
+  if (mode === "failures" && !resultFailed(result)) return header;
+  const tail = readBoundedLogTail(jobId);
+  let summary = header;
+  if (tail.text) summary += `\n${tail.text}`;
+  if (tail.truncated) {
+    summary += `\n... (truncated; call cave__bash_status { "jobId": "${jobId}" } for full output)`;
+  }
+  return summary;
 }
 
 async function drainOnce(recordPath, lockTimeoutMs = 0, host = "unknown") {
@@ -1030,4 +1184,193 @@ export async function drainJobs(host, sessionId, options = {}) {
     ms: performance.now() - startedAt,
   });
   return summaries;
+}
+
+export function hasPendingJobs(host, sessionId) {
+  try {
+    if (notificationsDisabled()) return false;
+    if (!validHost(host) || !validSession(sessionId)) return false;
+    const recordPath = recordPathFor(pendingDir(), host, sessionId);
+    let stat;
+    try {
+      stat = lstatSync(recordPath);
+    } catch {
+      return false;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) return false;
+    const cutoff = Date.now() - STALE_MS;
+    if (stat.mtimeMs < cutoff) return false;
+    const loaded = readPendingRecord(recordPath);
+    if (!loaded || loaded.mtimeMs < cutoff) return false;
+    return loaded.entries.some((entry) => entry.registeredAt >= cutoff);
+  } catch {
+    return false;
+  }
+}
+
+function pendingCompletedSignature(host, sessionId) {
+  try {
+    const recordPath = recordPathFor(pendingDir(), host, sessionId);
+    const loaded = readPendingRecord(recordPath);
+    if (!loaded) return "";
+    const cutoff = Date.now() - STALE_MS;
+    const completed = [];
+    for (const entry of loaded.entries) {
+      if (entry.registeredAt < cutoff) continue;
+      if (readResultSidecar(entry.jobId).state === "completed") {
+        completed.push(entry.jobId);
+      }
+    }
+    return completed.join(",");
+  } catch {
+    return "";
+  }
+}
+
+export function watchSessionJobs(host, sessionId, onReady, options = {}) {
+  const noop = { stop() {} };
+  try {
+    if (notificationsDisabled()) return noop;
+    if (!validHost(host) || !validSession(sessionId)) return noop;
+    if (typeof onReady !== "function") return noop;
+
+    const opts =
+      options && typeof options === "object" && !Array.isArray(options) ? options : {};
+    const fallbackOverride =
+      typeof opts.fallbackMs === "number" && Number.isFinite(opts.fallbackMs) && opts.fallbackMs > 0
+        ? Math.max(1, Math.floor(opts.fallbackMs))
+        : 0;
+    const maxDurationMs =
+      typeof opts.maxDurationMs === "number" &&
+      Number.isFinite(opts.maxDurationMs) &&
+      opts.maxDurationMs > 0
+        ? opts.maxDurationMs
+        : WATCH_SESSION_MAX_MS;
+
+    let stopped = false;
+    let watcher = null;
+    let watcherActive = false;
+    let fallbackTimer = null;
+    let maxTimer = null;
+    let running = false;
+    let rerun = false;
+    let lastSignature = "";
+
+    function stop() {
+      if (stopped) return;
+      stopped = true;
+      if (fallbackTimer) {
+        clearInterval(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (maxTimer) {
+        clearTimeout(maxTimer);
+        maxTimer = null;
+      }
+      if (watcher) {
+        try {
+          watcher.close();
+        } catch {
+          // Already closed.
+        }
+        watcher = null;
+      }
+      watcherActive = false;
+    }
+
+    function requestReady() {
+      if (stopped) return;
+      if (running) {
+        rerun = true;
+        return;
+      }
+      running = true;
+      void (async () => {
+        try {
+          do {
+            rerun = false;
+            if (stopped) break;
+            if (!hasPendingJobs(host, sessionId)) {
+              stop();
+              break;
+            }
+            try {
+              await onReady();
+            } catch {
+              // Watcher callbacks stay fail-closed for the host.
+            }
+            if (stopped) break;
+            if (!hasPendingJobs(host, sessionId)) {
+              stop();
+              break;
+            }
+          } while (rerun);
+        } finally {
+          running = false;
+        }
+      })();
+    }
+
+    function checkCompleted() {
+      if (stopped) return;
+      if (!hasPendingJobs(host, sessionId)) {
+        stop();
+        return;
+      }
+      const signature = pendingCompletedSignature(host, sessionId);
+      if (signature && signature !== lastSignature) {
+        lastSignature = signature;
+        requestReady();
+      }
+    }
+
+    function startFallback(ms) {
+      if (stopped) return;
+      if (fallbackTimer) clearInterval(fallbackTimer);
+      fallbackTimer = setInterval(checkCompleted, ms);
+      if (typeof fallbackTimer.unref === "function") fallbackTimer.unref();
+    }
+
+    try {
+      const watchDir = jobsDir();
+      if (existsSync(watchDir)) {
+        watcher = watch(watchDir, { persistent: false }, (_event, filename) => {
+          if (stopped) return;
+          if (filename && !String(filename).endsWith(".result.json")) return;
+          checkCompleted();
+        });
+        watcherActive = true;
+        if (typeof watcher.on === "function") {
+          watcher.on("error", () => {
+            watcherActive = false;
+            try {
+              watcher.close();
+            } catch {
+              // Fallback polling continues.
+            }
+            watcher = null;
+            if (!stopped && fallbackOverride === 0) {
+              startFallback(WATCH_SESSION_NO_WATCH_MS);
+            }
+          });
+        }
+      }
+    } catch {
+      watcher = null;
+      watcherActive = false;
+    }
+
+    const fallbackMs =
+      fallbackOverride ||
+      (watcherActive ? WATCH_SESSION_FALLBACK_MS : WATCH_SESSION_NO_WATCH_MS);
+    startFallback(fallbackMs);
+    maxTimer = setTimeout(stop, maxDurationMs);
+    if (typeof maxTimer.unref === "function") maxTimer.unref();
+
+    checkCompleted();
+
+    return { stop };
+  } catch {
+    return noop;
+  }
 }

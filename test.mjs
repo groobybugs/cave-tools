@@ -4110,9 +4110,9 @@ process.exit(1);
     const { renderGuidance } = await import("./scripts/guidance-profiles.mjs");
     const genericGuidance = renderGuidance("generic");
     const opencodeGuidance = renderGuidance("opencode");
-    assert.match(genericGuidance, /this host does not compress native shell output/, "no-hook hosts told to use cave__bash");
-    assert.match(opencodeGuidance, /native shell is the default/, "opencode block makes native shell default");
-    assert.match(opencodeGuidance, /guaranteed failure compression/, "opencode block keeps failure fallback");
+    assert.match(genericGuidance, /unfiltered native/, "no-hook hosts told native output is unfiltered");
+    assert.match(opencodeGuidance, /native shell default/, "opencode block makes native shell default");
+    assert.match(opencodeGuidance, /RTK\/failure: `cave__bash`/, "opencode block keeps failure fallback");
     assert.doesNotMatch(opencodeGuidance, /CAVE_TOOLS_WRAP_BASH=1/, "no confusing wrap suggestion");
     console.log("agent instruction tests passed\n");
   }

@@ -22,7 +22,7 @@ import (
 const defaultTailLines = 50
 
 // port of src/tools/bash-status.ts:MAX_WAIT_SECONDS
-const maxWaitSeconds = 60
+const maxWaitSeconds = 300
 
 // port of src/tools/bash-status.ts:TAIL_READ_BYTES
 const tailReadBytes = 64 * 1024
@@ -34,8 +34,8 @@ var whitespaceRunRE = jsre.MustCompile(`\s+`, "g")
 var Tool = types.ToolDefinition{
 	Name:        "cave__bash_status",
 	Annotations: json.RawMessage(`{"readOnlyHint":true}`),
-	Description: "Check a cave__bash_start job: state, exit code, duration, log output. Omit jobId to list session jobs; pass the jobId returned by cave__bash_start to inspect one. Use wait (max 60; returns on exit) only if blocked or notifications are unavailable; tail_lines=0 is status only; reuse cursor for new output; never sleep-poll.",
-	InputSchema: json.RawMessage(`{"type":"object","properties":{"jobId":{"type":"string","description":"Job id from cave__bash_start; omit to list session jobs"},"tail_lines":{"type":"number","minimum":0,"description":"Log lines; 0 = status only","default":50},"cursor":{"type":"number","minimum":0,"description":"Prior next_cursor for incremental output; omit for tail"},"wait":{"type":"number","description":"Seconds to block until exit (clamped to 0-60)"},"redact_secrets":{"type":"boolean","default":true}}}`),
+	Description: "Check a cave__bash_start job: state, exit code, duration, log output. Omit jobId to list session jobs; pass the jobId returned by cave__bash_start to inspect one. Use wait (max 300; returns on exit) only if blocked or notifications are unavailable; tail_lines=0 is status only; reuse cursor for new output; never sleep-poll.",
+	InputSchema: json.RawMessage(`{"type":"object","properties":{"jobId":{"type":"string","description":"Job id from cave__bash_start; omit to list session jobs"},"tail_lines":{"type":"number","minimum":0,"description":"Log lines; 0 = status only","default":50},"cursor":{"type":"number","minimum":0,"description":"Prior next_cursor for incremental output; omit for tail"},"wait":{"type":"number","description":"Seconds to block until exit (clamped to 0-300)"},"redact_secrets":{"type":"boolean","default":true}}}`),
 	Handler:     handle,
 }
 
@@ -195,12 +195,39 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 				waitSeconds = 0
 			}
 			waitSeconds = math.Max(0, math.Min(maxWaitSeconds, waitSeconds))
-			waited, err := rt.WaitForJob(jobID, int64(waitSeconds*1000))
-			if err != nil {
-				return types.ToolResult{}, err
-			}
-			if waited != nil {
-				job = waited
+			if reporter := rt.ProgressReporterFrom(ctx); waitSeconds > 0 && reporter != nil {
+				remainingMS := int64(waitSeconds * 1000)
+				startedAt := time.Now()
+				for job.State == storage.JobRunning && remainingMS > 0 && ctx.Err() == nil {
+					intervalMS := int64(rt.ProgressInterval / time.Millisecond)
+					if intervalMS < 1 {
+						intervalMS = 1
+					}
+					sliceMS := remainingMS
+					if intervalMS < sliceMS {
+						sliceMS = intervalMS
+					}
+					remainingMS -= sliceMS
+					waited, err := rt.WaitForJob(jobID, sliceMS)
+					if err != nil {
+						return types.ToolResult{}, err
+					}
+					if waited != nil {
+						job = waited
+					}
+					if job.State != storage.JobRunning || remainingMS <= 0 || ctx.Err() != nil {
+						break
+					}
+					reporter(time.Since(startedAt).Seconds(), waitSeconds, "Waiting for cave job "+jobID)
+				}
+			} else {
+				waited, err := rt.WaitForJob(jobID, int64(waitSeconds*1000))
+				if err != nil {
+					return types.ToolResult{}, err
+				}
+				if waited != nil {
+					job = waited
+				}
 			}
 		}
 	}

@@ -131,8 +131,22 @@ func newMCPServer(version string) *mcp.Server {
 				// finisher records when the underlying call finishes.
 				params, _ := req.GetParams().(*mcp.CallToolParamsRaw)
 				state, metricCtx := newCallMetricState(ctx, version, metaFromCallParams(params), toolNameFromCallParams(params), callHostClientName(req))
-				result, err := callToolMaybeTask(metricCtx, req)
+				callCtx := metricCtx
+				if token, ok := progressTokenFromCallParams(params); ok {
+					if session, ok := req.GetSession().(*mcp.ServerSession); ok {
+						callCtx = callruntime.WithProgressReporter(callCtx, func(progress, total float64, message string) {
+							_ = session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+								ProgressToken: token,
+								Progress:      progress,
+								Total:         total,
+								Message:       message,
+							})
+						})
+					}
+				}
+				result, err := callToolMaybeTask(callCtx, req)
 				if err == nil {
+					result = applyJobPiggyback(result, params, req)
 					if r, ok := result.(*mcpToolCallResult); ok && r != nil && usesModernProtocol(req) {
 						r.ResultType = completeResultType
 					}
@@ -153,6 +167,19 @@ func newMCPServer(version string) *mcp.Server {
 		}
 	})
 	return server
+}
+
+// progressTokenFromCallParams returns params._meta.progressToken when the
+// caller supplied a non-nil token.
+func progressTokenFromCallParams(params *mcp.CallToolParamsRaw) (any, bool) {
+	if params == nil || params.Meta == nil {
+		return nil, false
+	}
+	token, ok := params.Meta["progressToken"]
+	if !ok || token == nil {
+		return nil, false
+	}
+	return token, true
 }
 
 // usesModernProtocol reports whether the incoming request carries a SEP-2575

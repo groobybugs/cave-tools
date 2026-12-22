@@ -1,12 +1,18 @@
 package server
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/groobybugs/cave-tools/go/internal/daemon"
+	callruntime "github.com/groobybugs/cave-tools/go/internal/runtime"
+	"github.com/groobybugs/cave-tools/go/internal/types"
 )
 
 const newProtocol = "2026-07-28"
@@ -189,6 +195,115 @@ func TestTasksCancelAndUnknown(t *testing.T) {
 	rpcErr, _ := unknown["error"].(map[string]any)
 	if rpcErr == nil || rpcErr["code"] != float64(-32602) {
 		t.Fatalf("unknown task = %#v", unknown)
+	}
+}
+
+// TestTasksCancelDaemonKillsCommand proves CAVE_TOOLS_DAEMON=1 propagates
+// tasks/cancel from the in-process task through the daemon client cancel
+// request into the daemon-side call context and command process group.
+func TestTasksCancelDaemonKillsCommand(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("uses POSIX shell commands")
+	}
+	root := t.TempDir()
+	t.Setenv("CAVE_TOOLS_DATA_DIR", filepath.Join(root, "data"))
+	runDir := filepath.Join(root, "run")
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+	t.Setenv("CAVE_TOOLS_DAEMON", "1")
+	t.Setenv("CAVE_TOOLS_PROFILE", "full")
+	t.Setenv("CAVE_TOOLS_TASK_AFTER_MS", "100")
+	t.Setenv("CAVE_TOOLS_ERROR_LOG", "0")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	daemon.GetDaemonClient().Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- daemon.StartDaemon(ctx, AllTools, func(ctx context.Context, name string, args map[string]any, call *callruntime.CallContext) (types.ToolResult, error) {
+			return CallTool(ctx, name, args, call)
+		})
+	}()
+	t.Cleanup(func() {
+		daemon.GetDaemonClient().Close()
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("StartDaemon returned %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("daemon did not stop")
+		}
+	})
+	path, err := daemon.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Lstat(path); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("daemon socket %s did not appear", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	pipe := startMCPPipe(t)
+	pipe.initialize(t)
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "pid")
+	marker := filepath.Join(dir, "survived")
+	command := fmt.Sprintf("echo $$ > '%s'; sleep 30 && touch '%s'", pidFile, marker)
+	handle := resultOf(t, bashCall(t, pipe, 1, command, true))
+	taskID, _ := handle["taskId"].(string)
+	if handle["resultType"] != "task" || taskID == "" {
+		t.Fatalf("handle = %#v", handle)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(pidFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("daemon never started task command")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pid int
+	if _, err := fmt.Sscan(strings.TrimSpace(string(raw)), &pid); err != nil || pid <= 0 {
+		t.Fatalf("pid file %q: %v", raw, err)
+	}
+	t.Cleanup(func() {
+		if callruntime.IsProcessAlive(pid) {
+			_ = callruntime.KillProcessGroup(pid, "SIGKILL")
+		}
+	})
+
+	ack := resultOf(t, pipe.call(t, 2, "tasks/cancel", map[string]any{"_meta": requestMeta(true), "taskId": taskID}))
+	if ack["resultType"] != "complete" {
+		t.Fatalf("cancel ack = %#v", ack)
+	}
+	got := resultOf(t, pipe.call(t, 3, "tasks/get", map[string]any{"_meta": requestMeta(true), "taskId": taskID}))
+	if got["status"] != "cancelled" {
+		t.Fatalf("after cancel = %#v", got)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for callruntime.IsProcessAlive(pid) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if callruntime.IsProcessAlive(pid) {
+		t.Fatalf("daemon-side command %d kept running after tasks/cancel", pid)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("cancelled daemon task's command kept running")
 	}
 }
 

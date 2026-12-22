@@ -222,6 +222,15 @@ func (c *DaemonClient) lost(conn net.Conn) {
 // request writes one NDJSON request and waits for the reply with its id.
 // port of src/daemon-client.ts:DaemonClient.request
 func (c *DaemonClient) request(conn net.Conn, method string, payload map[string]any, timeout time.Duration) (waiterResult, error) {
+	return c.requestContext(context.Background(), conn, method, payload, timeout)
+}
+
+// requestContext is request with caller cancellation. On cancellation it
+// removes the waiter and sends a fire-and-forget cancel for the request id.
+func (c *DaemonClient) requestContext(ctx context.Context, conn net.Conn, method string, payload map[string]any, timeout time.Duration) (waiterResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.mu.Lock()
 	id := c.nextID
 	c.nextID++
@@ -250,16 +259,23 @@ func (c *DaemonClient) request(conn net.Conn, method string, payload map[string]
 		return waiterResult{}, err
 	}
 
-	if timeout <= 0 {
-		res := <-w.ch
-		return res, res.err
+	var timerC <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		timerC = timer.C
 	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 	select {
 	case res := <-w.ch:
 		return res, res.err
-	case <-timer.C:
+	case <-ctx.Done():
+		c.removeWaiter(id)
+		cancelLine := fmt.Sprintf("{\"method\":\"cancel\",\"targetId\":%d}\n", id)
+		c.writeMu.Lock()
+		_ = writeFull(conn, []byte(cancelLine))
+		c.writeMu.Unlock()
+		return waiterResult{}, ctx.Err()
+	case <-timerC:
 		c.removeWaiter(id)
 		return waiterResult{}, fmt.Errorf("daemon %s timed out", method)
 	}
@@ -456,8 +472,11 @@ func (c *DaemonClient) callWithRawArgs(ctx context.Context, tool string, args ma
 		"args": encodedArgs,
 		"ctx":  requestCtx,
 	}
-	reply, err := c.request(conn, "call", payload, 0)
+	reply, err := c.requestContext(ctx, conn, "call", payload, 0)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return CallOutcome{Sent: true}, ctx.Err()
+		}
 		// The request was written: never re-run it (bash/edit have side effects).
 		return CallOutcome{Sent: true, Result: errorResult(ConnectionLostText)}, nil
 	}

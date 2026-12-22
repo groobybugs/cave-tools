@@ -57,6 +57,13 @@ func TestToolMetadata(t *testing.T) {
 	if string(Tool.Annotations) != `{"readOnlyHint":true}` {
 		t.Fatalf("annotations = %s", Tool.Annotations)
 	}
+	const wantDescription = "Check a cave__bash_start job: state, exit code, duration, log output. Omit jobId to list session jobs; pass the jobId returned by cave__bash_start to inspect one. Use wait (max 300; returns on exit) only if blocked or notifications are unavailable; tail_lines=0 is status only; reuse cursor for new output; never sleep-poll."
+	if Tool.Description != wantDescription {
+		t.Fatalf("description = %q, want %q", Tool.Description, wantDescription)
+	}
+	if !strings.Contains(string(Tool.InputSchema), `"wait":{"type":"number","description":"Seconds to block until exit (clamped to 0-300)"}`) {
+		t.Fatalf("input schema wait = %s", Tool.InputSchema)
+	}
 }
 
 // insertJob writes a job row and its log file, returning the log path.

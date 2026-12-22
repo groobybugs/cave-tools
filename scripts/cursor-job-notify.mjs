@@ -2,8 +2,9 @@
 // Cursor CLI hook adapter for durable cave-tools background job notifications.
 //
 // postToolUse registers a freshly started cave__bash_start job and drains
-// completed jobs without waiting. sessionStart drains completed jobs as
-// recovery. Both emit Cursor's { additional_context } JSON only when needed.
+// completed jobs without waiting. beforeSubmitPrompt drains completed jobs so
+// they arrive with the next prompt. sessionStart drains completed jobs as
+// recovery. All emit Cursor's { additional_context } JSON only when needed.
 
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -63,6 +64,7 @@ function readStdin() {
 function normalizeEventName(value) {
   const norm = String(value || '').replace(/[_-]/g, '').toLowerCase();
   if (norm === 'posttooluse') return 'postToolUse';
+  if (norm === 'beforesubmitprompt') return 'beforeSubmitPrompt';
   if (norm === 'sessionstart') return 'sessionStart';
   return '';
 }
@@ -147,7 +149,7 @@ export async function main() {
     return formatAdditionalContext(summaries);
   }
 
-  if (event === 'sessionStart') {
+  if (event === 'beforeSubmitPrompt' || event === 'sessionStart') {
     let summaries;
     try {
       summaries = await drainJobs(HOST, sessionId, { waitMs: 0 });

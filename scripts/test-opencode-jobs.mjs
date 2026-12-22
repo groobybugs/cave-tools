@@ -39,6 +39,7 @@ export const testState = {
   registered: [],
   drained: [],
   summaries: new Map(),
+  pending: new Set(),
   throwRegister: false,
   throwDrain: false,
 };
@@ -46,6 +47,7 @@ export const testState = {
 export async function registerJob(host, sessionId, toolName, output) {
   if (testState.throwRegister) throw new Error("register failed");
   testState.registered.push({ host, sessionId, toolName, output });
+  testState.pending.add(host + ":" + sessionId);
   return true;
 }
 
@@ -55,11 +57,43 @@ export async function drainJobs(host, sessionId, options = {}) {
   const key = host + ":" + sessionId;
   const summaries = testState.summaries.get(key) || [];
   testState.summaries.set(key, []);
+  if (summaries.length > 0) testState.pending.delete(key);
   return summaries;
 }
 `;
 
-function makeFixture(tag, mode = "off") {
+const watcherStub = `
+export const watcherState = {
+  records: [],
+  stopped: [],
+};
+
+export function hasPendingJobs(host, sessionId) {
+  return testState.pending.has(host + ":" + sessionId);
+}
+
+export function watchSessionJobs(host, sessionId, onReady, options = {}) {
+  const record = {
+    host,
+    sessionId,
+    onReady,
+    options,
+    stopped: false,
+    stopCount: 0,
+  };
+  watcherState.records.push(record);
+  return {
+    stop() {
+      if (record.stopped) return;
+      record.stopped = true;
+      record.stopCount += 1;
+      watcherState.stopped.push(record);
+    },
+  };
+}
+`;
+
+function makeFixture(tag, mode = "off", options = {}) {
   const root = path.join(scratch, `${caseId++}-${tag}`);
   const pluginDir = path.join(root, "plugin");
   const xdg = path.join(root, "xdg");
@@ -69,7 +103,8 @@ function makeFixture(tag, mode = "off") {
   mkdirSync(claude, { recursive: true, mode: 0o700 });
   copyFileSync(sourcePlugin, path.join(pluginDir, "plugin.js"));
   copyFileSync(sourceConfig, path.join(pluginDir, "cave-tools-config.cjs"));
-  writeFileSync(path.join(pluginDir, "job-notify.mjs"), notifyStub, { mode: 0o600 });
+  const stub = notifyStub + (options.watcherStub ? watcherStub : "");
+  writeFileSync(path.join(pluginDir, "job-notify.mjs"), stub, { mode: 0o600 });
   delete process.env.OPENCODE_CONFIG_DIR;
   process.env.XDG_CONFIG_HOME = xdg;
   process.env.CLAUDE_CONFIG_DIR = claude;
@@ -105,12 +140,12 @@ function fakeCtx(options = {}) {
 }
 
 async function setupV2(tag, mode, options = {}) {
-  const fixture = makeFixture(tag, mode);
+  const fixture = makeFixture(tag, mode, { watcherStub: options.watcherStub === true });
   const mod = await import(pathToFileURL(fixture.pluginPath).href);
   const notify = await import(pathToFileURL(fixture.notifyPath).href);
   const fake = fakeCtx(options);
-  await mod.default.setup(fake.ctx);
-  return { mod, notify, hooks: fake.hooks };
+  const cleanup = await mod.default.setup(fake.ctx);
+  return { mod, notify, hooks: fake.hooks, cleanup };
 }
 
 function hook(hooks, name) {
@@ -134,20 +169,22 @@ function standardHiddenHelpers() {
 
 function assertOpencodeGuidance(text, hiddenHelpers, { mode = "hint", normalHealthy = true } = {}) {
   assert.match(text, /CAVE-TOOLS MODE ACTIVE \(/);
-  assert.match(text, /Native shell is the default \(filtered\)/);
-  assert.match(text, /cave__bash for RTK pre-rewrite or guaranteed failure compression/);
+  assert.match(text, /Native shell default \(filtered\)/);
+  assert.match(text, /cave__bash for RTK\/failure/);
   assert.match(text, /MCP down: cave-tools bash -- '<cmd>'/);
   assert.match(text, /no double-wrap rtk/);
-  assert.match(text, /plugin injects summaries next context \(wait 0\)/);
-  assert.match(text, /CAVE_TOOLS_JOB_NOTIFY=off\|failures/);
+  assert.match(text, /plugin next-context summaries \(wait 0\)/);
+  assert.match(text, /V2 idle wake/);
   assert.match(text, /cave__bash_start long runs/);
-  assert.match(text, /cave__bash_status wait<=60s if blocked\/unnotified/);
+  assert.match(text, /seq cave__bash timeout<=600s/);
+  assert.match(text, /piggyback next cave__\* \(CAVE_TOOLS_JOB_PIGGYBACK=auto\|1\|0\)/);
+  assert.match(text, /cave__bash_status wait<=300s \(progress keepalive\) if blocked\/unnotified/);
   assert.match(text, /cave__bash_stop/);
   assert.match(text, /no sleep-poll/);
   assert.match(text, /\[cave: full output … at <path>\]: cave__read\/grep path; do not re-run/);
-  assert.match(text, /Unfiltered: cave-tools raw <cmd>/);
-  assert.match(text, /CLI: cave-tools status\. Read before edits/);
-  assert.match(text, /cave__edit explicit file_path\/old_string\/new_string \(never infer target\)/);
+  assert.match(text, /Raw: cave-tools raw <cmd>/);
+  assert.match(text, /CLI: cave-tools status\. Read before edit/);
+  assert.match(text, /cave__edit explicit file_path\/old_string\/new_string/);
   assert.match(text, /cave__read line_numbers=true \+ expected_hash\/expected_range_checksum/);
   assert.match(text, /delete\/insert_before/);
   assert.match(text, /cave__invalidate after external edits/);
@@ -292,6 +329,138 @@ try {
     ok("experimental.idle falls back cleanly when synthetic or hook registration is unsupported");
   }
 
+  // 2d. V2 idle watcher wakes when a pending job finishes after entering idle.
+  {
+    const syntheticCalls = [];
+    const { hooks, notify } = await setupV2("v2-idle-watcher", "off", {
+      synthetic: async (payload) => { syntheticCalls.push(payload); },
+      watcherStub: true,
+    });
+    const after = hook(hooks, "tool:execute.after");
+    const idle = hook(hooks, "session:experimental.idle");
+    await after({
+      status: "completed",
+      tool: "cave__bash_start",
+      sessionID: "ses_late",
+      result: {
+        content: [{
+          type: "text",
+          text: "Background job started: late\njobId: j_late\nlogPath: /tmp/late.log",
+        }],
+      },
+    });
+    assert.equal(notify.testState.pending.has("opencode:ses_late"), true);
+    assert.equal(notify.watcherState.records.length, 1);
+    await idle({ sessionID: "ses_late", background: [] });
+    assert.equal(syntheticCalls.length, 0);
+    assert.equal(notify.testState.pending.has("opencode:ses_late"), true);
+    const active = notify.watcherState.records.at(-1);
+    assert.ok(active && !active.stopped);
+    notify.testState.summaries.set("opencode:ses_late", [
+      "cave job j_late exited with exit code 0\nlate log tail",
+    ]);
+    await active.onReady();
+    assert.deepEqual(syntheticCalls, [{
+      sessionID: "ses_late",
+      text: "cave job j_late exited with exit code 0\nlate log tail",
+    }]);
+    assert.equal(notify.testState.pending.has("opencode:ses_late"), false);
+    assert.equal(active.stopped, true);
+    ok("V2 idle watcher wakes via synthetic when a pending job finishes after idle");
+  }
+
+  // 2e. Watcher never wakes a busy session; prompt clears idle state.
+  {
+    const syntheticCalls = [];
+    const { hooks, notify } = await setupV2("v2-busy-watcher", "off", {
+      synthetic: async (payload) => { syntheticCalls.push(payload); },
+      watcherStub: true,
+    });
+    const after = hook(hooks, "tool:execute.after");
+    const idle = hook(hooks, "session:experimental.idle");
+    const context = hook(hooks, "session:context");
+    const prompt = hook(hooks, "session:prompt");
+    await after({
+      status: "completed",
+      tool: "cave__bash_start",
+      sessionID: "ses_busy",
+      result: { content: [{ type: "text", text: "jobId: j_busy" }] },
+    });
+    const watcher = notify.watcherState.records.at(-1);
+    notify.testState.summaries.set("opencode:ses_busy", ["job j_busy finished: exit 0"]);
+    await watcher.onReady();
+    assert.equal(syntheticCalls.length, 0, "busy watcher must not synthesize");
+    assert.equal(notify.testState.pending.has("opencode:ses_busy"), true);
+    const contextEvent = { sessionID: "ses_busy", system: [], tools: {} };
+    await context(contextEvent);
+    assert.deepEqual(contextEvent.system, [{
+      type: "text",
+      text: "job j_busy finished: exit 0",
+    }]);
+    assert.equal(syntheticCalls.length, 0);
+
+    await after({
+      status: "completed",
+      tool: "cave__bash_start",
+      sessionID: "ses_prompt_idle",
+      result: { content: [{ type: "text", text: "jobId: j_prompt_idle" }] },
+    });
+    await idle({ sessionID: "ses_prompt_idle", background: [] });
+    const idleWatcher = notify.watcherState.records.at(-1);
+    await prompt({ sessionID: "ses_prompt_idle", prompt: "hello" });
+    notify.testState.summaries.set("opencode:ses_prompt_idle", ["job j_prompt_idle finished"]);
+    await idleWatcher.onReady();
+    assert.equal(syntheticCalls.length, 0, "prompt clears idle state before watcher wake");
+    ok("V2 watcher never synthesizes while busy and prompt clears idle state");
+  }
+
+  // 2f. Cleanup stops active watchers; absent watcher exports fall back cleanly.
+  {
+    const syntheticCalls = [];
+    const { hooks, notify, cleanup } = await setupV2("v2-watcher-cleanup", "off", {
+      synthetic: async (payload) => { syntheticCalls.push(payload); },
+      watcherStub: true,
+    });
+    await hook(hooks, "tool:execute.after")({
+      status: "completed",
+      tool: "cave__bash_start",
+      sessionID: "ses_cleanup",
+      result: { content: [{ type: "text", text: "jobId: j_cleanup" }] },
+    });
+    const watcher = notify.watcherState.records.at(-1);
+    assert.ok(watcher && !watcher.stopped);
+    await cleanup();
+    assert.equal(watcher.stopped, true);
+    assert.equal(watcher.stopCount, 1);
+    assert.equal(syntheticCalls.length, 0);
+
+    const fallbackCalls = [];
+    const fallback = await setupV2("v2-watcher-absent", "off", {
+      synthetic: async (payload) => { fallbackCalls.push(payload); },
+    });
+    assert.equal(typeof fallback.notify.hasPendingJobs, "undefined");
+    assert.equal(typeof fallback.notify.watchSessionJobs, "undefined");
+    await hook(fallback.hooks, "tool:execute.after")({
+      status: "completed",
+      tool: "cave__bash_start",
+      sessionID: "ses_fallback",
+      result: { content: [{ type: "text", text: "jobId: j_fallback" }] },
+    });
+    fallback.notify.testState.summaries.set(
+      "opencode:ses_fallback",
+      ["fallback summary"],
+    );
+    await hook(fallback.hooks, "session:experimental.idle")({
+      sessionID: "ses_fallback",
+      background: [],
+    });
+    assert.deepEqual(fallbackCalls, [{
+      sessionID: "ses_fallback",
+      text: "fallback summary",
+    }]);
+    ok("V2 cleanup stops watchers and missing watcher exports fall back cleanly");
+  }
+
   // 3. V1 tool.execute.after registers and system.transform drains per session.
   {
     const fixture = makeFixture("v1", "off");
@@ -399,24 +568,28 @@ try {
   {
     const hiddenHelpers = standardHiddenHelpers();
     const opencodeProfile = renderGuidance("opencode");
-    assert.match(opencodeProfile, /native shell is the default \(filtered\)/);
-    assert.match(opencodeProfile, /cave__bash` for RTK\/guaranteed failure compression/);
-    assert.match(opencodeProfile, /MCP down: `cave-tools bash -- '<cmd>'`/);
-    assert.match(opencodeProfile, /plugin injects summaries next context \(wait 0\)/);
-    assert.match(opencodeProfile, /CAVE_TOOLS_JOB_NOTIFY=off\|failures/);
+    assert.match(opencodeProfile, /native shell default filtered/);
+    assert.match(opencodeProfile, /RTK\/failure: `cave__bash`/);
+    assert.match(opencodeProfile, /MCP down same/);
+    assert.match(opencodeProfile, /plugin next-context \(wait 0\)/);
+    assert.match(opencodeProfile, /V2 idle wake `session.synthetic`/);
+    assert.match(opencodeProfile, /piggyback next `cave__\*` \(`CAVE_TOOLS_JOB_PIGGYBACK=auto\|1\|0`\)/);
+    assert.match(opencodeProfile, /seq `cave__bash` timeout<=600s/);
+    assert.match(opencodeProfile, /cave__bash_status` \(wait<=300s, MCP `notifications\/progress` keepalive\)/);
     assert.match(opencodeProfile, /cave__bash_start/);
     assert.match(opencodeProfile, /cave__bash_status/);
     assert.match(opencodeProfile, /cave__bash_stop/);
     assert.match(opencodeProfile, /no sleep-poll/);
     assert.match(opencodeProfile, /CLI: `cave-tools status`/);
-    assert.match(opencodeProfile, /standard visible tools only; never assume unlisted helpers/);
-    assert.doesNotMatch(opencodeProfile, /this host does not compress native shell output/);
+    assert.doesNotMatch(opencodeProfile, /unfiltered native/);
     for (const hidden of hiddenHelpers) {
       assert.doesNotMatch(opencodeProfile, new RegExp(`\\b${hidden}\\b`));
     }
     assert.match(renderGuidance("codex"), /native output unfiltered/);
-    assert.doesNotMatch(renderGuidance("codex"), /native shell is the default \(filtered\)/);
-    assert.match(renderGuidance("generic"), /this host does not compress native shell output/);
+    assert.doesNotMatch(renderGuidance("codex"), /native shell default filtered/);
+    assert.match(renderGuidance("generic"), /unfiltered native/);
+    assert.match(renderGuidance("generic"), /`CAVE_TOOLS_JOB_PIGGYBACK=auto\|1\|0`/);
+    assert.match(renderGuidance("generic"), /`CAVE_TOOLS_ORCA_NOTIFY=1`/);
     ok("renderGuidance('opencode') host routing matches plugin shell/jobs/CLI policy");
   }
 

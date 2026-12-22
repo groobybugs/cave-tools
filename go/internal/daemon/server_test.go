@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -102,6 +103,7 @@ func fixtureTools() []types.ToolDefinition {
 		{Name: "cave__fixture_error", Description: "fixture error", InputSchema: schema},
 		{Name: "cave__fixture_stats", Description: "fixture stats", InputSchema: schema},
 		{Name: "cave__fixture_number", Description: "fixture number", InputSchema: schema},
+		{Name: "cave__fixture_shell", Description: "fixture shell", InputSchema: schema},
 	}
 }
 
@@ -152,6 +154,13 @@ func fixtureCall(ctx context.Context, tool string, args map[string]any, call *ru
 			}
 		}
 		return types.ToolResult{Content: []types.Content{types.Text(rendered)}}, nil
+	case "cave__fixture_shell":
+		command, _ := args["text"].(string)
+		runResult, err := runtime.RunCommand(ctx, command, runtime.RunCommandOptions{})
+		if err != nil {
+			return types.ToolResult{}, err
+		}
+		return types.ToolResult{Content: []types.Content{types.Text(runResult.Output)}}, nil
 	}
 	return types.ToolResult{}, fmt.Errorf("unknown fixture tool %q", tool)
 }
@@ -611,6 +620,164 @@ func TestServerConcurrentCalls(t *testing.T) {
 	}
 	if second["id"] != float64(10) {
 		t.Fatalf("second reply id = %v, want 10", second["id"])
+	}
+}
+
+// TestServerCancelRepliesAndKeepsConnection covers the cancel protocol reply
+// and a follow-up call on the same connection.
+func TestServerCancelRepliesAndKeepsConnection(t *testing.T) {
+	path, _ := startFixtureDaemon(t, 0)
+	client := dialRaw(t, path)
+	defer client.close()
+	hello(t, client, nil)
+
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "pid")
+	client.send(t, map[string]any{
+		"id": 2, "method": "call", "tool": "cave__fixture_shell",
+		"args": map[string]any{"text": "echo $$ > '" + pidFile + "'; /bin/sleep 30"},
+		"ctx":  map[string]any{"cwd": dir},
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	var pid int
+	for {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+			if pid > 0 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cancelled command never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	client.send(t, map[string]any{"id": 3, "method": "cancel", "targetId": 2})
+	deadline = time.Now().Add(5 * time.Second)
+	cancelReply := false
+	for !cancelReply {
+		if time.Now().After(deadline) {
+			t.Fatal("cancel reply not received")
+		}
+		reply := client.read(t)
+		if reply["id"] != float64(3) {
+			continue
+		}
+		result, _ := reply["result"].(map[string]any)
+		if result["ok"] != true || result["cancelled"] != true {
+			t.Fatalf("cancel reply = %#v", reply)
+		}
+		cancelReply = true
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for runtime.IsProcessAlive(pid) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if runtime.IsProcessAlive(pid) {
+		t.Fatalf("cancelled process %d still alive", pid)
+	}
+
+	client.send(t, map[string]any{"id": 4, "method": "cancel", "targetId": 999})
+	reply := client.read(t)
+	for reply["id"] != float64(4) {
+		reply = client.read(t)
+	}
+	if result, _ := reply["result"].(map[string]any); result["ok"] != true || result["cancelled"] != false {
+		t.Fatalf("unknown cancel result = %#v", result)
+	}
+	client.send(t, map[string]any{
+		"id": 5, "method": "call", "tool": "cave__fixture_echo",
+		"args": map[string]any{"text": "after-cancel"},
+		"ctx":  map[string]any{"cwd": dir},
+	})
+	reply = client.read(t)
+	for reply["id"] != float64(5) {
+		reply = client.read(t)
+	}
+	if got := callText(t, reply); !strings.Contains(got, "echo:after-cancel") {
+		t.Fatalf("follow-up call = %q", got)
+	}
+}
+
+// TestDaemonCancelKillsCallAndKeepsConnection drives the real client and
+// server: ctx cancellation sends cancel, kills the daemon-side process group
+// and leaves the connection usable for the next call.
+func TestDaemonCancelKillsCallAndKeepsConnection(t *testing.T) {
+	if pathsPlatform == "win32" {
+		t.Skip("unix-socket fixture daemon is not available on Windows")
+	}
+	_, _ = startFixtureDaemon(t, 0)
+	client := NewDaemonClient()
+	defer client.Close()
+
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "pid")
+	marker := filepath.Join(dir, "survived")
+	command := "echo $$ > '" + pidFile + "'; /bin/sleep 30; echo done > '" + marker + "'"
+	callCtx := &runtime.CallContext{
+		SessionID: "cancel-client",
+		Cwd:       dir,
+		Env:       testenv.ScrubMap(runtime.EnvFromEnviron(os.Environ())),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		outcome CallOutcome
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		outcome, err := client.Call(ctx, "cave__fixture_shell", map[string]any{"text": command}, callCtx)
+		done <- result{outcome, err}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	var pid int
+	for {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+			if pid > 0 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cancelled daemon call never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case got := <-done:
+		if !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("Call error = %v, want context.Canceled", got.err)
+		}
+		if !got.outcome.Sent {
+			t.Fatalf("outcome = %#v, want Sent=true after cancellation", got.outcome)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Call did not return after context cancellation")
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for runtime.IsProcessAlive(pid) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if runtime.IsProcessAlive(pid) {
+		t.Fatalf("cancelled daemon process %d still alive", pid)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("cancelled daemon command kept running")
+	}
+
+	outcome, err := client.Call(context.Background(), "cave__fixture_echo", map[string]any{"text": "after-cancel"}, callCtx)
+	if err != nil {
+		t.Fatalf("follow-up Call: %v", err)
+	}
+	if !outcome.Sent || len(outcome.Result.Content) == 0 {
+		t.Fatalf("follow-up outcome = %#v", outcome)
+	}
+	text, ok := outcome.Result.Content[0].(types.TextContent)
+	if !ok || !strings.Contains(text.Text, "echo:after-cancel") {
+		t.Fatalf("follow-up content = %#v", outcome.Result.Content)
 	}
 }
 

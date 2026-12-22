@@ -110,10 +110,14 @@ function testFreshInstallAndIdempotence() {
   const parsed = JSON.parse(readFileSync(hooksPath, "utf8"));
   assert.equal(parsed.version, 1);
   assert.equal(parsed.hooks.postToolUse.length, 1);
+  assert.equal(parsed.hooks.beforeSubmitPrompt.length, 1);
   assert.equal(parsed.hooks.sessionStart.length, 1);
   const post = parsed.hooks.postToolUse[0];
   assert.deepEqual(post, { command: expectedCommand(home), timeout: 5 });
   assert.equal(Object.prototype.hasOwnProperty.call(post, "matcher"), false, "no matcher on postToolUse");
+  const beforeSubmit = parsed.hooks.beforeSubmitPrompt[0];
+  assert.deepEqual(beforeSubmit, { command: expectedCommand(home), timeout: 5 });
+  assert.equal(Object.prototype.hasOwnProperty.call(beforeSubmit, "matcher"), false, "no matcher on beforeSubmitPrompt");
   assert.deepEqual(parsed.hooks.sessionStart[0], { command: expectedCommand(home), timeout: 5 });
   assert.equal(existsSync(join(home, ".local", "bin", "cave-node")), true, "launcher created in fixture HOME");
 
@@ -122,7 +126,7 @@ function testFreshInstallAndIdempotence() {
   assert.equal(second.status, 0, `${second.stderr}\n${second.stdout}`);
   assert.equal(readFileSync(hooksPath, "utf8"), before, "second install byte-idempotent");
   assert.match(second.stdout, /unchanged:/);
-  console.log("ok - Cursor installer creates postToolUse/sessionStart hooks and is idempotent");
+  console.log("ok - Cursor installer creates postToolUse/beforeSubmitPrompt/sessionStart hooks and is idempotent");
 }
 
 function testMergeDryRunAndUninstallPreservesUnrelated() {
@@ -138,6 +142,10 @@ function testMergeDryRunAndUninstallPreservesUnrelated() {
       postToolUse: [
         pyPost,
         { command: "echo user-post", timeout: 10 },
+        { command: '"node" "/old/scripts/cursor-job-notify.mjs" --old', timeout: 60 },
+      ],
+      beforeSubmitPrompt: [
+        { command: "echo user-before-prompt", timeout: 10 },
         { command: '"node" "/old/scripts/cursor-job-notify.mjs" --old', timeout: 60 },
       ],
       sessionStart: [
@@ -170,12 +178,17 @@ function testMergeDryRunAndUninstallPreservesUnrelated() {
   assert.deepEqual(parsed.hooks.sessionStart[1], { command: "bash /home/user/herdr-agent-state.sh session" });
   assert.equal(parsed.hooks.stop[0].command, "echo stop");
 
+  assert.deepEqual(parsed.hooks.beforeSubmitPrompt[0], { command: "echo user-before-prompt", timeout: 10 }, "existing user beforeSubmitPrompt preserved");
   const postOwn = jobEntries(parsed).filter((entry) => entry.event === "postToolUse");
+  const promptOwn = jobEntries(parsed).filter((entry) => entry.event === "beforeSubmitPrompt");
   const startOwn = jobEntries(parsed).filter((entry) => entry.event === "sessionStart");
   assert.equal(postOwn.length, 1, "exactly one postToolUse job hook");
+  assert.equal(promptOwn.length, 1, "exactly one beforeSubmitPrompt job hook");
   assert.equal(startOwn.length, 1, "exactly one sessionStart job hook");
   assert.deepEqual(postOwn[0].handler, { command: expectedCommand(home), timeout: 5 });
   assert.equal(postOwn[0].handler.matcher, undefined, "postToolUse has no matcher");
+  assert.deepEqual(promptOwn[0].handler, { command: expectedCommand(home), timeout: 5 });
+  assert.equal(promptOwn[0].handler.matcher, undefined, "beforeSubmitPrompt has no matcher");
   assert.deepEqual(startOwn[0].handler, { command: expectedCommand(home), timeout: 5 });
   assert.ok(parsed.hooks.sessionStart.some((entry) => Array.isArray(entry.hooks)
     && entry.hooks.some((handler) => handler.command === "echo grouped-user")), "unrelated sessionStart group preserved");
@@ -201,6 +214,9 @@ function testMergeDryRunAndUninstallPreservesUnrelated() {
     pyPost,
     { command: "echo user-post", timeout: 10 },
   ]);
+  assert.deepEqual(finalParsed.hooks.beforeSubmitPrompt, [
+    { command: "echo user-before-prompt", timeout: 10 },
+  ], "existing user beforeSubmitPrompt preserved after uninstall");
   assert.ok(finalParsed.hooks.sessionStart.some((entry) => entry.command === pyStart.command),
     "existing cave-tools.py sessionStart preserved after uninstall");
   assert.ok(finalParsed.hooks.sessionStart.some((entry) => Array.isArray(entry.hooks)

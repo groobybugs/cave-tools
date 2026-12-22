@@ -88,10 +88,14 @@ function buildRecovery(tool) {
         '`old_string` miss usually means the file moved on since the last read.';
       break;
     case 'cave__bash':
-      hint = 'Expected a non-zero exit? Retry with `allowFailure: true`. Hit the 10min cap? ' +
-        'Start it detached with `cave__bash_start`; continue other work if notifications/Tasks ' +
-        'are enabled, else poll `cave__bash_status` (`wait` up to 60s) only if blocked. Never ' +
-        'double-wrap: `cave__bash` already prepends rtk.';
+      hint = 'Expected a non-zero exit? Retry with `allowFailure: true`. For parallel/durable ' +
+        'work start detached with `cave__bash_start`; sequential waits within 10min stay one ' +
+        '`cave__bash` call. Otherwise poll `cave__bash_status` (`wait` up to 300s, MCP ' +
+        '`notifications/progress` keepalive) only if blocked/unnotified; piggyback delivers ' +
+        'completions on the next `cave__*` call (`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`). On ' +
+        'hosts with reactive native background shell run `cave-tools bash -- \'<cmd>\'` in ' +
+        'native background (idle wake + compressed). Never double-wrap: `cave__bash` already ' +
+        'prepends rtk.';
       break;
     case 'cave__websearch':
     case 'cave__webfetch':
