@@ -78,7 +78,7 @@ priv fn real_tool_error_text(e: cave.runtime.RuntimeError) -> str {
     e.message.clone()
 }
 
-priv fn real_call_tool(name: str, args: std.json.Value, call: cave.runtime.CallContext) -> cave.types.ToolResult needs {
+priv fn real_call_tool(name: str, args: std.json.Value, call: cave.runtime.CallContext) -> cave.types.ToolResult needs { cave.runtime.ProgressState,
     std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock,
     std.sys.Process, std.sys.ProcSys, std.sys.Random, cave.runtime.Posix,
     cave.compression.StatsState, cave.compression.StatsRegex,
@@ -148,7 +148,7 @@ pub layer CliHost.RealTools: CliHost needs {
     cave.compression.StatsState, cave.compression.StatsRegex,
     cave.compression.State, cave.compression.StructuredState,
     cave.compression.Snapshots, cave.runtime.ReadRegistry,
-    cave.runtime.CancelState, cave.tools.bash.BashRegex,
+    cave.runtime.CancelState, cave.runtime.ProgressState, cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes, cave.runtime.FileMutation,
     cave.runtime.JobPids, cave.storage.StorageState, cave.web.WebRx,
 } {

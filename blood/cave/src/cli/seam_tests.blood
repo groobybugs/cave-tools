@@ -11,7 +11,8 @@ test "CliHost holds the real read and bash tools" {
         cave.compression.StatsState.Live, cave.compression.StatsRegex.Live,
         cave.compression.State.Live, cave.compression.StructuredState.Live,
         cave.compression.Snapshots.Live, cave.runtime.ReadRegistry.Live,
-        cave.runtime.CancelState.Live, cave.tools.bash.BashRegex.Live,
+        cave.runtime.CancelState.Live,
+        cave.runtime.ProgressState.Live, cave.tools.bash.BashRegex.Live,
         cave.tools.bashstatus.Regexes.Live, cave.web.WebRx.Live, cave.runtime.FileMutation.Live, cave.runtime.JobPids.Live, cave.storage.StorageState.Live,
         cave.runtime.ToolErrorsState.Live,
     } {

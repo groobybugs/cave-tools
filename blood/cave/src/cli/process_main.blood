@@ -28,6 +28,7 @@ pub fn process_main_entry() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std
         cave.compression.Snapshots.Live,
         cave.runtime.ReadRegistry.Live,
         cave.runtime.CancelState.Live,
+        cave.runtime.ProgressState.Live,
         cave.tools.bash.BashRegex.Live,
         cave.tools.bashstatus.Regexes.Live,
         cave.runtime.FileMutation.Live,
