@@ -486,7 +486,7 @@ fn serve_impl(
     opts: ServerOptions,
     exit_process: bool,
     real_dispatch: bool,
-) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
+) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder, cave.daemon.DaemonClients } {
     std.sys.Stdio.eprintln(BOOT_LINE_DEFAULT)
     let names = Map.new<str, bool>()
     for i in 0..tools.len() {
@@ -529,8 +529,7 @@ fn serve_impl(
                         let stdin_task = fork { stdin_reader_loop(std.sync.Sink.share(stdin_snk)) }
                         cave.server.StatsWriter.reset()
                         let stats_task = fork { cave.server.stats_writer_loop() }
-                        let hk_attempt = cave.server.try_daemon_first(cave.server.DAEMON_OP_LIST, "", std.json.Value.Null, cave.runtime.background_context(), version.clone())
-                        let hk_should = !hk_attempt.enabled
+                        let hk_should = !cave.daemon.daemon_enabled()
                         let hk_task = fork {
                             if hk_should {
                                 cave.server.Housekeeper.run_once()
@@ -833,7 +832,7 @@ pub fn run_stdio(
     tools: Vec<cave.types.ToolDefinition>,
     version: str,
     opts: ServerOptions,
-) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
+) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder, cave.daemon.DaemonClients } {
     serve_impl(tools, version, opts, true, false)
 }
 
@@ -843,7 +842,7 @@ pub fn serve(
     tools: Vec<cave.types.ToolDefinition>,
     version: str,
     opts: ServerOptions,
-) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
+) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder, cave.daemon.DaemonClients } {
     serve_impl(tools, version, opts, false, false)
 }
 
@@ -852,6 +851,6 @@ pub fn serve_real(
     tools: Vec<cave.types.ToolDefinition>,
     version: str,
     opts: ServerOptions,
-) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
+) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder, cave.daemon.DaemonClients } {
     serve_impl(tools, version, opts, false, true)
 }

@@ -569,7 +569,7 @@ pub fn decode_arguments_has(params_raw: str) -> bool {
     j_find_key(t, jtree_root(t), "arguments") != J_NONE
 }
 
-pub fn run_promoted_tool(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>) -> () needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, cave.server.CallMetrics, cave.server.StatsWriter, std.os.Libc } {
+pub fn run_promoted_tool(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>) -> () needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, cave.server.CallMetrics, cave.server.StatsWriter, std.os.Libc, cave.daemon.DaemonClients } {
     let call_uid = item.call_uid
     let tflag_key = task_flag_key_of(call_uid)
     let dflag_key = done_flag_key_of(call_uid)
@@ -630,7 +630,7 @@ pub fn run_promoted_tool(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<Se
     Shared.with(done_flag) { f => f.notify_all() }
 }
 
-pub fn run_plain_request(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>) -> () needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.storage.StorageState, cave.runtime.JobPids, cave.statusline.EmitterState, PingResponder, std.os.Libc } {
+pub fn run_plain_request(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>) -> () needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.storage.StorageState, cave.runtime.JobPids, cave.statusline.EmitterState, PingResponder, std.os.Libc, cave.daemon.DaemonClients } {
     let method = item.method.clone()
     if method == "tools/call" {
         let production = Shared.with_mutex(lock) { s => s.real_dispatch }
@@ -808,7 +808,7 @@ pub fn complete_ref_and_arg(params_raw: str) -> (bool, str) {
     (has_ref, arg_name)
 }
 
-pub fn run_bash_start_item(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>) -> () needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.storage.StorageState, cave.runtime.JobPids, cave.statusline.EmitterState, std.os.Libc } {
+pub fn run_bash_start_item(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>) -> () needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.storage.StorageState, cave.runtime.JobPids, cave.statusline.EmitterState, std.os.Libc, cave.daemon.DaemonClients } {
     let production = Shared.with_mutex(lock) { s => s.real_dispatch }
     let metric_state: std.Option<cave.server.CallMetricState> = if production { production_metric_state(lock, item.params_raw.clone()) } else { std.Option.None }
     let flag_ref = get_flag_or_new(lock, item.req_flag_key)
@@ -847,7 +847,7 @@ pub fn run_bash_start_item(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<
     let _ = is_task
 }
 
-pub fn run_work_item(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>) -> () needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.storage.StorageState, cave.runtime.JobPids, cave.statusline.EmitterState, PingResponder, std.os.Libc } {
+pub fn run_work_item(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>) -> () needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.storage.StorageState, cave.runtime.JobPids, cave.statusline.EmitterState, PingResponder, std.os.Libc, cave.daemon.DaemonClients } {
     if item.kind == WK_MANAGER {
         run_manager(item, lock, out_snk)
     } else if item.kind == WK_TOOL {
@@ -875,7 +875,7 @@ pub fn pool_worker(
     move out_snk: std.sync.Sink<cave.runtime.OutputItem>,
     move done_snk: std.sync.Sink<StdinMsg>,
     move ready_snk: std.sync.Sink<u64>,
-) needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, JobTaskHost, std.sys.Env, std.sys.Process, std.sys.ProcSys, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.storage.StorageState, cave.runtime.JobPids, cave.statusline.EmitterState, PingResponder, std.os.Libc } {
+) needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, JobTaskHost, std.sys.Env, std.sys.Process, std.sys.ProcSys, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.storage.StorageState, cave.runtime.JobPids, cave.statusline.EmitterState, PingResponder, std.os.Libc, cave.daemon.DaemonClients } {
     defer rel_work_rx(move rx)
     defer rel_core_lock_h(move lock)
     defer rel_wire_snk(move out_snk)

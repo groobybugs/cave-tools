@@ -244,16 +244,15 @@ func TestBinsDirCachedWhichAndExecutable(t *testing.T) {
 		}
 	}
 
-	// Document owner-bit-only corner where POSIX access() checks only owner bits while
-	// our mode & 0111 approximation also accepts group/other exec bits.
+	// Owner-bit-only corner: POSIX access() checks only owner bits for a
+	// self-owned file, and Blood now uses access(2) too.
 	ownerBitFile := filepath.Join(modeDir, "owner-no-x-other-x")
 	mustWriteFile(t, ownerBitFile, "#!/bin/sh\n", 0o010)
 	os.Chmod(ownerBitFile, 0o010)
 	goAccess := syscall.Access(ownerBitFile, 1) == nil
 	blOut := mustBool(t, pc.callBatch([]map[string]any{req("is_executable", map[string]any{"path": ownerBitFile})})[0])
-	t.Logf("KNOWN DIFF is_executable mode 0010 self-owned: go access(X_OK)=%v blood mode&0111=%v", goAccess, blOut)
-	if !blOut || goAccess {
-		t.Logf("note: expected documented divergence here (got go=%v blood=%v)", goAccess, blOut)
+	if blOut != goAccess {
+		t.Fatalf("is_executable mode 0010 self-owned: go=%v blood=%v", goAccess, blOut)
 	}
 }
 

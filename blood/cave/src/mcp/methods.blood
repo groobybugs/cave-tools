@@ -342,7 +342,7 @@ pub fn execute_tool_call_for_request(
     move flag_ref: std.sync.Shared<std.sync.WaitFlag>,
     move out_ref: std.sync.Sink<cave.runtime.OutputItem>,
     kill_on_cancel: bool,
-) -> CallOutcomeData needs { cave.runtime.Posix, std.sys.Clock, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, std.sys.Fs, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch } {
+) -> CallOutcomeData needs { cave.runtime.Posix, std.sys.Clock, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, std.sys.Fs, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, std.os.Libc, cave.daemon.DaemonClients } {
     let ctx = build_call_context(lock, params_raw, req_key, flag_ref, out_ref, kill_on_cancel)
     let has_pt = ctx.has_progress_token
     defer close_call_ctx(move ctx)
@@ -411,7 +411,7 @@ pub fn run_tool_core_with_ctx(
     lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
     params_raw: str,
     ctx: CallContext,
-) -> CallOutcomeData needs { cave.runtime.Posix, std.sys.Clock, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Env, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch } {
+) -> CallOutcomeData needs { cave.runtime.Posix, std.sys.Clock, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Env, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, std.os.Libc, cave.daemon.DaemonClients } {
     let (shape_ok, has_args, received) = decode_arguments_shape(params_raw)
     if !shape_ok {
         return outcome_err(-32603i64, zod_arguments_message(received), "")
@@ -422,6 +422,9 @@ pub fn run_tool_core_with_ctx(
     if production {
         let attempt = cave.server.try_daemon_first(cave.server.DAEMON_OP_CALL, params_raw.clone(), args_val.clone(), ctx.runtime.clone(), version)
         if attempt.sent {
+            if attempt.failed {
+                return outcome_err(attempt.error_code, attempt.error_message, "")
+            }
             return CallOutcomeData { is_err: false, code: 0i64, message: "", data_json: "", result: attempt.result }
         }
     }

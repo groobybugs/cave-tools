@@ -91,6 +91,7 @@ pub fn start_server(version: str) -> u8 needs {
     cave.compression.Snapshots,
     cave.storage.StorageState,
     cave.mcp.PingResponder,
+    cave.daemon.DaemonClients,
 } {
     let opts = cave.mcp.default_options()
     let tools = cave.server.all_tools()
@@ -144,6 +145,7 @@ pub layer ServerLauncher.Real: ServerLauncher needs {
     cave.compression.StructuredState,
     cave.compression.Snapshots,
     cave.storage.StorageState,
+    cave.daemon.DaemonClients,
 } {
     fn start(version: str) -> u8 {
         cave.server.start_server(version)

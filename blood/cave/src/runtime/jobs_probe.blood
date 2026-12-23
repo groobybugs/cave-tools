@@ -603,7 +603,7 @@ priv fn start_job_hang() -> u8 needs { cave.storage.StorageState, JobPids, std.s
     }
 }
 
-pub fn jobs_probe_main() -> u8 needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub fn jobs_probe_main() -> u8 needs { cave.storage.StorageState, JobPids, Posix, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() > 0u64 && args[0] == JOB_WORKER_COMMAND {
         let rest: Vec<str> = []

@@ -652,6 +652,33 @@ priv fn rt_pp_dispatch(fn_name: str, root: std.json.DocNode) -> str needs { std.
     if fn_name == "is_executable" {
         return rt_pp_bool_str(rt_is_executable_impl(rt_pp_arg_str(root, "path")))
     }
+    if fn_name == "look_path" {
+        let found: Option<str> = match look_path(rt_pp_arg_str(root, "name")) {
+            .Some(path) => .Some(path),
+            .None => .None,
+        }
+        return rt_pp_opt_str_raw_json(found)
+    }
+    if fn_name == "locale_compare_in" {
+        return rt_pp_i64_str(locale_compare_in(
+            rt_pp_arg_str(root, "tag"),
+            rt_pp_arg_str(root, "a"),
+            rt_pp_arg_str(root, "b"),
+        ))
+    }
+    if fn_name == "locale_sort_in" {
+        let items = rt_pp_arg_strings(root, "items")
+        sort_strings_locale_in(mut items, rt_pp_arg_str(root, "tag"))
+        return rt_pp_str_arr_json(items)
+    }
+    if fn_name == "locale_tag" {
+        return rt_pp_str_json_of(locale_tag())
+    }
+    if fn_name == "locale_sort_env" {
+        let items = rt_pp_arg_strings(root, "items")
+        sort_strings_locale(mut items)
+        return rt_pp_str_arr_json(items)
+    }
     if fn_name == "sha256_hex" {
         let raw = rt_pp_from_hex(rt_pp_arg_str(root, "bytes_hex"))
         return rt_pp_str_json_of(rt_sha256_hex_impl(raw.view_of()))

@@ -347,7 +347,7 @@ priv fn ep_bench_eval(
     result_val: std.json.Value,
     lines: [str],
     log_path: str,
-) -> u64 needs { ToolErrorsState, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> u64 needs { ToolErrorsState, Posix, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if op == "set_known_tool_names" {
         set_known_tool_names([text.clone()])
         return 1u64
@@ -492,7 +492,7 @@ priv fn ep_bench_eval(
     0u64
 }
 
-priv fn ep_bench(args: view std.json.Value) -> str needs { ToolErrorsState, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn ep_bench(args: view std.json.Value) -> str needs { ToolErrorsState, Posix, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let op = ep_arg_str(args, "op")
     let text = ep_arg_str(args, "text")
     let log_path = ep_arg_str(args, "log_path")
@@ -586,7 +586,7 @@ priv fn ep_bench(args: view std.json.Value) -> str needs { ToolErrorsState, std.
     "{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}"
 }
 
-priv fn ep_dispatch(fn_name: str, args: view std.json.Value) -> str needs { ToolErrorsState, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn ep_dispatch(fn_name: str, args: view std.json.Value) -> str needs { ToolErrorsState, Posix, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if fn_name == "set_env" {
         match args.get_view("env") {
             .Some(env) => match env {
@@ -826,7 +826,7 @@ priv fn ep_dispatch(fn_name: str, args: view std.json.Value) -> str needs { Tool
     std.text.from_utf8_lossy(b.view_of())
 }
 
-priv fn ep_handle_line(line: [u8]) -> str needs { ToolErrorsState, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn ep_handle_line(line: [u8]) -> str needs { ToolErrorsState, Posix, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let req = std.json.Value.parse_bytes(line) ?? std.json.Value.Null
     if !req.is_object() {
         return "{\"ok\":false,\"error\":\"invalid JSON request\"}"
@@ -850,7 +850,7 @@ priv fn ep_handle_line(line: [u8]) -> str needs { ToolErrorsState, std.sys.Proce
     std.text.from_utf8_lossy(b.view_of())
 }
 
-priv fn ep_run_loop() needs { ToolErrorsState, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn ep_run_loop() needs { ToolErrorsState, Posix, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let line = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.with_capacity(65536u64)
     let read_more = true
@@ -890,7 +890,7 @@ priv fn ep_run_loop() needs { ToolErrorsState, std.sys.Process, std.sys.Env, std
     }
 }
 
-pub fn errors_probe_main() -> u8 needs { ToolErrorsState, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn errors_probe_main() -> u8 needs { ToolErrorsState, Posix, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     ep_run_loop()
     0u8
 }

@@ -629,7 +629,7 @@ func waitStatsSettled(t *testing.T, s *side) {
 	t.Helper()
 	dbPath := filepath.Join(s.data, "cave-tools.db")
 	deadline := time.Now().Add(5 * time.Second)
-	var sessions, bounces, toolRows, registryRows int64
+	var sessions, bounces, toolRows, registryRows, tracked int64
 	var lastErr error
 	for {
 		db, err := openSQLite(dbPath)
@@ -638,9 +638,11 @@ func waitStatsSettled(t *testing.T, s *side) {
 			err2 := db.QueryRow("SELECT COALESCE(SUM(total_bounces), 0) FROM sessions").Scan(&bounces)
 			err3 := db.QueryRow("SELECT COUNT(*) FROM tool_stats").Scan(&toolRows)
 			err4 := db.QueryRow("SELECT COUNT(*) FROM read_registry WHERE hash IS NOT NULL").Scan(&registryRows)
+			// The invalidation leaves no tracked file: zero proves its own save landed.
+			err5 := db.QueryRow("SELECT COALESCE(SUM(files_tracked), 0) FROM sessions").Scan(&tracked)
 			_ = db.Close()
-			lastErr = errors.Join(err1, err2, err3, err4)
-			if lastErr == nil && sessions >= 1 && bounces >= 1 && toolRows >= 1 && registryRows >= 1 {
+			lastErr = errors.Join(err1, err2, err3, err4, err5)
+			if lastErr == nil && sessions >= 1 && bounces >= 1 && toolRows >= 1 && registryRows >= 1 && tracked == 0 {
 				return
 			}
 		} else {

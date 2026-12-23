@@ -67,29 +67,38 @@ func TestContextNestedAndEnsureLogParity(t *testing.T) {
 	}
 }
 
-func TestKnownDifferencesPinned(t *testing.T) {
-	t.Run("EnsureBins per-PATH cache after file removal", func(t *testing.T) {
-		dir1 := t.TempDir()
-		home := t.TempDir()
-		rgPath := writeScriptFile(t, dir1, "rg", "#!/bin/sh\nexit 0\n")
-		writeScriptFile(t, dir1, "fd", "#!/bin/sh\nexit 0\n")
-		env := map[string]string{"PATH": dir1, "HOME": home}
+func TestEnsureBinsCacheAfterRemovalParity(t *testing.T) {
+	dir1 := t.TempDir()
+	home := t.TempDir()
+	rgPath := writeScriptFile(t, dir1, "rg", "#!/bin/sh\nexit 0\n")
+	writeScriptFile(t, dir1, "fd", "#!/bin/sh\nexit 0\n")
+	env := map[string]string{"PATH": dir1, "HOME": home}
 
-		pc := newProbeClient(t, processEnvForTest(t, nil), home)
-		blFirstPr := pc.callBatch([]map[string]any{req("ensure_bins", map[string]any{"ctx": contextMap(home, env)})})[0]
+	pc := newProbeClient(t, processEnvForTest(t, nil), home)
+	blFirstPr := pc.callBatch([]map[string]any{req("ensure_bins", map[string]any{"ctx": contextMap(home, env)})})[0]
 
-		runtime.ResetBinsCache()
-		goFirst := runtime.EnsureBins(newGoCtx(home, env), runtime.EnsureBinsOptions{})
-		os.Remove(rgPath)
-		goSecond := runtime.EnsureBins(newGoCtx(home, env), runtime.EnsureBinsOptions{})
-		runtime.ResetBinsCache()
-		blSecondPr := pc.callBatch([]map[string]any{req("ensure_bins", map[string]any{"ctx": func() map[string]any { c := contextMap(home, env); c["disable_bin_download"] = true; return c }()})})[0]
-		var blFirst, blSecond runtime.BinResolution
-		json.Unmarshal(mustResultJSON(t, blFirstPr), &blFirst)
-		json.Unmarshal(mustResultJSON(t, blSecondPr), &blSecond)
-		t.Logf("KNOWN DIFF EnsureBins cached per-PATH after deleting rg on PATH: go second.Rg=%q blood second.Rg=%q (first equal: %v)", goSecond.Rg, blSecond.Rg, blFirst.Rg == goFirst.Rg)
-		if goSecond.Rg != rgPath || blSecond.Rg == goSecond.Rg {
-			t.Logf("cache difference detail: goSecond=%+v blSecond=%+v", goSecond, blSecond)
-		}
-	})
+	runtime.ResetBinsCache()
+	goFirst := runtime.EnsureBins(newGoCtx(home, env), runtime.EnsureBinsOptions{})
+	if err := os.Remove(rgPath); err != nil {
+		t.Fatal(err)
+	}
+	goSecond := runtime.EnsureBins(newGoCtx(home, env), runtime.EnsureBinsOptions{})
+	blSecondPr := pc.callBatch([]map[string]any{req("ensure_bins", map[string]any{"ctx": func() map[string]any {
+		c := contextMap(home, env)
+		c["disable_bin_download"] = true
+		return c
+	}()})})[0]
+	var blFirst, blSecond runtime.BinResolution
+	if err := json.Unmarshal(mustResultJSON(t, blFirstPr), &blFirst); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(mustResultJSON(t, blSecondPr), &blSecond); err != nil {
+		t.Fatal(err)
+	}
+	if blFirst != goFirst {
+		t.Fatalf("first EnsureBins: blood=%+v go=%+v", blFirst, goFirst)
+	}
+	if goSecond.Rg != rgPath || blSecond != goSecond {
+		t.Fatalf("cached EnsureBins after deleting rg: blood=%+v go=%+v want rg=%s", blSecond, goSecond, rgPath)
+	}
 }

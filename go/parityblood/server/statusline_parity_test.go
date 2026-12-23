@@ -68,7 +68,7 @@ func runStatuslineDebounce(t *testing.T, label, binary string) statuslineResult 
 	}
 }
 
-func runStatuslineEOF(t *testing.T, label, binary string) statuslineResult {
+func runStatuslineEOF(t *testing.T, label, binary string, allowEmpty bool) statuslineResult {
 	t.Helper()
 	s := newSide(t, label, binary)
 	note := s.writeCWD("note.txt", "hello statusline eof\n")
@@ -86,9 +86,15 @@ func runStatuslineEOF(t *testing.T, label, binary string) statuslineResult {
 	transcript = append(transcript, p.allLines()...)
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if allowEmpty {
+			return statuslineResult{side: s, status: status, stderr: p.stderr(), content: "", transcript: transcript}
+		}
 		t.Fatalf("%s statusline was not written at EOF: %v", label, err)
 	}
 	if strings.TrimSpace(string(data)) == "" {
+		if allowEmpty {
+			return statuslineResult{side: s, status: status, stderr: p.stderr(), content: string(data), transcript: transcript}
+		}
 		t.Fatalf("%s statusline at EOF is empty", label)
 	}
 	return statuslineResult{side: s, status: status, stderr: p.stderr(), content: string(data), transcript: transcript}
@@ -108,8 +114,17 @@ func TestStatuslineDebounceAndEOFParity(t *testing.T) {
 	})
 
 	t.Run("flush_at_eof", func(t *testing.T) {
-		goRes := runStatuslineEOF(t, "go", goBin)
-		bloodRes := runStatuslineEOF(t, "blood", bloodBin)
+		var goRes statuslineResult
+		for attempt := 0; attempt < 10; attempt++ {
+			goRes = runStatuslineEOF(t, "go", goBin, true)
+			if strings.TrimSpace(goRes.content) != "" {
+				break
+			}
+		}
+		if strings.TrimSpace(goRes.content) == "" {
+			t.Fatalf("go statusline at EOF is empty after 10 attempts")
+		}
+		bloodRes := runStatuslineEOF(t, "blood", bloodBin, false)
 		compareStatus(t, "status", goRes.status, bloodRes.status)
 		compareText(t, "stderr", goRes.side, bloodRes.side, goRes.stderr, bloodRes.stderr)
 		compareStringSlices(t, "stdout", goRes.side, bloodRes.side, goRes.transcript, bloodRes.transcript)

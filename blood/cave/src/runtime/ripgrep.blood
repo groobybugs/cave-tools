@@ -106,7 +106,7 @@ priv fn rt_parse_path_lines_impl(stdout: str, limit: f64) -> Vec<str> {
     let lines = stdout.split("\n")
     let result = Vec.new<str>()
     for i in 0..lines.len() {
-        let trimmed = rt_js_trim(lines[i])
+        let trimmed = cave.jsre.trim(lines[i])
         let cleaned = rt_strip_rg_prefixes(trimmed)
         if cleaned != "" {
             result.push(cleaned)
@@ -353,7 +353,7 @@ priv fn rt_rg_files_impl(ctx: CallContext, cwd: str, pattern: str, limit: f64, h
         return rt_find_with_node_impl(cwd, pattern, limit, hidden)
     }
     if result.code != 0 && result.code != 1 {
-        let t = rt_js_trim(result.stderr)
+        let t = cave.jsre.trim(result.stderr)
         fail RuntimeError { message: if t != "" { t } else { "ripgrep exited with code ${result.code}" } }
     }
     rt_parse_path_lines_impl(result.stdout, limit)
@@ -503,10 +503,10 @@ priv fn rt_rg_grep_impl(ctx: CallContext, input: RgGrepInput) -> RgGrepResult ne
         fail RuntimeError { message: "Failed to run ripgrep: $e" }
     }
     if result.code == 2 && rt_is_invalid_pattern(result.stderr) {
-        fail RuntimeError { message: rt_js_trim(result.stderr) }
+        fail RuntimeError { message: cave.jsre.trim(result.stderr) }
     }
     if result.code != 0 && result.code != 1 && result.code != 2 {
-        let t = rt_js_trim(result.stderr)
+        let t = cave.jsre.trim(result.stderr)
         fail RuntimeError { message: if t != "" { t } else { "ripgrep exited with code ${result.code}" } }
     }
 
@@ -517,7 +517,7 @@ priv fn rt_rg_grep_impl(ctx: CallContext, input: RgGrepInput) -> RgGrepResult ne
     while pos <= n {
         let le = std.bytes.find_byte(sb, pos, n, 10u8)
         let line_b = sb[pos..le]
-        if rt_js_trim(result.stdout[pos..le]) != "" {
+        if cave.jsre.trim(result.stdout[pos..le]) != "" {
             if line_b.len() > MAX_RECORD_BYTES {
                 fail RuntimeError { message: "Ripgrep JSON record exceeded 65536 bytes" }
             }

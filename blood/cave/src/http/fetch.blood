@@ -470,11 +470,12 @@ pub fn http_request(
     } else {
         .None
     }
+    let timeout_zero = request.timeout_seconds == 0u64
     let raw_cap = request.max_body_bytes + 65536u64
 
     loop {
         let now = std.sys.Clock.now()
-        if expired(deadline, now) {
+        if timeout_zero || expired(deadline, now) {
             fail HttpError.Timeout { seconds: request.timeout_seconds }
         }
         let hop = HttpRequest {
