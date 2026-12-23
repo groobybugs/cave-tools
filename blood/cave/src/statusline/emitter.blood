@@ -123,6 +123,7 @@ pub fn schedule() needs { EmitterState, std.sys.Env } {
 // Flush writes the process-wide pending badge now (server shutdown).
 pub fn flush() needs {
     EmitterState,
+    cave.runtime.Posix,
     cave.compression.StatsState,
     std.sys.Fs,
     std.sys.Env,
@@ -139,6 +140,7 @@ pub fn flush() needs {
 // event loop calls it where Go's timer goroutine would have fired.
 pub fn tick() needs {
     EmitterState,
+    cave.runtime.Posix,
     cave.compression.StatsState,
     std.sys.Fs,
     std.sys.Env,

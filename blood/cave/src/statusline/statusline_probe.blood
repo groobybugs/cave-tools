@@ -246,6 +246,7 @@ priv fn stp_apply_env(args: view std.json.Value, outer_home: str, outer_claude: 
 
 priv fn stp_bench(args: view std.json.Value) -> str needs {
     cave.compression.StatsState,
+    cave.runtime.Posix,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
@@ -336,6 +337,7 @@ priv fn stp_bench(args: view std.json.Value) -> str needs {
 
 priv fn stp_dispatch(fn_name: str, args: view std.json.Value) -> str needs {
     cave.compression.StatsState,
+    cave.runtime.Posix,
     EmitterState,
     std.sys.Fs,
     std.sys.Env,
@@ -436,6 +438,7 @@ priv fn stp_dispatch(fn_name: str, args: view std.json.Value) -> str needs {
 
 priv fn stp_handle_request(line: str) -> str needs {
     cave.compression.StatsState,
+    cave.runtime.Posix,
     EmitterState,
     std.sys.Fs,
     std.sys.Env,
@@ -496,6 +499,7 @@ priv fn stp_write_all(bytes: [u8]) -> bool needs { std.sys.Stdio } {
 // Incremental JSON-lines reader: scans each byte for a newline at most once.
 priv fn stp_run_json_loop() -> u8 needs {
     cave.compression.StatsState,
+    cave.runtime.Posix,
     EmitterState,
     std.sys.Fs,
     std.sys.Env,
@@ -550,6 +554,7 @@ priv fn stp_run_json_loop() -> u8 needs {
 
 pub fn statusline_probe_main() -> u8 needs {
     cave.compression.StatsState,
+    cave.runtime.Posix,
     EmitterState,
     std.sys.Fs,
     std.sys.Env,

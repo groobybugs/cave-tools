@@ -1,7 +1,7 @@
 namespace cave.tools.find
 
 test "handle missing directory" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
         let ctx = cave.runtime.CallContext { cwd: "/tmp", has_call: true }
         let args = std.json.Value.parse("{\"pattern\":\"*\",\"path\":\"nope\"}") ?? std.json.Value.Null
         let result = handle(ctx, args)?
@@ -11,7 +11,7 @@ test "handle missing directory" {
 }
 
 test "handle path is a file" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
         let dir = std.r#test.TempDir.with_prefix("find-file")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -25,7 +25,7 @@ test "handle path is a file" {
 }
 
 test "handle lists files and honors hidden" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
         let dir = std.r#test.TempDir.with_prefix("find-run")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -53,7 +53,7 @@ test "handle lists files and honors hidden" {
 }
 
 test "handle limit notice" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
         let dir = std.r#test.TempDir.with_prefix("find-limit")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -70,7 +70,7 @@ test "handle limit notice" {
 }
 
 test "handle no files" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
         let dir = std.r#test.TempDir.with_prefix("find-none")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()

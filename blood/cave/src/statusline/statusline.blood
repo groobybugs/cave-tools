@@ -184,18 +184,18 @@ priv fn st_bytes_equal(a: [u8], b: [u8]) -> bool {
 // Write writes the badge file atomically (temp file + rename), refusing to
 // follow a symlinked target and verifying ownership when the Claude config
 // dir itself is a symlink. Best-effort: every failure is silent.
-pub fn write(suffix: str) needs { std.sys.Fs, std.sys.Env } {
+pub fn write(suffix: str) needs { std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     let claude_dir = st_claude_dir()
     let _ = try { std.sys.Fs.make_dir_all(claude_dir)? } catch { std.sys.IoError { .. } => return }
     let real_dir = claude_dir.clone()
     let info = try { std.sys.Fs.lstat(claude_dir)? } catch { std.sys.IoError { .. } => return }
     if info.kind == std.sys.FileKind.Symlink {
         let resolved = try { std.sys.Fs.resolve(claude_dir)? } catch { std.sys.IoError { .. } => return }
-        let stat = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return }
+        let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))? } catch { std.sys.IoError { .. } => return }
         if stat.kind != std.sys.FileKind.Dir {
             return
         }
-        if !dir_owner_ok(stat) {
+        if !dir_owner_ok(resolved) {
             return
         }
         real_dir = resolved
