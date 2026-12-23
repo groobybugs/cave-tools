@@ -1,0 +1,226 @@
+namespace cave.compression
+
+priv fn st_test_ctx(env: Map<str, str>) -> cave.runtime.CallContext {
+    cave.runtime.CallContext {
+        session_id: "structured-test",
+        cwd: "/tmp",
+        env: env.clone(),
+        has_call: true,
+    }
+}
+
+priv fn st_ctx_with(structured_value: str) -> cave.runtime.CallContext {
+    let env = Map.new<str, str>()
+    if !structured_value.is_empty() {
+        env.insert("CAVE_TOOLS_STRUCTURED_COMPRESSION", structured_value.clone())
+    }
+    st_test_ctx(env)
+}
+
+test "structured json semantic compression" {
+    provide { StructuredState.Live, std.sys.Env.Empty } {
+        let ctx = st_ctx_with("on")
+        assert is_structured_compression_enabled(ctx)
+
+        let big = ""
+        for _c in 0..250 {
+            big.push("x")
+        }
+        assert big.len() == 250u64
+        let payload = "[\n"
+        for i in 0..60 {
+            if i > 0 {
+                payload.push(",\n")
+            }
+            payload.push("  {\n")
+            payload.push("    \"metadata\": {\n      \"name\": \"demo\",\n      \"version\": 1\n    },\n")
+            payload.push("    \"spec\": {\n      \"replicas\": 3,\n      \"image\": \"demo:1.0\"\n    },\n")
+            payload.push("    \"status\": {\n      \"ready\": true,\n      \"conditions\": [\n        \"ok\",\n        \"ok\",\n        \"ok\"\n      ]\n    },\n")
+            payload.push("    \"items\": [\n")
+            for j in 0..10 {
+                if j > 0 {
+                    payload.push(",\n")
+                }
+                payload.push("      {\n        \"idx\": ${j},\n        \"value\": \"${big}\"\n      }")
+            }
+            payload.push("\n    ],\n")
+            payload.push("    \"extra1\": \"filler1\",\n")
+            payload.push("    \"extra2\": \"filler2\",\n")
+            payload.push("    \"extra3\": \"filler3\",\n")
+            payload.push("    \"extra4\": \"filler4\",\n")
+            payload.push("    \"extra5\": \"filler5\",\n")
+            payload.push("    \"idx\": ${i}\n")
+            payload.push("  }")
+        }
+        payload.push("\n]")
+        assert payload.split("\n").len() > 50u64
+        let (compressed, ok) = compress_structured_semantic(ctx, payload, "my-command")
+        assert ok
+        assert compressed.contains("[JSON compressed:")
+        assert compressed.split("\n").len() < payload.split("\n").len()
+        assert compressed.contains("...")
+        assert compressed.contains("chars)")
+
+        let (kubectl, okk) = compress_structured_semantic(ctx, payload, "kubectl get pods")
+        assert okk
+        assert kubectl.contains("Keys retained: metadata, spec, status")
+
+        let non_structured = "not even close to JSON or XML\n"
+        let repeated = ""
+        for _i in 0..60 {
+            repeated.push(non_structured)
+        }
+        let (_, okn) = compress_structured_semantic(ctx, repeated, "ls")
+        assert !okn
+
+        let small = "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": [\n    1,\n    2,\n    3\n  ]\n}"
+        let (_, oks) = compress_structured_semantic(ctx, small, "echo")
+        assert !oks
+    }
+}
+
+test "structured xml semantic compression" {
+    provide { StructuredState.Live, std.sys.Env.Empty } {
+        let ctx = st_ctx_with("on")
+        let xml_lines = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root xmlns=\"http://example.com/ns\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n"
+        for i in 0..60 {
+            xml_lines.push("  <item>n${i}</item>\n")
+        }
+        xml_lines.push("</root>")
+        let (compressed, ok) = compress_structured_semantic(ctx, xml_lines, "")
+        assert ok
+        assert !compressed.contains("xmlns")
+        assert compressed.contains("[XML compressed:")
+
+        let rss = "<?xml version=\"1.0\"?>\n<rss version=\"2.0\">\n  <channel>\n    <title>Feed</title>\n"
+        for i in 1..=30 {
+            rss.push("    <item id=\"a${i}\" status=\"ok\">\n")
+            rss.push("      <title>Story ${i}</title>\n")
+            if i == 15 {
+                rss.push("      <desc>connection timeout while fetching upstream.</desc>\n")
+            } else {
+                rss.push("      <desc>Routine summary text for item ${i}.</desc>\n")
+            }
+            rss.push("    </item>\n")
+        }
+        rss.push("  </channel>\n</rss>")
+        let (rss_compressed, okr) = compress_structured_semantic(ctx, rss, "")
+        assert okr
+        assert rss_compressed.contains("Story 1")
+        assert rss_compressed.contains("Story 30")
+        assert rss_compressed.contains("connection timeout")
+        assert rss_compressed.contains("elements elided")
+        assert rss_compressed.contains("all status=ok")
+        assert !rss_compressed.contains("<title>Story 5</title>")
+        assert rss_compressed.len() < rss.len()
+
+        let (second, ok2) = compress_structured_semantic(ctx, rss_compressed, "")
+        if ok2 {
+            assert second == rss_compressed
+        }
+    }
+}
+
+test "structured json error-bearing array items" {
+    provide { StructuredState.Live, std.sys.Env.Empty } {
+        let ctx = st_ctx_with("on")
+        let payload = "{\n  \"results\": [\n    {\"name\": \"t1\", \"status\": \"passed\"},\n    {\"name\": \"t2\", \"status\": \"passed\"},\n    {\"name\": \"t3\", \"status\": \"passed\"},\n    {\"name\": \"t4\", \"status\": \"failed\", \"message\": \"assertion error: timeout\"},\n    {\"name\": \"t5\", \"status\": \"passed\"}\n  ],\n  \"noise\": [\n"
+        for i in 0..60 {
+            if i > 0 {
+                payload.push(",\n")
+            }
+            payload.push("    \"padding ${i}\"")
+        }
+        payload.push("\n  ]\n}")
+        let (compressed, ok) = compress_structured_semantic(ctx, payload, "")
+        assert ok
+        assert compressed.contains("t4")
+        assert compressed.contains("error-bearing")
+    }
+}
+
+test "structured toggle and env override" {
+    provide { StructuredState.Live, std.sys.Env.Empty } {
+        let ctx_on = st_ctx_with("on")
+        let ctx_off = st_ctx_with("off")
+        let ctx_unset = st_ctx_with("")
+        assert is_structured_compression_enabled(ctx_on)
+        assert !is_structured_compression_enabled(ctx_off)
+        assert is_structured_compression_enabled(ctx_unset)
+
+        let rows = "[\n"
+        for i in 0..60 {
+            if i > 0 {
+                rows.push(",\n")
+            }
+            rows.push("  {\n    \"idx\": ${i},\n    \"value\": \"payload ${i}\"\n  }")
+        }
+        rows.push("\n]")
+        set_structured_compression(false)
+        assert !is_structured_compression_enabled(ctx_on)
+        let (_, ok_off) = compress_structured_semantic(ctx_on, rows, "kubectl get pods")
+        assert !ok_off
+        set_structured_compression(true)
+        assert is_structured_compression_enabled(ctx_off)
+        let (_, ok_on) = compress_structured_semantic(ctx_on, rows, "kubectl get pods")
+        assert ok_on
+    }
+}
+
+test "structured json model key order numbers and escapes" {
+    let parsed = parse_json_value(r#"{"b":1,"a":[1e21,1e-7,-0,0.000001,1.5e300,1e400],"b":2,"c":"a\n\u00e9\ud83d\ude00\ud800x"}"#)
+    let v = match parsed {
+        .Some(v) => v,
+        .None => {
+            assert false
+            JsonValue.Null
+        },
+    }
+    let out = marshal_json_indent(v)
+    assert out == "{\n  \"b\": 2,\n  \"a\": [\n    1e+21,\n    1e-7,\n    0,\n    0.000001,\n    1.5e+300,\n    null\n  ],\n  \"c\": \"a\\n\u{e9}\u{1f600}\u{fffd}x\"\n}"
+    assert js_number_string(1.0) == "1"
+    assert js_number_string(12.7) == "12.7"
+    assert js_number_string(1e20) == "100000000000000000000"
+    assert js_number_string(1e21) == "1e+21"
+    assert js_number_string(1e-6) == "0.000001"
+    assert js_number_string(1e-7) == "1e-7"
+    assert js_number_string(-0.0) == "0"
+    assert js_number_string(0.0) == "0"
+    assert js_number_string(std.f64.INFINITY) == "null"
+    assert js_number_string(std.f64.NAN) == "null"
+    assert js_number_string(1e21) == "1e+21"
+
+    assert utf16_length("abc") == 3u64
+    assert utf16_length("\u{1f600}") == 2u64
+    assert utf16_prefix("a\u{1f600}b", 2) == "a\u{fffd}"
+    assert utf16_prefix("a\u{1f600}b", 3) == "a\u{1f600}"
+    assert utf16_prefix("abc", 2) == "ab"
+}
+
+test "structured hints and format detection" {
+    provide { StructuredState.Live, std.sys.Env.Empty } {
+        let hints = extract_key_hints("KUBECTL package.json docker ps docker inspect")
+        assert hints.order.len() == 17u64
+        assert hints.order[0] == "State"
+        assert hints.order[5] == "Names"
+        assert hints.order[14] == "metadata"
+
+        let small = "{\n  \"a\": 1\n}"
+        assert detect_output_format(small) == .Text
+        let mut_ctx = ""
+        for i in 0..60 {
+            if i > 0 {
+                mut_ctx.push("\n")
+            }
+            mut_ctx.push("{\"a\":${i}}")
+        }
+        assert detect_output_format(mut_ctx) == .Json
+        assert detect_output_format("{\"a\":1\nnot json") == .Text
+        let xml = "<?xml version=\"1.0\"?>\n<a>\n"
+        for i in 0..60 {
+            xml.push("<x>${i}</x>\n")
+        }
+        xml.push("</a>")
+        assert detect_output_format(xml) == .Xml
+    }
+}
