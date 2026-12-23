@@ -1,0 +1,695 @@
+namespace cave.server
+
+// JSON-lines probe dispatcher for go/parityblood/callmetrics. Not library API.
+// Input line: {"fn": "...", "args": {...}} -> {"ok":true,"result":...} or {"ok":false,"error":"..."}.
+// Per-request env runs inside std.sys.Env.Test so requests never read or mutate real process env,
+// and unlisted env vars (including HOME and CAVE_TOOLS_* dirs) stay unset.
+
+priv fn p_str(a: std.json.Value, key: str, def: str) -> str {
+    match a.get_view(key) {
+        .Some(n) => n.as_str() ?? def,
+        .None => def,
+    }
+}
+
+priv fn p_bool(a: std.json.Value, key: str, def: bool) -> bool {
+    match a.get_view(key) {
+        .Some(n) => n.as_bool() ?? def,
+        .None => def,
+    }
+}
+
+priv fn p_i64(a: std.json.Value, key: str, def: i64) -> i64 {
+    match a.get_view(key) {
+        .Some(n) => {
+            match n {
+                .Number { value } => std.num.parse_i64(value.text) ?? def,
+                _ => def,
+            }
+        },
+        .None => def,
+    }
+}
+
+priv fn p_u64(a: std.json.Value, key: str, def: u64) -> u64 {
+    match a.get_view(key) {
+        .Some(n) => {
+            match n {
+                .Number { value } => std.num.parse_u64(value.text) ?? def,
+                _ => def,
+            }
+        },
+        .None => def,
+    }
+}
+
+priv fn p_f64(a: std.json.Value, key: str, def: f64) -> f64 {
+    match a.get_view(key) {
+        .Some(n) => n.as_f64() ?? def,
+        .None => def,
+    }
+}
+
+priv fn p_f64_bits(a: std.json.Value, key: str, bits_key: str, def: f64) -> f64 {
+    match a.get_view(bits_key) {
+        .Some(n) => {
+            if !(n.kind() is std.json.Kind.Null) {
+                return std.f64.from_bits(p_u64(a, bits_key, 0u64))
+            }
+            p_f64(a, key, def)
+        },
+        .None => p_f64(a, key, def),
+    }
+}
+
+priv fn p_f64_opt_bits(a: std.json.Value, key: str, bits_key: str) -> Option<f64> {
+    match a.get_view(bits_key) {
+        .Some(n) => {
+            if !(n.kind() is std.json.Kind.Null) {
+                return .Some(std.f64.from_bits(p_u64(a, bits_key, 0u64)))
+            }
+        },
+        .None => (),
+    }
+    match a.get_view(key) {
+        .Some(n) => {
+            if n.kind() is std.json.Kind.Null { return .None }
+            .Some(n.as_f64() ?? 0.0)
+        },
+        .None => .None,
+    }
+}
+
+priv fn p_i64_opt(a: std.json.Value, key: str) -> Option<i64> {
+    match a.get_view(key) {
+        .Some(n) => {
+            if n.kind() is std.json.Kind.Null { return .None }
+            match n {
+                .Number { value } => .Some(std.num.parse_i64(value.text) ?? 0i64),
+                _ => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn p_meta(a: std.json.Value, key: str) -> std.json.Value {
+    match a.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn p_strs(a: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match a.get_view(key) {
+        .Some(arr) => {
+            match arr {
+                .List { items } => {
+                    for i in 0u64..items.len() {
+                        out.push(items[i].as_str() ?? "")
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn p_env_map(a: std.json.Value, key: str) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    match a.get_view(key) {
+        .Some(obj) => {
+            match obj {
+                .Object { keys, values } => {
+                    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                    for i in 0u64..n {
+                        m.insert(keys[i].clone(), values[i].as_str() ?? "")
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    m
+}
+
+priv fn p_apply_test_env(a: std.json.Value, key: str) -> () needs { std.sys.Env.TestControl } {
+    match a.get_view(key) {
+        .Some(obj) => {
+            match obj {
+                .Object { keys, values } => {
+                    let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                    for i in 0u64..n {
+                        let k: str = keys[i].clone()
+                        match values[i].as_str_view() {
+                            .Some(sv) => {
+                                std.sys.Env.Test.set(k, sv)
+                            },
+                            .None => {
+                                std.sys.Env.Test.unset(k)
+                            },
+                        }
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn p_input(a: std.json.Value) -> CallMetricInput {
+    CallMetricInput {
+        version: p_str(a, "version", ""),
+        host: p_str(a, "host", ""),
+        runtime: p_str(a, "runtime", ""),
+        event: p_str(a, "event", ""),
+        ok: p_bool(a, "ok", false),
+        ms: p_f64_bits(a, "ms", "ms_bits", 0.0),
+        tool: p_str(a, "tool", ""),
+        lag_ms: p_f64_opt_bits(a, "lag_ms", "lag_ms_bits"),
+        now_unix_ms: p_i64_opt(a, "now_unix_ms"),
+    }
+}
+
+priv fn p_record(a: std.json.Value) -> CallMetricRecord {
+    CallMetricRecord {
+        ts: p_i64(a, "ts", 0i64),
+        version: p_str(a, "version", ""),
+        host: p_str(a, "host", ""),
+        runtime: p_str(a, "runtime", ""),
+        event: p_str(a, "event", ""),
+        ok: p_bool(a, "ok", false),
+        ms: p_f64_bits(a, "ms", "ms_bits", 0.0),
+        tool: p_str(a, "tool", ""),
+        lag_ms: p_f64_opt_bits(a, "lag_ms", "lag_ms_bits"),
+    }
+}
+
+priv fn p_hex_decode(s: str) -> Option<Vec<u8>> {
+    let b: [u8] = s
+    if b.len() % 2u64 != 0u64 { return .None }
+    let out = Vec.with_capacity<u8>(b.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < b.len() {
+        let hi = match std.enc.hex_nibble(b[i]) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let lo = match std.enc.hex_nibble(b[i + 1u64]) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        out.push((hi << 4u8) | lo)
+        i = i + 2u64
+    }
+    .Some(out)
+}
+
+priv fn p_hex_encode(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower(b.to_u64() >> 4u64))
+        out.push_byte(std.enc.hex_digit_lower(b.to_u64() & 15u64))
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn p_ok_raw(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 24u64)
+    out.push_str("{\"ok\":true,\"result\":")
+    out.push_str(raw)
+    out.push_byte(125u8)
+    std.bytes.to_str(out.view_of()) ?? "{\"ok\":false,\"error\":\"encode\"}"
+}
+
+priv fn p_ok_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 32u64)
+    out.push_str("{\"ok\":true,\"result\":")
+    cave.types.push_go_json_str(mut out, s)
+    out.push_byte(125u8)
+    std.bytes.to_str(out.view_of()) ?? "{\"ok\":false,\"error\":\"encode\"}"
+}
+
+priv fn p_ok_bool(b: bool) -> str {
+    if b { p_ok_raw("true") } else { p_ok_raw("false") }
+}
+
+priv fn p_ok_strs(xs: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(xs.len() * 16u64 + 16u64)
+    out.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        cave.types.push_go_json_str(mut out, xs[i])
+    }
+    out.push_byte(93u8)
+    p_ok_raw(std.bytes.to_str(out.view_of()) ?? "[]")
+}
+
+priv fn p_err(msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 32u64)
+    out.push_str("{\"ok\":false,\"error\":")
+    cave.types.push_go_json_str(mut out, msg)
+    out.push_byte(125u8)
+    std.bytes.to_str(out.view_of()) ?? "{\"ok\":false,\"error\":\"err\"}"
+}
+
+priv fn p_tool_def_list(a: std.json.Value) -> Vec<cave.types.ToolDefinition> {
+    let out = Vec.new<cave.types.ToolDefinition>()
+    let names = p_strs(a, "tools")
+    for s in move names {
+        out.push(cave.types.ToolDefinition { name: s, input_schema: "{\"type\":\"object\"}" })
+    }
+    out
+}
+
+priv fn p_tool_def_names(ts: [cave.types.ToolDefinition]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for t in ts {
+        out.push(t.name.clone())
+    }
+    out
+}
+
+priv fn p_tool_result_opt(a: std.json.Value) -> Option<cave.types.ToolResult> {
+    if p_bool(a, "has_result", false) {
+        return .Some(cave.types.ToolResult {
+            content: Vec.new<cave.types.Content>(),
+            is_error: p_bool(a, "is_error", false),
+        })
+    }
+    .None
+}
+
+priv fn p_call_outcome_ok(a: std.json.Value) -> bool {
+    call_outcome_ok(p_tool_result_opt(a), p_bool(a, "has_error", false))
+}
+
+priv fn CallContextFromParts(env: Map<str, str>) -> cave.runtime.CallContext {
+    cave.runtime.CallContext { env: env.clone() }
+}
+
+// Dispatch one decoded request inside an Env.Test scope seeded from args.env.
+priv fn p_dispatch_inner(fn_name: str, a: std.json.Value) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks, CallMetrics } {
+    if fn_name == "canonical_call_tool_name" {
+        return p_ok_str(canonical_call_tool_name(p_str(a, "tool", "")))
+    }
+    if fn_name == "sanitize_call_metric_version" {
+        return p_ok_str(sanitize_call_metric_version(p_str(a, "version", "")))
+    }
+    if fn_name == "env_has_any" {
+        return p_ok_bool(env_has_any(p_env_map(a, "env"), p_strs(a, "keys")))
+    }
+    if fn_name == "call_host_from_client_name" {
+        return p_ok_str(call_host_from_client_name(p_str(a, "name", "")))
+    }
+    if fn_name == "call_host_client_name" {
+        return p_ok_str(call_host_client_name(p_str(a, "per_request", ""), p_str(a, "init", "")))
+    }
+    if fn_name == "detect_call_host" {
+        return p_ok_str(detect_call_host(p_meta(a, "meta"), p_env_map(a, "env")))
+    }
+    if fn_name == "detect_call_host_with_client_name" {
+        return p_ok_str(detect_call_host_with_client_name(p_meta(a, "meta"), p_env_map(a, "env"), p_str(a, "client_name", "")))
+    }
+    if fn_name == "call_metrics_disabled" {
+        return p_ok_bool(call_metrics_disabled())
+    }
+    if fn_name == "raw_env_metrics_dir" {
+        // Test helper: set CAVE_TOOLS_METRICS_DIR to raw non-UTF-8 bytes via Env.Test.set_bytes.
+        let hexs = p_str(a, "metrics_dir_hex", "")
+        let rawb = p_hex_decode(hexs) ?? Vec.new<u8>()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set_bytes("CAVE_TOOLS_METRICS_DIR", rawb.view_of()) ?? ()
+            std.sys.Env.Test.unset("CAVE_TOOLS_DATA_DIR")
+            std.sys.Env.Test.unset("HOME")
+            let d = call_metrics_dir()
+            return p_ok_str(p_hex_encode(std.bytes.of_str(d).view_of()))
+        }
+    }
+    if fn_name == "call_metrics_dir" {
+        return p_ok_str(call_metrics_dir())
+    }
+    if fn_name == "call_metrics_dir_of" {
+        return p_ok_str(call_metrics_dir_of(p_str(a, "metrics_dir", ""), p_str(a, "data_dir", ""), p_str(a, "home", "")))
+    }
+    if fn_name == "build_call_metric_record" {
+        let now_ms = p_i64(a, "now_unix_ms", 0i64)
+        let r = build_call_metric_record(p_input(a), now_ms)
+        return p_ok_str(call_metric_record_json(r))
+    }
+    if fn_name == "call_metric_record_json" {
+        return p_ok_str(call_metric_record_json(p_record(a)))
+    }
+    if fn_name == "call_metric_record_line" {
+        return p_ok_str(call_metric_record_line(p_record(a)))
+    }
+    if fn_name == "is_valid_call_metric_line" {
+        let bytes_opt: Option<Vec<u8>> = if a.get_view("line_hex") is .Some(_) {
+            p_hex_decode(p_str(a, "line_hex", ""))
+        } else {
+            .Some(std.bytes.of_str(p_str(a, "line", "")))
+        }
+        let bytes = match bytes_opt {
+            .Some(b) => b,
+            .None => return p_err("invalid line_hex"),
+        }
+        return p_ok_bool(is_valid_call_metric_line(bytes, p_str(a, "date_str", "")))
+    }
+    if fn_name == "write_call_metric" {
+        return p_ok_bool(write_call_metric(p_input(a)))
+    }
+    if fn_name == "write_call_metric_at" {
+        return p_ok_bool(write_call_metric_at(p_input(a), p_str(a, "dir", ""), p_i64(a, "now_unix_ms", 0i64)))
+    }
+    if fn_name == "prune_old_call_metric_logs" {
+        prune_old_call_metric_logs(p_str(a, "dir", ""), p_i64(a, "now_unix_ms", 0i64))
+        return p_ok_bool(true)
+    }
+    if fn_name == "root_first_line_is_valid_metric" {
+        return p_ok_bool(root_first_line_is_valid_metric(p_str(a, "dir", ""), p_str(a, "name", ""), p_str(a, "date_str", "")))
+    }
+    if fn_name == "meta_from_call_params" {
+        let params_meta: Option<std.json.Value> = if p_bool(a, "has_params", false) {
+            .Some(p_meta(a, "meta"))
+        } else {
+            .None
+        }
+        let m = meta_from_call_params(params_meta)
+        return p_ok_raw(m.encode())
+    }
+    if fn_name == "tool_name_from_call_params" {
+        let params_tool: Option<str> = if p_bool(a, "has_params", false) {
+            .Some(p_str(a, "tool", ""))
+        } else {
+            .None
+        }
+        return p_ok_str(tool_name_from_call_params(params_tool))
+    }
+    if fn_name == "context_state" {
+        let attach = p_bool(a, "attach", false)
+        let base = CallContextFromParts(p_env_map(a, "ctx_env"))
+        let mctx = if attach {
+            new_call_metric_state(base, p_str(a, "version", ""), p_meta(a, "meta"), p_str(a, "tool", ""), p_str(a, "client_name", ""))
+        } else {
+            background_metric_context(base)
+        }
+        let st = call_metric_state_from_context(mctx)
+        match st {
+            .Some(s) => {
+                let out = std.bytes.Bytes.with_capacity(s.version.len() + s.host.len() + s.tool.len() + 80u64)
+                out.push_str("{\"has_state\":true,\"version\":")
+                cave.types.push_go_json_str(mut out, s.version)
+                out.push_str(",\"host\":")
+                cave.types.push_go_json_str(mut out, s.host)
+                out.push_str(",\"tool\":")
+                cave.types.push_go_json_str(mut out, s.tool)
+                out.push_byte(125u8)
+                return p_ok_raw(std.bytes.to_str(out.view_of()) ?? "{}")
+            },
+            .None => return p_ok_raw("{\"has_state\":false}"),
+        }
+    }
+    if fn_name == "call_outcome_ok" {
+        return p_ok_bool(p_call_outcome_ok(a))
+    }
+    if fn_name == "record_ok_seq" {
+        // Create one state, then call record_ok once per item in calls:[{ok, elapsed_ns}]
+        let mctx = new_call_metric_state(
+            CallContextFromParts(p_env_map(a, "ctx_env")),
+            p_str(a, "version", ""),
+            p_meta(a, "meta"),
+            p_str(a, "tool", ""),
+            p_str(a, "client_name", ""),
+        )
+        let st = call_metric_state_from_context(mctx)
+        match a.get_view("calls") {
+            .Some(list_v) => {
+                match list_v {
+                    .List { items } => {
+                        for i in 0u64..items.len() {
+                            let item = items[i]
+                            call_metric_state_record_ok(st, p_bool(item, "ok", false), p_i64(item, "elapsed_ns", 0i64))
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+        return p_ok_bool(true)
+    }
+    if fn_name == "record_state_seq" {
+        // Sequential state.record(result, has_error) calls using ToolResult inputs.
+        let mctx = new_call_metric_state(
+            CallContextFromParts(p_env_map(a, "ctx_env")),
+            p_str(a, "version", ""),
+            p_meta(a, "meta"),
+            p_str(a, "tool", ""),
+            p_str(a, "client_name", ""),
+        )
+        let st = call_metric_state_from_context(mctx)
+        match a.get_view("calls") {
+            .Some(list_v) => {
+                match list_v {
+                    .List { items } => {
+                        for i in 0u64..items.len() {
+                            let item = items[i]
+                            call_metric_state_record(st, p_tool_result_opt(item), p_bool(item, "has_error", false))
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+        return p_ok_bool(true)
+    }
+    if fn_name == "record_ok_race" {
+        // Concurrent fork racers on one CallMetricState: exactly one may write a record.
+        let mctx = new_call_metric_state(
+            CallContextFromParts(p_env_map(a, "ctx_env")),
+            p_str(a, "version", ""),
+            p_meta(a, "meta"),
+            p_str(a, "tool", ""),
+            p_str(a, "client_name", ""),
+        )
+        let st = call_metric_state_from_context(mctx)
+        let n = p_u64(a, "n", 16u64)
+        let ok = p_bool(a, "ok", true)
+        let elapsed_ns = p_i64(a, "elapsed_ns", 1000000i64)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0u64..n {
+                let t = fork {
+                    call_metric_state_record_ok(st, ok, elapsed_ns)
+                }
+                tasks.push_linear(move t)
+            }
+            std.Vec.drain_with(move tasks, { move task => {
+                std.tasks.Task.join_ok(move task)
+            } })
+        }
+        return p_ok_bool(true)
+    }
+    if fn_name == "record_state_race" {
+        let mctx = new_call_metric_state(
+            CallContextFromParts(p_env_map(a, "ctx_env")),
+            p_str(a, "version", ""),
+            p_meta(a, "meta"),
+            p_str(a, "tool", ""),
+            p_str(a, "client_name", ""),
+        )
+        let st = call_metric_state_from_context(mctx)
+        let n = p_u64(a, "n", 16u64)
+        let has_err = p_bool(a, "has_error", false)
+        let is_err = p_bool(a, "is_error", false)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0u64..n {
+                let t = fork {
+                    let tr: Option<cave.types.ToolResult> = .Some(cave.types.ToolResult {
+                        content: Vec.new<cave.types.Content>(),
+                        is_error: is_err,
+                    })
+                    call_metric_state_record(st, tr, has_err)
+                }
+                tasks.push_linear(move t)
+            }
+            std.Vec.drain_with(move tasks, { move task => {
+                std.tasks.Task.join_ok(move task)
+            } })
+        }
+        return p_ok_bool(true)
+    }
+    if fn_name == "mcp_replay" {
+        let ver = p_str(a, "version", "")
+        let pending_states: Vec<CallMetricState> = Vec.new<CallMetricState>()
+        let pending_trs: Vec<Option<cave.types.ToolResult>> = Vec.new<Option<cave.types.ToolResult>>()
+        let pending_errs: Vec<bool> = Vec.new<bool>()
+        match a.get_view("calls") {
+            .Some(list_v) => {
+                match list_v {
+                    .List { items } => {
+                        for i in 0u64..items.len() {
+                            let it = items[i]
+                            let mctx = new_call_metric_state(
+                                CallContextFromParts(p_env_map(it, "ctx_env")),
+                                ver,
+                                p_meta(it, "meta"),
+                                p_str(it, "tool", ""),
+                                p_str(it, "client_name", ""),
+                            )
+                            let st_opt = call_metric_state_from_context(mctx)
+                            let is_pend = p_bool(it, "pending_handle", false)
+                            if is_pend {
+                                if st_opt is .Some(sv) {
+                                    pending_states.push(sv.clone())
+                                }
+                                pending_trs.push(p_tool_result_opt(it))
+                                pending_errs.push(p_bool(it, "has_error", false))
+                            } else {
+                                let res_opt = p_tool_result_opt(it)
+                                let has_err = p_bool(it, "has_error", false)
+                                call_metric_state_record(st_opt, res_opt, has_err)
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+        for k in 0u64..pending_states.len() {
+            call_metric_state_record(.Some(pending_states[k].clone()), pending_trs[k], pending_errs[k])
+        }
+        return p_ok_bool(true)
+    }
+    if fn_name == "write_race_batch" {
+        let wdir = p_str(a, "dir", "")
+        let now_ms = p_i64(a, "now_unix_ms", 0i64)
+        let base_ms = p_f64(a, "base_ms", 0.0)
+        let n = p_u64(a, "n", 50u64)
+        let g = p_u64(a, "g", 8u64)
+        let ver_s = p_str(a, "version", "1.2.3")
+        let host_s = p_str(a, "host", "cursor")
+        let tool_s = p_str(a, "tool", "cave__bash")
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for gi in 0u64..g {
+                let gid = gi
+                let t = fork {
+                    for j in 0u64..n {
+                        let ms_val = base_ms + (gid * n + j).to_f64()
+                        let inp = CallMetricInput {
+                            version: ver_s.clone(), host: host_s.clone(), runtime: "go", event: "call",
+                            ok: true, ms: ms_val, tool: tool_s.clone(), lag_ms: .None, now_unix_ms: .Some(now_ms),
+                        }
+                        let _ = write_call_metric_at(inp, wdir, now_ms)
+                    }
+                }
+                tasks.push_linear(move t)
+            }
+            std.Vec.drain_with(move tasks, { move task => {
+                std.tasks.Task.join_ok(move task)
+            } })
+        }
+        return p_ok_bool(true)
+    }
+    if fn_name == "filter_by_profile" {
+        let tools = p_strs(a, "tools")
+        let profiles = p_strs(a, "profiles")
+        let res = filter_by_profile(tools.view_of(), { s => s.clone() }, profiles.view_of())
+        let names = Vec.new<str>()
+        for s in res {
+            names.push(s.clone())
+        }
+        return p_ok_strs(names)
+    }
+    if fn_name == "filter_tools_by_profile" {
+        let tools = p_tool_def_list(a)
+        let profiles = p_strs(a, "profiles")
+        let res = filter_tools_by_profile(tools.view_of(), profiles.view_of())
+        return p_ok_strs(p_tool_def_names(res))
+    }
+    if fn_name == "bench" {
+        return cm_bench_probe(a)
+    }
+    p_err("unknown fn")
+}
+
+pub fn callmetrics_probe_dispatch(line: str) -> str needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks, CallMetrics } {
+    let req_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let req = match move req_opt {
+        .Some(v) => v,
+        .None => return p_err("bad request json"),
+    }
+    let fn_name = p_str(req, "fn", "")
+    let args = p_meta(req, "args")
+    provide { std.sys.Env.Test } {
+        p_apply_test_env(args, "env")
+        p_dispatch_inner(fn_name, args)
+    }
+}
+
+pub fn callmetrics_probe_main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, CallMetrics } {
+    let inbuf = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let scanned: u64 = 0u64
+    loop {
+        let meta = find_cm_newline(inbuf.view_of(), scanned)
+        if meta.0 {
+            let line = std.text.from_utf8_lossy(inbuf.view_of()[pos..meta.1])
+            pos = meta.1 + 1u64
+            scanned = pos
+            if line.len() > 0u64 {
+                let out_line = callmetrics_probe_dispatch(line)
+                out_line.push("\n")
+                write_cm_stdout(out_line)
+            }
+        } else {
+            let n = inbuf.len()
+            let next = std.bytes.Bytes.new()
+            next.push_bytes(inbuf.view_of()[pos..n])
+            let rem = n - pos
+            pos = 0u64
+            scanned = rem
+            let got = try { std.sys.Stdio.read_in(mut next)? } catch { std.sys.IoError { .. } => 0u64 }
+            if got == 0u64 {
+                if next.len() > 0u64 {
+                    let line = std.text.from_utf8_lossy(next.view_of())
+                    if line.len() > 0u64 {
+                        let out_line = callmetrics_probe_dispatch(line)
+                        out_line.push("\n")
+                        write_cm_stdout(out_line)
+                    }
+                }
+                break
+            }
+            inbuf = next
+        }
+    }
+    0u8
+}
+
+priv fn find_cm_newline(bytes: [u8], start: u64) -> (bool, u64) {
+    let n = bytes.len()
+    let i = start
+    while i < n {
+        if bytes[i] == 10u8 { return (true, i) }
+        i = i + 1u64
+    }
+    (false, n)
+}
+
+priv fn write_cm_stdout(line: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) ?? ()
+}
