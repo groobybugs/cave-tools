@@ -2,8 +2,7 @@ namespace cave.daemon
 
 // Fixture ToolHost mirroring go/internal/daemon/server_test.go fixtureTools/fixtureCall,
 // used by Blood tests, parity probe and spawned daemon helper (real tools wired later).
-// compression.ApplyBudget side effects in fixture_echo/stats are compression-lane code and
-// intentionally not simulated here (see REPORT.md Integration points).
+// Calls real cave.compression.apply_budget and cave.runtime.run_command like Go fixtureCall.
 
 fn fixture_schema() -> str {
     "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}"
@@ -59,26 +58,15 @@ fn fx_text_result(text: str) -> cave.types.ToolResult {
     cave.types.ToolResult { content: blocks, is_error: false, meta: std.json.Value.Null }
 }
 
-fn fixture_shell_run(cancel_opt: Option<CallCancel>, ctx: cave.runtime.CallContext, command: str) -> cave.types.ToolResult needs { CallCancels, std.sys.Process, std.sys.ProcSys, std.os.Libc } fails { cave.runtime.RuntimeError } {
-    match cancel_opt {
-        .Some(cz) => {
-            let r = run_cancellable_command(cz, ctx, command, cave.runtime.RunCommandOptions{})?
-            fx_text_result(r.output)
-        },
-        .None => {
-            let token = "fx${random_hex(8u64)}"
-            CallCancels.begin(token.clone())
-            defer CallCancels.end(token)
-            let dummy_cz = CallCancel { token: token.clone() }
-            let r = run_cancellable_command(dummy_cz, ctx, command, cave.runtime.RunCommandOptions{})?
-            fx_text_result(r.output)
-        },
-    }
+fn fixture_shell_run(ctx: cave.runtime.CallContext, command: str) -> cave.types.ToolResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } fails { cave.runtime.RuntimeError } {
+    let r = cave.runtime.run_command(ctx, command, cave.runtime.RunCommandOptions{})?
+    fx_text_result(r.output)
 }
 
-fn fixture_call_dispatch(cancel_opt: Option<CallCancel>, ctx: cave.runtime.CallContext, tool: str, args: std.json.Value) -> cave.types.ToolResult needs { CallCancels, DaemonState, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.sys.FsSys } fails { cave.runtime.RuntimeError } {
+fn fixture_call_dispatch(ctx: cave.runtime.CallContext, tool: str, args: std.json.Value) -> cave.types.ToolResult needs { cave.compression.StatsState, cave.compression.StatsRegex, cave.runtime.CancelState, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.sys.Env } fails { cave.runtime.RuntimeError } {
     let text = fx_arg_str(args, "text")
     if tool == "cave__fixture_echo" {
+        let _ = cave.compression.apply_budget(ctx, "fixture-raw-text", "fixture")
         let cwd_v = ctx.cwd.clone()
         let env_map = call_ctx_env_map(ctx)
         let mark = env_map.get_cloned_str("CT_MARK") ?? ""
@@ -124,17 +112,8 @@ fn fixture_call_dispatch(cancel_opt: Option<CallCancel>, ctx: cave.runtime.CallC
         fail cave.runtime.RuntimeError { message: "fixture failure" }
     }
     if tool == "cave__fixture_stats" {
-        let snap = DaemonState.maint_snapshot()
-        let sb = std.bytes.Bytes.new()
-        sb.push_str("{\"startup\":")
-        sb.push_i64(snap.0)
-        sb.push_str(",\"pids\":[")
-        for i in 0..snap.1.len() {
-            if i > 0u64 { sb.push_byte(44u8) }
-            sb.push_i64(snap.1[i])
-        }
-        sb.push_str("]}")
-        return fx_text_result(sb.to_str() ?? "{}")
+        let _ = cave.compression.apply_budget(ctx, std.text.repeat("x", 100u64), "fixture")
+        return fx_text_result("stats")
     }
     if tool == "cave__fixture_number" {
         let rendered = "absent"
@@ -153,19 +132,7 @@ fn fixture_call_dispatch(cancel_opt: Option<CallCancel>, ctx: cave.runtime.CallC
         return fx_text_result(rendered)
     }
     if tool == "cave__fixture_shell" {
-        return fixture_shell_run(cancel_opt, ctx, text)?
+        return fixture_shell_run(ctx, text)?
     }
     fail cave.runtime.RuntimeError { message: "unknown fixture tool \"${tool}\"" }
-}
-
-pub layer FixtureToolHost.Live(): ToolHost needs { CallCancels, DaemonState, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.sys.FsSys } {
-    fn tools() -> Vec<cave.types.ToolDefinition> {
-        fixture_tools()
-    }
-    fn call(ctx: cave.runtime.CallContext, tool: str, args: std.json.Value) -> cave.types.ToolResult fails { cave.runtime.RuntimeError } {
-        fixture_call_dispatch(std.Option.None, ctx, tool, args)?
-    }
-    fn call_cancellable(ctx: cave.runtime.CallContext, tool: str, args: std.json.Value, cancel: CallCancel) -> cave.types.ToolResult fails { cave.runtime.RuntimeError } {
-        fixture_call_dispatch(std.Option.Some(cancel.clone()), ctx, tool, args)?
-    }
 }

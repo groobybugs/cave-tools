@@ -48,41 +48,11 @@ fn remove_daemon_socket(path: str) needs { std.os.Libc } {
     std.os.unlink_quiet(path)
 }
 
-fn run_chmod_tool(bin: str, mode: str, path: str) -> (bool, str) needs { std.sys.Process } {
-    let cmd = std.sys.command(bin)
-    std.sys.arg(mut cmd, mode)
-    std.sys.arg(mut cmd, path)
-    match (try std.sys.Process.run_status(cmd)) {
-        .Ok(out) => {
-            match out.status {
-                std.sys.Exit.Code { code } => {
-                    if code == 0 {
-                        (true, "")
-                    } else {
-                        (false, out.stderr)
-                    }
-                },
-                _ => (false, out.stderr),
-            }
-        },
-        .Err(e) => (false, e.path),
+// chmod_daemon_socket tightens the socket to 0600 via chmod(2) on path, like Go os.Chmod(path, 0600).
+// Uses cave.runtime.chmod_path (Posix service) after unix_listen, never spawning a subprocess.
+fn chmod_daemon_socket(path: str) needs { cave.runtime.Posix } fails { DaemonError } {
+    match (try cave.runtime.chmod_path(path, 0o600u32)) {
+        .Ok(_) => (),
+        .Err(e) => fail DaemonError { message: path_err_msg("chmod", path, e) },
     }
-}
-
-// chmod_daemon_socket tightens the socket to 0600, like Go os.Chmod(path, 0600).
-// Linux's fchmod on a socket fd is a silent no-op in sockfs, so chmod(1) is used once at bind.
-fn chmod_daemon_socket(path: str) needs { std.sys.Process } fails { DaemonError } {
-    let r1 = run_chmod_tool("/bin/chmod", "600", path)
-    if r1.0 {
-        return
-    }
-    let r2 = run_chmod_tool("/usr/bin/chmod", "600", path)
-    if r2.0 {
-        return
-    }
-    let detail = if r2.1.trim() != "" { r2.1.trim() } else { r1.1.trim() }
-    if detail != "" {
-        fail DaemonError { message: "chmod ${path}: ${detail}" }
-    }
-    fail DaemonError { message: "chmod ${path}: permission denied" }
 }

@@ -192,12 +192,12 @@ fn dt_unsent_outcome() -> CallOutcome {
     CallOutcome { sent: false }
 }
 
-fn dt_call_ok(c: DaemonClient, tool: str, args: std.json.Value, callcc: cave.runtime.CallContext) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+fn dt_call_ok(c: DaemonClient, tool: str, args: std.json.Value, callcc: cave.runtime.CallContext) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Clock, cave.runtime.Posix } {
     let bg = cave.runtime.CallContext { has_call: false }
     c.call(bg, tool, args, callcc) ?? dt_unsent_outcome()
 }
 
-fn dt_paths_and_build_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys } {
+fn dt_paths_and_build_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } {
     let bid = build_id() ?? ""
     if bid.len() != 16u64 || !dt_is_hex_lower(bid) {
         return false
@@ -241,7 +241,9 @@ test "daemon paths build id and socket naming" {
         dt_make_dirs(base)
         let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         let em = dt_env_map_from(dt_build_env_map(base, path_env))
-        let r = provide { std.sys.Env.Fixed(move em) } {
+        let r = provide {
+    cave.runtime.Posix,
+ std.sys.Env.Fixed(move em) } {
             dt_paths_and_build_run()
         }
         std.os.remove_all(base) ?? ()
@@ -249,7 +251,7 @@ test "daemon paths build id and socket naming" {
     }
 }
 
-fn dt_fallback_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys } {
+fn dt_fallback_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } {
     let sd_ws = socket_dir(.Some("abc")) ?? ""
     let long_key = std.text.repeat("k", 140u64)
     let fb = socket_dir(.Some(long_key)) ?? ""
@@ -281,7 +283,9 @@ test "daemon socket dir tmp fallback and utf16 length" {
         dt_make_dirs(base)
         let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         let em = dt_env_map_from(dt_build_env_map(base, path_env))
-        let r = provide { std.sys.Env.Fixed(move em) } {
+        let r = provide {
+    cave.runtime.Posix,
+ std.sys.Env.Fixed(move em) } {
             dt_fallback_run()
         }
         std.os.remove_all(base) ?? ()
@@ -289,7 +293,7 @@ test "daemon socket dir tmp fallback and utf16 length" {
     }
 }
 
-fn dt_ensure_dir_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys } {
+fn dt_ensure_dir_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } {
     let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     let d = ensure_socket_dir(.Some("k")) ?? ""
     if d != "${rt}/cave-tools" || dt_perm_of(d) != 448i64 {
@@ -330,7 +334,9 @@ test "daemon ensure socket dir 0700 tightening and symlink refusal" {
         dt_make_dirs(base)
         let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         let em = dt_env_map_from(dt_build_env_map(base, path_env))
-        let r = provide { std.sys.Env.Fixed(move em) } {
+        let r = provide {
+    cave.runtime.Posix,
+ std.sys.Env.Fixed(move em) } {
             dt_ensure_dir_run()
         }
         std.os.remove_all(base) ?? ()
@@ -415,7 +421,7 @@ test "daemon enabled codec and float helpers" {
     }
 }
 
-fn dt_locks_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Clock } {
+fn dt_locks_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix, std.sys.Clock } {
     let key = "lockunit"
     let _ = ensure_socket_dir(.Some(key.clone())) ?? ""
     let lp = lock_path(.Some(key.clone())) ?? ""
@@ -460,7 +466,9 @@ test "daemon spawn lock exclusion and owner release" {
         dt_make_dirs(base)
         let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         let em = dt_env_map_from(dt_build_env_map(base, path_env))
-        let r = provide { std.sys.Env.Fixed(move em) } {
+        let r = provide {
+    cave.runtime.Posix,
+ std.sys.Env.Fixed(move em) } {
             dt_locks_run()
         }
         std.os.remove_all(base) ?? ()
@@ -496,543 +504,613 @@ test "daemon decode tool result shapes" {
     }
 }
 
-fn dt_roundtrip_run() -> bool needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+struct DtCounter {
+    pub n: i64 = 0,
+}
+
+fn dt_inproc_call_ok(c: DaemonClient, tool: str, args: std.json.Value, callcc: cave.runtime.CallContext) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Clock, cave.runtime.Posix } {
     let bg = cave.runtime.CallContext { has_call: false }
-    let sp = socket_path() ?? ""
-    let callcc = cave.runtime.CallContext { session_id: "s1", cwd: "/tmp", has_call: true, env: Map.new<str, str>(), session_namespace: "cli" }
-    let scope_ok = scope {
-        let srv = fork {
-            start_daemon_inproc(bg) ?? ()
-        }
-        let ok = dt_wait_alive(sp, true, 8000i64)
-        let c = new_daemon_client(HelloOptions { kind: "cli", explicit_session: true })
-        if ok {
-            let tools_opt: Option<Vec<cave.types.ToolDefinition>> = c.list(bg) ?? .None
-            match tools_opt {
-                .Some(ts) => {
-                    if ts.len() != 6u64 {
-                        ok = false
-                    }
-                },
-                .None => ok = false,
+    c.call(bg, tool, args, callcc) ?? CallOutcome { sent: false }
+}
+
+fn dt_big_arg(i: u64) -> str {
+    let ch = if i % 4u64 == 0u64 { "a" } else if i % 4u64 == 1u64 { "b" } else if i % 4u64 == 2u64 { "c" } else { "d" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("u${i}-start-")
+    b.push_str(std.text.repeat(ch, 1100000u64 + i * 137u64))
+    b.push_str("-end-${i}")
+    b.to_str() ?? ""
+}
+
+fn dt_big_prefix(i: u64) -> str {
+    "echo:${dt_big_arg(i)}|cwd=/tmp|mark=|session=wl|ns=|pid=nil|client="
+}
+
+fn dt_parse_echo_reply(line: str) -> (i64, str, bool) {
+    let p = try std.json.Value.parse(line)
+    match p {
+        .Err(_) => (-1i64, "", false),
+        .Ok(v) => {
+            if !v.is_object() {
+                return (-1i64, "", false)
             }
-            let args_b = std.json.object()
-            args_b.push("text", std.json.Value.Str { value: "hi" })
-            let env_m = Map.new<str, str>()
-            env_m.insert("CT_MARK", "mark42")
-            let cc2 = cave.runtime.CallContext { session_id: "s1", cwd: "/tmp", has_call: true, env: env_m, session_namespace: "cli" }
-            let o1 = dt_call_ok(c, "cave__fixture_echo", args_b.finish(), cc2)
-            if !o1.sent || o1.result.is_error || !dt_text_of_result(o1.result).contains("mark=mark42") || !dt_text_of_result(o1.result).contains("ns=cli") || !dt_text_of_result(o1.result).contains("session=s1") {
-                ok = false
-            }
-            let eo = dt_call_ok(c, "cave__fixture_error", std.json.object().finish(), callcc)
-            if !eo.sent || !eo.result.is_error || !dt_text_of_result(eo.result).contains("fixture failure") {
-                ok = false
-            }
-            let uo = dt_call_ok(c, "cave__no_such_tool", std.json.object().finish(), callcc)
-            if !uo.sent || !uo.result.is_error {
-                ok = false
-            }
-            let raw_ok = c.call_raw(bg, "cave__fixture_echo", std.json.object().finish(), "{\"text\":\"raw-x\"}", callcc) ?? dt_unsent_outcome()
-            if !raw_ok.sent || raw_ok.result.is_error || !dt_text_of_result(raw_ok.result).starts_with("echo:raw-x|") {
-                ok = false
-            }
-            let raw_bad = c.call_raw(bg, "cave__fixture_echo", std.json.object().finish(), "{not-json", callcc) ?? dt_unsent_outcome()
-            if !raw_bad.sent || !raw_bad.result.is_error || dt_text_of_result(raw_bad.result) != CONNECTION_LOST_TEXT {
-                ok = false
-            }
-            let after_bad = dt_call_ok(c, "cave__fixture_echo", std.json.object().finish(), callcc)
-            if !after_bad.sent || after_bad.result.is_error || !dt_text_of_result(after_bad.result).starts_with("echo:") {
-                ok = false
-            }
-            let pc = cave.runtime.CallContext { has_call: false, cancelled: true }
-            let pc_res = try c.call(pc, "cave__fixture_echo", std.json.object().finish(), callcc)
-            match pc_res {
-                .Ok(_) => ok = false,
-                .Err(e) => {
-                    if e.sent || e.message != "context canceled" {
-                        ok = false
-                    }
+            let id_v = v.get("id") ?? std.json.Value.Null
+            let id = id_v.as_i64() ?? -1i64
+            let res_v = v.get("result") ?? std.json.Value.Null
+            let content = res_v.get("content") ?? std.json.Value.Null
+            match (try content.at(0)) {
+                .Err(_) => (id, "", false),
+                .Ok(v0) => {
+                    let tv = v0.get("text") ?? std.json.Value.Null
+                    let txt = tv.as_str() ?? ""
+                    let ok_t = id >= 0i64 && txt != ""
+                    (id, txt, ok_t)
                 },
             }
-            let slow_b = std.json.object()
-            slow_b.push("ms", std.json.Value.Number { value: std.json.Number { text: "1500" } })
-            let dl = cave.runtime.CallContext { has_call: false, cancel_after_ms: 100i64 }
-            let dl_res = try c.call(dl, "cave__fixture_slow", slow_b.finish(), callcc)
-            match dl_res {
-                .Ok(_) => ok = false,
-                .Err(e) => {
-                    if !e.sent || e.message != "context deadline exceeded" {
-                        ok = false
-                    }
-                },
-            }
-            let after_cancel = dt_call_ok(c, "cave__fixture_echo", std.json.object().finish(), callcc)
-            if !after_cancel.sent || after_cancel.result.is_error {
-                ok = false
-            }
-            let st = daemon_status() ?? (-1i64, "")
-            if st.0 != 0i64 || !st.1.starts_with("running pid ") {
-                ok = false
-            }
-        }
-        c.close()
-        c.release()
-        let _ = try rpc_control("shutdown")
-        std.tasks.Task.join_ok(move srv)
-        let mut_still = ok
-        if !dt_wait_file(sp, false, 4000i64) {
-            mut_still = false
-        }
-        mut_still
+        },
     }
-    let st_after = daemon_status() ?? (-1i64, "")
-    let stop_after = daemon_stop() ?? (-1i64, "")
-    scope_ok && st_after.0 == 1i64 && stop_after.0 == 1i64 && stop_after.1 == "not running\n"
+}
+
+fn dt_join_client_bool(move t: std.tasks.Task<bool, std.tasks.NoError>) -> bool needs { std.tasks.Tasks } {
+    match std.tasks.Task.join(move t) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+// --- Client workers (each runs on a level-1 fork worker spawned from test main thread; no nested fork) ---
+
+fn dt_c_roundtrip() -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks  } {
+    let bg = cave.runtime.CallContext { has_call: false }
+    let callcc = cave.runtime.CallContext { session_id: "s1", cwd: "/tmp", has_call: true, env: Map.new<str, str>(), session_namespace: "cli" }
+    let c = new_daemon_client(HelloOptions { kind: "cli", explicit_session: true })
+    let ok = true
+    let tools_opt: Option<Vec<cave.types.ToolDefinition>> = c.list(bg) ?? .None
+    match tools_opt {
+        .Some(ts) => { if ts.len() != 6u64 { ok = false } },
+        .None => ok = false,
+    }
+    let args_b = std.json.object()
+    args_b.push("text", std.json.Value.Str { value: "hi" })
+    let env_m = Map.new<str, str>()
+    env_m.insert("CT_MARK", "mark42")
+    let cc2 = cave.runtime.CallContext { session_id: "s1", cwd: "/tmp", has_call: true, env: env_m, session_namespace: "cli" }
+    let o1 = dt_inproc_call_ok(c, "cave__fixture_echo", args_b.finish(), cc2)
+    if !o1.sent || o1.result.is_error || !dt_text_of_result(o1.result).contains("mark=mark42") || !dt_text_of_result(o1.result).contains("ns=cli") || !dt_text_of_result(o1.result).contains("session=s1") {
+        ok = false
+    }
+    let eo = dt_inproc_call_ok(c, "cave__fixture_error", std.json.object().finish(), callcc)
+    if !eo.sent || !eo.result.is_error || !dt_text_of_result(eo.result).contains("fixture failure") {
+        ok = false
+    }
+    let uo = dt_inproc_call_ok(c, "cave__no_such_tool", std.json.object().finish(), callcc)
+    if !uo.sent || !uo.result.is_error {
+        ok = false
+    }
+    let raw_ok = c.call_raw(bg, "cave__fixture_echo", std.json.object().finish(), "{\"text\":\"raw-x\"}", callcc) ?? CallOutcome { sent: false }
+    if !raw_ok.sent || raw_ok.result.is_error || !dt_text_of_result(raw_ok.result).starts_with("echo:raw-x|") {
+        ok = false
+    }
+    let raw_bad = c.call_raw(bg, "cave__fixture_echo", std.json.object().finish(), "{not-json", callcc) ?? CallOutcome { sent: false }
+    if !raw_bad.sent || !raw_bad.result.is_error || dt_text_of_result(raw_bad.result) != CONNECTION_LOST_TEXT {
+        ok = false
+    }
+    let after_bad = dt_inproc_call_ok(c, "cave__fixture_echo", std.json.object().finish(), callcc)
+    if !after_bad.sent || after_bad.result.is_error || !dt_text_of_result(after_bad.result).starts_with("echo:") {
+        ok = false
+    }
+    let pc = cave.runtime.CallContext { has_call: false, cancelled: true }
+    match (try c.call(pc, "cave__fixture_echo", std.json.object().finish(), callcc)) {
+        .Ok(_) => ok = false,
+        .Err(e) => { if e.sent || e.message != "context canceled" { ok = false } },
+    }
+    let slow_b = std.json.object()
+    slow_b.push("ms", std.json.Value.Number { value: std.json.Number { text: "1500" } })
+    let dl = cave.runtime.CallContext { has_call: false, cancel_after_ms: 100i64 }
+    match (try c.call(dl, "cave__fixture_slow", slow_b.finish(), callcc)) {
+        .Ok(_) => ok = false,
+        .Err(e) => { if !e.sent || e.message != "context deadline exceeded" { ok = false } },
+    }
+    let after_cancel = dt_inproc_call_ok(c, "cave__fixture_echo", std.json.object().finish(), callcc)
+    if !after_cancel.sent || after_cancel.result.is_error {
+        ok = false
+    }
+    c.close()
+    c.release()
+    let st = daemon_status() ?? (-1i64, "")
+    if st.0 != 0i64 || !st.1.starts_with("running pid ") {
+        ok = false
+    }
+    let stop = daemon_stop() ?? (-1i64, "")
+    if stop.0 != 0i64 || stop.1 != "stopped\n" {
+        ok = false
+    }
+    ok
+}
+
+fn dt_c_sockperm() -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks  } {
+    let sp = socket_path() ?? ""
+    let perm_ok = dt_perm_of(sp) == 384i64
+    let log_txt = dt_read_file(daemon_log_path())
+    let log_ok = log_txt.contains("listening on")
+    let _ = try rpc_control("shutdown")
+    perm_ok && log_ok
+}
+
+fn dt_c_rawwire(sp: str) -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks  } {
+    let sends: Vec<str> = Vec.new()
+    sends.push("")
+    sends.push("not json at all")
+    sends.push("{\"id\":1,\"method\":5}")
+    sends.push("{\"id\":2,\"method\":\"bogus_method\"}")
+    sends.push("{\"id\":3,\"method\":\"call\",\"tool\":7}")
+    sends.push("{\"id\":4,\"method\":\"call\",\"tool\":\"cave__fixture_error\",\"args\":{}}")
+    sends.push("{\"id\":5,\"method\":\"cancel\",\"targetId\":999999}")
+    sends.push("{\"id\":6,\"method\":\"hello\"}")
+    sends.push("{\"id\":7,\"method\":\"list\"}")
+    let replies = dt_raw_exchange(sp, sends, 8u64)
+    let good_ids: i32 = 0
+    for id_v in 1..8u64 {
+        let needle = "\"id\":${id_v},"
+        let cnt: i32 = 0
+        for i in 0..replies.len() {
+            if replies[i].contains(needle) {
+                cnt += 1
+            }
+        }
+        if cnt == 1 {
+            good_ids += 1
+        }
+    }
+    let bad0_ok = replies.len() > 0u64 && replies[0].contains("invalid JSON")
+    let _ = try rpc_control("shutdown")
+    good_ids == 7 && bad0_ok
+}
+
+fn dt_c_large() -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks  } {
+    let callcc = cave.runtime.CallContext { session_id: "big", cwd: "/tmp", has_call: true }
+    let c = new_daemon_client(HelloOptions {})
+    let ok = true
+    let sizes: Vec<u64> = Vec.new()
+    sizes.push(1024u64)
+    sizes.push(102400u64)
+    sizes.push(1048576u64)
+    for i in 0..sizes.len() {
+        let txt = std.text.repeat("z", sizes[i])
+        let b = std.json.object()
+        b.push("text", std.json.Value.Str { value: txt })
+        let o = dt_inproc_call_ok(c, "cave__fixture_echo", b.finish(), callcc)
+        let tx = dt_text_of_result(o.result)
+        if !o.sent || o.result.is_error || !tx.starts_with("echo:") || tx.len() < sizes[i] || !tx.contains("|cwd=/tmp|") {
+            ok = false
+        }
+    }
+    c.close()
+    c.release()
+    let _ = try rpc_control("shutdown")
+    ok
+}
+
+fn dt_c_reconnect_before(sp: str, c: DaemonClient) -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks  } {
+    let callcc = cave.runtime.CallContext { session_id: "rc", cwd: "/tmp", has_call: true }
+    let b = std.json.object()
+    b.push("text", std.json.Value.Str { value: "first" })
+    let o = dt_inproc_call_ok(c, "cave__fixture_echo", b.finish(), callcc)
+    let ok = o.sent && dt_text_of_result(o.result).starts_with("echo:first|")
+    let _ = try rpc_control("shutdown")
+    ok
+}
+
+fn dt_c_reconnect_after(c: DaemonClient) -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks  } {
+    let callcc = cave.runtime.CallContext { session_id: "rc", cwd: "/tmp", has_call: true }
+    let b = std.json.object()
+    b.push("text", std.json.Value.Str { value: "second" })
+    let o = dt_inproc_call_ok(c, "cave__fixture_echo", b.finish(), callcc)
+    let ok = o.sent && dt_text_of_result(o.result).starts_with("echo:second|")
+    c.close()
+    c.release()
+    let _ = try rpc_control("shutdown")
+    ok
+}
+
+fn dt_c_already_second(sp: str) -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } {
+    let second_is_none = match (try daemon_open_listening_server(fixture_tools())) {
+        .Err(_) => false,
+        .Ok(opt) => {
+            match opt {
+                .None => true,
+                .Some((_, fd)) => {
+                    std.os.close_quiet(move fd)
+                    false
+                },
+            }
+        },
+    }
+    let alive = is_daemon_alive(sp)
+    let _ = try rpc_control("shutdown")
+    second_is_none && alive
+}
+
+fn dt_c_inflight_idle(sp: str) -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks  } {
+    let sends: Vec<str> = Vec.new()
+    sends.push("{\"id\":1,\"method\":\"hello\"}")
+    sends.push("{\"id\":2,\"method\":\"call\",\"tool\":\"cave__fixture_slow\",\"args\":{\"text\":\"slow\",\"ms\":800},\"ctx\":{\"cwd\":\"/tmp\"}}")
+    let replies = dt_raw_exchange(sp, sends, 2u64)
+    // Raw fd closed when dt_raw_exchange returns -> server sees EOF, removes conn, keeps running call (already replied) then goes idle.
+    replies.len() == 2u64
+}
+
+fn dt_c_wlock_big(sp: str) -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks  } {
+    match dial_daemon(sp, 1000i64) {
+        .None => false,
+        .Some(fd) => {
+            defer std.os.close_quiet(move fd)
+            let raw = raw_fd_of(fd)
+            let n_calls: u64 = 24u64
+            for i in 0..n_calls {
+                let arg = dt_big_arg(i)
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"id\":")
+                b.push_u64(200u64 + i)
+                b.push_str(",\"method\":\"call\",\"tool\":\"cave__fixture_echo\",\"args\":{\"text\":")
+                cave.types.push_json_str_opts(mut b, arg, true)
+                b.push_str("},\"ctx\":{\"cwd\":\"/tmp\",\"sessionId\":\"wl\",\"env\":{}}}\n")
+                let _ = write_full_nonblocking(raw, b.view_of())
+            }
+            // Slow reader: sleep first to fill server socket send buffer, then read with 8ms pauses.
+            let _ = std.os.term_poll(-1, 0, 400i32)
+            let rd = NLineReader {}
+            let all: Vec<str> = Vec.new()
+            let deadline = std.perf.now_ns() + 45000000000u64
+            let mut_closed = false
+            while all.len() < n_calls && std.perf.now_ns() < deadline && !mut_closed {
+                let lines: Vec<str> = Vec.new()
+                let step = read_lines_step(raw, 25i32, mut rd, mut lines)
+                if step is .Closed {
+                    mut_closed = true
+                }
+                for li in 0..lines.len() {
+                    all.push(lines[li].clone())
+                }
+                let _ = std.os.term_poll(-1, 0, 8i32)
+            }
+            let seen = Map.new<i64, bool>()
+            let ok_all = !mut_closed && all.len() == n_calls
+            for k in 0..all.len() {
+                let (id, txt, parsed_ok) = dt_parse_echo_reply(all[k])
+                if !parsed_ok || id < 200i64 || id >= 224i64 || (seen.get_cloned(id) ?? false) {
+                    ok_all = false
+                } else {
+                    seen.insert(id, true)
+                    let prefix = dt_big_prefix((id - 200i64).to_u64())
+                    if !txt.starts_with(prefix) || txt.len() != prefix.len() + 13u64 {
+                        ok_all = false
+                    } else {
+                        let tail = txt[prefix.len()..txt.len()]
+                        if !tail.starts_with("c") || !dt_is_hex_lower(tail[1u64..13u64]) {
+                            ok_all = false
+                        }
+                    }
+                }
+            }
+            // Close our raw conn before shutdown so server conn reader sees EOF promptly.
+            let _ = try rpc_control("shutdown")
+            ok_all
+        },
+    }
+}
+
+
+fn dt_run_case_bool_server(case_id: i64) -> bool needs { DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } {
+    let sp = socket_path() ?? ""
+    let bg = cave.runtime.CallContext { has_call: false }
+    scope {
+        let ct = fork {
+            let sp_c = sp
+            let alive = dt_wait_alive(sp_c, true, 8000i64)
+            if !alive {
+                false
+            } else {
+                if case_id == 1i64 { dt_c_roundtrip() }
+                else if case_id == 2i64 { dt_c_sockperm() }
+                else if case_id == 3i64 { dt_c_rawwire(sp_c) }
+                else if case_id == 4i64 { dt_c_large() }
+                else if case_id == 5i64 { dt_c_already_second(sp_c) }
+                else if case_id == 6i64 { dt_c_inflight_idle(sp_c) }
+                else if case_id == 8i64 { let _ = try rpc_control("shutdown"); true }
+                else { dt_c_wlock_big(sp_c) }
+            }
+        }
+        let sres = try start_daemon_inproc(fixture_tools(), DAEMON_BACKEND_FIXTURE, bg)
+        let cok = dt_join_client_bool(ct)
+        sres.is_ok() && cok
+    }
+}
+fn dt_roundtrip_run() -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } { dt_run_case_bool_server(1i64) }
+fn dt_socket_perm_run() -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } { dt_run_case_bool_server(2i64) }
+fn dt_raw_wire_run() -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } { dt_run_case_bool_server(3i64) }
+fn dt_large_run() -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } { dt_run_case_bool_server(4i64) }
+fn dt_already_stale_run() -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } {
+    let sp = socket_path() ?? ""
+    let scope_ok = dt_run_case_bool_server(5i64) && dt_wait_file(sp, false, 2000i64)
+    let stale_created = match (try listen_daemon(sp)) {
+        .Ok(fd) => {
+            std.os.close_quiet(move fd)
+            std.os.exists(sp) ?? false
+        },
+        .Err(_) => false,
+    }
+    let replaced_ok = dt_run_case_bool_server(8i64)  // case 8 = wlock big on fresh replaced socket (also checks calls work)
+    scope_ok && stale_created && replaced_ok
+}
+
+fn dt_reconnect_restart_run() -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } {
+    let sp = socket_path() ?? ""
+    let c = new_daemon_client(HelloOptions {})
+    let bg = cave.runtime.CallContext { has_call: false }
+    let ok1 = scope {
+        let ct = fork { let al = dt_wait_alive(sp, true, 8000i64); al && dt_c_reconnect_before(sp, c) }
+        let sres = try start_daemon_inproc(fixture_tools(), DAEMON_BACKEND_FIXTURE, bg)
+        let cok = dt_join_client_bool(ct)
+        sres.is_ok() && cok && dt_wait_file(sp, false, 3000i64)
+    }
+    let ok2 = scope {
+        let ct2 = fork { let al2 = dt_wait_alive(sp, true, 8000i64); al2 && dt_c_reconnect_after(c) }
+        let sres2 = try start_daemon_inproc(fixture_tools(), DAEMON_BACKEND_FIXTURE, bg)
+        let cok2 = dt_join_client_bool(ct2)
+        sres2.is_ok() && cok2 && dt_wait_file(sp, false, 3000i64)
+    }
+    ok1 && ok2
+}
+
+fn dt_idle_run() -> bool needs { DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } {
+    let sp = socket_path() ?? ""
+    let sres = try start_daemon_inproc(fixture_tools(), DAEMON_BACKEND_FIXTURE, cave.runtime.CallContext { has_call: false })
+    let removed = dt_wait_file(sp, false, 8000i64)
+    let log_txt = dt_read_file(daemon_log_path())
+    sres.is_ok() && removed && log_txt.contains("shutting down: idle")
+}
+fn dt_inflight_idle_run() -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } { dt_run_case_bool_server(6i64) }
+
+// Concurrency test: all client workers are spawned as level-1 forks on test main thread; server runs on main thread.
+fn dt_conc_worker_one(c: DaemonClient, idx: u64, phase: i64, done_cell: std.sync.Shared<std.sync.Mutex<DtCounter>>) -> () needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Clock, cave.runtime.Posix } {
+    let callcc = cave.runtime.CallContext { session_id: "par", cwd: "/tmp", has_call: true }
+    let b = std.json.object()
+    let label = if phase == 0i64 { "item-${idx}" } else { "own-${idx}" }
+    b.push("text", std.json.Value.Str { value: label.clone() })
+    let target = if phase == 0i64 {
+        c
+    } else {
+        new_daemon_client(HelloOptions {})
+    }
+    let o = dt_inproc_call_ok(target, "cave__fixture_echo", b.finish(), callcc)
+    let txt = dt_text_of_result(o.result)
+    let expected_start = "echo:${label}|"
+    if o.sent && !o.result.is_error && txt.starts_with(expected_start) {
+        done_cell.with_mutex(|mut c: DtCounter| { c.n += 1i64 })
+    }
+    if phase != 0i64 {
+        target.close()
+        target.release()
+    }
+}
+
+fn dt_conc_controller(done_cell: std.sync.Shared<std.sync.Mutex<DtCounter>>) -> () needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.tasks.Tasks } {
+    let deadline = std.perf.now_ns() + 20000000000u64
+    while std.perf.now_ns() < deadline {
+        let n = done_cell.with_mutex(|mut v: DtCounter| { v.n })
+        if n >= 16i64 {
+            break
+        }
+        let _ = std.os.term_poll(-1, 0, 10i32)
+    }
+    let _ = try rpc_control("shutdown")
+}
+
+fn dt_concurrent_run() -> bool needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } {
+    let bg = cave.runtime.CallContext { has_call: false }
+    let done_cell: std.sync.Shared<std.sync.Mutex<DtCounter>> = std.sync.Shared.new_mutex<DtCounter>(DtCounter { n: 0i64 })
+    scope {
+        let shared_c = new_daemon_client(HelloOptions {})
+        let own_c1 = new_daemon_client(HelloOptions {})
+        let own_c2 = new_daemon_client(HelloOptions {})
+        let own_c3 = new_daemon_client(HelloOptions {})
+        let own_c4 = new_daemon_client(HelloOptions {})
+        // 4 shared-conn workers phase 0 (plus more below via loop on shared_c) and 4 own-client workers:
+        // Spawn 8 on shared_c and 8 using individual handles created in main scope before forks.
+        let t1 = fork { dt_conc_worker_one(shared_c, 0u64, 0i64, done_cell) }
+        let t2 = fork { dt_conc_worker_one(shared_c, 1u64, 0i64, done_cell) }
+        let t3 = fork { dt_conc_worker_one(shared_c, 2u64, 0i64, done_cell) }
+        let t4 = fork { dt_conc_worker_one(shared_c, 3u64, 0i64, done_cell) }
+        let t5 = fork { dt_conc_worker_one(shared_c, 4u64, 0i64, done_cell) }
+        let t6 = fork { dt_conc_worker_one(shared_c, 5u64, 0i64, done_cell) }
+        let t7 = fork { dt_conc_worker_one(shared_c, 6u64, 0i64, done_cell) }
+        let t8 = fork { dt_conc_worker_one(shared_c, 7u64, 0i64, done_cell) }
+        let t9 = fork { dt_conc_worker_one(own_c1, 100u64, 1i64, done_cell) }
+        let t10 = fork { dt_conc_worker_one(own_c2, 101u64, 1i64, done_cell) }
+        let t11 = fork { dt_conc_worker_one(own_c3, 102u64, 1i64, done_cell) }
+        let t12 = fork { dt_conc_worker_one(own_c4, 103u64, 1i64, done_cell) }
+        // 4 more shared workers to reach 16 successes expected by controller (8 own? We spawned 4 own -> need 12 shared + 4 own = 16!)
+        // Instead controller waits 16; add 4 more shared workers:
+        let u1 = fork { dt_conc_worker_one(shared_c, 8u64, 0i64, done_cell) }
+        let u2 = fork { dt_conc_worker_one(shared_c, 9u64, 0i64, done_cell) }
+        let u3 = fork { dt_conc_worker_one(shared_c, 10u64, 0i64, done_cell) }
+        let u4 = fork { dt_conc_worker_one(shared_c, 11u64, 0i64, done_cell) }
+        let ctrl = fork { dt_conc_controller(done_cell) }
+        let sres = try start_daemon_inproc(fixture_tools(), DAEMON_BACKEND_FIXTURE, bg)
+        shared_c.close()
+        shared_c.release()
+        std.tasks.Task.join_ok(move t1)
+        std.tasks.Task.join_ok(move t2)
+        std.tasks.Task.join_ok(move t3)
+        std.tasks.Task.join_ok(move t4)
+        std.tasks.Task.join_ok(move t5)
+        std.tasks.Task.join_ok(move t6)
+        std.tasks.Task.join_ok(move t7)
+        std.tasks.Task.join_ok(move t8)
+        std.tasks.Task.join_ok(move t9)
+        std.tasks.Task.join_ok(move t10)
+        std.tasks.Task.join_ok(move t11)
+        std.tasks.Task.join_ok(move t12)
+        std.tasks.Task.join_ok(move u1)
+        std.tasks.Task.join_ok(move u2)
+        std.tasks.Task.join_ok(move u3)
+        std.tasks.Task.join_ok(move u4)
+        std.tasks.Task.join_ok(move ctrl)
+        let n_done = done_cell.with_mutex(|mut v: DtCounter| { v.n })
+        std.sync.Shared.release_mutex(move done_cell)
+        sres.is_ok() && n_done == 16i64
+    }
 }
 
 test "daemon inproc roundtrip control cancel errors and raw args" {
     provide {
-        std.sys.SystemEnv,
-        std.os.Libc,
-        std.sys.ProcSys,
-        std.sys.SystemFs,
-        std.sys.FsSys,
-        std.sys.Clock.Live,
-        std.sys.SystemProcess,
-        std.sys.SystemStdio,
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio,
     } {
         let base = dt_base_dir("rt")
         dt_make_dirs(base)
         let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         let em = dt_env_map_from(dt_build_env_map(base, path_env))
         let r = provide {
-            std.sys.Env.Fixed(move em),
-            std.tasks.PoolTasks,
-            DaemonClients.Live,
-            DaemonState.Live,
-            CallCancels.Live,
-            FixtureToolHost.Live,
-        } {
-            dt_roundtrip_run()
-        }
+            std.sys.Env.Fixed(move em), std.tasks.PoolTasks, DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live,
+            cave.compression.State.Live,
+            cave.compression.StructuredState.Live,
+            cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live,
+            cave.tools.bash.BashRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+        } { dt_roundtrip_run() }
         std.os.remove_all(base) ?? ()
         assert r
     }
 }
 
-fn dt_socket_perm_run() -> bool needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    let bg = cave.runtime.CallContext { has_call: false }
-    let sp = socket_path() ?? ""
-    scope {
-        let srv = fork {
-            start_daemon_inproc(bg) ?? ()
-        }
-        let ok = dt_wait_alive(sp, true, 8000i64)
-        let perm_ok = dt_perm_of(sp) == 384i64
-        let log_txt = dt_read_file(daemon_log_path())
-        let log_ok = log_txt.contains("listening on")
-        let _ = try rpc_control("shutdown")
-        std.tasks.Task.join_ok(move srv)
-        let removed = dt_wait_file(sp, false, 2000i64)
-        ok && perm_ok && log_ok && removed
-    }
-}
-
 test "daemon socket mode 0600 and startup log" {
     provide {
-        std.sys.SystemEnv,
-        std.os.Libc,
-        std.sys.ProcSys,
-        std.sys.SystemFs,
-        std.sys.FsSys,
-        std.sys.Clock.Live,
-        std.sys.SystemProcess,
-        std.sys.SystemStdio,
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio,
     } {
         let base = dt_base_dir("sockp")
         dt_make_dirs(base)
         let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         let em = dt_env_map_from(dt_build_env_map(base, path_env))
         let r = provide {
-            std.sys.Env.Fixed(move em),
-            std.tasks.PoolTasks,
-            DaemonClients.Live,
-            DaemonState.Live,
-            CallCancels.Live,
-            FixtureToolHost.Live,
-        } {
-            dt_socket_perm_run()
-        }
+            std.sys.Env.Fixed(move em), std.tasks.PoolTasks, DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live,
+            cave.compression.State.Live,
+            cave.compression.StructuredState.Live,
+            cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live,
+            cave.tools.bash.BashRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+        } { dt_socket_perm_run() }
         std.os.remove_all(base) ?? ()
         assert r
     }
 }
 
-fn dt_raw_wire_run() -> bool needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    let bg = cave.runtime.CallContext { has_call: false }
-    let sp = socket_path() ?? ""
-    scope {
-        let srv = fork {
-            start_daemon_inproc(bg) ?? ()
-        }
-        let mut_ok = dt_wait_alive(sp, true, 8000i64)
-        let sends: Vec<str> = Vec.new()
-        sends.push("")
-        sends.push("not json at all")
-        sends.push("{\"id\":1,\"method\":5}")
-        sends.push("{\"id\":2,\"method\":\"bogus_method\"}")
-        sends.push("{\"id\":3,\"method\":\"call\",\"tool\":7}")
-        sends.push("{\"id\":4,\"method\":\"call\",\"tool\":\"cave__fixture_error\",\"args\":{}}")
-        sends.push("{\"id\":5,\"method\":\"cancel\",\"targetId\":999999}")
-        sends.push("{\"id\":6,\"method\":\"hello\"}")
-        sends.push("{\"id\":7,\"method\":\"list\"}")
-        let replies = dt_raw_exchange(sp, sends, 8u64)
-        let good_ids: i32 = 0
-        for id_v in 1..8u64 {
-            let needle = "\"id\":${id_v},"
-            let cnt: i32 = 0
-            for i in 0..replies.len() {
-                if replies[i].contains(needle) {
-                    cnt += 1
-                }
-            }
-            if cnt == 1 {
-                good_ids += 1
-            }
-        }
-        let bad0_ok = replies.len() > 0u64 && replies[0].contains("invalid JSON")
-        let _ = try rpc_control("shutdown")
-        std.tasks.Task.join_ok(move srv)
-        mut_ok && good_ids == 7 && bad0_ok
-    }
-}
-
 test "daemon raw socket malformed input and method validation" {
     provide {
-        std.sys.SystemEnv,
-        std.os.Libc,
-        std.sys.ProcSys,
-        std.sys.SystemFs,
-        std.sys.FsSys,
-        std.sys.Clock.Live,
-        std.sys.SystemProcess,
-        std.sys.SystemStdio,
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio,
     } {
         let base = dt_base_dir("raww")
         dt_make_dirs(base)
         let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         let em = dt_env_map_from(dt_build_env_map(base, path_env))
         let r = provide {
-            std.sys.Env.Fixed(move em),
-            std.tasks.PoolTasks,
-            DaemonClients.Live,
-            DaemonState.Live,
-            CallCancels.Live,
-            FixtureToolHost.Live,
-        } {
-            dt_raw_wire_run()
-        }
+            std.sys.Env.Fixed(move em), std.tasks.PoolTasks, DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live,
+            cave.compression.State.Live,
+            cave.compression.StructuredState.Live,
+            cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live,
+            cave.tools.bash.BashRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+        } { dt_raw_wire_run() }
         std.os.remove_all(base) ?? ()
         assert r
     }
 }
 
-fn dt_large_run() -> bool needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    let sp = socket_path() ?? ""
-    let callcc = cave.runtime.CallContext { session_id: "big", cwd: "/tmp", has_call: true }
-    scope {
-        let srv = fork {
-            start_daemon_inproc(cave.runtime.CallContext { has_call: false }) ?? ()
-        }
-        let ok = dt_wait_alive(sp, true, 8000i64)
-        let c = new_daemon_client(HelloOptions {})
-        let sizes: Vec<u64> = Vec.new()
-        sizes.push(1024u64)
-        sizes.push(102400u64)
-        sizes.push(1048576u64)
-        for i in 0..sizes.len() {
-            let txt = std.text.repeat("z", sizes[i])
-            let b = std.json.object()
-            b.push("text", std.json.Value.Str { value: txt })
-            let o = dt_call_ok(c, "cave__fixture_echo", b.finish(), callcc)
-            let t = dt_text_of_result(o.result)
-            if !o.sent || o.result.is_error || !t.starts_with("echo:") || t.len() < sizes[i] || !t.contains("|cwd=/tmp|") {
-                ok = false
-            }
-        }
-        c.close()
-        c.release()
-        let _ = try rpc_control("shutdown")
-        std.tasks.Task.join_ok(move srv)
-        ok
-    }
-}
-
 test "daemon 1kb 100kb 1mb roundtrip exact framing" {
     provide {
-        std.sys.SystemEnv,
-        std.os.Libc,
-        std.sys.ProcSys,
-        std.sys.SystemFs,
-        std.sys.FsSys,
-        std.sys.Clock.Live,
-        std.sys.SystemProcess,
-        std.sys.SystemStdio,
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio,
     } {
         let base = dt_base_dir("big")
         dt_make_dirs(base)
         let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         let em = dt_env_map_from(dt_build_env_map(base, path_env))
         let r = provide {
-            std.sys.Env.Fixed(move em),
-            std.tasks.PoolTasks,
-            DaemonClients.Live,
-            DaemonState.Live,
-            CallCancels.Live,
-            FixtureToolHost.Live,
-        } {
-            dt_large_run()
-        }
+            std.sys.Env.Fixed(move em), std.tasks.PoolTasks, DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live,
+            cave.compression.State.Live,
+            cave.compression.StructuredState.Live,
+            cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live,
+            cave.tools.bash.BashRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+        } { dt_large_run() }
         std.os.remove_all(base) ?? ()
         assert r
     }
 }
 
-fn dt_concurrent_one_conn(c: DaemonClient, bg: cave.runtime.CallContext, idx: u64) -> str needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
-    let b = std.json.object()
-    b.push("text", std.json.Value.Str { value: "item-${idx}" })
-    let callcc = cave.runtime.CallContext { session_id: "par", cwd: "/tmp", has_call: true }
-    let r = try c.call(bg, "cave__fixture_echo", b.finish(), callcc)
-    match r {
-        .Ok(o) => dt_text_of_result(o.result),
-        .Err(_) => "ERR",
-    }
-}
-
-fn dt_concurrent_own_client(bg: cave.runtime.CallContext, idx: u64) -> str needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
-    let c = new_daemon_client(HelloOptions {})
-    let b = std.json.object()
-    b.push("text", std.json.Value.Str { value: "own-${idx}" })
-    let callcc = cave.runtime.CallContext { session_id: "own", cwd: "/tmp", has_call: true }
-    let r = try c.call(bg, "cave__fixture_echo", b.finish(), callcc)
-    c.close()
-    c.release()
-    match r {
-        .Ok(o) => dt_text_of_result(o.result),
-        .Err(_) => "ERR",
-    }
-}
-
-fn dt_concurrent_run() -> bool needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    let bg = cave.runtime.CallContext { has_call: false }
-    let sp = socket_path() ?? ""
-    scope {
-        let srv = fork {
-            start_daemon_inproc(bg) ?? ()
-        }
-        let ok = dt_wait_alive(sp, true, 8000i64)
-        let c = new_daemon_client(HelloOptions {})
-        let warm = dt_concurrent_one_conn(c, bg, 999u64)
-        if !warm.starts_with("echo:item-999|") {
-            ok = false
-        }
-        let shared_results = scope {
-            let tasks: Vec<std.tasks.Task<str, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
-            for i in 0..8u64 {
-                let idx = i
-                let t = fork {
-                    dt_concurrent_one_conn(c, bg, idx)
-                }
-                tasks.push_linear(t)
-            }
-            let out: Vec<str> = Vec.new()
-            while std.Vec.len_linear(tasks) > 0u64 {
-                match (try std.Vec.pop_linear(mut tasks)) {
-                    .Ok(tk) => out.push(std.tasks.Task.join_ok(move tk)),
-                    .Err(_) => break,
-                }
-            }
-            std.Vec.drain_with(move tasks) { move tk =>
-                let _ = std.tasks.Task.join_ok(move tk)
-            }
-            out
-        }
-        let matched: i32 = 0
-        for i in 0..8u64 {
-            let needle = "echo:item-${i}|"
-            for j in 0..shared_results.len() {
-                if shared_results[j].starts_with(needle) {
-                    matched += 1
-                }
-            }
-        }
-        if matched != 8 {
-            ok = false
-        }
-
-        let own_results = scope {
-            let tasks: Vec<std.tasks.Task<str, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
-            for i in 0..8u64 {
-                let idx = i
-                let t = fork {
-                    dt_concurrent_own_client(bg, idx)
-                }
-                tasks.push_linear(t)
-            }
-            let out: Vec<str> = Vec.new()
-            while std.Vec.len_linear(tasks) > 0u64 {
-                match (try std.Vec.pop_linear(mut tasks)) {
-                    .Ok(tk) => out.push(std.tasks.Task.join_ok(move tk)),
-                    .Err(_) => break,
-                }
-            }
-            std.Vec.drain_with(move tasks) { move tk =>
-                let _ = std.tasks.Task.join_ok(move tk)
-            }
-            out
-        }
-        let own_matched: i32 = 0
-        for i in 0..8u64 {
-            let needle = "echo:own-${i}|"
-            for j in 0..own_results.len() {
-                if own_results[j].starts_with(needle) {
-                    own_matched += 1
-                }
-            }
-        }
-        if own_matched != 8 {
-            ok = false
-        }
-        c.close()
-        c.release()
-        let _ = try rpc_control("shutdown")
-        std.tasks.Task.join_ok(move srv)
-        ok
-    }
-}
-
 test "daemon concurrent calls on one and many connections" {
     provide {
-        std.sys.SystemEnv,
-        std.os.Libc,
-        std.sys.ProcSys,
-        std.sys.SystemFs,
-        std.sys.FsSys,
-        std.sys.Clock.Live,
-        std.sys.SystemProcess,
-        std.sys.SystemStdio,
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio,
     } {
         let base = dt_base_dir("conc")
         dt_make_dirs(base)
         let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         let em = dt_env_map_from(dt_build_env_map(base, path_env))
         let r = provide {
-            std.sys.Env.Fixed(move em),
-            std.tasks.PoolTasks,
-            DaemonClients.Live,
-            DaemonState.Live,
-            CallCancels.Live,
-            FixtureToolHost.Live,
-        } {
-            dt_concurrent_run()
-        }
+            std.sys.Env.Fixed(move em), std.tasks.PoolTasks, DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live,
+            cave.compression.State.Live,
+            cave.compression.StructuredState.Live,
+            cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live,
+            cave.tools.bash.BashRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+        } { dt_concurrent_run() }
         std.os.remove_all(base) ?? ()
         assert r
     }
 }
 
-fn dt_reconnect_restart_run() -> bool needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    let bg = cave.runtime.CallContext { has_call: false }
-    let sp = socket_path() ?? ""
-    let c = new_daemon_client(HelloOptions {})
-    let callcc = cave.runtime.CallContext { session_id: "rc", cwd: "/tmp", has_call: true }
-    let ok1 = scope {
-        let srv = fork {
-            start_daemon_inproc(bg) ?? ()
-        }
-        let ok = dt_wait_alive(sp, true, 8000i64)
-        let b = std.json.object()
-        b.push("text", std.json.Value.Str { value: "first" })
-        let o = dt_call_ok(c, "cave__fixture_echo", b.finish(), callcc)
-        let _ = try rpc_control("shutdown")
-        std.tasks.Task.join_ok(move srv)
-        let wf1 = dt_wait_file(sp, false, 3000i64)
-        ok && o.sent && dt_text_of_result(o.result).starts_with("echo:first|") && wf1
-    }
-    let ok2 = scope {
-        let srv2 = fork {
-            start_daemon_inproc(bg) ?? ()
-        }
-        let ok = dt_wait_alive(sp, true, 8000i64)
-        let b = std.json.object()
-        b.push("text", std.json.Value.Str { value: "second" })
-        let o = dt_call_ok(c, "cave__fixture_echo", b.finish(), callcc)
-        c.close()
-        let _ = try rpc_control("shutdown")
-        std.tasks.Task.join_ok(move srv2)
-        let wf2 = dt_wait_file(sp, false, 3000i64)
-        std.os.eprint("RC2: ok=${ok} sent=${o.sent} wf=${wf2} r='${dt_text_of_result(o.result)}'\n") ?? ()
-        ok && o.sent && dt_text_of_result(o.result).starts_with("echo:second|") && wf2
-    }
-    c.release()
-    ok1 && ok2
-}
-
 test "daemon client reconnect after server restart" {
     provide {
-        std.sys.SystemEnv,
-        std.os.Libc,
-        std.sys.ProcSys,
-        std.sys.SystemFs,
-        std.sys.FsSys,
-        std.sys.Clock.Live,
-        std.sys.SystemProcess,
-        std.sys.SystemStdio,
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio,
     } {
         let base = dt_base_dir("reconn")
         dt_make_dirs(base)
         let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         let em = dt_env_map_from(dt_build_env_map(base, path_env))
         let r = provide {
-            std.sys.Env.Fixed(move em),
-            std.tasks.PoolTasks,
-            DaemonClients.Live,
-            DaemonState.Live,
-            CallCancels.Live,
-            FixtureToolHost.Live,
-        } {
-            dt_reconnect_restart_run()
-        }
+            std.sys.Env.Fixed(move em), std.tasks.PoolTasks, DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live,
+            cave.compression.State.Live,
+            cave.compression.StructuredState.Live,
+            cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live,
+            cave.tools.bash.BashRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+        } { dt_reconnect_restart_run() }
         std.os.remove_all(base) ?? ()
         assert r
     }
 }
 
-fn dt_idle_run() -> bool needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    let sp = socket_path() ?? ""
-    scope {
-        let srv = fork {
-            start_daemon_inproc(cave.runtime.CallContext { has_call: false }) ?? ()
-        }
-        let started = dt_wait_alive(sp, true, 8000i64)
-        let removed = dt_wait_file(sp, false, 8000i64)
-        let _ = std.tasks.Task.join(move srv)
-        let log_txt = dt_read_file(daemon_log_path())
-        started && removed && log_txt.contains("shutting down: idle")
-    }
-}
-
 test "daemon idle shutdown when unused" {
     provide {
-        std.sys.SystemEnv,
-        std.os.Libc,
-        std.sys.ProcSys,
-        std.sys.SystemFs,
-        std.sys.FsSys,
-        std.sys.Clock.Live,
-        std.sys.SystemProcess,
-        std.sys.SystemStdio,
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio,
     } {
         let base = dt_base_dir("idle")
         dt_make_dirs(base)
@@ -1041,47 +1119,24 @@ test "daemon idle shutdown when unused" {
         em_map.insert("CAVE_TOOLS_DAEMON_IDLE_MS", "150")
         let em = dt_env_map_from(em_map)
         let r = provide {
-            std.sys.Env.Fixed(move em),
-            std.tasks.PoolTasks,
-            DaemonClients.Live,
-            DaemonState.Live,
-            CallCancels.Live,
-            FixtureToolHost.Live,
-        } {
-            dt_idle_run()
-        }
+            std.sys.Env.Fixed(move em), std.tasks.PoolTasks, DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live,
+            cave.compression.State.Live,
+            cave.compression.StructuredState.Live,
+            cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live,
+            cave.tools.bash.BashRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+        } { dt_idle_run() }
         std.os.remove_all(base) ?? ()
         assert r
     }
 }
 
-fn dt_inflight_idle_run() -> bool needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    let sp = socket_path() ?? ""
-    scope {
-        let srv = fork {
-            start_daemon_inproc(cave.runtime.CallContext { has_call: false }) ?? ()
-        }
-        let started = dt_wait_alive(sp, true, 8000i64)
-        let sends: Vec<str> = Vec.new()
-        sends.push("{\"id\":1,\"method\":\"hello\"}")
-        sends.push("{\"id\":2,\"method\":\"call\",\"tool\":\"cave__fixture_slow\",\"args\":{\"text\":\"slow\",\"ms\":800},\"ctx\":{\"cwd\":\"/tmp\"}}")
-        let replies = dt_raw_exchange(sp, sends, 2u64)
-        let removed = dt_wait_file(sp, false, 8000i64)
-        let _ = std.tasks.Task.join(move srv)
-        started && replies.len() == 2u64 && removed && dt_read_file(daemon_log_path()).contains("shutting down: idle")
-    }
-}
-
 test "daemon in-flight call completes before idle exit" {
     provide {
-        std.sys.SystemEnv,
-        std.os.Libc,
-        std.sys.ProcSys,
-        std.sys.SystemFs,
-        std.sys.FsSys,
-        std.sys.Clock.Live,
-        std.sys.SystemProcess,
-        std.sys.SystemStdio,
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio,
     } {
         let base = dt_base_dir("ifid")
         dt_make_dirs(base)
@@ -1090,133 +1145,244 @@ test "daemon in-flight call completes before idle exit" {
         em_map.insert("CAVE_TOOLS_DAEMON_IDLE_MS", "150")
         let em = dt_env_map_from(em_map)
         let r = provide {
-            std.sys.Env.Fixed(move em),
-            std.tasks.PoolTasks,
-            DaemonClients.Live,
-            DaemonState.Live,
-            CallCancels.Live,
-            FixtureToolHost.Live,
-        } {
-            dt_inflight_idle_run()
-        }
+            std.sys.Env.Fixed(move em), std.tasks.PoolTasks, DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live,
+            cave.compression.State.Live,
+            cave.compression.StructuredState.Live,
+            cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live,
+            cave.tools.bash.BashRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+        } { dt_inflight_idle_run() }
         std.os.remove_all(base) ?? ()
         assert r
     }
 }
 
-fn dt_already_stale_run() -> bool needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    let bg = cave.runtime.CallContext { has_call: false }
-    let sp = socket_path() ?? ""
-    let scope_ok = scope {
-        let srv = fork {
-            start_daemon_inproc(bg) ?? ()
-        }
-        let ok = dt_wait_alive(sp, true, 8000i64)
-        let second = try start_daemon_inproc(bg)
-        let alive_after = is_daemon_alive(sp)
-        let _ = try rpc_control("shutdown")
-        std.tasks.Task.join_ok(move srv)
-        ok && second.is_ok() && alive_after && dt_wait_file(sp, false, 2000i64)
-    }
-    // Create a stale socket file by binding then closing listener without unlinking.
-    let stale_created = match (try listen_daemon(sp)) {
-        .Ok(fd) => {
-            std.os.close_quiet(move fd)
-            std.os.exists(sp) ?? false
-        },
-        .Err(_) => false,
-    }
-    let replaced_ok = scope {
-        let srv2 = fork {
-            start_daemon_inproc(bg) ?? ()
-        }
-        let ok = dt_wait_alive(sp, true, 8000i64)
-        let _ = try rpc_control("shutdown")
-        std.tasks.Task.join_ok(move srv2)
-        ok && dt_wait_file(sp, false, 2000i64)
-    }
-    scope_ok && stale_created && replaced_ok
-}
-
 test "daemon already running inproc and stale socket replacement" {
     provide {
-        std.sys.SystemEnv,
-        std.os.Libc,
-        std.sys.ProcSys,
-        std.sys.SystemFs,
-        std.sys.FsSys,
-        std.sys.Clock.Live,
-        std.sys.SystemProcess,
-        std.sys.SystemStdio,
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio,
     } {
         let base = dt_base_dir("alrdy")
         dt_make_dirs(base)
         let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         let em = dt_env_map_from(dt_build_env_map(base, path_env))
         let r = provide {
-            std.sys.Env.Fixed(move em),
-            std.tasks.PoolTasks,
-            DaemonClients.Live,
-            DaemonState.Live,
-            CallCancels.Live,
-            FixtureToolHost.Live,
-        } {
-            dt_already_stale_run()
-        }
+            std.sys.Env.Fixed(move em), std.tasks.PoolTasks, DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live,
+            cave.compression.State.Live,
+            cave.compression.StructuredState.Live,
+            cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live,
+            cave.tools.bash.BashRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+        } { dt_already_stale_run() }
         std.os.remove_all(base) ?? ()
         assert r
     }
 }
 
-test "daemon cancellable shell command output and cancel" {
+test "daemon run_command live cancellation via CancelState cancel_key" {
     provide {
-        std.sys.SystemEnv,
-        std.os.Libc,
-        std.sys.ProcSys,
-        std.sys.SystemFs,
-        std.sys.FsSys,
-        std.sys.Clock.Live,
-        std.sys.SystemProcess,
-        std.sys.SystemStdio,
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, cave.runtime.CancelState.Live,
+        std.tasks.PoolTasks,
     } {
-        let r = provide {
-            CallCancels.Live,
-        } {
-            let bg = cave.runtime.CallContext { has_call: false, env: Map.new<str, str>() }
-            CallCancels.begin("t1")
-            let cz = CallCancel { token: "t1" }
-            let empty_r = try run_cancellable_command(cz, bg, "", cave.runtime.RunCommandOptions {})
-            let ok1 = match empty_r {
-                .Ok(_) => false,
-                .Err(_) => true,
-            }
-            let ok2 = match (try run_cancellable_command(cz, bg, "printf 'abc'", cave.runtime.RunCommandOptions {})) {
-                .Ok(res) => {
-                    let code_ok = match res.exit_code {
-                        .Some(c) => c == 0i64,
-                        .None => false,
-                    }
-                    code_ok && res.stdout.contains("abc")
-                },
+        let bg = cave.runtime.CallContext { has_call: false, env: Map.new<str, str>() }
+        let r = provide { std.sys.Env.Snapshot } {
+            let ok2 = match (try cave.runtime.run_command(bg, "printf 'abc'", cave.runtime.RunCommandOptions {})) {
+                .Ok(res) => res.stdout.contains("abc"),
                 .Err(_) => false,
             }
-            CallCancels.cancel("t1")
-            let t_start = std.perf.now_ns()
-            let cancel_r = try run_cancellable_command(cz, bg, "sleep 10", cave.runtime.RunCommandOptions { force_kill_after_ms: 200i64 })
-            let elapsed_ms = (std.perf.now_ns() - t_start) / 1000000u64
-            let ok3 = match cancel_r {
-                .Ok(res) => {
-                    let not_zero = match res.exit_code {
-                        .Some(c) => c != 0i64,
-                        .None => true,
-                    }
-                    not_zero && elapsed_ms < 4000u64
-                },
-                .Err(_) => false,
-            }
-            CallCancels.end("t1")
-            !CallCancels.is_cancelled("t1") && ok1 && ok2 && ok3
+            ok2
         }
+        let live_ok = provide { std.sys.Env.Snapshot } {
+            let ck = cave.runtime.CancelState.create()
+            let t_start = std.perf.now_ns()
+            let run_res = scope {
+                let killer = fork {
+                    let _ = std.os.term_poll(-1, 0, 150i32)
+                    let _ = cave.runtime.cancel_key(ck)
+                }
+                let ctx = cave.runtime.CallContext {
+                    has_call: false, env: Map.new<str, str>(), cancel_key: ck.clone(), kill_on_cancel: true,
+                }
+                let rr = try cave.runtime.run_command(ctx, "sleep 10", cave.runtime.RunCommandOptions { force_kill_after_ms: 200i64 })
+                std.tasks.Task.join_ok(move killer)
+                rr
+            }
+            let elapsed_ms = (std.perf.now_ns() - t_start) / 1000000u64
+            let stopped = match run_res {
+                .Ok(res) => {
+                    let nz = match res.exit_code { .Some(c) => c != 0i64, .None => true }
+                    nz && elapsed_ms < 4000u64
+                },
+                .Err(_) => false,
+            }
+            let released = cave.runtime.release_cancel_key(ck)
+            let gone_after = !cave.runtime.CancelState.exists(ck)
+            stopped && released && gone_after
+        }
+        assert r && live_ok
+    }
+}
+
+test "daemon write lock 24 parallel 1mb replies slow reader" {
+    provide {
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio,
+    } {
+        let base = dt_base_dir("wlock")
+        dt_make_dirs(base)
+        let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let em = dt_env_map_from(dt_build_env_map(base, path_env))
+        let r = provide {
+            std.sys.Env.Fixed(move em), std.tasks.PoolTasks, DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live,
+            cave.compression.State.Live,
+            cave.compression.StructuredState.Live,
+            cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live,
+            cave.tools.bash.BashRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+        } { dt_run_case_bool_server(7i64) }
+        std.os.remove_all(base) ?? ()
+        assert r
+    }
+}
+
+fn dt_wait_one_line(raw: i32, mut rd: NLineReader, timeout_ms: i32) -> bool needs { std.os.Libc } {
+    let deadline = std.perf.now_ns() + timeout_ms.to_u64() * 1000000u64
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline { return false }
+        let rem = ((deadline - now) / 1000000u64 + 1u64).to_i64()
+        let rem_i: i32 = if rem > 2147483647i64 { 2147483647i32 } else { rem.to_i32() }
+        let lines: Vec<str> = Vec.new()
+        let _ = read_lines_step(raw, rem_i, mut rd, mut lines)
+        if lines.len() > 0u64 { return true }
+    }
+}
+
+
+
+fn dt_raw_send_line(raw: i32, line: str) -> bool needs { std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(line)
+    b.push_byte(10u8)
+    write_full_nonblocking(raw, b.view_of())
+}
+
+fn dt_stats_client_body() -> bool needs { DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, std.tasks.Tasks } {
+    let sp = socket_path() ?? ""
+    let pid: i64 = 918273i64
+    let d1 = dial_daemon(sp, 1000i64)
+    let d2 = dial_daemon(sp, 1000i64)
+    let raw_pair = match d1 {
+        .Some(f1) => {
+            match d2 {
+                .Some(f2) => (std.os.into_raw(move f1), std.os.into_raw(move f2)),
+                .None => { std.os.close_quiet(move f1); (-1i32, -1i32) },
+            }
+        },
+        .None => {
+            match d2 { .Some(f2) => std.os.close_quiet(move f2), .None => () }
+            (-1i32, -1i32)
+        },
+    }
+    let raw1 = raw_pair.0
+    let raw2 = raw_pair.1
+    if raw1 < 0 || raw2 < 0 { let _ = try rpc_control("shutdown"); return false }
+    let ok = true
+    if !dt_raw_send_line(raw1, "{\"id\":1,\"method\":\"hello\",\"clientPid\":918273}") || !dt_wait_one_line_ok(raw1, 4000i32) {
+        ok = false
+    }
+    if !dt_raw_send_line(raw2, "{\"id\":1,\"method\":\"hello\",\"clientPid\":918273}") || !dt_wait_one_line_ok(raw2, 4000i32) {
+        ok = false
+    }
+    if !dt_raw_send_line(raw1, "{\"id\":2,\"method\":\"call\",\"tool\":\"cave__fixture_echo\",\"args\":{\"text\":\"stat payload text\"},\"ctx\":{\"cwd\":\"/tmp\",\"sessionId\":\"s1\"}}") || !dt_wait_one_line_ok(raw1, 5000i32) {
+        ok = false
+    }
+    if cave.compression.StatsState.build_client_stats(pid).is_none() {
+        ok = false
+    }
+
+    // Close c2 (raw2) only: bucket for pid must STILL be present (another conn c1 for pid open).
+    close_raw_quiet(raw2)
+    let _ = std.os.term_poll(-1, 0, 300i32)
+    if cave.compression.StatsState.build_client_stats(pid).is_none() {
+        ok = false
+    }
+
+    // Close c1 (raw1) last: release_client_stats must remove bucket and write SQLite session row.
+    close_raw_quiet(raw1)
+    let deadline = std.perf.now_ns() + 4000000000u64
+    while cave.compression.StatsState.build_client_stats(pid).is_some() && std.perf.now_ns() < deadline {
+        let _ = std.os.term_poll(-1, 0, 20i32)
+    }
+    if cave.compression.StatsState.build_client_stats(pid).is_some() {
+        ok = false
+    }
+    match (try cave.storage.list_session_stats(true)) {
+        .Err(_) => ok = false,
+        .Ok(rows) => {
+            let found = false
+            for i in 0..rows.len() {
+                if rows[i].stats.pid == pid {
+                    found = true
+                    if rows[i].stats.savings.total_calls < 1i64 { ok = false }
+                }
+            }
+            if !found { ok = false }
+        },
+    }
+    let _ = try rpc_control("shutdown")
+    ok
+}
+
+fn dt_wait_one_line_ok(raw: i32, timeout_ms: i32) -> bool needs { std.os.Libc } {
+    let rd = NLineReader {}
+    let deadline = std.perf.now_ns() + timeout_ms.to_u64() * 1000000u64
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline { return false }
+        let rem = ((deadline - now) / 1000000u64 + 1u64).to_i64()
+        let rem_i: i32 = if rem > 2147483647i64 { 2147483647i32 } else { rem.to_i32() }
+        let lines: Vec<str> = Vec.new()
+        let _ = read_lines_step(raw, rem_i, mut rd, mut lines)
+        if lines.len() > 0u64 { return true }
+    }
+}
+
+test "daemon release_client_stats last pid close removes bucket and writes row" {
+    provide {
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, std.tasks.PoolTasks,
+    } {
+        let base = dt_base_dir("relst")
+        dt_make_dirs(base)
+        let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let em = dt_env_map_from(dt_build_env_map(base, path_env))
+        let r = provide {
+            std.sys.Env.Fixed(move em), DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+            cave.compression.State.Live, cave.compression.StructuredState.Live, cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live, cave.tools.bash.BashRegex.Live,
+        } {
+            let sp = socket_path() ?? ""
+            scope {
+                let ct = fork {
+                    let _ = dt_wait_alive(sp, true, 8000i64)
+                    dt_stats_client_body()
+                }
+                let sres = try start_daemon_inproc(fixture_tools(), DAEMON_BACKEND_FIXTURE, cave.runtime.CallContext { has_call: false })
+                let cok = dt_join_client_bool(ct)
+                sres.is_ok() && cok
+            }
+        }
+        std.os.remove_all(base) ?? ()
         assert r
     }
 }

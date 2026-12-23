@@ -61,7 +61,12 @@ func hasDaemonStartArgs(args []string) bool {
 
 func TestMain(m *testing.M) {
 	if hasDaemonStartArgs(os.Args[1:]) || os.Getenv("DAEMON_PARITY_ROLE") == "daemon" {
-		err := daemon.StartDaemon(context.Background(), fixtureTools(), fixtureCall)
+		var err error
+		if os.Getenv("CAVE_TOOLS_DAEMON_TOOLSET") == "real" {
+			err = daemon.StartDaemon(context.Background(), realToolDefs(), realToolCall)
+		} else {
+			err = daemon.StartDaemon(context.Background(), fixtureTools(), fixtureCall)
+		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "helper daemon:", err)
 			os.Exit(1)
@@ -70,6 +75,10 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("DAEMON_PARITY_ROLE") == "daemon_ctx" {
 		runDaemonCtxRole()
+		os.Exit(0)
+	}
+	if os.Getenv("DAEMON_PARITY_ROLE") == "db_seed" {
+		runDBSeedRole()
 		os.Exit(0)
 	}
 	if os.Getenv("DAEMON_PARITY_ROLE") == "go_ops" {

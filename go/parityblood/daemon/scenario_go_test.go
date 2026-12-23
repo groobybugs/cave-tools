@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -316,6 +317,69 @@ func goRunClientScenario(spec map[string]any) ([]scenarioStepOut, error) {
 					} else {
 						av = baseArgs
 					}
+					o, err := c.Call(context.Background(), tool, av, callCtx)
+					parOut[idx] = callToStepOut("call", o, err)
+				}()
+			}
+			wg.Wait()
+			for _, po := range parOut {
+				if po.Result == nil {
+					po.Result = rawNull()
+				}
+				if po.Tools == nil {
+					po.Tools = rawNull()
+				}
+				results = append(results, po)
+			}
+		case "parallel_real_mix":
+			work := argStr(st, "work")
+			names := []string{}
+			if arr, ok := st["names"].([]any); ok {
+				for _, e := range arr {
+					if s, ok := e.(string); ok && s != "" {
+						names = append(names, s)
+					}
+				}
+			}
+			cs := make([]*daemon.DaemonClient, len(names))
+			for i, nm := range names {
+				cs[i] = getClient(nm)
+			}
+			n := int(argInt64(st, "n", 32))
+			if n < 0 {
+				n = 0
+			}
+			if n > 64 {
+				n = 64
+			}
+			if len(cs) == 0 {
+				cs = append(cs, getClient("fallback_real"))
+			}
+			parOut := make([]scenarioStepOut, n)
+			var wg sync.WaitGroup
+			for i := 0; i < n; i++ {
+				wg.Add(1)
+				idx := i
+				go func() {
+					defer wg.Done()
+					c := cs[idx%len(cs)]
+					var tool string
+					av := map[string]any{}
+					switch idx % 3 {
+					case 0:
+						tool = "cave__bash"
+						av["command"] = fmt.Sprintf("printf 'bash-out-%d\n'", idx)
+						av["description"] = fmt.Sprintf("parallel bash %d", idx)
+					case 1:
+						tool = "cave__read"
+						av["file_path"] = filepath.Join(work, fmt.Sprintf("f%d.txt", idx))
+					default:
+						tool = "cave__grep"
+						av["pattern"] = fmt.Sprintf("needle%d", idx%5)
+						av["path"] = filepath.Join(work, "grepdir", fmt.Sprintf("g%d.txt", idx%5))
+						av["literal"] = true
+					}
+					callCtx := &runtime.CallContext{SessionID: fmt.Sprintf("real-sess-%d", idx), Cwd: work, Env: map[string]string{"PATH": os.Getenv("PATH")}}
 					o, err := c.Call(context.Background(), tool, av, callCtx)
 					parOut[idx] = callToStepOut("call", o, err)
 				}()

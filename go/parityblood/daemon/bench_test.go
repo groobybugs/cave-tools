@@ -350,7 +350,7 @@ func TestPublicFunctionBenchmarks(t *testing.T) {
 
 			gNs, it = benchIt(t, gp, "cancel_is_cancelled", "", 3000)
 			bNs, _ = benchIt(t, bp, "cancel_is_cancelled", "", 3000)
-			recordBench(t, rep, "CallCancel.is_cancelled", s.label, s.n, it, gNs, bNs, "Blood CallCancel.is_cancelled (service map lookup) vs uncancelled ctx.Err() baseline")
+			recordBench(t, rep, "CancelState.is_cancelled_key", s.label, s.n, it, gNs, bNs, "Blood is_cancelled_key (CancelState lookup) vs uncancelled ctx.Err() baseline (not daemon public; helper metric)")
 
 			gNs, it = benchIt(t, gp, "fixture_tools", "", 1000)
 			bNs, _ = benchIt(t, bp, "fixture_tools", "", 1000)
@@ -458,7 +458,7 @@ func TestPublicFunctionBenchmarks(t *testing.T) {
 		}
 		gNs, it := benchIt(t, gp, "run_command", strings.Repeat("x", s.n), iters)
 		bNs, _ := benchIt(t, bp, "run_command", strings.Repeat("x", s.n), iters)
-		recordBench(t, rep, "run_cancellable_command", s.label, s.n, it, gNs, bNs, "Blood run_cancellable_command vs Go runtime.RunCommand; shell emits target bytes")
+		recordBench(t, rep, "cave.runtime.run_command", s.label, s.n, it, gNs, bNs, "Blood cave.runtime.run_command (CancelState ctx) vs Go runtime.RunCommand; shell emits target bytes")
 		gp.close()
 		bp.close()
 	}

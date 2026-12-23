@@ -1,0 +1,47 @@
+namespace cave.daemon
+
+// Tool backend selectors (Copy i64 so they pass through `fork` captures as plain scalars,
+// never carrying closure/service captures across workers).
+pub const DAEMON_BACKEND_FIXTURE: i64 = 0
+pub const DAEMON_BACKEND_REAL: i64 = 1
+
+pub fn real_tool_definitions() -> Vec<cave.types.ToolDefinition> {
+    let out: Vec<cave.types.ToolDefinition> = Vec.new()
+    out.push(cave.tools.read.definition())
+    out.push(cave.tools.bash.definition())
+    out.push(cave.tools.grep.definition())
+    out
+}
+
+pub fn backend_tool_definitions(backend: i64) -> Vec<cave.types.ToolDefinition> {
+    if backend == DAEMON_BACKEND_REAL {
+        return real_tool_definitions()
+    }
+    fixture_tools()
+}
+
+// Contract dispatch: tools are called through a `match`/branch on tool name inside a plain
+// named function (docs/blood-port.md). `backend` selects fixture vs real bash/read/grep handlers.
+pub fn backend_tool_call(backend: i64, ctx: cave.runtime.CallContext, tool: str, args: std.json.Value) -> std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> needs { cave.tools.bash.BashRegex, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State, cave.compression.StructuredState, cave.compression.Snapshots, cave.runtime.ReadRegistry, cave.runtime.CancelState, cave.runtime.Posix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc } {
+    if backend == DAEMON_BACKEND_REAL {
+        if tool == "cave__read" {
+            return try { .Ok(cave.tools.read.handle(ctx, args)?) } catch { e => .Err(e) }
+        }
+        if tool == "cave__bash" {
+            return try { .Ok(cave.tools.bash.handle(ctx, args)?) } catch { e => .Err(e) }
+        }
+        if tool == "cave__grep" {
+            return try { .Ok(cave.tools.grep.handle(ctx, args)?) } catch { e => .Err(e) }
+        }
+        return .Err(cave.runtime.RuntimeError { message: "Unknown tool: ${tool}" })
+    }
+    fixture_call_dispatch_result(ctx, tool, args)
+}
+
+fn fixture_call_dispatch_result(ctx: cave.runtime.CallContext, tool: str, args: std.json.Value) -> std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> needs { cave.compression.StatsState, cave.compression.StatsRegex, cave.runtime.CancelState, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.os.Libc } {
+    try {
+        .Ok(fixture_call_dispatch(ctx, tool, args)?)
+    } catch {
+        e => .Err(e),
+    }
+}

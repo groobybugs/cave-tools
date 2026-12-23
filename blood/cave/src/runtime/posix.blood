@@ -23,6 +23,8 @@ pub shareable extern service Posix {
     fn lstat(path: std.ffi.CStr, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
     /// Metadata of the file open as `fd`.
     fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    /// Changes permission bits of `path` (`chmod(2)` on path, not fchmod on fd).
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
 }
 
 pub const F_OK: i32 = 0
@@ -33,6 +35,16 @@ pub const R_OK: i32 = 4
 // current_uid is os.Getuid.
 pub fn current_uid() -> u32 needs { Posix } {
     Posix.getuid()
+}
+
+// chmod_path is os.Chmod(path, mode) on POSIX: chmod(2) on the path itself, so it works
+// on Unix socket inodes too (where fchmod on a socket fd is a silent no-op on Linux).
+// Fails with std.os.Errno (and EINVAL without calling C if path contains an embedded NUL).
+pub fn chmod_path(path: str, mode: u32) needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let c = posix_cstr(std.path.OsPath.from_str(path)) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let _ = Posix.chmod(c, mode)?
+    }
 }
 
 // st_owner_uid reads st_uid from a filled struct stat.

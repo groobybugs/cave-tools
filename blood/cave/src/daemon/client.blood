@@ -700,7 +700,7 @@ fn set_env(env: Vec<str>, key: str, value: str) -> Vec<str> {
 }
 
 // acquire_lock takes the O_EXCL spawn lock (client.go acquireLock).
-fn acquire_lock(key: str) -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Clock } {
+fn acquire_lock(key: str) -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } {
     let file = lock_path(.Some(key.clone())) ?? return false
     for attempt in 0..2 {
         let opened = try std.os.open(file, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600u32)
@@ -737,7 +737,7 @@ fn acquire_lock(key: str) -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSy
 }
 
 // release_lock removes the lock only when this process owns it (client.go releaseLock).
-fn release_lock(key: str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys } {
+fn release_lock(key: str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs } {
     let file = lock_path(.Some(key.clone())) ?? return
     let buf = std.bytes.Bytes.new()
     let ok = try {
@@ -756,7 +756,7 @@ fn release_lock(key: str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys } {
     }
 }
 
-fn release_lock_if_owner(key: str, owner: bool) needs { std.sys.Env, std.os.Libc, std.sys.FsSys } {
+fn release_lock_if_owner(key: str, owner: bool) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs } {
     if owner {
         release_lock(key)
     }
@@ -863,7 +863,7 @@ fn client_handshake(h: str, raw: i32) -> bool needs { DaemonClients, std.os.Libc
     true
 }
 
-fn connect_or_spawn_client(h: str) -> i32 needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+fn connect_or_spawn_client(h: str) -> i32 needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } {
     let key = daemon_key() ?? return -1i32
     let dir_ok = try {
         let _ = ensure_socket_dir(.Some(key.clone()))?
@@ -936,7 +936,7 @@ fn cached_conn_closed(raw: i32) -> bool needs { std.os.Libc } {
     }
 }
 
-fn ensure_conn(c: DaemonClient) -> i32 needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+fn ensure_conn(c: DaemonClient) -> i32 needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } {
     let h = c.key.clone()
     let snap0 = DaemonClients.conn_snapshot(h)
     if snap0.0 >= 0 {
@@ -1339,7 +1339,7 @@ fn client_call_impl(
     args: std.json.Value,
     raw_args: str,
     call: cave.runtime.CallContext,
-) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } fails { DaemonError } {
+) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } fails { DaemonError } {
     match ctx_precheck_err(ctx) {
         .Some(msg) => fail DaemonError { message: msg, sent: false },
         .None => (),
@@ -1421,7 +1421,7 @@ pub fn DaemonClient.call(
     tool: str,
     args: std.json.Value,
     call: cave.runtime.CallContext,
-) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } fails { DaemonError } {
+) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } fails { DaemonError } {
     client_call_impl(c, ctx, tool, args, "", call)?
 }
 
@@ -1432,14 +1432,14 @@ pub fn DaemonClient.call_raw(
     args: std.json.Value,
     raw_args: str,
     call: cave.runtime.CallContext,
-) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } fails { DaemonError } {
+) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } fails { DaemonError } {
     client_call_impl(c, ctx, tool, args, raw_args, call)?
 }
 
 pub fn DaemonClient.list(
     c: DaemonClient,
     ctx: cave.runtime.CallContext,
-) -> Option<Vec<cave.types.ToolDefinition>> needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } fails { DaemonError } {
+) -> Option<Vec<cave.types.ToolDefinition>> needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } fails { DaemonError } {
     match ctx_precheck_err(ctx) {
         .Some(msg) => fail DaemonError { message: msg, sent: false },
         .None => (),
