@@ -1,0 +1,39 @@
+namespace cave.cli
+
+// Port of go/internal/cli/status_summary.go: wrappers over the statusline
+// module, which lives in another lane (see CliHost).
+
+// build_status_summary aggregates lifetime + visible-session stats.
+pub fn build_status_summary() -> StatusSummary needs { CliHost } {
+    CliHost.status_summary()
+}
+
+// format_statusline_suffix renders the compact statusline badge.
+pub fn format_statusline_suffix(summary: StatusSummary) -> str needs { CliHost } {
+    CliHost.format_statusline_suffix(summary)
+}
+
+// build_statusline_suffix aggregates only what the badge needs (no rtk probe).
+pub fn build_statusline_suffix() -> str needs { CliHost } {
+    CliHost.build_statusline_suffix()
+}
+
+// write_statusline_suffix writes the badge file atomically.
+pub fn write_statusline_suffix(suffix: str) needs { CliHost } {
+    CliHost.write_statusline_suffix(suffix)
+}
+
+// budget_entries flattens the budget table into render order.
+pub fn budget_entries(budgets: Vec<BudgetEntry>) -> Vec<BudgetEntry> needs { CliHost } {
+    CliHost.budget_entries(budgets)
+}
+
+// js_to_fixed mirrors Number.prototype.toFixed.
+pub fn js_to_fixed(x: f64, digits: i64) -> str needs { CliHost } {
+    CliHost.js_to_fixed(x, digits)
+}
+
+// js_math_round mirrors Math.round.
+pub fn js_math_round(value: f64) -> i64 needs { CliHost } {
+    CliHost.js_math_round(value)
+}

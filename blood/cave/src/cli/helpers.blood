@@ -1,0 +1,13 @@
+namespace cave.cli
+
+// Small shared helpers that Go keeps in the cli package.
+
+// contains_string reports whether values contains wanted (Go slices.Contains).
+pub fn contains_string(values: [str], wanted: str) -> bool {
+    for i in 0..values.len() {
+        if values[i] == wanted {
+            return true
+        }
+    }
+    false
+}

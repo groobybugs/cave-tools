@@ -1,0 +1,639 @@
+namespace cave.cli
+
+// Probe and test support for the CLI lane: the CliHost.Probe layer (the
+// deterministic stubs for every seam) and the JSON-lines probe dispatch.
+// Code under src/ holds the logic; probes/cliui.blood only holds main.
+
+// ── fixture state ──────────────────────────────────────────────────
+
+pub struct FixtureState {
+    pub tools: Vec<cave.types.ToolDefinition> = [],
+    pub call_result: Option<cave.types.ToolResult> = .None,
+    pub call_error: str = "",
+    pub daemon_enabled: bool = false,
+    pub daemon_outcome: Option<DaemonCallOutcome> = .None,
+    pub daemon_error: str = "",
+    pub daemon_control: Option<DaemonControl> = .None,
+    pub daemon_control_error: str = "",
+    pub start_daemon_error: str = "",
+    pub start_server_error: str = "",
+    pub shell: str = "sh",
+    pub filter_stdout: Option<str> = .None,
+    pub filter_stderr: Option<str> = .None,
+    pub summary: StatusSummary = StatusSummary {},
+    pub suffix: str = "",
+    pub built_suffix: str = "",
+    pub written_suffix: str = "",
+    pub errors_code: i64 = 0,
+    pub errors_text: str = "",
+}
+
+pub shareable service CliFixtures {
+    fn reset()
+    fn set_tools(tools: Vec<cave.types.ToolDefinition>)
+    fn tools() -> Vec<cave.types.ToolDefinition>
+    fn set(key: str, value: std.json.Value)
+    fn call_result() -> Option<cave.types.ToolResult>
+    fn call_error() -> str
+    fn daemon_enabled() -> bool
+    fn daemon_outcome() -> Option<DaemonCallOutcome>
+    fn daemon_error() -> str
+    fn daemon_control() -> Option<DaemonControl>
+    fn daemon_control_error() -> str
+    fn start_daemon_error() -> str
+    fn start_server_error() -> str
+    fn shell() -> str
+    fn filter_stdout() -> Option<str>
+    fn filter_stderr() -> Option<str>
+    fn summary() -> StatusSummary
+    fn suffix() -> str
+    fn built_suffix() -> str
+    fn written_suffix() -> str
+    fn set_written_suffix(suffix: str)
+    fn errors_code() -> i64
+    fn errors_text() -> str
+}
+
+pub layer CliFixtures.Live: CliFixtures {
+    let cell: std.sync.Shared<std.sync.Mutex<FixtureState>> = std.sync.Shared.new_mutex<FixtureState>(FixtureState {})
+    fn reset() {
+        std.sync.Shared.with_mutex<FixtureState, ()>(cell, |mut s: FixtureState| {
+            s.tools.clear()
+            s.call_result = .None
+            s.call_error = ""
+            s.daemon_enabled = false
+            s.daemon_outcome = .None
+            s.daemon_error = ""
+            s.daemon_control = .None
+            s.daemon_control_error = ""
+            s.start_daemon_error = ""
+            s.start_server_error = ""
+            s.shell = "sh"
+            s.filter_stdout = .None
+            s.filter_stderr = .None
+            s.summary = StatusSummary {}
+            s.suffix = ""
+            s.built_suffix = ""
+            s.written_suffix = ""
+            s.errors_code = 0
+            s.errors_text = ""
+        })
+    }
+    fn set_tools(tools: Vec<cave.types.ToolDefinition>) {
+        std.sync.Shared.with_mutex<FixtureState, ()>(cell, |mut s: FixtureState| {
+            s.tools = tools.clone()
+        })
+    }
+    fn tools() -> Vec<cave.types.ToolDefinition> {
+        std.sync.Shared.with_mutex<FixtureState, Vec<cave.types.ToolDefinition>>(cell, |mut s: FixtureState| {
+            s.tools.clone()
+        })
+    }
+    fn set(key: str, value: std.json.Value) {
+        std.sync.Shared.with_mutex<FixtureState, ()>(cell, |mut s: FixtureState| {
+            if key == "call_error" {
+                s.call_error = value.as_str() ?? ""
+            } else if key == "call_result" {
+                s.call_result = .Some(tool_result_from_json(value))
+            } else if key == "daemon_enabled" {
+                s.daemon_enabled = value.as_bool() ?? false
+            } else if key == "daemon_outcome" {
+                s.daemon_outcome = .Some(DaemonCallOutcome {
+                    sent: bool_field(value, "sent", false),
+                    result: tool_result_from_json(field_or(value, "result", std.json.Value.Null)),
+                })
+            } else if key == "daemon_error" {
+                s.daemon_error = value.as_str() ?? ""
+            } else if key == "daemon_control" {
+                s.daemon_control = .Some(DaemonControl {
+                    code: i64_field(value, "code", 0),
+                    text: str_field(value, "text", ""),
+                })
+            } else if key == "daemon_control_error" {
+                s.daemon_control_error = value.as_str() ?? ""
+            } else if key == "start_daemon_error" {
+                s.start_daemon_error = value.as_str() ?? ""
+            } else if key == "start_server_error" {
+                s.start_server_error = value.as_str() ?? ""
+            } else if key == "shell" {
+                s.shell = value.as_str() ?? "sh"
+            } else if key == "filter_stdout" {
+                s.filter_stdout = .Some(value.as_str() ?? "")
+            } else if key == "filter_stderr" {
+                s.filter_stderr = .Some(value.as_str() ?? "")
+            } else if key == "summary" {
+                s.summary = status_summary_from_json(value)
+            } else if key == "suffix" {
+                s.suffix = value.as_str() ?? ""
+            } else if key == "built_suffix" {
+                s.built_suffix = value.as_str() ?? ""
+            } else if key == "errors_code" {
+                s.errors_code = i64_field(value, "", 0)
+            } else if key == "errors_text" {
+                s.errors_text = value.as_str() ?? ""
+            }
+        })
+    }
+    fn call_result() -> Option<cave.types.ToolResult> {
+        std.sync.Shared.with_mutex<FixtureState, Option<cave.types.ToolResult>>(cell, |mut s: FixtureState| s.call_result.clone())
+    }
+    fn call_error() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.call_error.clone())
+    }
+    fn daemon_enabled() -> bool {
+        std.sync.Shared.with_mutex<FixtureState, bool>(cell, |mut s: FixtureState| s.daemon_enabled)
+    }
+    fn daemon_outcome() -> Option<DaemonCallOutcome> {
+        std.sync.Shared.with_mutex<FixtureState, Option<DaemonCallOutcome>>(cell, |mut s: FixtureState| s.daemon_outcome.clone())
+    }
+    fn daemon_error() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.daemon_error.clone())
+    }
+    fn daemon_control() -> Option<DaemonControl> {
+        std.sync.Shared.with_mutex<FixtureState, Option<DaemonControl>>(cell, |mut s: FixtureState| s.daemon_control.clone())
+    }
+    fn daemon_control_error() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.daemon_control_error.clone())
+    }
+    fn start_daemon_error() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.start_daemon_error.clone())
+    }
+    fn start_server_error() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.start_server_error.clone())
+    }
+    fn shell() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.shell.clone())
+    }
+    fn filter_stdout() -> Option<str> {
+        std.sync.Shared.with_mutex<FixtureState, Option<str>>(cell, |mut s: FixtureState| s.filter_stdout.clone())
+    }
+    fn filter_stderr() -> Option<str> {
+        std.sync.Shared.with_mutex<FixtureState, Option<str>>(cell, |mut s: FixtureState| s.filter_stderr.clone())
+    }
+    fn summary() -> StatusSummary {
+        std.sync.Shared.with_mutex<FixtureState, StatusSummary>(cell, |mut s: FixtureState| StatusSummary {
+            rtk_available: s.summary.rtk_available,
+            reduction_pct: s.summary.reduction_pct,
+            hit_rate_pct: s.summary.hit_rate_pct,
+            cache_hits: s.summary.cache_hits,
+            cache_misses: s.summary.cache_misses,
+            files_tracked: s.summary.files_tracked,
+            rtk_rewrites: s.summary.rtk_rewrites,
+            rtk_already_wrapped: s.summary.rtk_already_wrapped,
+            rtk_passthrough: s.summary.rtk_passthrough,
+            total_calls: s.summary.total_calls,
+            raw_chars: s.summary.raw_chars,
+            compressed_chars: s.summary.compressed_chars,
+            compression_saved_chars: s.summary.compression_saved_chars,
+            dedup_saved_chars: s.summary.dedup_saved_chars,
+            saved_chars: s.summary.saved_chars,
+            tokens_saved: s.summary.tokens_saved,
+            live_sessions: s.summary.live_sessions,
+            ended_sessions: s.summary.ended_sessions,
+            visible_sessions: s.summary.visible_sessions,
+            last_update: s.summary.last_update,
+            has_data: s.summary.has_data,
+            budgets: s.summary.budgets.clone(),
+            by_tool: s.summary.by_tool.clone(),
+        })
+    }
+    fn suffix() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.suffix.clone())
+    }
+    fn built_suffix() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.built_suffix.clone())
+    }
+    fn written_suffix() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.written_suffix.clone())
+    }
+    fn set_written_suffix(suffix: str) {
+        std.sync.Shared.with_mutex<FixtureState, ()>(cell, |mut s: FixtureState| {
+            s.written_suffix = suffix.clone()
+        })
+    }
+    fn errors_code() -> i64 {
+        std.sync.Shared.with_mutex<FixtureState, i64>(cell, |mut s: FixtureState| s.errors_code)
+    }
+    fn errors_text() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.errors_text.clone())
+    }
+}
+
+// ── the probe layer ────────────────────────────────────────────────
+
+pub layer CliHost.Probe: CliHost needs { CliFixtures, std.sys.Stdio } {
+    fn tool_names() -> Vec<str> {
+        let tools = CliFixtures.tools()
+        let names: Vec<str> = []
+        for i in 0..tools.len() {
+            names.push(tools[i].name.clone())
+        }
+        names
+    }
+    fn is_tool_name(name: str) -> bool {
+        let tools = CliFixtures.tools()
+        for i in 0..tools.len() {
+            if tools[i].name == name {
+                return true
+            }
+        }
+        false
+    }
+    fn load_tool(name: str) -> cave.types.ToolDefinition fails { CliError } {
+        let tools = CliFixtures.tools()
+        for i in 0..tools.len() {
+            if tools[i].name == name {
+                return tools[i].clone()
+            }
+        }
+        fail CliError.Failed { message: "unknown tool" }
+    }
+    fn call_tool(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext) -> cave.types.ToolResult fails { CliError } {
+        let message = CliFixtures.call_error()
+        if message.len() > 0u64 {
+            fail CliError.Failed { message }
+        }
+        match CliFixtures.call_result() {
+            .Some(r) => r,
+            .None => cave.types.ToolResult { content: [] },
+        }
+    }
+    fn daemon_enabled() -> bool {
+        CliFixtures.daemon_enabled()
+    }
+    fn daemon_call(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext, explicit_session: bool) -> DaemonCallOutcome fails { CliError } {
+        let message = CliFixtures.daemon_error()
+        if message.len() > 0u64 {
+            fail CliError.Failed { message }
+        }
+        match CliFixtures.daemon_outcome() {
+            .Some(o) => o,
+            .None => DaemonCallOutcome { sent: false, result: cave.types.ToolResult { content: [] } },
+        }
+    }
+    fn start_daemon() fails { CliError } {
+        let message = CliFixtures.start_daemon_error()
+        if message.len() > 0u64 {
+            fail CliError.Failed { message }
+        }
+    }
+    fn daemon_stop() -> DaemonControl fails { CliError } {
+        daemon_control_or_fail()?
+    }
+    fn daemon_status() -> DaemonControl fails { CliError } {
+        daemon_control_or_fail()?
+    }
+    fn start_server(version: str) fails { CliError } {
+        let message = CliFixtures.start_server_error()
+        if message.len() > 0u64 {
+            fail CliError.Failed { message }
+        }
+    }
+    fn cli_shell(ctx: cave.runtime.CallContext) -> str {
+        CliFixtures.shell()
+    }
+    fn filter_shell_output(ctx: cave.runtime.CallContext, output: ShellOutput) -> FilteredShellOutput {
+        FilteredShellOutput {
+            stdout: CliFixtures.filter_stdout() ?? output.stdout.clone(),
+            stderr: CliFixtures.filter_stderr() ?? output.stderr.clone(),
+        }
+    }
+    fn status_summary() -> StatusSummary {
+        CliFixtures.summary()
+    }
+    fn format_statusline_suffix(summary: StatusSummary) -> str {
+        CliFixtures.suffix()
+    }
+    fn build_statusline_suffix() -> str {
+        CliFixtures.built_suffix()
+    }
+    fn write_statusline_suffix(suffix: str) {
+        CliFixtures.set_written_suffix(suffix)
+    }
+    fn budget_entries(budgets: Vec<BudgetEntry>) -> Vec<BudgetEntry> {
+        budgets.clone()
+    }
+    fn js_to_fixed(x: f64, digits: i64) -> str {
+        probe_js_to_fixed(x, digits)
+    }
+    fn js_math_round(value: f64) -> i64 {
+        if std.f64.is_nan(value) || std.f64.is_infinite(value) {
+            return 0i64
+        }
+        let rounded = std.f64.floor(value + 0.5)
+        if rounded >= 9223372036854775808.0 || rounded < -9223372036854775808.0 {
+            return 0i64
+        }
+        rounded.to_i64()
+    }
+    fn run_errors_command(argv: Vec<str>) -> i64 {
+        let text = CliFixtures.errors_text()
+        if text.len() > 0u64 {
+            write_stdout(text)
+        }
+        CliFixtures.errors_code()
+    }
+}
+
+priv fn daemon_control_or_fail() -> DaemonControl needs { CliFixtures } fails { CliError } {
+    let message = CliFixtures.daemon_control_error()
+    if message.len() > 0u64 {
+        fail CliError.Failed { message }
+    }
+    match CliFixtures.daemon_control() {
+        .Some(c) => c,
+        .None => DaemonControl { code: 0, text: "" },
+    }
+}
+
+// ── JS number helpers (faithful probe stubs) ─────────────────────
+
+// probe_js_to_fixed mirrors Number.prototype.toFixed for digits 0 and 1
+// exactly (binary decomposition + integer rounding); other digit counts use
+// f64 arithmetic.
+pub fn probe_js_to_fixed(x: f64, digits: i64) -> str {
+    if std.f64.is_nan(x) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(x) {
+        if x > 0.0 {
+            return "Infinity"
+        }
+        return "-Infinity"
+    }
+    let abs = if x < 0.0 { 0.0 - x } else { x }
+    if abs >= 1e21 {
+        return cave.runtime.js_number_string(x)
+    }
+    let body = if digits == 0 || digits == 1 {
+        exact_fixed(abs, digits)
+    } else {
+        approx_fixed(abs, digits)
+    }
+    if x < 0.0 {
+        return "-${body}"
+    }
+    body
+}
+
+priv fn exact_fixed(abs: f64, digits: i64) -> str {
+    let bits = std.f64.to_bits(abs)
+    let exp_bits = ((bits >> 52u64) & 0x7ffu64).to_i64()
+    let frac = bits & 0xfffffffffffffu64
+    let m: u64 = if exp_bits == 0 { frac } else { frac | (1u64 << 52u64) }
+    let e: i64 = if exp_bits == 0 { -1074i64 } else { exp_bits - 1075i64 }
+    let scale: u64 = if digits == 1 { 10u64 } else { 1u64 }
+    let n = m * scale
+    if e >= 0i64 {
+        let dec = std.text.show(n)
+        let shift = e
+        while shift > 0i64 {
+            dec = decimal_mul_add(dec, 2u64, 0u64)
+            shift -= 1i64
+        }
+        if digits > 0i64 {
+            return "${dec}.0"
+        }
+        return dec
+    }
+    let k = -e
+    let q: u64 = 0u64
+    let round_up = false
+    if k >= 64i64 {
+        // 2n < 2^58 <= 2^k, so the fraction is below one half.
+    } else {
+        let d = 1u64 << k.to_u64()
+        q = n / d
+        let rem = n % d
+        round_up = rem >= d - rem
+    }
+    let final_q = if round_up { q + 1u64 } else { q }
+    format_fixed_u64(final_q, digits)
+}
+
+priv fn approx_fixed(abs: f64, digits: i64) -> str {
+    let scale = std.f64.pow(10.0, digits.to_f64())
+    let rounded = std.f64.round(abs * scale)
+    if rounded >= 9223372036854775808.0 {
+        return cave.runtime.js_number_string(abs)
+    }
+    format_fixed_u64(rounded.to_u64(), digits)
+}
+
+priv fn format_fixed_u64(value: u64, digits: i64) -> str {
+    let s = std.text.show(value)
+    if digits <= 0i64 {
+        return s
+    }
+    let d = digits.to_u64()
+    while s.len() <= d {
+        s = "0${s}"
+    }
+    "${s[0..s.len() - d]}.${s[s.len() - d..]}"
+}
+
+// ── JSON helpers ──────────────────────────────────────────────────
+
+pub fn str_field(v: view std.json.Value, key: str, fallback: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+pub fn i64_field(v: view std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(f) => {
+            if f.is_number() {
+                cave.storage.go_f64_to_i64(f.as_f64() ?? 0.0)
+            } else {
+                fallback
+            }
+        },
+        .None => fallback,
+    }
+}
+
+pub fn bool_field(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn field_or(v: view std.json.Value, key: str, fallback: std.json.Value) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(f) => f.to_owned(),
+        .None => fallback,
+    }
+}
+
+pub fn json_i64(v: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    cave.runtime.push_i64(mut out, v)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn result_ok(raw: str) -> str {
+    "{\"ok\":true,\"result\":${raw}}"
+}
+
+pub fn result_err(message: str) -> str {
+    "{\"ok\":false,\"error\":${json_quote(message)}}"
+}
+
+// tool_from_json builds a ToolDefinition from the bridge's encoding.
+pub fn tool_from_json(v: view std.json.Value) -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: str_field(v, "name", ""),
+        input_schema: str_field(v, "inputSchema", ""),
+        description: str_field(v, "description", ""),
+        annotations: str_field(v, "annotations", ""),
+    }
+}
+
+// tool_result_from_json builds a ToolResult from
+// {"blocks":[{"kind":"text","text":..}|{"kind":"image","data":..,"mimeType":..}|
+// {"kind":"resource","uri":..,"mimeType":..,"blob":..}],"isError":bool,"meta":..}
+pub fn tool_result_from_json(v: view std.json.Value) -> cave.types.ToolResult {
+    let result = cave.types.ToolResult { content: [], is_error: bool_field(v, "isError", false) }
+    match v.get_view("meta") {
+        .Some(meta) => result.meta = meta.to_owned(),
+        .None => (),
+    }
+    match v.get_view("blocks") {
+        .Some(blocks) => match blocks {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let block = items[i]
+                    let kind = str_field(block, "kind", "text")
+                    if kind == "text" {
+                        result.content.push(cave.types.Content.Text(cave.types.text(str_field(block, "text", ""))))
+                    } else if kind == "image" {
+                        result.content.push(cave.types.Content.Image(cave.types.image(str_field(block, "data", ""), str_field(block, "mimeType", ""))))
+                    } else if kind == "resource" {
+                        result.content.push(cave.types.Content.Resource(cave.types.resource_block(
+                            str_field(block, "uri", ""),
+                            str_field(block, "mimeType", ""),
+                            str_field(block, "blob", ""),
+                        )))
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    result
+}
+
+// status_summary_from_json reads the StatusSummary mirror.
+pub fn status_summary_from_json(v: view std.json.Value) -> StatusSummary {
+    let summary = StatusSummary {}
+    summary.rtk_available = bool_field(v, "rtkAvailable", false)
+    summary.reduction_pct = f64_field(v, "reductionPct")
+    summary.hit_rate_pct = f64_field(v, "hitRatePct")
+    summary.cache_hits = i64_field(v, "cacheHits", 0)
+    summary.cache_misses = i64_field(v, "cacheMisses", 0)
+    summary.files_tracked = i64_field(v, "filesTracked", 0)
+    summary.rtk_rewrites = i64_field(v, "rtkRewrites", 0)
+    summary.rtk_already_wrapped = i64_field(v, "rtkAlreadyWrapped", 0)
+    summary.rtk_passthrough = i64_field(v, "rtkPassthrough", 0)
+    summary.total_calls = i64_field(v, "totalCalls", 0)
+    summary.raw_chars = i64_field(v, "rawChars", 0)
+    summary.compressed_chars = i64_field(v, "compressedChars", 0)
+    summary.compression_saved_chars = i64_field(v, "compressionSavedChars", 0)
+    summary.dedup_saved_chars = i64_field(v, "dedupSavedChars", 0)
+    summary.saved_chars = i64_field(v, "savedChars", 0)
+    summary.tokens_saved = i64_field(v, "tokensSaved", 0)
+    summary.live_sessions = i64_field(v, "liveSessions", 0)
+    summary.ended_sessions = i64_field(v, "endedSessions", 0)
+    summary.visible_sessions = i64_field(v, "visibleSessions", 0)
+    summary.last_update = i64_field(v, "lastUpdate", 0)
+    summary.has_data = bool_field(v, "hasData", false)
+    match v.get_view("budgets") {
+        .Some(list) => match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let entry = items[i]
+                    summary.budgets.push(BudgetEntry {
+                        name: str_field(entry, "name", ""),
+                        value: Budget {
+                            max_lines: f64_field(entry, "maxLines"),
+                            head_lines: f64_field(entry, "headLines"),
+                            tail_lines: f64_field(entry, "tailLines"),
+                        },
+                    })
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    match v.get_view("byTool") {
+        .Some(list) => match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let tool = items[i]
+                    summary.by_tool.push(ToolBreakdown {
+                        name: str_field(tool, "name", ""),
+                        calls: i64_field(tool, "calls", 0),
+                        raw_chars: i64_field(tool, "rawChars", 0),
+                        saved_chars: i64_field(tool, "savedChars", 0),
+                    })
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    summary
+}
+
+pub fn f64_field(v: view std.json.Value, key: str) -> f64 {
+    match v.get_view(key) {
+        .Some(f) => {
+            if f.is_number() {
+                f.as_f64() ?? 0.0
+            } else {
+                0.0
+            }
+        },
+        .None => 0.0,
+    }
+}
+
+pub fn str_vec_field(v: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match v.get_view(key) {
+        .Some(list) => match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    match items[i] {
+                        .Str { value } => out.push(value.clone()),
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+pub fn opt_str_field(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(f) => {
+            if f.is_null() {
+                .None
+            } else {
+                match f.as_str() {
+                    .Some(s) => .Some(s.clone()),
+                    .None => .None,
+                }
+            }
+        },
+        .None => .None,
+    }
+}

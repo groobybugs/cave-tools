@@ -1,0 +1,670 @@
+namespace cave.cli
+
+// Port of go/internal/cli/status_ui.go: the `cave-tools status` screen.
+// Every JS-visible count (padding, widths, slicing) is in UTF-16 units.
+
+// RtkGainSummary is `rtk gain -f json`'s summary block.
+@derive(Copy)
+pub struct RtkGainSummary {
+    pub total_commands: i64 = 0,
+    pub total_input: i64 = 0,
+    pub total_output: i64 = 0,
+    pub total_saved: i64 = 0,
+    pub avg_savings_pct: f64 = 0.0,
+    pub total_time_ms: i64 = 0,
+    pub avg_time_ms: i64 = 0,
+}
+
+// StatusRenderInput is everything the status renderer displays.
+pub struct StatusRenderInput {
+    pub rtk_available: bool = false,
+    pub reduction_pct: f64 = 0.0,
+    pub hit_rate_pct: f64 = 0.0,
+    pub cache_hits: i64 = 0,
+    pub cache_misses: i64 = 0,
+    pub files_tracked: i64 = 0,
+    pub rtk_rewrites: i64 = 0,
+    pub rtk_already_wrapped: i64 = 0,
+    pub rtk_passthrough: i64 = 0,
+    pub total_calls: i64 = 0,
+    pub raw_chars: i64 = 0,
+    pub compressed_chars: i64 = 0,
+    pub compression_saved_chars: i64 = 0,
+    pub dedup_saved_chars: i64 = 0,
+    pub saved_chars: i64 = 0,
+    pub tokens_saved: i64 = 0,
+    pub live_sessions: i64 = 0,
+    pub ended_sessions: i64 = 0,
+    pub last_update: i64 = 0,
+    pub has_data: bool = false,
+    pub budgets: Vec<BudgetEntry> = [],
+    pub by_tool: Vec<ToolBreakdown> = [],
+    pub rtk_gain: Option<RtkGainSummary> = .None,
+    pub rtk_gain_skipped: bool = false,
+    pub verbose: bool = false,
+}
+
+// ── color / style ──────────────────────────────────────────────────
+
+pub const STYLE_RESET: str = "\x1b[0m"
+pub const STYLE_BOLD: str = "\x1b[1m"
+pub const STYLE_DIM: str = "\x1b[2m"
+pub const STYLE_AMBER: str = "\x1b[38;5;214m"
+pub const STYLE_GREEN: str = "\x1b[38;5;114m"
+pub const STYLE_BRIGHT_GREEN: str = "\x1b[38;5;48m"
+pub const STYLE_CYAN: str = "\x1b[38;5;81m"
+pub const STYLE_RED: str = "\x1b[38;5;203m"
+pub const STYLE_GRAY: str = "\x1b[38;5;240m"
+pub const STYLE_WHITE: str = "\x1b[38;5;255m"
+pub const STYLE_YELLOW: str = "\x1b[38;5;221m"
+
+// env_truthy ports envTruthy: set, non-empty, not "0" and not "false".
+pub fn env_truthy(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => value != "" && value != "0" && std.text.lower(value) != "false",
+        .None => false,
+    }
+}
+
+// supports_color reports whether the status UI should emit ANSI color.
+pub fn supports_color() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if env_truthy("NO_COLOR") {
+        return false
+    }
+    if (std.sys.Env.var("CAVE_TOOLS_ASCII") ?? "") == "1" {
+        return false
+    }
+    if env_truthy("FORCE_COLOR") {
+        return true
+    }
+    std.sys.Stdio.is_tty(1i32)
+}
+
+// use_ascii reports whether the UI must stick to ASCII glyphs.
+pub fn use_ascii() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("CAVE_TOOLS_ASCII") ?? "") == "1"
+}
+
+// paint wraps text in one style when enabled.
+pub fn paint(enabled: bool, style: str, text: str) -> str {
+    if !enabled {
+        return text.clone()
+    }
+    "${style}${text}${STYLE_RESET}"
+}
+
+// multi applies several styles in order.
+pub fn multi(enabled: bool, styles: [str], text: str) -> str {
+    if !enabled {
+        return text.clone()
+    }
+    let out = ""
+    for i in 0..styles.len() {
+        out.push(styles[i])
+    }
+    out.push(text)
+    out.push(STYLE_RESET)
+    out
+}
+
+// ── formatters ─────────────────────────────────────────────────────
+
+// format_compact renders a compact number: 87525037 -> 87.5M, 1200 -> 1.2k.
+pub fn format_compact(n: i64, digits: i64 = 1) -> str needs { CliHost } {
+    if n == -9223372036854775808i64 {
+        // Go's abs overflows on MinInt64 and the sign is prepended twice.
+        return "--9223372036854775808"
+    }
+    let sign = ""
+    let abs: u64 = n.to_u64()
+    if n < 0 {
+        sign = "-"
+        // (0 - (n + 1)) + 1 avoids overflowing on i64 min.
+        abs = (0i64 - (n + 1i64)).to_u64() + 1u64
+    }
+    let value = abs.to_f64()
+    if abs >= 1000000000u64 {
+        return "${sign}${trim_zero_fraction(CliHost.js_to_fixed(value / 1000000000.0, digits))}B"
+    }
+    if abs >= 1000000u64 {
+        return "${sign}${trim_zero_fraction(CliHost.js_to_fixed(value / 1000000.0, digits))}M"
+    }
+    if abs >= 10000u64 {
+        return "${sign}${CliHost.js_to_fixed(value / 1000.0, 0)}k"
+    }
+    if abs >= 1000u64 {
+        return "${sign}${trim_zero_fraction(CliHost.js_to_fixed(value / 1000.0, digits))}k"
+    }
+    "${sign}${std.text.show(abs)}"
+}
+
+// trim_zero_fraction mirrors `.replace(/\.0$/, "")`.
+pub fn trim_zero_fraction(value: str) -> str {
+    if value.len() >= 2u64 && value.byte(value.len() - 2u64) == 46u8 && value.byte(value.len() - 1u64) == 48u8 {
+        return value[0..value.len() - 2u64].clone()
+    }
+    value.clone()
+}
+
+// format_tokens renders a token count like format_compact.
+pub fn format_tokens(n: i64) -> str needs { CliHost } {
+    format_compact(n, 1)
+}
+
+// pad pads to width w after stripping ANSI, using UTF-16 length like JS.
+pub fn pad(s: str, w: i64, right: bool = false) -> str needs { CliRx } {
+    let bare = CliRx.rx(RX_ANSI).replace_all(s, "")
+    let pad_len = w - utf16_len(bare)
+    let n: u64 = if pad_len < 0 { 0u64 } else { pad_len.to_u64() }
+    let spaces = std.text.repeat(" ", n)
+    if right {
+        return "${spaces}${s}"
+    }
+    "${s}${spaces}"
+}
+
+// age_string renders the age of the last stats update.
+pub fn age_string(last_update: i64) -> str needs { std.sys.Clock } {
+    age_string_at(last_update, now_ms())
+}
+
+// age_string_at is age_string with the clock pinned for tests.
+pub fn age_string_at(last_update: i64, now: i64) -> str {
+    if last_update <= 0 {
+        return "—"
+    }
+    let age = round_i64((now - last_update).to_f64() / 1000.0)
+    if age < 60 {
+        return "${std.text.show(age)}s ago"
+    }
+    if age < 3600 {
+        return "${std.text.show(round_i64(age.to_f64() / 60.0))}m ago"
+    }
+    "${std.text.show(round_i64(age.to_f64() / 3600.0))}h ago"
+}
+
+// round_i64 is Go's int64(math.Round(x)).
+pub fn round_i64(x: f64) -> i64 {
+    std.f64.round(x).to_i64()
+}
+
+// colored_meter renders a percentage bar, colored by band when color is true.
+pub fn colored_meter(percent: f64, width: i64, color: bool) -> str needs { std.sys.Env } {
+    let is_nan = std.f64.is_nan(percent)
+    let clamped = if is_nan {
+        percent
+    } else {
+        std.f64.max(0.0, std.f64.min(100.0, percent))
+    }
+    let filled: i64 = if is_nan {
+        0
+    } else {
+        round_i64((clamped / 100.0) * width.to_f64())
+    }
+    let empty: i64 = if is_nan { 0 } else { width - filled }
+    let fill_char = "█"
+    let empty_char = "░"
+    if use_ascii() {
+        fill_char = "#"
+        empty_char = "-"
+    }
+    let f: u64 = if filled < 0 { 0u64 } else { filled.to_u64() }
+    let e: u64 = if empty < 0 { 0u64 } else { empty.to_u64() }
+    let bar = "${std.text.repeat(fill_char, f)}${std.text.repeat(empty_char, e)}"
+    if !color {
+        return bar
+    }
+    let style = STYLE_GREEN
+    if clamped >= 70.0 {
+        style = STYLE_BRIGHT_GREEN
+    } else if clamped >= 40.0 {
+        style = STYLE_AMBER
+    } else if clamped > 0.0 {
+        style = STYLE_YELLOW
+    } else {
+        style = STYLE_GRAY
+    }
+    "${paint(true, style, std.text.repeat(fill_char, f))}${paint(true, STYLE_GRAY, std.text.repeat(empty_char, e))}"
+}
+
+// now_ms is the wall clock in Unix milliseconds.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    cave.runtime.now_ms()
+}
+
+// ── RTK gain fetch ─────────────────────────────────────────────────
+
+pub const RTK_GAIN_TIMEOUT_NS: u64 = 2500000000u64
+pub const RTK_GAIN_MAX_BYTES: u64 = 2097152u64
+
+// fetch_rtk_gain_summary shells out to `rtk gain -f json`; every failure
+// (missing binary, timeout, >2 MiB output, bad JSON) yields None.
+pub fn fetch_rtk_gain_summary() -> Option<RtkGainSummary> needs { std.sys.Process, std.sys.Env } {
+    if (std.sys.Env.var("CAVE_TOOLS_STATUS_RTK") ?? "") == "0" {
+        return .None
+    }
+    let cmd = std.sys.command("rtk")
+    std.sys.arg(mut cmd, "gain")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "json")
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = RTK_GAIN_TIMEOUT_NS
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if out.timed_out || out.stdout.len() > RTK_GAIN_MAX_BYTES {
+        return .None
+    }
+    let data = std.json.Value.parse(out.stdout) ?? std.json.Value.Null
+    let summary = match data.get_view("summary") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !summary.is_object() {
+        return .None
+    }
+    let commands = rtk_int_field(summary, "total_commands") ?? return .None
+    let input = rtk_int_field(summary, "total_input") ?? return .None
+    let output = rtk_int_field(summary, "total_output") ?? return .None
+    let saved = rtk_int_field(summary, "total_saved") ?? return .None
+    let savings = rtk_float_field(summary, "avg_savings_pct") ?? return .None
+    let total_ms = rtk_int_field(summary, "total_time_ms") ?? return .None
+    let avg_ms = rtk_int_field(summary, "avg_time_ms") ?? return .None
+    .Some(RtkGainSummary {
+        total_commands: commands,
+        total_input: input,
+        total_output: output,
+        total_saved: saved,
+        avg_savings_pct: savings,
+        total_time_ms: total_ms,
+        avg_time_ms: avg_ms,
+    })
+}
+
+priv fn rtk_int_field(obj: view std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(v) => {
+            if v.is_null() {
+                return .Some(0i64)
+            }
+            v.as_i64()
+        },
+        .None => .Some(0i64),
+    }
+}
+
+priv fn rtk_float_field(obj: view std.json.Value, key: str) -> Option<f64> {
+    match obj.get_view(key) {
+        .Some(v) => {
+            if v.is_null() {
+                return .Some(0.0)
+            }
+            v.as_f64()
+        },
+        .None => .Some(0.0),
+    }
+}
+
+// ── box drawing ────────────────────────────────────────────────────
+
+pub struct BoxGlyphs {
+    pub tl: str = "",
+    pub tr: str = "",
+    pub bl: str = "",
+    pub br: str = "",
+    pub h: str = "",
+    pub v: str = "",
+    pub mid: str = "",
+}
+
+// box_chars picks unicode or ASCII box glyphs.
+pub fn box_chars() -> BoxGlyphs needs { std.sys.Env } {
+    if use_ascii() {
+        return BoxGlyphs { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|", mid: "+" }
+    }
+    BoxGlyphs { tl: "╭", tr: "╮", bl: "╰", br: "╯", h: "─", v: "│", mid: "├" }
+}
+
+// visible_len is the UTF-16 length with ANSI stripped.
+pub fn visible_len(s: str) -> i64 needs { CliRx } {
+    utf16_len(CliRx.rx(RX_ANSI).replace_all(s, ""))
+}
+
+// box_line renders one box row padded to width.
+pub fn box_line(content: str, width: i64, color: bool) -> str needs { CliRx, std.sys.Env } {
+    let glyphs = box_chars()
+    let inner = width - 2
+    let bare = visible_len(content)
+    let pad_right = inner - bare
+    let n: u64 = if pad_right < 0 { 0u64 } else { pad_right.to_u64() }
+    let side = paint(color, STYLE_GRAY, glyphs.v)
+    "  ${side}${content}${std.text.repeat(" ", n)}${side}"
+}
+
+// box_top renders the top border.
+pub fn box_top(width: i64, color: bool) -> str needs { std.sys.Env } {
+    let glyphs = box_chars()
+    "  ${paint(color, STYLE_GRAY, "${glyphs.tl}${std.text.repeat(glyphs.h, (width - 2).to_u64())}${glyphs.tr}")}"
+}
+
+// box_bottom renders the bottom border.
+pub fn box_bottom(width: i64, color: bool) -> str needs { std.sys.Env } {
+    let glyphs = box_chars()
+    "  ${paint(color, STYLE_GRAY, "${glyphs.bl}${std.text.repeat(glyphs.h, (width - 2).to_u64())}${glyphs.br}")}"
+}
+
+// rule renders a horizontal separator.
+pub fn rule(width: i64, color: bool) -> str needs { std.sys.Env } {
+    let ch = "─"
+    if use_ascii() {
+        ch = "-"
+    }
+    paint(color, STYLE_GRAY, std.text.repeat(ch, width.to_u64()))
+}
+
+// ── main renderer ──────────────────────────────────────────────────
+
+// render_status_cli renders the whole `cave-tools status` screen.
+pub fn render_status_cli(input: StatusRenderInput) -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, CliRx, CliHost } {
+    let color = supports_color()
+    let w: i64 = 57
+    let icon = "⛏"
+    if use_ascii() {
+        icon = "*"
+    }
+    let lines: Vec<str> = []
+
+    // Header box
+    lines.push("")
+    lines.push(box_top(w, color))
+    lines.push(box_line(
+        "  ${paint(color, STYLE_AMBER, icon)}  ${multi(color, [STYLE_BOLD, STYLE_AMBER], "cave-tools")}${paint(color, STYLE_DIM, " · status")}",
+        w,
+        color,
+    ))
+    lines.push(box_line("", w, color))
+
+    if !input.has_data {
+        lines.push(box_line(
+            "  ${paint(color, STYLE_DIM, "No session data yet — start an MCP session first.")}",
+            w,
+            color,
+        ))
+        lines.push(box_line("", w, color))
+        lines.push(box_line(
+            "  ${paint(color, STYLE_DIM, "RTK")}  ${rtk_status_pill(input.rtk_available, color)}",
+            w,
+            color,
+        ))
+        lines.push(box_bottom(w, color))
+        lines.push("")
+        append_rtk_gain(mut lines, input, color)
+        append_budgets(mut lines, input, color, true)
+        lines.push("")
+        return std.text.join(lines, "\n")
+    }
+
+    // Hero KPIs: tokens · compress% · calls · cache hit
+    let tok_val = format_tokens(input.tokens_saved)
+    let pct_val = "${CliHost.js_to_fixed(input.reduction_pct, 0)}%"
+    let calls_val = format_compact(input.total_calls, 0)
+    let hit_val = "${CliHost.js_to_fixed(input.hit_rate_pct, 0)}%"
+
+    let col: i64 = 12
+    let v1 = pad(multi(color, [STYLE_BOLD, STYLE_BRIGHT_GREEN], tok_val), col)
+    let v2 = pad(multi(color, [STYLE_BOLD, STYLE_AMBER], pct_val), col)
+    let v3 = pad(multi(color, [STYLE_BOLD, STYLE_CYAN], calls_val), col)
+    let v4 = pad(multi(color, [STYLE_BOLD, STYLE_WHITE], hit_val), col)
+    lines.push(box_line("  ${v1}${v2}${v3}${v4}", w, color))
+
+    let ul = "────"
+    if use_ascii() {
+        ul = "----"
+    }
+    let u1 = pad(paint(color, STYLE_GREEN, js_slice(ul, std.num.min<i64>(4, utf16_len(tok_val)))), col)
+    let u2 = pad(paint(color, STYLE_AMBER, js_slice(ul, std.num.min<i64>(4, utf16_len(pct_val)))), col)
+    let u3 = pad(paint(color, STYLE_CYAN, js_slice(ul, std.num.min<i64>(4, utf16_len(calls_val)))), col)
+    let u4 = pad(paint(color, STYLE_GRAY, js_slice(ul, std.num.min<i64>(4, utf16_len(hit_val)))), col)
+    lines.push(box_line("  ${u1}${u2}${u3}${u4}", w, color))
+
+    let l1 = pad(paint(color, STYLE_DIM, "tokens"), col)
+    let l2 = pad(paint(color, STYLE_DIM, "compress"), col)
+    let l3 = pad(paint(color, STYLE_DIM, "calls"), col)
+    let l4 = pad(paint(color, STYLE_DIM, "cache hit"), col)
+    lines.push(box_line("  ${l1}${l2}${l3}${l4}", w, color))
+    lines.push(box_line("", w, color))
+
+    // Meter
+    let meter = colored_meter(input.reduction_pct, 22, color)
+    let meter_pct = multi(color, [STYLE_BOLD, STYLE_AMBER], "${CliHost.js_to_fixed(input.reduction_pct, 1)}%")
+    lines.push(box_line("  ${meter}  ${meter_pct}", w, color))
+    lines.push(box_line("", w, color))
+
+    // Session meta
+    let sessions = "${std.text.show(input.live_sessions)} live · ${std.text.show(input.ended_sessions)} ended"
+    let meta = paint(color, STYLE_DIM, "${sessions} · updated ${age_string(input.last_update)}")
+    lines.push(box_line("  ${meta}", w, color))
+
+    // RTK rewrite status pill
+    lines.push(box_line("  ${paint(color, STYLE_DIM, "RTK")}  ${rtk_status_pill(input.rtk_available, color)}", w, color))
+
+    lines.push(box_bottom(w, color))
+    lines.push("")
+
+    append_by_tool(mut lines, input, color)
+    append_rtk_gain(mut lines, input, color)
+    append_health(mut lines, input, color)
+    append_budgets(mut lines, input, color, input.verbose)
+    if input.verbose {
+        append_verbose(mut lines, input, color)
+    }
+
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+// rtk_status_pill is the shared "● online"/"○ offline" fragment.
+pub fn rtk_status_pill(available: bool, color: bool) -> str {
+    if available {
+        return paint(color, STYLE_GREEN, "● online")
+    }
+    paint(color, STYLE_RED, "○ offline")
+}
+
+// append_by_tool renders the by-tool table.
+pub fn append_by_tool(mut lines: Vec<str>, input: StatusRenderInput, color: bool) needs { CliRx, CliHost, std.sys.Env } {
+    let tools: Vec<ToolBreakdown> = []
+    for i in 0..input.by_tool.len() {
+        let tool = input.by_tool[i]
+        if tool.calls > 0 || tool.saved_chars > 0 {
+            tools.push(tool.clone())
+        }
+    }
+    tools.sort_by({ (a: ToolBreakdown, b: ToolBreakdown) -> Ordering =>
+        if a.saved_chars > b.saved_chars {
+            Ordering.Less
+        } else if a.saved_chars < b.saved_chars {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    if tools.len() > 10u64 {
+        tools.truncate(10u64)
+    }
+    if tools.len() == 0u64 {
+        return
+    }
+
+    let max_saved: i64 = 1
+    for i in 0..tools.len() {
+        if tools[i].saved_chars > max_saved {
+            max_saved = tools[i].saved_chars
+        }
+    }
+    lines.push("  ${multi(color, [STYLE_BOLD, STYLE_AMBER], "by tool")}")
+    lines.push("  ${rule(52, color)}")
+    lines.push("  ${paint(color, STYLE_DIM, "${pad("#", 3)}${pad("tool", 10)}${pad("calls", 8, true)}${pad("saved", 9, true)}${pad("avg%", 8, true)}  impact")}")
+    lines.push("  ${rule(52, color)}")
+
+    for i in 0..tools.len() {
+        let tool = tools[i]
+        let tok = round_i64(tool.saved_chars.to_f64() / 4.0)
+        let avg = "0"
+        if tool.raw_chars > 0 {
+            avg = CliHost.js_to_fixed(tool.saved_chars.to_f64() / tool.raw_chars.to_f64() * 100.0, 0)
+        }
+        let impact_w: i64 = 10
+        let filled = round_i64(tool.saved_chars.to_f64() / max_saved.to_f64() * impact_w.to_f64())
+        let impact = colored_meter(filled.to_f64() / impact_w.to_f64() * 100.0, impact_w, color)
+        let s1 = pad(std.text.show(i + 1), 3)
+        let s2 = pad(js_slice(tool.name, 9), 10)
+        let s3 = pad(format_compact(tool.calls, 0), 8, true)
+        let s4_bare = format_tokens(tok)
+        let missing = 9 - utf16_len(s4_bare)
+        let left: u64 = if missing > 0 { missing.to_u64() } else { 0u64 }
+        let s4 = "${std.text.repeat(" ", left)}${paint(color, STYLE_GREEN, s4_bare)}"
+        let s5 = pad("${avg}%", 8, true)
+        lines.push("  ${paint(color, STYLE_DIM, s1)}${s2}${s3}${s4}${s5}  ${impact}")
+    }
+    lines.push("  ${rule(52, color)}")
+    lines.push("")
+}
+
+// append_rtk_gain renders the rtk gain section.
+pub fn append_rtk_gain(mut lines: Vec<str>, input: StatusRenderInput, color: bool) needs { CliHost, std.sys.Env } {
+    lines.push("  ${multi(color, [STYLE_BOLD, STYLE_AMBER], "rtk gain")}${paint(color, STYLE_DIM, "  · shell compression (separate layer)")}")
+    lines.push("  ${rule(52, color)}")
+
+    if input.rtk_gain_skipped {
+        lines.push("  ${paint(color, STYLE_DIM, "skipped (CAVE_TOOLS_STATUS_RTK=0)")}")
+        lines.push("")
+        return
+    }
+
+    if !input.rtk_available {
+        lines.push("  ${paint(color, STYLE_RED, "○")} ${paint(color, STYLE_DIM, "rtk not installed — cave__bash will not rewrite")}")
+        lines.push("")
+        return
+    }
+
+    let gain = match input.rtk_gain {
+        .Some(g) => g,
+        .None => {
+            lines.push("  ${paint(color, STYLE_YELLOW, "●")} ${paint(color, STYLE_DIM, "online, but gain data unavailable")}")
+            lines.push("")
+            return
+        },
+    }
+
+    let tok = format_tokens(gain.total_saved)
+    let pct = "${CliHost.js_to_fixed(gain.avg_savings_pct, 1)}%"
+    let cmds = format_compact(gain.total_commands, 0)
+    lines.push(
+        "  ${multi(color, [STYLE_BOLD, STYLE_BRIGHT_GREEN], tok)} ${paint(color, STYLE_DIM, "tok saved")}  ${multi(color, [STYLE_BOLD, STYLE_AMBER], pct)}  ${paint(color, STYLE_CYAN, cmds)} ${paint(color, STYLE_DIM, "cmds")}")
+    let meter = colored_meter(gain.avg_savings_pct, 22, color)
+    lines.push("  ${meter}  ${multi(color, [STYLE_BOLD, STYLE_AMBER], pct)}")
+    if input.verbose && gain.total_input > 0 {
+        lines.push("  ${paint(color, STYLE_DIM, "in ${format_tokens(gain.total_input)} → out ${format_tokens(gain.total_output)}")}")
+    }
+    lines.push("  ${rule(52, color)}")
+    lines.push("")
+}
+
+// append_health renders the health section.
+pub fn append_health(mut lines: Vec<str>, input: StatusRenderInput, color: bool) needs { CliHost } {
+    lines.push("  ${multi(color, [STYLE_BOLD, STYLE_AMBER], "health")}")
+    lines.push(
+        "  ${paint(color, STYLE_DIM, "rewrites")} ${std.text.show(input.rtk_rewrites)}  ${paint(color, STYLE_DIM, "·")}  ${paint(color, STYLE_DIM, "wrapped")} ${std.text.show(input.rtk_already_wrapped)}  ${paint(color, STYLE_DIM, "·")}  ${paint(color, STYLE_DIM, "pass")} ${std.text.show(input.rtk_passthrough)}")
+    lines.push(
+        "  ${paint(color, STYLE_DIM, "dedup")} ${format_compact(input.cache_hits, 0)} hits  ${paint(color, STYLE_DIM, "·")}  ${paint(color, STYLE_GREEN, format_tokens(round_i64(input.dedup_saved_chars.to_f64() / 4.0)))} tok avoided")
+    if input.files_tracked > 0 {
+        lines.push("  ${paint(color, STYLE_DIM, "files tracked")} ${std.text.show(input.files_tracked)}")
+    }
+    lines.push("")
+}
+
+// append_budgets renders the budget table or its one-line summary.
+pub fn append_budgets(mut lines: Vec<str>, input: StatusRenderInput, color: bool, full: bool) needs { CliRx } {
+    if input.budgets.len() == 0u64 {
+        return
+    }
+
+    lines.push("  ${multi(color, [STYLE_BOLD, STYLE_AMBER], "budgets")}")
+    if full {
+        for i in 0..input.budgets.len() {
+            let entry = input.budgets[i]
+            let b = entry.value
+            lines.push("  ${pad(entry.name, 12)} ${paint(color, STYLE_DIM, "max")}=${js_number_to_string(b.max_lines)}  ${paint(color, STYLE_DIM, "head")}=${js_number_to_string(b.head_lines)}  ${paint(color, STYLE_DIM, "tail")}=${js_number_to_string(b.tail_lines)}")
+        }
+    } else {
+        let parts: Vec<str> = []
+        for i in 0..input.budgets.len() {
+            let entry = input.budgets[i]
+            let b = entry.value
+            parts.push("${entry.name} ${paint(color, STYLE_DIM, "${js_number_to_string(b.max_lines)}/${js_number_to_string(b.head_lines)}/${js_number_to_string(b.tail_lines)}")}")
+        }
+        let separator = paint(color, STYLE_DIM, "  ·  ")
+        let i = 0u64
+        while i < parts.len() {
+            let end = std.num.min<u64>(i + 3u64, parts.len())
+            lines.push("  ${std.text.join(parts.slice(i, end), separator)}")
+            i += 3u64
+        }
+        lines.push("  ${paint(color, STYLE_DIM, "hint: cave-tools status --verbose")}")
+    }
+    lines.push("")
+}
+
+// append_verbose renders the detail section.
+pub fn append_verbose(mut lines: Vec<str>, input: StatusRenderInput, color: bool) needs { CliHost } {
+    lines.push("  ${multi(color, [STYLE_BOLD, STYLE_AMBER], "detail")}")
+    lines.push("  ${paint(color, STYLE_DIM, "raw chars")}      ${format_compact(input.raw_chars)}")
+    lines.push("  ${paint(color, STYLE_DIM, "trimmed chars")}  ${format_compact(input.compressed_chars)}")
+    lines.push("  ${paint(color, STYLE_DIM, "saved chars")}    ${format_compact(input.compression_saved_chars)}")
+    lines.push("  ${paint(color, STYLE_DIM, "dedup chars")}    ${format_compact(input.dedup_saved_chars)}")
+    lines.push("  ${paint(color, STYLE_DIM, "cache")}          ${std.text.show(input.cache_hits)} hit / ${std.text.show(input.cache_misses)} miss")
+    lines.push("")
+}
+
+// ── JS number / string helpers ─────────────────────────────────────
+
+// js_number_to_string mirrors ECMAScript Number::toString(10).
+pub fn js_number_to_string(value: f64) -> str {
+    cave.runtime.js_number_string(value)
+}
+
+// utf16_len mirrors JavaScript String.prototype.length.
+pub fn utf16_len(s: str) -> i64 {
+    cave.runtime.utf16_length(s)
+}
+
+// js_slice mirrors String.prototype.slice(0, end) over UTF-16 code units.
+pub fn js_slice(s: str, end: i64) -> str {
+    if end <= 0 {
+        return ""
+    }
+    let units: i64 = 0
+    let at: u64 = 0
+    let b: [u8] = s
+    while at < b.len() {
+        if units >= end {
+            return s[0..at].clone()
+        }
+        let step: u64 = if b[at] < 0x80u8 {
+            1u64
+        } else if b[at] < 0xe0u8 {
+            2u64
+        } else if b[at] < 0xf0u8 {
+            3u64
+        } else {
+            4u64
+        }
+        units += if step == 4u64 { 2i64 } else { 1i64 }
+        at += step
+    }
+    s.clone()
+}

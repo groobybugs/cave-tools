@@ -1,0 +1,24 @@
+namespace cliui_probe
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, cave.cli.CliHost, cave.cli.CliRx, cave.cli.CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+    provide {
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.Env.Test,
+        std.sys.SystemStdio,
+        std.sys.Random.Live,
+        cave.cli.CliRx.Live,
+        cave.cli.CliFixtures.Live,
+        cave.cli.CliHost.Probe,
+        cave.compression.StatsState.Live,
+        cave.compression.State.Live,
+        cave.runtime.ToolErrorsState.Live,
+        cave.storage.StorageState.Live,
+        cave.runtime.JobPids.Live,
+    } {
+        return cave.cli.cli_probe_main()
+    }
+}
