@@ -441,7 +441,7 @@ fn expired(deadline: Option<u64>, now: u64) -> bool {
 pub fn http_request(
     ctx: cave.runtime.CallContext,
     request: HttpRequest,
-) -> HttpResponse needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } fails { HttpError } {
+) -> HttpResponse needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, cave.runtime.PosixFfi, std.os.Libc } fails { HttpError } {
     let parsed = match parse_url(request.url) {
         .Some(u) => u,
         .None => fail HttpError.Parse { url: request.url.clone() },

@@ -4,7 +4,7 @@ namespace cave.cli
 // module (cave.statusline).
 
 // build_status_summary aggregates lifetime + visible-session stats.
-pub fn build_status_summary() -> cave.statusline.Summary needs { cave.compression.StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+pub fn build_status_summary() -> cave.statusline.Summary needs { cave.compression.StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, cave.runtime.PosixFfi, std.os.Libc } {
     cave.statusline.build()
 }
 

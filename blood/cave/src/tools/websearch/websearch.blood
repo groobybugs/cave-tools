@@ -330,7 +330,7 @@ pub fn call_mcp(
     arguments_json: str,
     headers: Vec<(str, str)>,
     timeout_seconds: u64,
-) -> (str, bool) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } fails { SearchError } {
+) -> (str, bool) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, cave.runtime.PosixFfi, std.os.Libc } fails { SearchError } {
     let body = marshal_request(tool, arguments_json)
     let request_headers = Vec.new<(str, str)>()
     request_headers.push(("Accept", "application/json, text/event-stream"))
@@ -519,7 +519,7 @@ fn run_search(
     selected: str,
     exa_endpoint: str,
     parallel_endpoint: str,
-) -> (str, bool) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } fails { SearchError } {
+) -> (str, bool) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, cave.runtime.PosixFfi, std.os.Libc } fails { SearchError } {
     if selected == PROVIDER_EXA {
         return call_mcp(
             ctx,
@@ -542,7 +542,7 @@ fn run_search(
 pub fn handle(
     ctx: cave.runtime.CallContext,
     args: std.json.Value,
-) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys } fails { cave.runtime.RuntimeError } {
+) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys, cave.runtime.PosixFfi, std.os.Libc } fails { cave.runtime.RuntimeError } {
     handle_with_urls(ctx, args, EXA_URL, PARALLEL_URL)?
 }
 
@@ -553,7 +553,7 @@ priv fn handle_with_urls(
     args: std.json.Value,
     exa_endpoint: str,
     parallel_endpoint: str,
-) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys } fails { cave.runtime.RuntimeError } {
+) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys, cave.runtime.PosixFfi, std.os.Libc } fails { cave.runtime.RuntimeError } {
     let input = parse_input(args)
     if input.query.is_empty() {
         return error_result("Error: query is required")

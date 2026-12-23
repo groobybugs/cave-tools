@@ -17,7 +17,7 @@ priv fn tool_error_from(message: str) -> cave.mcp.ToolError {
     cave.mcp.ToolError { message: message.clone(), code: -32603i64, data_json: "" }
 }
 
-pub fn handler(ctx: cave.mcp.CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, cave.mcp.ToolError> needs { cave.runtime.Posix, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.runtime.CancelState } {
+pub fn handler(ctx: cave.mcp.CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, cave.mcp.ToolError> needs { cave.runtime.Posix, std.os.Libc, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.runtime.CancelState } {
     let name = ctx.tool_name.clone()
     let rctx = ctx.runtime.clone()
     if name == "cave__grep" {
@@ -92,6 +92,7 @@ pub fn handler(ctx: cave.mcp.CallContext, args: std.json.Value) -> std.Result<ca
 
 pub layer cave.mcp.ToolDispatch.Probe(move env_map: std.sys.EnvMap): cave.mcp.ToolDispatch needs {
     cave.runtime.Posix,
+    std.os.Libc,
     std.sys.Process,
     std.sys.ProcSys,
     std.sys.Fs,

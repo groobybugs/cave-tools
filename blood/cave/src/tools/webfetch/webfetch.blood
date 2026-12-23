@@ -140,7 +140,7 @@ pub fn fetch_bounded(
     url: str,
     move headers: Vec<(str, str)>,
     timeout_seconds: u64,
-) -> FetchResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } fails { WebError } {
+) -> FetchResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, cave.runtime.PosixFfi, std.os.Libc } fails { WebError } {
     if cave.http.headers_get(headers.view_of(), "Accept-Encoding").is_empty() {
         cave.http.headers_set(mut headers, "Accept-Encoding", ACCEPT_ENCODING)
     }
@@ -269,7 +269,7 @@ pub fn failure(url: str, move err: WebError) -> cave.types.ToolResult {
 pub fn handle(
     ctx: cave.runtime.CallContext,
     args: std.json.Value,
-) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys } fails { cave.runtime.RuntimeError } {
+) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys, cave.runtime.PosixFfi, std.os.Libc } fails { cave.runtime.RuntimeError } {
     let input = parse_input(args)
     if input.url.is_empty() {
         return error_result("Error: url is required")

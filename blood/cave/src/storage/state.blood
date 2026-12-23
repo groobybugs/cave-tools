@@ -118,8 +118,28 @@ pub fn with_shared_db(f: (mut bsqlite.Database) -> std.Result<(), bsqlite.Error>
     let dir = data_dir()
     StorageState.with_db(dir, |mut db: bsqlite.Database, fresh: bool| {
         if fresh {
-            let _ = try { migrate_legacy_data(mut db)? } catch { e => return .Err(e) }
+            // A background worker opening the same fresh DB can hold a write
+            // lock while the schema/migration runs; retry BUSY like open_db.
+            let timer = std.time.Timer.start()
+            loop {
+                let attempt = try { migrate_legacy_data(mut db)?; true }
+                match attempt {
+                    .Ok(_) => break,
+                    .Err(e) => {
+                        if e == bsqlite.Error.Busy && state_busy_retry_budget_left(timer) {
+                            continue
+                        }
+                        return .Err(e)
+                    },
+                }
+            }
         }
         f(mut db)
     })
+}
+
+priv fn state_busy_retry_budget_left(timer: std.time.Timer) -> bool needs { std.sys.Clock } {
+    if timer.elapsed_ns() >= 5000000000u64 { return false }
+    std.time.sleep(std.time.nanos(200000))
+    true
 }

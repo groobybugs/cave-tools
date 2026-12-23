@@ -56,7 +56,7 @@ pub fn contains_arg(argv: Vec<str>, token: str) -> bool {
 }
 
 // run executes one CLI invocation and returns its process exit code.
-pub fn run(ctx: cave.runtime.CallContext, args: Vec<str>, version: str) -> i64 needs { cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, cave.runtime.ToolErrorsState, cave.compression.StatsState, cave.compression.State, cave.runtime.JobPids, cave.storage.StorageState, cave.tools.bash.BashRegex, CliHost, CliRx } {
+pub fn run(ctx: cave.runtime.CallContext, args: Vec<str>, version: str) -> i64 needs { cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, cave.runtime.ToolErrorsState, cave.compression.StatsState, cave.compression.State, cave.runtime.JobPids, cave.storage.StorageState, cave.tools.bash.BashRegex, CliHost, CliRx } {
     if args.len() == 1u64 && args[0] == "--version" {
         write_stdout("cave-tools-go ${version}\n")
         return 0i64
@@ -123,7 +123,7 @@ pub fn run_mcp_command(ctx: cave.runtime.CallContext, version: str) -> i64 needs
 }
 
 // run_status_command implements `status [--emit-statusline|--verbose|-v]`.
-pub fn run_status_command(args: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, cave.compression.StatsState, cave.runtime.Posix, CliRx } {
+pub fn run_status_command(args: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, cave.compression.StatsState, cave.runtime.Posix, std.os.Libc, CliRx } {
     if contains_arg(args, "--emit-statusline") {
         // Only the aggregates the badge needs: no rtk probe, no by-tool table.
         write_statusline_suffix(build_statusline_suffix())

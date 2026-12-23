@@ -60,7 +60,7 @@ priv fn run_output_json(code: i64, out: str, err: str) -> str {
     "{\"code\":${json_i64(code)},\"stdout\":${json_quote(out)},\"stderr\":${json_quote(err)}}"
 }
 
-priv fn capture_output_json(stdin: str, fixture: view std.json.Value, argv: Vec<str>, version: str) -> str needs { cave.compression.StructuredState, cave.compression.StatsRegex, cave.tools.bash.BashRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+priv fn capture_output_json(stdin: str, fixture: view std.json.Value, argv: Vec<str>, version: str) -> str needs { cave.compression.StructuredState, cave.compression.StatsRegex, cave.tools.bash.BashRegex, cave.runtime.Posix, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
     let code: i64 = 0
     let out = ""
     let err = ""
@@ -103,7 +103,7 @@ priv fn apply_fixture(fixture: view std.json.Value) needs { CliFixtures } {
 }
 
 // run_probe_op runs one probe request. Ok(raw JSON) or Err(message).
-pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, str> needs { std.sys.Env.TestControl, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, str> needs { std.sys.Env.TestControl, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
     match args.get_view("env") {
         .Some(env) => apply_env_object(env),
         .None => (),
@@ -619,7 +619,7 @@ priv fn find_newline(bytes: [u8], start: u64) -> (bool, u64) {
     (false, bytes.len())
 }
 
-priv fn handle_request(line: str) -> str needs { std.sys.Env.TestControl, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+priv fn handle_request(line: str) -> str needs { std.sys.Env.TestControl, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
     let req = std.json.Value.parse(line) ?? std.json.Value.Null
     if !req.is_object() {
         return result_err("invalid JSON request")
@@ -632,7 +632,7 @@ priv fn handle_request(line: str) -> str needs { std.sys.Env.TestControl, cave.t
     }
 }
 
-pub fn cli_probe_main() -> u8 needs { std.sys.Env.TestControl, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+pub fn cli_probe_main() -> u8 needs { std.sys.Env.TestControl, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
     let inbuf = std.bytes.Bytes.new()
     let pos: u64 = 0
     let scanned: u64 = 0

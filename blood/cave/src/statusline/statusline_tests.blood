@@ -306,7 +306,7 @@ test "write is silent when the config dir cannot be made" {
 }
 
 test "build and build_suffix aggregate a seeded session" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix, cave.compression.StatsState.Live } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix, std.os.Libc, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("statusline-build")?
         defer dir.close_quiet()
         let claude = std.path.join(dir.path(), "claude")
@@ -364,4 +364,3 @@ test "build and build_suffix aggregate a seeded session" {
         }
     }
 }
-

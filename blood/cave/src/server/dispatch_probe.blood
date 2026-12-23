@@ -424,6 +424,7 @@ fn dp_call_outcome_json(
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } {
     let outcome: std.Result<cave.types.ToolResult, cave.server.CallError> = try {
         let r: cave.types.ToolResult = if variant == "default" {
@@ -493,6 +494,7 @@ fn dp_call_tool_op(a: std.json.Value) -> str needs { cave.runtime.ProgressState,
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } {
     let ctx_outer = dp_outer_ctx_from_json(dp_val(a, "ctx"))
     let name = dp_s(a, "name", "")
@@ -818,6 +820,7 @@ fn dp_parallel_one(w: std.json.Value, wid: u64) -> std.json.Value needs { cave.r
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } {
     let ctx_outer = dp_outer_ctx_from_json(dp_val(w, "ctx"))
     let name = dp_s(w, "name", "")
@@ -858,6 +861,7 @@ fn dp_parallel_16(a: std.json.Value) -> str needs { cave.runtime.ProgressState, 
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } {
     let workers_json = dp_val(a, "workers")
     let items = Vec.new<std.json.Value>()
@@ -925,6 +929,7 @@ fn dp_bench_one(kind: str, text: str, size: u64, iters: u64, partial: cave.runti
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } {
     let t0 = std.sys.Clock.now()
     let acc: u64 = 0u64
@@ -1083,6 +1088,7 @@ fn dp_bench_op(a: std.json.Value) -> str needs { cave.runtime.ProgressState, cav
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } {
     let kind = dp_s(a, "kind", "")
     let text = dp_s(a, "text", "")
@@ -1155,6 +1161,7 @@ fn dp_handle_inner(fn_name: str, a: std.json.Value) -> str needs { cave.runtime.
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } {
     if fn_name == "ping" { return dp_result_str("pong") }
     if fn_name == "bridge_info" {
@@ -1340,6 +1347,7 @@ pub fn dispatch_probe_main() -> u8 needs { cave.runtime.ProgressState, cave.runt
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } {
     // Durable job worker re-exec handshake (same as bashjobs_probe_main): bash_start
     // re-executes this binary with argv[1] == JOB_WORKER_COMMAND.
@@ -1418,6 +1426,7 @@ fn dp_dispatch_line(line: str) -> str needs { cave.runtime.ProgressState, cave.r
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } {
     let req = std.json.Value.parse(line) ?? std.json.Value.Null
     let fn_name = dp_s(req, "fn", "")

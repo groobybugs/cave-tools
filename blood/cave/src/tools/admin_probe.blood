@@ -83,6 +83,8 @@ priv fn ad_definition(args: std.json.DocNode) -> str {
 
 priv fn ad_dispatch(fn_name: str, args: std.json.DocNode) -> str
     needs { cave.runtime.ReadRegistry,
+        cave.runtime.PosixFfi,
+        std.os.Libc,
         cave.compression.StatsState,
         cave.compression.StatsRegex,
         cave.compression.State,
@@ -92,6 +94,7 @@ priv fn ad_dispatch(fn_name: str, args: std.json.DocNode) -> str
         std.sys.Env,
         std.sys.Clock,
         std.sys.Process,
+        std.sys.ProcSys,
         std.sys.Stdio,
     } {
     if fn_name == "definition" {
@@ -341,6 +344,9 @@ priv fn ad_bench_call(tool: str, ctx: cave.runtime.CallContext, args: std.json.V
         std.sys.Env,
         std.sys.Clock,
         std.sys.Process,
+        std.sys.ProcSys,
+        cave.runtime.PosixFfi,
+        std.os.Libc,
     } {
     let result: cave.types.ToolResult = try {
         if tool == "compress" {
@@ -382,6 +388,9 @@ pub fn admin_probe_main() -> u8
         std.sys.Clock,
         std.sys.Process,
         std.sys.Stdio,
+        std.sys.ProcSys,
+        cave.runtime.PosixFfi,
+        std.os.Libc,
     } {
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? return 1u8
     let d: [u8] = input.view_of()

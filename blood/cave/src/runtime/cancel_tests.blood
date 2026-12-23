@@ -90,7 +90,7 @@ test "cancel before during and wait from a parallel task" {
 }
 
 test "process live cancel notices quickly, ignores after call, keeps timed_out false" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, CancelState.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, CancelState.Live, std.tasks.PoolTasks, cave.runtime.Posix, std.os.Libc } {
         let h = new_cancel()
         let call = CallContext { cwd: "/tmp", has_call: true }
         let base = run_with_context(h.attach(background_context()), call, { c => c.clone() })

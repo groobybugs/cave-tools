@@ -52,6 +52,8 @@ priv fn bt_handle_result(ctx: cave.runtime.CallContext, args: std.json.Value) ->
     std.sys.Process,
     std.sys.ProcSys,
     std.sys.Stdio,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
 } {
     let outcome: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
         .Ok(handle(ctx, args)?)
@@ -211,6 +213,8 @@ test "bash handler validation success failure and timeout" {
         std.sys.Host,
         std.sys.ProcSys,
         std.sys.FsSys,
+        cave.runtime.Posix,
+        std.os.Libc,
         cave.runtime.CancelState.Live,
         cave.compression.State.Live,
         cave.compression.StatsState.Live,
@@ -339,6 +343,8 @@ test "bash handle forked workers eight parallel with cancellation" {
         std.sys.Env.Test,
         std.sys.SystemFs,
         std.sys.FsSys,
+        cave.runtime.Posix,
+        std.os.Libc,
         std.sys.Clock.Live,
         std.sys.SystemProcess,
         std.sys.ProcSys,

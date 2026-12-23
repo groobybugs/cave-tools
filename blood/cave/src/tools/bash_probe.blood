@@ -191,6 +191,8 @@ priv fn bp_handle_json(root: std.json.Value) -> str needs {
     cave.compression.StatsRegex,
     cave.compression.StructuredState,
     cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
 } {
     let ctx = bp_ctx(root)
     let args = bp_arg(root, "args")
@@ -281,6 +283,8 @@ priv fn bp_handle_cancel_run(
     cave.compression.StatsRegex,
     cave.compression.StructuredState,
     cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
 } fails { cave.runtime.RuntimeError } {
     cave.tools.bash.handle(ctx, args)?
 }
@@ -300,6 +304,8 @@ priv fn bp_handle_cancel_json(root: std.json.Value) -> str needs {
     cave.compression.StatsRegex,
     cave.compression.StructuredState,
     cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
 } {
     let base = bp_ctx(root)
     let args = bp_arg(root, "args")
@@ -440,6 +446,8 @@ priv fn bp_run_job(job: BpJob) -> str needs {
     cave.compression.StatsRegex,
     cave.compression.StructuredState,
     cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
 } {
     let outcome: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
         .Ok(cave.tools.bash.handle(job.ctx, job.args)?)
@@ -467,6 +475,8 @@ priv fn bp_handles_forked_json(root: std.json.Value) -> str needs {
     cave.compression.StatsRegex,
     cave.compression.StructuredState,
     cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
 } {
     let cancel_delay_ms = bp_arg_i64(root, "cancel_delay_ms", 0i64)
     let jobs: Vec<BpJob> = Vec.new<BpJob>()
@@ -595,6 +605,8 @@ priv fn bp_bench_json(root: std.json.Value) -> str needs {
     cave.compression.StatsRegex,
     cave.compression.StructuredState,
     cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
 } fails { cave.runtime.RuntimeError } {
     let op = bp_arg_str(root, "op")
     let size = bp_arg_i64(root, "size", 1024i64).to_u64()
@@ -742,6 +754,8 @@ priv fn bp_dispatch(root: std.json.Value) -> str needs {
     cave.compression.StatsRegex,
     cave.compression.StructuredState,
     cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
 } fails { cave.runtime.RuntimeError } {
     let fn_name = bp_arg_str(root, "fn")
     if fn_name == "definition" {
@@ -816,6 +830,8 @@ priv fn bp_handle_line(line: [u8]) -> str needs {
     cave.compression.StatsRegex,
     cave.compression.StructuredState,
     cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
 } {
     let parsed: Option<std.json.Value> = try {
         .Some(std.json.Value.parse_bytes(line)?)
@@ -852,6 +868,8 @@ pub fn bash_probe_main() -> u8 needs {
     cave.compression.StatsRegex,
     cave.compression.StructuredState,
     cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
 } {
     let line = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.with_capacity(65536u64)

@@ -348,6 +348,8 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         std.sys.Process,
         std.sys.ProcSys,
         std.sys.Stdio,
+        cave.runtime.PosixFfi,
+        std.os.Libc,
     } fails { cave.runtime.RuntimeError } {
     if arg(args, "command") is .None {
         if arg(args, "cmd") is .Some(_) {

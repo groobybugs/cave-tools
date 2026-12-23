@@ -30,6 +30,7 @@ pub fn main() -> u8
 {
     provide {
         cave.runtime.Posix,
+        std.os.Libc,
         std.sys.SystemFs,
         std.sys.FsSys,
         std.sys.Clock.Live,

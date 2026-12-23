@@ -64,8 +64,337 @@ pub fn run_curl(
     config: str,
     max_time_ms: u64,
     stdout_cap: u64,
-) -> CurlRun needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } {
+) -> CurlRun needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, cave.runtime.PosixFfi, std.os.Libc } {
     run_curl_with(ctx, CURL_BIN, config, max_time_ms, stdout_cap)
+}
+
+priv fn curl_run_event(
+    ctx: cave.runtime.CallContext,
+    bin: str,
+    config: str,
+    max_time_ms: u64,
+    stdout_cap: u64,
+) -> CurlRun needs { std.sys.ProcSys, std.sys.Clock, cave.runtime.CancelState, std.sys.Env, cave.runtime.PosixFfi, std.os.Libc } {
+    let args = Vec.new<str>()
+    args.push("-q")
+    args.push("--silent")
+    args.push("--show-error")
+    args.push("--config")
+    args.push("-")
+    args.push("--proto")
+    args.push("=http,https")
+    args.push("--max-redirs")
+    args.push("0")
+    args.push("--globoff")
+    args.push("--path-as-is")
+    args.push("--dump-header")
+    args.push("/dev/stderr")
+    if max_time_ms > 0u64 {
+        args.push("--max-time")
+        args.push(format_seconds(max_time_ms))
+    }
+    let envp = cave.runtime.env_slice(curl_child_env())
+    let spawned = try {
+        std.Result<cave.runtime.SpawnPipes, std.sys.IoError>.Ok(cave.runtime.spawn_pipes(bin.clone(), args, "", envp, true)?)
+    } catch {
+        e => std.Result<cave.runtime.SpawnPipes, std.sys.IoError>.Err(e),
+    }
+    let child = match spawned {
+        .Ok(value) => value,
+        .Err(error) => {
+            let kind = match error {
+                std.sys.IoError { kind, path: _ } => kind,
+            }
+            return CurlRun {
+                exit_code: -1,
+                timed_out: false,
+                too_large: false,
+                spawn_not_found: kind is std.sys.IoKind.NotFound,
+            }
+        },
+    }
+
+    let pid = child.pid
+    let pidfd: i32 = match cave.runtime.pidfd_open_child(pid) {
+        .Some(fd) => fd,
+        .None => -1i32,
+    }
+    let stdin_fd = child.stdin_fd
+    let stdout_fd = child.stdout_fd
+    let stderr_fd = child.stderr_fd
+
+    let payload: Vec<u8> = std.bytes.of_str(config)
+    let payload_total = payload.len()
+    let payload_offset: u64 = 0u64
+    let stdin_closed = false
+
+    let out_cap = std.bytes.Bytes.with_capacity(CURL_CHUNK_BYTES)
+    let err_cap = std.bytes.Bytes.with_capacity(8192)
+    let out_buf = std.bytes.Bytes.zeroed(CURL_CHUNK_BYTES)
+    let err_buf = std.bytes.Bytes.zeroed(CURL_CHUNK_BYTES)
+
+    let start_ns = std.sys.Clock.now()
+    let deadline: Option<u64> = if max_time_ms > 0u64 {
+        .Some(start_ns + max_time_ms * 1000000u64)
+    } else {
+        .None
+    }
+    let cancel_deadline: Option<u64> = if ctx.kill_on_cancel && ctx.cancel_after_ms >= 0 {
+        .Some(start_ns + ctx.cancel_after_ms.to_u64() * 1000000u64)
+    } else {
+        .None
+    }
+
+    let timed_out = false
+    let too_large = false
+    let cancelled = false
+    let term_sent = false
+    let kill_sent = false
+    let term_deadline: Option<u64> = .None
+    let stdout_eof = false
+    let stderr_eof = false
+    let exited = false
+    let exit_value: std.sys.Exit = std.sys.Exit.Unknown
+    let write_failure = false
+    let backoff_ns = CURL_BACKOFF_INITIAL_NS
+    let out_open = stdout_fd
+    let err_open = stderr_fd
+
+    while !(exited && stdout_eof && stderr_eof) && !write_failure && !too_large {
+        let now = std.sys.Clock.now()
+        if !term_sent && !kill_sent {
+            let mut_expired = false
+            if deadline is .Some(d) && now >= d {
+                mut_expired = true
+            }
+            if cancel_deadline is .Some(d) && now >= d {
+                mut_expired = true
+            }
+            if cave.runtime.is_cancelled(ctx) {
+                cancelled = true
+                mut_expired = true
+            }
+            if mut_expired {
+                timed_out = deadline is .Some(d) && now >= d
+                curl_kill_group(pid, 15i32)
+                term_sent = true
+                term_deadline = .Some(now + 3000000000u64)
+            }
+        }
+        if term_sent && !kill_sent && term_deadline is .Some(d) && now >= d {
+            curl_kill_group(pid, 9i32)
+            kill_sent = true
+        }
+
+        let progress = false
+
+        if !stdin_closed && payload_offset < payload_total {
+            let can_write = true
+            while can_write && payload_offset < payload_total {
+                let slice = payload.view_of()[payload_offset..payload_total]
+                let wr = cave.runtime.fd_write_once(stdin_fd, slice)
+                if wr > 0i64 {
+                    payload_offset += wr.to_u64()
+                    progress = true
+                } else if wr == 0i64 || wr == -2i64 {
+                    can_write = false
+                } else if wr == -3i64 {
+                    payload_offset = payload_total
+                    can_write = false
+                    progress = true
+                } else {
+                    write_failure = true
+                    can_write = false
+                }
+            }
+        }
+        if !stdin_closed && payload_offset >= payload_total {
+            cave.runtime.fd_close(stdin_fd)
+            stdin_closed = true
+            progress = true
+        }
+        if write_failure || too_large {
+            break
+        }
+
+        if !stdout_eof && !too_large && out_open >= 0 {
+            let r = cave.runtime.fd_read_once(out_open, mut out_buf)
+            if r > 0i64 {
+                progress = true
+                let n = r.to_u64()
+                let room: u64 = if out_cap.len() >= stdout_cap { 0u64 } else { stdout_cap - out_cap.len() }
+                if n > room {
+                    if room > 0u64 {
+                        out_cap.push_bytes(out_buf.view_of()[0..room])
+                    }
+                    too_large = true
+                    curl_kill_group(pid, 9i32)
+                    kill_sent = true
+                } else {
+                    out_cap.push_bytes(out_buf.view_of()[0..n])
+                }
+            } else if r == 0i64 || r == -1i64 {
+                cave.runtime.fd_close(out_open)
+                out_open = -1i32
+                stdout_eof = true
+                progress = true
+            }
+        }
+        if !stderr_eof && !too_large && err_open >= 0 {
+            let r = cave.runtime.fd_read_once(err_open, mut err_buf)
+            if r > 0i64 {
+                progress = true
+                let n = r.to_u64()
+                let room: u64 = if err_cap.len() >= CURL_STDERR_CAP { 0u64 } else { CURL_STDERR_CAP - err_cap.len() }
+                let take: u64 = if n > room { room } else { n }
+                if take > 0u64 {
+                    err_cap.push_bytes(err_buf.view_of()[0..take])
+                }
+            } else if r == 0i64 || r == -1i64 {
+                cave.runtime.fd_close(err_open)
+                err_open = -1i32
+                stderr_eof = true
+                progress = true
+            }
+        }
+
+        let mut_wait: u64 = 18446744073709551615u64
+        if !term_sent && !kill_sent {
+            match deadline {
+                .Some(d) => {
+                    let rem = if d > now { d - now } else { 0u64 }
+                    if rem < mut_wait {
+                        mut_wait = rem
+                    }
+                },
+                .None => (),
+            }
+            if ctx.cancel_key != "" || ctx.kill_on_cancel {
+                if cave.runtime.CANCEL_POLL_NS < mut_wait {
+                    mut_wait = cave.runtime.CANCEL_POLL_NS
+                }
+                match cancel_deadline {
+                    .Some(d) => {
+                        let rem = if d > now { d - now } else { 0u64 }
+                        if rem < mut_wait {
+                            mut_wait = rem
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        if term_sent && !kill_sent && term_deadline is .Some(d) {
+            let rem = if d > now { d - now } else { 0u64 }
+            if rem < mut_wait {
+                mut_wait = rem
+            }
+        }
+        if pidfd < 0 {
+            let cap = if backoff_ns > CURL_BACKOFF_MAX_NS { CURL_BACKOFF_MAX_NS } else { backoff_ns }
+            if cap < mut_wait {
+                mut_wait = cap
+            }
+        }
+        let timeout_ms: i32 = if mut_wait == 18446744073709551615u64 {
+            -1i32
+        } else if mut_wait == 0u64 {
+            0i32
+        } else {
+            let ms = (mut_wait + 999999u64) / 1000000u64
+            if ms > 2147483647u64 { 2147483647i32 } else { ms.to_i32() }
+        }
+
+        let need_stdin = !stdin_closed && payload_offset < payload_total && stdin_fd >= 0
+        let fds: [cave.runtime.PollFdRaw; 4] = [
+            cave.runtime.PollFdRaw { fd: if !stdout_eof && !too_large { out_open } else { -1i32 }, events: cave.runtime.POLLIN, revents: 0i16 },
+            cave.runtime.PollFdRaw { fd: if !stderr_eof && !too_large { err_open } else { -1i32 }, events: cave.runtime.POLLIN, revents: 0i16 },
+            cave.runtime.PollFdRaw { fd: if !exited { pidfd } else { -1i32 }, events: cave.runtime.POLLIN, revents: 0i16 },
+            cave.runtime.PollFdRaw { fd: if need_stdin { stdin_fd } else { -1i32 }, events: cave.runtime.POLLOUT, revents: 0i16 },
+        ]
+        let polled = try {
+            std.Result<i32, std.os.Errno>.Ok(cave.runtime.PosixFfi.poll(mut fds, timeout_ms)?)
+        } catch {
+            std.os.Errno { code } => std.Result<i32, std.os.Errno>.Ok(0i32),
+        }
+        let ready: i32 = match polled {
+            .Ok(n) => if n > 0 { n } else { 0i32 },
+            .Err(_) => 0i32,
+        }
+        // A writable stdin pipe may have become ready; the write loop runs at
+        // the top of the next iteration, while readable pipes and the pidfd
+        // are handled here so the loop can observe exit promptly.
+        if ready > 0i32 {
+            if !exited && pidfd >= 0 && fds[2].revents != 0i16 {
+                match cave.runtime.proc_try_reap(pid.to_i32()) {
+                    .Some(value) => {
+                        exited = true
+                        exit_value = value
+                        progress = true
+                    },
+                    .None => (),
+                }
+            }
+        }
+        if !exited && pidfd < 0 {
+            match cave.runtime.proc_try_reap(pid.to_i32()) {
+                .Some(value) => {
+                    exited = true
+                    exit_value = value
+                    progress = true
+                },
+                .None => (),
+            }
+        }
+        if exited && pidfd >= 0 {
+            cave.runtime.fd_close(pidfd)
+            pidfd = -1i32
+        }
+        if progress {
+            backoff_ns = CURL_BACKOFF_INITIAL_NS
+        } else if pidfd < 0 {
+            backoff_ns = backoff_ns * 2u64
+            if backoff_ns > CURL_BACKOFF_MAX_NS {
+                backoff_ns = CURL_BACKOFF_MAX_NS
+            }
+        }
+    }
+
+    if !stdin_closed {
+        cave.runtime.fd_close(stdin_fd)
+        stdin_closed = true
+    }
+    if pidfd >= 0 {
+        cave.runtime.fd_close(pidfd)
+    }
+    if out_open >= 0 {
+        cave.runtime.fd_close(out_open)
+    }
+    if err_open >= 0 {
+        cave.runtime.fd_close(err_open)
+    }
+    if write_failure {
+        curl_kill_group(pid, 9i32)
+        if !exited {
+            let _ = cave.runtime.proc_reap_blocking(pid.to_i32())
+        }
+        return CurlRun { exit_code: -1, timed_out, too_large, cancelled }
+    }
+    if !exited {
+        exit_value = cave.runtime.proc_reap_blocking(pid.to_i32())
+    }
+    let exit_code: i64 = match exit_value {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        _ => -1i64,
+    }
+    CurlRun {
+        exit_code,
+        stdout: std.bytes.Bytes.into_vec(move out_cap),
+        stderr: std.bytes.Bytes.into_vec(move err_cap),
+        timed_out,
+        too_large,
+        cancelled,
+    }
 }
 
 /// run_curl with the executable named; tests use it to pin the missing-binary path.
@@ -75,7 +404,10 @@ pub fn run_curl_with(
     config: str,
     max_time_ms: u64,
     stdout_cap: u64,
-) -> CurlRun needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } {
+) -> CurlRun needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, cave.runtime.PosixFfi, std.os.Libc } {
+    if cave.runtime.pidfd_supported() {
+        return curl_run_event(ctx, bin, config, max_time_ms, stdout_cap)
+    }
     let cmd = std.sys.command(bin)
     std.sys.arg(mut cmd, "-q")
     std.sys.arg(mut cmd, "--silent")

@@ -355,6 +355,7 @@ fn run_tool_handle(
     std.sys.Process,
     std.sys.ProcSys,
     std.sys.Random,
+    std.os.Libc,
     std.sys.Stdio,
 } fails { cave.runtime.RuntimeError } {
     match name {
@@ -421,6 +422,7 @@ fn disp_observe(
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Random,
+    std.os.Libc,
     std.sys.Stdio,
 } {
     // Exact early exits of Go's ObserveToolCall before any work or allocation.
@@ -491,6 +493,7 @@ pub fn call_tool(
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } fails { CallError } {
     call_tool_with_env_state(ctx, name, args, state, partial, !partial.has_call)?
 }
@@ -527,6 +530,7 @@ pub fn call_tool_with_env_state(
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } fails { CallError } {
     defer cave.compression.save_pending_stats()
     call_tool_inner(ctx, name, args, partial, state, env_omitted)?
@@ -564,6 +568,7 @@ pub fn call_tool_server(
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } fails { CallError } {
     call_tool_inner(ctx, name, args, partial, state, env_omitted)?
 }
@@ -598,6 +603,7 @@ pub fn call_tool_go(
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } fails { CallError } {
     call_tool_with_env_state(ctx, name, args, state, partial, !partial.has_call)?
 }
@@ -632,6 +638,7 @@ pub fn call_tool_default(
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } fails { CallError } {
     let state = if args.is_null() { ArgsState.Undefined } else { ArgsState.Present }
     call_tool_with_env_state(ctx, name, args, state, partial, !partial.has_call)?
@@ -667,6 +674,7 @@ fn call_tool_inner(
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } fails { CallError } {
     let call = resolve_call_context(partial, env_omitted)
     let ns = if call.session_namespace != "" { call.session_namespace.clone() } else { call.client_id.clone() }

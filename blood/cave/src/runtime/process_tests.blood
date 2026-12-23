@@ -40,7 +40,7 @@ test "process signal table and default shell" {
 }
 
 test "process run_command capture, caps, env, timeout, errors" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, CancelState.Live } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, CancelState.Live, cave.runtime.Posix, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("rt-proc")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -143,5 +143,142 @@ test "process background handle on_close replay and kill process group" {
         let mut_c: Option<i64> = .Some(99)
         rt_bg_on_close_impl(mut h3, { code, sig => { mut_c = code; let _ = sig } })
         assert mut_c is .None
+    }
+}
+
+priv fn pt_fd_count() -> u64 needs { std.os.Libc } {
+    match (try { std.Result<Vec<std.sys.DirEntry>, std.os.Errno>.Ok(std.os.list_dir("/proc/self/fd")?) } catch { std.os.Errno { .. } => std.Result<Vec<std.sys.DirEntry>, std.os.Errno>.Err(std.os.Errno { code: 0 }) }) {
+        .Ok(entries) => entries.len(),
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn pt_child_pid(ctx: CallContext, i: i64) -> i64 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, CancelState, PosixFfi, std.os.Libc } {
+    let command = "echo $$$$"
+    let result = try {
+        std.Result<RunCommandResult, RuntimeError>.Ok(rt_run_command_impl(ctx, command, RunCommandOptions { timeout: 5000 })?)
+    } catch {
+        RuntimeError { .. } => std.Result<RunCommandResult, RuntimeError>.Err(RuntimeError { message: "spawn failed" }),
+    }
+    let _ = i
+    match result {
+        .Ok(r) => {
+            pt_parse_pid(r.stdout.clone())
+        },
+        .Err(_) => -2i64,
+    }
+}
+
+priv fn pt_parse_pid(text: str) -> i64 {
+    let bytes: [u8] = text
+    let value: i64 = 0
+    let digits: i64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 48u8 && b <= 57u8 {
+            value = value * 10i64 + (b - 48u8).to_i64()
+            digits += 1i64
+        }
+    }
+    if digits == 0i64 { -1i64 } else { value }
+}
+
+test "process event wait sees exit promptly and handles a pipe held by a grandchild" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, CancelState.Live, cave.runtime.Posix, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("rt-proc-event")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let env = Map.new<str, str>()
+        env.insert("PATH", "/usr/bin:/bin")
+        let ctx = CallContext { cwd: base.clone(), env: env.clone(), has_call: true }
+
+        // Exit is observed promptly: median of many short runs must stay far
+        // below a fixed-sleep wait budget.
+        let samples = Vec.new<u64>()
+        for _ in 0..31 {
+            let started = std.sys.Clock.now()
+            let r = rt_run_command_impl(ctx, "true", RunCommandOptions { timeout: 5000, cwd: base.clone() })?
+            assert r.exit_code == .Some(0)
+            samples.push(std.sys.Clock.now() - started)
+        }
+        samples.sort()
+        let median = samples[15]
+        assert median < 100000000u64
+
+        // A grandchild that keeps stdout open past the shell's exit must not
+        // hide the timeout; the whole process group is killed.
+        let marker = std.path.join(base, "grandchild.pid")
+        let command = "(sleep 5) & echo $! > '${marker}'; echo done; exit 0"
+        let started = std.sys.Clock.now()
+        let r = rt_run_command_impl(ctx, command, RunCommandOptions {
+            timeout: 200,
+            force_kill_after_ms: 300,
+            cwd: base.clone(),
+        })?
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1000000u64
+        assert r.timed_out
+        assert elapsed_ms < 2500u64
+        let pid_text = std.sys.Fs.read_text(marker.clone())?
+        let pid = pt_parse_pid(pid_text)
+        assert pid > 0i64
+        let waited_ms: u64 = 0u64
+        while rt_is_process_alive_impl(pid) && waited_ms < 1000u64 {
+            std.sys.Clock.sleep(std.time.nanos(10000000u64))
+            waited_ms += 10u64
+        }
+        assert !rt_is_process_alive_impl(pid)
+    }
+}
+
+test "process 200 parallel children leave no file descriptors or zombies" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.os.Libc,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.SystemStdio,
+        std.tasks.PoolTasks,
+        cave.runtime.CancelState.Live,
+        cave.runtime.Posix,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("rt-proc-par")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let env = Map.new<str, str>()
+        env.insert("PATH", "/usr/bin:/bin")
+        let ctx = CallContext { cwd: base.clone(), env, has_call: true }
+        let before = pt_fd_count()
+        let pids = scope {
+            let tasks = std.Vec.new_linear<std.tasks.Task<i64, std.tasks.NoError>>()
+            for i in 0..200i64 {
+                let t = fork { pt_child_pid(ctx.clone(), i) }
+                tasks.push_linear(move t)
+            }
+            let out = Vec.new<i64>()
+            for t in move tasks {
+                out.push(std.tasks.Task.join_ok(move t))
+            }
+            out
+        }
+        assert pids.len() == 200u64
+        for i in 0..pids.len() {
+            let pid = pids[i]
+            assert pid > 0i64
+            assert !rt_is_process_alive_impl(pid)
+            // A reaped child returns ECHILD; a zombie would still be waitable.
+            let status = std.sys.SpawnStatus { value: 0i32 }
+            let waited = try { std.Result<i32, std.os.Errno>.Ok(std.sys.ProcSys.wait(pid.to_i32(), mut status, std.sys.WNOHANG)?) } catch {
+                std.os.Errno { code } => std.Result<i32, std.os.Errno>.Err(std.os.Errno { code }),
+            }
+            match waited {
+                .Ok(v) => assert v <= 0i32,
+                .Err(e) => assert e.code == std.os.ECHILD,
+            }
+        }
+        let after = pt_fd_count()
+        assert after == before
     }
 }

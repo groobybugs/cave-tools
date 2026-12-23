@@ -12,6 +12,8 @@ pub fn main() -> u8 needs {
     std.sys.Stdio,
     std.sys.Process,
     std.sys.ProcSys,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
 } {
     provide {
         cave.compression.StatsState.Live,
@@ -26,6 +28,8 @@ pub fn main() -> u8 needs {
         std.sys.SystemStdio,
         std.sys.SystemProcess,
         std.sys.ProcSys,
+        cave.runtime.Posix,
+        std.os.Libc,
     } {
         return cave.compression.stats_probe_main()
     }

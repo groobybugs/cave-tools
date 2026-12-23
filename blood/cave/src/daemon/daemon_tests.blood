@@ -1188,7 +1188,7 @@ test "daemon run_command live cancellation via CancelState cancel_key" {
     provide {
         std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
         std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio, cave.runtime.CancelState.Live,
-        std.tasks.PoolTasks,
+        std.tasks.PoolTasks, cave.runtime.Posix,
     } {
         let bg = cave.runtime.CallContext { has_call: false, env: Map.new<str, str>() }
         let r = provide { std.sys.Env.Snapshot } {
@@ -1886,4 +1886,3 @@ test "daemon poll timeout is zero while calls are queued" {
     assert t >= 0i32
     assert t <= 50i32
 }
-
