@@ -1,0 +1,519 @@
+namespace cave.types
+
+// Content block shapes shared by cave-tools tools (go/internal/types/types.go).
+// Encoders match Go encoding/json with SetEscapeHTML(false).
+
+pub struct TextContent {
+    pub text: str,
+    pub r#type: str = "text",
+}
+
+pub struct ImageContent {
+    pub data: str,
+    pub mime_type: str,
+    pub r#type: str = "image",
+}
+
+pub struct Resource {
+    pub uri: str,
+    pub mime_type: str,
+    pub blob: str,
+}
+
+pub struct ResourceContent {
+    pub resource: Resource,
+    pub r#type: str = "resource",
+}
+
+pub enum Content {
+    Text(TextContent),
+    Image(ImageContent),
+    Resource(ResourceContent),
+}
+
+pub struct ToolResult {
+    pub content: Vec<Content>,
+    pub is_error: bool = false,
+    pub meta: std.json.Value = .Null,
+}
+
+pub fn text(text: str) -> TextContent {
+    TextContent { text: text.clone(), r#type: "text" }
+}
+
+pub fn image(data: str, mime_type: str) -> ImageContent {
+    ImageContent { data: data.clone(), mime_type: mime_type.clone(), r#type: "image" }
+}
+
+pub fn resource_block(uri: str, mime_type: str, blob: str) -> ResourceContent {
+    ResourceContent {
+        resource: Resource { uri: uri.clone(), mime_type: mime_type.clone(), blob: blob.clone() },
+        r#type: "resource",
+    }
+}
+
+pub fn ToolResult.is_empty_meta(r: ToolResult) -> bool {
+    match r.meta {
+        .Null => true,
+        .Object { keys, .. } => keys.len() == 0,
+        _ => false,
+    }
+}
+
+// push_hex4 appends four lowercase hex digits for x <= 0xffff.
+// push_json_str_opts writes s as a Go encoding/json string value.
+// Go always escapes U+2028/U+2029 and escapes <>& only when escape_html is true.
+pub fn push_json_str_opts(mut out: std.bytes.Bytes, s: str, escape_html: bool) {
+    out.push_byte(0x22u8)
+    let b = str_bytes(s)
+    let n = b.len()
+    let mut_i = 0u64
+    while mut_i < n {
+        let c = b[mut_i]
+        if c == 0x22u8 {
+            out.push_bytes(b"\\\"")
+        } else if c == 0x5cu8 {
+            out.push_bytes(b"\\\\")
+        } else if c == 0x08u8 {
+            out.push_bytes(b"\\b")
+        } else if c == 0x0cu8 {
+            out.push_bytes(b"\\f")
+        } else if c == 0x0au8 {
+            out.push_bytes(b"\\n")
+        } else if c == 0x0du8 {
+            out.push_bytes(b"\\r")
+        } else if c == 0x09u8 {
+            out.push_bytes(b"\\t")
+        } else if c < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(c >> 4u8))
+            out.push_byte(hex_digit(c & 15u8))
+        } else if escape_html && c == 0x3cu8 {
+            out.push_str("\\u003c")
+        } else if escape_html && c == 0x3eu8 {
+            out.push_str("\\u003e")
+        } else if escape_html && c == 0x26u8 {
+            out.push_str("\\u0026")
+        } else if c == 0xe2u8 && mut_i + 2u64 < n && b[mut_i + 1u64] == 0x80u8 && (b[mut_i + 2u64] & 0xfeu8) == 0xa8u8 {
+            if b[mut_i + 2u64] == 0xa8u8 {
+                out.push_str("\\u2028")
+            } else {
+                out.push_str("\\u2029")
+            }
+            mut_i = mut_i + 2u64
+        } else {
+            out.push_byte(c)
+        }
+        mut_i = mut_i + 1u64
+    }
+    out.push_byte(0x22u8)
+}
+
+fn str_bytes(s: str) -> [u8] {
+    s
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 0x30u8 + v } else { 0x61u8 + (v - 10u8) }
+}
+
+pub fn push_go_json_str(mut out: std.bytes.Bytes, s: str) {
+    push_json_str_opts(mut out, s, false)
+}
+
+pub fn quote_go_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    push_go_json_str(mut out, s)
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+// go_float_parts parses Blood's Ryu shortest output into digits and decimal point position.
+fn go_float_parts(x: f64) -> (bool, str, i64) {
+    let raw = ""
+    std.text.push_f64_shortest_compact(mut raw, x)
+    let neg = raw.byte(0) == 0x2du8
+    let start = if neg { 1u64 } else { 0u64 }
+    let n = raw.len()
+    let mut_e = n
+    let mut_dot = n
+    let mut_i = start
+    while mut_i < n {
+        let c = raw.byte(mut_i)
+        if c == 0x65u8 || c == 0x45u8 {
+            mut_e = mut_i
+            break
+        }
+        if c == 0x2eu8 {
+            mut_dot = mut_i
+        }
+        mut_i = mut_i + 1u64
+    }
+    let int_len: i64 = if mut_dot < mut_e { (mut_dot - start).to_i64() } else { (mut_e - start).to_i64() }
+    let exp10: i64 = if mut_e < n { std.num.parse_i64(raw[mut_e + 1u64..]) ?? 0i64 } else { 0i64 }
+    let digits_buf = std.bytes.Bytes.with_capacity(mut_e - start)
+    for j in start..mut_e {
+        let c = raw.byte(j)
+        if c != 0x2eu8 { digits_buf.push_byte(c) }
+    }
+    let digits_raw = std.bytes.to_str(digits_buf.view_of()) ?? ""
+    let mut_p: i64 = int_len + exp10
+    let db = str_bytes(digits_raw)
+    let mut_first = 0u64
+    while mut_first < db.len() && db[mut_first] == 0x30u8 {
+        mut_first = mut_first + 1u64
+        mut_p = mut_p - 1i64
+    }
+    let mut_last = db.len()
+    while mut_last > mut_first && db[mut_last - 1u64] == 0x30u8 {
+        mut_last = mut_last - 1u64
+    }
+    let digits_buf2 = std.bytes.Bytes.with_capacity(mut_last - mut_first)
+    for j in mut_first..mut_last {
+        digits_buf2.push_byte(db[j])
+    }
+    let digits = std.bytes.to_str(digits_buf2.view_of()) ?? ""
+    (neg, digits, mut_p)
+}
+
+// format_go_float formats a finite float64 like Go encoding/json (ES6 cutoffs).
+pub fn format_go_float(x: f64) -> str {
+    if x != x || x - x != 0.0 {
+        return "null"
+    }
+    if x == 0.0 {
+        let raw = ""
+        std.text.push_f64_shortest_compact(mut raw, x)
+        if raw.starts_with("-") { return "-0" }
+        return "0"
+    }
+    let (neg, digits, p) = go_float_parts(x)
+    let abs = if x < 0.0 { 0.0 - x } else { x }
+    let out = std.bytes.Bytes.with_capacity(32)
+    if neg { out.push_byte(0x2du8) }
+    if abs < 1e-6 || abs >= 1e21 {
+        // d[.ddd]e(+|-)N with no padded exponent zeros
+        out.push_byte(digits.byte(0))
+        if digits.len() > 1u64 {
+            out.push_byte(0x2eu8)
+            out.push_bytes(str_bytes(digits)[1..])
+        }
+        out.push_byte(0x65u8)
+        let exp_val: i64 = p - 1i64
+        if exp_val < 0i64 {
+            out.push_byte(0x2du8)
+            out.push_i64(0i64 - exp_val)
+        } else {
+            out.push_byte(0x2bu8)
+            out.push_i64(exp_val)
+        }
+    } else if p <= 0i64 {
+        out.push_str("0.")
+        let mut_k = 0i64
+        while mut_k < 0i64 - p {
+            out.push_byte(0x30u8)
+            mut_k = mut_k + 1i64
+        }
+        out.push_str(digits)
+    } else if p >= digits.len().to_i64() {
+        out.push_str(digits)
+        let mut_k = digits.len().to_i64()
+        while mut_k < p {
+            out.push_byte(0x30u8)
+            mut_k = mut_k + 1i64
+        }
+    } else {
+        let pu = p.to_u64()
+        out.push_str(digits[0..pu])
+        out.push_byte(0x2eu8)
+        out.push_str(digits[pu..])
+    }
+    std.bytes.to_str(out.view_of()) ?? "0"
+}
+
+// js_number_string mirrors ECMAScript Number::toString(10) for sessionID coercion.
+pub fn js_number_string(value: f64) -> str {
+    if value != value { return "NaN" }
+    if value - value != 0.0 {
+        if value > 0.0 { return "Infinity" }
+        return "-Infinity"
+    }
+    if value == 0.0 { return "0" }
+    format_go_float(value)
+}
+
+// compact_raw_json validates raw as one JSON document and compacts whitespace outside strings.
+// When escape_html is true it mirrors Go appendCompact with escape=true (used by json.Marshal).
+pub fn compact_raw_json_into(mut out: std.bytes.Bytes, raw: str, escape_html: bool) -> bool {
+    let bytes = std.bytes.of_str(raw)
+    let opts = std.json.ParseOptions { max_depth: 10000u64, surrogates: .Replace }
+    let doc_opt: std.Option<std.json.Doc> = try {
+        std.Option.Some(std.json.Doc.parse_bytes_with(bytes, opts)?)
+    } catch {
+        std.json.Bad { .. } => std.Option.None,
+    }
+    if doc_opt.is_none() {
+        return false
+    }
+    let b = str_bytes(raw)
+    let n = b.len()
+    let in_string = false
+    let escaped = false
+    let i = 0u64
+    while i < n {
+        let c = b[i]
+        if in_string {
+            if escaped {
+                out.push_byte(c)
+                escaped = false
+            } else if c == 0x5cu8 {
+                out.push_byte(c)
+                escaped = true
+            } else if c == 0x22u8 {
+                out.push_byte(c)
+                in_string = false
+            } else if escape_html && (c == 0x3cu8 || c == 0x3eu8 || c == 0x26u8) {
+                if c == 0x3cu8 { out.push_str("\\u003c") } else if c == 0x3eu8 { out.push_str("\\u003e") } else { out.push_str("\\u0026") }
+            } else if escape_html && c == 0xe2u8 && i + 2u64 < n && b[i + 1u64] == 0x80u8 && (b[i + 2u64] & 0xfeu8) == 0xa8u8 {
+                if b[i + 2u64] == 0xa8u8 { out.push_str("\\u2028") } else { out.push_str("\\u2029") }
+                i = i + 2u64
+            } else {
+                out.push_byte(c)
+            }
+        } else {
+            if c == 0x22u8 {
+                in_string = true
+                out.push_byte(c)
+            } else if c != 0x20u8 && c != 0x09u8 && c != 0x0au8 && c != 0x0du8 {
+                out.push_byte(c)
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn compact_raw_json(raw: str, escape_html: bool) -> std.Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    if !compact_raw_json_into(mut out, raw, escape_html) {
+        return .None
+    }
+    std.Option.Some(std.bytes.to_str(out.view_of()) ?? "")
+}
+
+fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+// push_value_go writes std.json.Value with Go map-style semantics: sorted keys,
+// last duplicate key wins, float64 numbers, and string escaping per escape_html.
+pub fn push_value_go(mut out: std.bytes.Bytes, v: std.json.Value, escape_html: bool) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => {
+            if value { out.push_str("true") } else { out.push_str("false") }
+        },
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text) ?? (0.0 / 0.0)
+            if f != f || f - f != 0.0 {
+                out.push_str("null")
+            } else {
+                out.push_str(format_go_float(f))
+            }
+        },
+        .Str { value } => push_json_str_opts(mut out, value, escape_html),
+        .List { items } => {
+            out.push_byte(0x5bu8)
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_byte(0x2cu8) }
+                push_value_go(mut out, items[i], escape_html)
+            }
+            out.push_byte(0x5du8)
+        },
+        .Object { keys, values } => {
+            let n = keys.len()
+            let idxs = Vec.with_capacity<u64>(n)
+            for i in 0..n {
+                idxs.push(i)
+            }
+            idxs.sort_by { (a: u64, b: u64) -> std.Ordering =>
+                let ka = keys[a]
+                let kb = keys[b]
+                if ka < kb { .Less } else if ka > kb { .Greater } else { cmp_u64(a, b) }
+            }
+            out.push_byte(0x7bu8)
+            let wrote = false
+            let i = 0u64
+            while i < idxs.len() {
+                let j = i + 1u64
+                while j < idxs.len() && keys[idxs[j]] == keys[idxs[i]] {
+                    j = j + 1u64
+                }
+                let chosen = idxs[j - 1u64]
+                if wrote { out.push_byte(0x2cu8) }
+                wrote = true
+                push_go_json_str(mut out, keys[chosen])
+                out.push_byte(0x3au8)
+                push_value_go(mut out, values[chosen], escape_html)
+                i = j
+            }
+            out.push_byte(0x7du8)
+        },
+    }
+}
+
+// nonfinite_go_json_error returns Go encoding/json's unsupported-value error
+// for the first non-finite float64 in v's marshal order, or "" when encodable.
+pub fn nonfinite_go_json_error(v: std.json.Value) -> str {
+    match v {
+        .Null => "",
+        .Bool { .. } => "",
+        .Str { .. } => "",
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text) ?? (0.0 / 0.0)
+            if f != f { return "json: unsupported value: NaN" }
+            if f - f != 0.0 {
+                if f > 0.0 { return "json: unsupported value: +Inf" }
+                return "json: unsupported value: -Inf"
+            }
+            ""
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let e = nonfinite_go_json_error(items[i])
+                if e != "" { return e }
+            }
+            ""
+        },
+        .Object { keys, values } => {
+            let n = keys.len()
+            let idxs = Vec.with_capacity<u64>(n)
+            for i in 0..n { idxs.push(i) }
+            idxs.sort_by { (a: u64, b: u64) -> std.Ordering =>
+                let ka = keys[a]
+                let kb = keys[b]
+                if ka < kb { .Less } else if ka > kb { .Greater } else { cmp_u64(a, b) }
+            }
+            let i = 0u64
+            while i < idxs.len() {
+                let j = i + 1u64
+                while j < idxs.len() && keys[idxs[j]] == keys[idxs[i]] { j = j + 1u64 }
+                let chosen = idxs[j - 1u64]
+                let e = nonfinite_go_json_error(values[chosen])
+                if e != "" { return e }
+                i = j
+            }
+            ""
+        },
+    }
+}
+
+pub fn value_go_json(v: std.json.Value, escape_html: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    push_value_go(mut out, v, escape_html)
+    std.bytes.to_str(out.view_of()) ?? "null"
+}
+
+fn push_content(mut out: std.bytes.Bytes, c: Content, escape_html: bool) {
+    match c {
+        .Text(t) => {
+            out.push_str("{\"type\":\"text\",\"text\":")
+            push_json_str_opts(mut out, t.text, escape_html)
+            out.push_byte(0x7du8)
+        },
+        .Image(im) => {
+            out.push_str("{\"type\":\"image\",\"data\":")
+            push_json_str_opts(mut out, im.data, escape_html)
+            out.push_str(",\"mimeType\":")
+            push_json_str_opts(mut out, im.mime_type, escape_html)
+            out.push_byte(0x7du8)
+        },
+        .Resource(rc) => {
+            out.push_str("{\"type\":\"resource\",\"resource\":{\"uri\":")
+            push_json_str_opts(mut out, rc.resource.uri, escape_html)
+            out.push_str(",\"mimeType\":")
+            push_json_str_opts(mut out, rc.resource.mime_type, escape_html)
+            out.push_str(",\"blob\":")
+            push_json_str_opts(mut out, rc.resource.blob, escape_html)
+            out.push_str("}}")
+        },
+    }
+}
+
+// encode_tool_result mirrors Go json.Marshal(ToolResult) (HTML-escaped).
+// Use encode_tool_result_no_escape for Go mcpToolCallResult (SetEscapeHTML(false)).
+pub fn encode_tool_result_opts(r: ToolResult, escape_html: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"content\":[")
+    for i in 0..r.content.len() {
+        if i > 0u64 { out.push_byte(0x2cu8) }
+        push_content(mut out, r.content[i], escape_html)
+    }
+    out.push_byte(0x5du8)
+    if r.is_error {
+        out.push_str(",\"isError\":true")
+    }
+    if !r.is_empty_meta() {
+        out.push_str(",\"_meta\":")
+        push_value_go(mut out, r.meta, escape_html)
+    }
+    out.push_byte(0x7du8)
+    std.bytes.to_str(out.view_of()) ?? "{}"
+}
+
+priv fn encode_tool_result(r: ToolResult) -> str {
+    encode_tool_result_opts(r, true)
+}
+
+// encode_mcp_call_result mirrors go/internal/server mcpToolCallResult.MarshalJSON with
+// merged meta (resultType when non-empty, content, isError omitempty, _meta map omitempty).
+pub fn encode_mcp_call_result(r: ToolResult, result_type: str, meta: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_byte(0x7bu8)
+    if result_type != "" {
+        out.push_str("\"resultType\":")
+        push_go_json_str(mut out, result_type)
+        out.push_byte(0x2cu8)
+    }
+    out.push_str("\"content\":[")
+    for i in 0..r.content.len() {
+        if i > 0u64 { out.push_byte(0x2cu8) }
+        push_content(mut out, r.content[i], false)
+    }
+    out.push_byte(0x5du8)
+    if r.is_error {
+        out.push_str(",\"isError\":true")
+    }
+    let has_meta = match meta {
+        .Null => false,
+        .Object { keys, .. } => keys.len() > 0u64,
+        _ => false,
+    }
+    if has_meta {
+        out.push_str(",\"_meta\":")
+        push_value_go(mut out, meta, false)
+    }
+    out.push_byte(0x7du8)
+    std.bytes.to_str(out.view_of()) ?? "{}"
+}
+
+// merge_server_info_meta builds Meta with MetaKeyServerInfo added unless already present.
+pub fn merge_server_info_meta(meta: std.json.Value, server_name: str, version: str, add_server_info: bool) -> std.json.Value {
+    let ob = std.json.object()
+    let has_si = false
+    match meta {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "io.modelcontextprotocol/serverInfo" { has_si = true }
+                ob.push(keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => (),
+    }
+    if add_server_info && !has_si {
+        let si = std.json.object()
+        si.push("name", std.json.Value.Str { value: server_name.clone() })
+        si.push("version", std.json.Value.Str { value: version.clone() })
+        ob.push("io.modelcontextprotocol/serverInfo", si.finish())
+    }
+    ob.finish()
+}

@@ -58,6 +58,23 @@ runs per call: compile each pattern once, on first use, inside the package's ser
 A probe file may hold only `main`; put the probe's other code in
 `src/<pkg>/<name>_probe.blood`.
 
+## Tool modules
+
+Each tool lives in `src/tools/<tool>/`, namespace `cave.tools.<tool>`, with `<tool>`
+spelled as its Go package directory. It exposes exactly two entry points, which the
+server, daemon and CLI call through a `match` on the tool name:
+
+    pub fn definition() -> cave.types.ToolDefinition
+    pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+        needs { ... } fails { cave.runtime.RuntimeError }
+
+`handle` fails where the Go handler returns an error, and returns a result with
+`is_error` where Go does. `definition` holds the same name, description, annotations
+and schema JSON as Go. Shared result types are in `src/types`.
+
+Never start a child task that takes a file lock while its parent holds one: held locks
+are tracked per task, so the child would wait for the parent forever.
+
 ## Proving parity
 
 Each lane has a probe, `blood/cave/probes/<lane>.blood`: a small program that reads

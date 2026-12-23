@@ -1,0 +1,62 @@
+namespace cave.types
+
+// ToolDefinition mirrors go/internal/types/tool.go plus optional _meta passthrough.
+// annotations and input_schema hold raw JSON text; empty input_schema encodes as null
+// like a nil json.RawMessage. meta encodes as _meta when non-null and non-empty.
+
+pub struct ToolDefinition {
+    pub name: str,
+    pub input_schema: str = "",
+    pub description: str = "",
+    pub annotations: str = "",
+    pub meta: std.json.Value = .Null,
+}
+
+// push_tool_definition writes fields in Go's (name, annotations, description, inputSchema)
+// order, followed by _meta when set. Raw JSON is compacted like encoding/json RawMessage.
+pub fn push_tool_definition(mut out: std.bytes.Bytes, t: ToolDefinition) -> bool {
+    out.push_str("{\"name\":")
+    push_go_json_str(mut out, t.name)
+    if t.annotations != "" {
+        let compacted = compact_raw_json(t.annotations, false)
+        match compacted {
+            .Some(c) => {
+                out.push_str(",\"annotations\":")
+                out.push_str(c)
+            },
+            .None => return false,
+        }
+    }
+    if t.description != "" {
+        out.push_str(",\"description\":")
+        push_go_json_str(mut out, t.description)
+    }
+    out.push_str(",\"inputSchema\":")
+    if t.input_schema == "" {
+        out.push_str("null")
+    } else {
+        match compact_raw_json(t.input_schema, false) {
+            .Some(c) => out.push_str(c),
+            .None => return false,
+        }
+    }
+    let has_meta = match t.meta {
+        .Null => false,
+        .Object { keys, .. } => keys.len() > 0,
+        _ => true,
+    }
+    if has_meta {
+        out.push_str(",\"_meta\":")
+        push_value_go(mut out, t.meta, false)
+    }
+    out.push_byte(0x7du8)
+    true
+}
+
+priv fn tool_definition_json(t: ToolDefinition) -> std.Option<str> {
+    let out = std.bytes.Bytes.with_capacity(t.input_schema.len() + t.annotations.len() + 128u64)
+    if !push_tool_definition(mut out, t) {
+        return .None
+    }
+    std.Option.Some(std.bytes.to_str(out.view_of()) ?? "")
+}
