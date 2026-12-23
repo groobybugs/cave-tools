@@ -51,6 +51,10 @@ declare it in `needs`. The service must be `shareable` or it cannot be used from
 
 A `fork` result is linear: consume it with `std.tasks.Task.join` or `join_ok`.
 
+Compiled regexes are shared state too. `cave.jsre.compile` costs about 170 us per
+pattern (Go: 5 us) while matching is fast, so never compile inside a function that
+runs per call: compile each pattern once, on first use, inside the package's service.
+
 A probe file may hold only `main`; put the probe's other code in
 `src/<pkg>/<name>_probe.blood`.
 
