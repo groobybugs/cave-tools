@@ -5,6 +5,39 @@ namespace cave.daemon
 pub const DAEMON_BACKEND_FIXTURE: i64 = 0
 pub const DAEMON_BACKEND_REAL: i64 = 1
 
+// DaemonLauncher is the small seam the CLI holds for `daemon start`: the CLI
+// layer does not itself take the whole daemon server's service set. Live is
+// wired by the production entry (which provides Tasks, Signals and the
+// dispatcher services); None keeps a test or a client-only build honest.
+pub service DaemonLauncher {
+    fn start(ctx: cave.runtime.CallContext) -> () fails { DaemonError }
+}
+
+pub layer DaemonLauncher.None: DaemonLauncher {
+    fn start(ctx: cave.runtime.CallContext) -> () fails { DaemonError } {
+        let _ = ctx
+        fail DaemonError { message: "daemon not linked" }
+    }
+}
+
+pub layer DaemonLauncher.Live: DaemonLauncher needs {
+    DaemonState, cave.runtime.CancelState, cave.runtime.Posix,
+    cave.compression.StatsState, cave.compression.StatsRegex,
+    cave.compression.State, cave.compression.StructuredState,
+    cave.compression.Snapshots, cave.runtime.ReadRegistry,
+    cave.tools.bash.BashRegex, cave.tools.bashstatus.Regexes,
+    cave.runtime.FileMutation, cave.runtime.ProgressState,
+    cave.runtime.ToolErrorsState, cave.web.WebRx, std.sys.Random,
+    std.sys.Env, std.sys.Stdio, cave.storage.StorageState,
+    cave.runtime.JobPids, std.sys.Fs, std.sys.FsSys, std.sys.Process,
+    std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.tasks.Tasks,
+    std.sys.Signals,
+} {
+    fn start(ctx: cave.runtime.CallContext) -> () fails { DaemonError } {
+        start_daemon(ctx, cave.server.all_tools(), DAEMON_BACKEND_REAL)?
+    }
+}
+
 // real_tool_definitions is the production tool list: the whole 17-tool registry in
 // tools/list publication order, exactly what Go's daemon.StartDaemon receives as
 // server.AllTools.

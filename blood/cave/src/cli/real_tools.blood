@@ -33,7 +33,7 @@ pub layer CliHost.RealTools: CliHost needs {
     cave.runtime.CancelState, cave.runtime.ProgressState, cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes, cave.runtime.FileMutation,
     cave.runtime.JobPids, cave.storage.StorageState, cave.web.WebRx,
-    cave.daemon.DaemonClients, std.os.Libc,
+    cave.daemon.DaemonClients, cave.daemon.DaemonLauncher, std.os.Libc,
 } {
     fn tool_names() -> Vec<str> {
         cave.server.tool_names()
@@ -71,11 +71,13 @@ pub layer CliHost.RealTools: CliHost needs {
         }
     }
     // startDaemonRuntime: Go runs daemon.StartDaemon(ctx, server.AllTools, server.CallTool)
-    // in this process. That needs std.tasks.Tasks at the CLI root (the daemon forks a
-    // connection reader and tool workers), and cave.main provides only cave.runtime.Posix;
-    // src/main.blood is outside this lane. The gap is reported instead of pretending.
+    // in this process; the production entry wires DaemonLauncher.Live.
     fn start_daemon() fails { CliError } {
-        fail CliError.Failed { message: "daemon start is not wired: the daemon server needs std.tasks.Tasks at the CLI root" }
+        try {
+            cave.daemon.DaemonLauncher.start(cave.runtime.background_context())?
+        } catch {
+            e => fail CliError.Failed { message: e.message },
+        }
     }
     fn daemon_stop() -> DaemonControl fails { CliError } {
         try {

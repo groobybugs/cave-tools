@@ -94,7 +94,8 @@ pub fn start_daemon(ctx: cave.runtime.CallContext, tools: Vec<cave.types.ToolDef
                 call_tasks.push_linear(ct)
                 call_slots.push(pslot)
             }
-            let step = daemon_loop_step(server_id, listener, wake_raw, log_path, ctx_deadline_ns, check_ctx_cancel, 50i32, mut conn_tasks, mut conn_slots)
+            let busy = DaemonState.pending_len(server_id) > 0u64
+            let step = daemon_loop_step(server_id, listener, wake_raw, log_path, ctx_deadline_ns, check_ctx_cancel, 50i32, busy, mut conn_tasks, mut conn_slots)
             if step.0 != 0i32 {
                 err_text = step.2
                 break
@@ -186,7 +187,8 @@ fn start_daemon_inproc(tools: Vec<cave.types.ToolDefinition>, backend: i64, ctx:
                 call_tasks.push_linear(ct)
                 call_slots.push(pslot)
             }
-            let step = daemon_loop_step(server_id, listener, wake_raw, log_path, ctx_deadline_ns, check_ctx_cancel, -1i32, mut conn_tasks, mut conn_slots)
+            let busy = DaemonState.pending_len(server_id) > 0u64
+            let step = daemon_loop_step(server_id, listener, wake_raw, log_path, ctx_deadline_ns, check_ctx_cancel, -1i32, busy, mut conn_tasks, mut conn_slots)
             if step.0 != 0i32 {
                 err_text = step.2
                 break
@@ -311,7 +313,12 @@ fn daemon_open_listening_server(move tools: Vec<cave.types.ToolDefinition>) -> O
 // idle or context deadline, capped by cap_ms (>= 0) so a signal-aware daemon
 // still checks its signal watcher even though a blocked signal cannot
 // interrupt poll(2).
-fn daemon_poll_timeout_ms(ctx_deadline_ns: u64, check_ctx_cancel: bool, st: ServerStatusView, cap_ms: i32) -> i32 {
+fn daemon_poll_timeout_ms(ctx_deadline_ns: u64, check_ctx_cancel: bool, st: ServerStatusView, cap_ms: i32, busy: bool) -> i32 {
+    // Calls are still queued: the next iteration starts them; poll only to
+    // accept new connections, never to sleep.
+    if busy {
+        return 0i32
+    }
     let now = std.perf.now_ns()
     let deadline = 18446744073709551615u64
     if check_ctx_cancel && ctx_deadline_ns < deadline {
@@ -343,6 +350,7 @@ fn daemon_loop_step(
     ctx_deadline_ns: u64,
     check_ctx_cancel: bool,
     cap_ms: i32,
+    busy: bool,
     mut conn_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>,
     mut conn_slots: Vec<i64>,
 ) -> (i32, Vec<u64>, str) needs { DaemonState, cave.runtime.Posix, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
@@ -366,7 +374,7 @@ fn daemon_loop_step(
     }
 
     let listener_raw = raw_fd_of(listener)
-    let timeout_ms = daemon_poll_timeout_ms(ctx_deadline_ns, check_ctx_cancel, st, cap_ms)
+    let timeout_ms = daemon_poll_timeout_ms(ctx_deadline_ns, check_ctx_cancel, st, cap_ms, busy)
     let fds: [cave.runtime.PollFdRaw; 2] = [
         cave.runtime.PollFdRaw { fd: listener_raw, events: cave.runtime.POLLIN, revents: 0i16 },
         cave.runtime.PollFdRaw { fd: wake_raw, events: cave.runtime.POLLIN, revents: 0i16 },
@@ -583,6 +591,9 @@ fn write_server_bytes(server_id: u64, conn_id: u64, bytes: [u8]) needs { DaemonS
     // Hold the per-connection write lock across the whole line so replies never
     // interleave. The lock is keyed by connection id, and a writer that loses the
     // race with a close drops its reply instead of touching a reused descriptor.
+    // Waiting doubles from 5 us to 2 ms: one short line releases quickly, while a
+    // client that stopped reading must not make every waiting reply burn CPU.
+    let backoff_ns: u64 = 5000u64
     while true {
         match DaemonState.try_lock_write(server_id, conn_id) {
             .Some(raw) => {
@@ -594,8 +605,10 @@ fn write_server_bytes(server_id: u64, conn_id: u64, bytes: [u8]) needs { DaemonS
                 if !DaemonState.conn_open(server_id, conn_id) {
                     return
                 }
-                // Short backoff: the holder writes one line and releases.
-                std.time.sleep(std.time.nanos(5000u64))
+                std.time.sleep(std.time.nanos(backoff_ns))
+                if backoff_ns < 2000000u64 {
+                    backoff_ns = std.num.min<u64>(backoff_ns * 2u64, 2000000u64)
+                }
             },
         }
     }

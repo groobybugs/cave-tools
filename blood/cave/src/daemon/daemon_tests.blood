@@ -1458,7 +1458,30 @@ test "daemon real backend serves all 17 tools and dispatches beyond read bash gr
                 .Ok(res) => !res.is_error,
                 .Err(_) => false,
             }
-            ok_count && ok_call
+            // A child started through the bash tool must not inherit the daemon's
+            // descriptors: the wake pipe is close-on-exec like Go's descriptors.
+            let bash_args = std.json.Value.parse("{\"command\":\"for f in /proc/self/fd/*; do readlink $$f || true; done; true\",\"description\":\"list inherited fds\"}") ?? std.json.Value.Null
+            let ok_bash = match backend_tool_call(DAEMON_BACKEND_REAL, ctx, "cave__bash", bash_args) {
+                .Ok(res) => {
+                    let txt = dt_text_of_result(res)
+                    let pipe_lines = 0u64
+                    let lines = txt.split("\n")
+                    for i in 0..lines.len() {
+                        if lines[i].starts_with("pipe:") {
+                            pipe_lines += 1u64
+                        }
+                    }
+                    // stdout/stderr capture pipes are expected; the daemon's wake
+                    // pipe would add two more and any socket would mean the
+                    // listener or client connection leaked through exec.
+                    !res.is_error && !txt.contains("socket:") && pipe_lines <= 2u64
+                },
+                .Err(_) => false,
+            }
+            assert ok_count
+            assert ok_call
+            assert ok_bash
+            ok_count && ok_call && ok_bash
         }
         std.os.remove_all(base) ?? ()
         assert r
@@ -1684,5 +1707,183 @@ test "daemon round trip latency sequential and 16 parallel" {
         std.os.remove_all(base) ?? ()
         assert r
     }
+}
+
+
+// Point 3 (burst): 200 pipelined calls from one client. The main loop must not
+// sleep in poll while calls are still queued (it takes at most 64 per turn).
+fn dt_burst_run() -> bool needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, cave.runtime.Posix } {
+    let sp = socket_path() ?? ""
+    let ok = false
+    match dial_daemon(sp, 1000i64) {
+        .None => (),
+        .Some(fd) => {
+            let raw = raw_fd_of(fd)
+            let b = std.bytes.Bytes.new()
+            for i in 0..200u64 {
+                b.push_str("{\"id\":${i},\"method\":\"call\",\"tool\":\"cave__fixture_number\",\"args\":{},\"ctx\":{\"cwd\":\"/tmp\"}}\n")
+            }
+            let t0 = std.perf.now_ns()
+            let _ = write_full_nonblocking(raw, b.view_of())
+            let rd = NLineReader {}
+            let pending: Vec<str> = Vec.new()
+            let got = 0u64
+            while got < 200u64 {
+                match dt_read_line_timeout(raw, mut rd, mut pending, 2000i32) {
+                    .Some(_) => got += 1u64,
+                    .None => break,
+                }
+            }
+            let elapsed = std.perf.now_ns() - t0
+            std.sys.Stdio.eprintln("daemon burst 200: got=${got} elapsed_us=${elapsed / 1000u64}")
+            ok = got == 200u64 && elapsed < 50000000u64
+            std.os.close_quiet(move fd)
+        },
+    }
+    let _ = try rpc_control("shutdown")
+    ok
+}
+
+// Point 4 (writer backoff): CPU burned by a daemon whose 32 replies cannot be
+// written because the client stopped reading, measured over 3 seconds.
+fn dt_cpu_ticks() -> i64 needs { std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    match (try std.os.read_file("/proc/self/stat", mut b)) {
+        .Ok(_) => (),
+        .Err(_) => return -1i64,
+    }
+    let s = std.text.from_utf8_lossy(b.view_of())
+    let close = s.rfind(")") ?? 0u64
+    if close + 2u64 >= s.len() {
+        return -1i64
+    }
+    let rest = s[close + 2u64..].clone()
+    let parts = rest.split(" ")
+    let fields: Vec<str> = Vec.new()
+    for i in 0..parts.len() {
+        if parts[i].len() > 0u64 {
+            fields.push(parts[i].clone())
+        }
+    }
+    // field 3 is fields[0]; utime is field 14 (fields[11]), stime field 15 (fields[12]).
+    if fields.len() < 13u64 {
+        return -1i64
+    }
+    (std.num.parse_i64(fields[11]) ?? 0i64) + (std.num.parse_i64(fields[12]) ?? 0i64)
+}
+
+fn dt_set_i64_cell(cell: std.sync.Shared<std.sync.Mutex<i64>>, value: i64) {
+    cell.with_mutex(|mut v: i64| { v = value })
+}
+
+fn dt_slow_reader_cpu_run() -> i64 needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, cave.runtime.Posix } {
+    let sp = socket_path() ?? ""
+    let used = -1i64
+    match dial_daemon(sp, 1000i64) {
+        .None => (),
+        .Some(fd) => {
+            let raw = raw_fd_of(fd)
+            let payload = std.text.repeat("x", 1024u64 * 1024u64)
+            let b = std.bytes.Bytes.new()
+            for i in 0..32u64 {
+                b.push_str("{\"id\":${i},\"method\":\"call\",\"tool\":\"cave__fixture_echo\",\"args\":{\"text\":\"${payload}\"},\"ctx\":{\"cwd\":\"/tmp\"}}\n")
+            }
+            let _ = write_full_nonblocking(raw, b.view_of())
+            let before = dt_cpu_ticks()
+            let _ = std.os.term_poll(-1, 0, 3000i32)
+            let after = dt_cpu_ticks()
+            used = after - before
+            std.sys.Stdio.eprintln("daemon slow-reader cpu ticks: ${used} over 3s")
+            std.os.close_quiet(move fd)
+        },
+    }
+    let _ = try rpc_control("shutdown")
+    used
+}
+
+test "daemon burst 200 calls starts without polling waits" {
+    provide { cave.web.WebRx.Live, cave.runtime.ProgressState.Live, cave.runtime.ToolErrorsState.Live, std.sys.Random.Live, cave.runtime.FileMutation.Live, cave.tools.bashstatus.Regexes.Live,
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio,
+    } {
+        let base = dt_base_dir("burst")
+        dt_make_dirs(base)
+        let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let env_map = dt_build_env_map(base, path_env)
+        // A short idle deadline makes the old polling loop measurable instead of endless.
+        env_map.insert("CAVE_TOOLS_DAEMON_IDLE_MS", "1000")
+        let em = dt_env_map_from(env_map)
+        let r = provide {
+            std.sys.Env.Fixed(move em), std.tasks.PoolTasks, DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live,
+            cave.compression.State.Live,
+            cave.compression.StructuredState.Live,
+            cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live,
+            cave.tools.bash.BashRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+        } {
+            let sp = socket_path() ?? ""
+            scope {
+                let ct = fork { let al = dt_wait_alive(sp, true, 8000i64); al && dt_burst_run() }
+                let sres = try start_daemon_inproc(fixture_tools(), DAEMON_BACKEND_FIXTURE, cave.runtime.CallContext { has_call: false })
+                let cok = dt_join_client_bool(ct)
+                sres.is_ok() && cok
+            }
+        }
+        std.os.remove_all(base) ?? ()
+        assert r
+    }
+}
+
+test "daemon slow reader writer backoff burns little CPU" {
+    provide { cave.web.WebRx.Live, cave.runtime.ProgressState.Live, cave.runtime.ToolErrorsState.Live, std.sys.Random.Live, cave.runtime.FileMutation.Live, cave.tools.bashstatus.Regexes.Live,
+        std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.FsSys,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemStdio,
+    } {
+        let base = dt_base_dir("slowcpu")
+        dt_make_dirs(base)
+        let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let env_map = dt_build_env_map(base, path_env)
+        env_map.insert("CAVE_TOOLS_DAEMON_IDLE_MS", "1000")
+        let em = dt_env_map_from(env_map)
+        let r = provide {
+            std.sys.Env.Fixed(move em), std.tasks.PoolTasks, DaemonClients.Live, DaemonState.Live,
+            cave.runtime.CancelState.Live, cave.runtime.Posix, cave.compression.StatsState.Live,
+            cave.compression.StatsRegex.Live,
+            cave.compression.State.Live,
+            cave.compression.StructuredState.Live,
+            cave.compression.Snapshots.Live,
+            cave.runtime.ReadRegistry.Live,
+            cave.tools.bash.BashRegex.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live,
+        } {
+            let sp = socket_path() ?? ""
+            let used = scope {
+                let cell: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(-1i64)
+                let ct = fork { let al = dt_wait_alive(sp, true, 8000i64); let u = if al { dt_slow_reader_cpu_run() } else { -2i64 }; dt_set_i64_cell(cell, u) }
+                let sres = try start_daemon_inproc(fixture_tools(), DAEMON_BACKEND_FIXTURE, cave.runtime.CallContext { has_call: false })
+                std.tasks.Task.join_ok(move ct)
+                let u = cell.with_mutex(|mut v: i64| v)
+                std.sync.Shared.release_mutex(move cell)
+                if sres.is_ok() { u } else { -3i64 }
+            }
+            // Measured over 3 s with 32 pending 1 MB replies: 1223 ticks with the old
+            // fixed 5 us retry, 37 with the 5 us..2 ms exponential backoff.
+            used >= 0i64 && used < 200i64
+        }
+        std.os.remove_all(base) ?? ()
+        assert r
+    }
+}
+
+
+test "daemon poll timeout is zero while calls are queued" {
+    let st = ServerStatusView { idle_armed: true, idle_at_ns: 1000u64 }
+    // Queued calls: never sleep, only accept with timeout 0.
+    assert daemon_poll_timeout_ms(0u64, true, st, 50i32, true) == 0i32
+    // Nothing queued: the idle deadline bounds the wait.
+    let t = daemon_poll_timeout_ms(0u64, true, st, 50i32, false)
+    assert t >= 0i32
+    assert t <= 50i32
 }
 

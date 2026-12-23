@@ -93,6 +93,10 @@ pub fn create_wake_pipe() -> Option<PipeFds> needs { Posix, std.os.Libc } {
     std.os.set_nonblocking(wr) ?? ()
     let keep_w = std.os.into_raw(move wr)
     let _ = keep_w
+    // Close-on-exec, like every descriptor Go opens: a tool's child process must
+    // not inherit the daemon's wake pipe.
+    let _ = std.os.Libc.fcntl(fds.read_fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? 0i32
+    let _ = std.os.Libc.fcntl(fds.write_fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? 0i32
     .Some(fds)
 }
 
