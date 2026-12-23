@@ -19,6 +19,97 @@ pub struct BinResolution {
     pub fd: str = "",
 }
 
+pub struct BinsCacheEntry {
+    pub done: bool = false,
+    pub rg: str = "",
+    pub fd: str = "",
+}
+
+priv struct BinsCacheTable {
+    entries: Map<str, BinsCacheEntry> = Map.new<str, BinsCacheEntry>(),
+    generation: u64 = 0u64,
+}
+
+pub enum BinsClaim {
+    Hit { resolution: BinResolution },
+    Wait,
+    Owner { generation: u64 },
+}
+
+pub shareable service BinsState {
+    fn claim(key: str) -> BinsClaim
+    fn complete(key: str, generation: u64, resolution: BinResolution)
+    fn lookup(key: str) -> Option<BinResolution>
+    fn reset()
+}
+
+pub layer BinsState.Live(): BinsState {
+    let cell: std.sync.Shared<std.sync.Mutex<BinsCacheTable>> =
+        std.sync.Shared.new_mutex<BinsCacheTable>(BinsCacheTable {})
+    fn claim(key: str) -> BinsClaim {
+        std.sync.Shared.with_mutex<BinsCacheTable, BinsClaim>(cell, |mut t: BinsCacheTable| -> BinsClaim {
+            match t.entries.get_view(key) {
+                .Some(e) => {
+                    if e.done {
+                        return BinsClaim.Hit {
+                            resolution: BinResolution { rg: e.rg.clone(), fd: e.fd.clone() },
+                        }
+                    }
+                    BinsClaim.Wait
+                },
+                .None => {
+                    if t.entries.len() >= 32u64 {
+                        t.entries.clear()
+                        t.generation += 1u64
+                    }
+                    t.entries.insert(key.clone(), BinsCacheEntry {
+                        done: false,
+                        rg: "",
+                        fd: "",
+                    })
+                    BinsClaim.Owner { generation: t.generation }
+                },
+            }
+        })
+    }
+    fn complete(key: str, generation: u64, resolution: BinResolution) {
+        std.sync.Shared.with_mutex<BinsCacheTable, ()>(cell, |mut t: BinsCacheTable| -> () {
+            if t.generation == generation {
+                match t.entries.remove(key.clone()) {
+                    .Some(e) => {
+                        if !e.done {
+                            e.done = true
+                            e.rg = resolution.rg.clone()
+                            e.fd = resolution.fd.clone()
+                        }
+                        t.entries.insert(key.clone(), e)
+                    },
+                    .None => (),
+                }
+            }
+        })
+    }
+    fn lookup(key: str) -> Option<BinResolution> {
+        std.sync.Shared.with_mutex<BinsCacheTable, Option<BinResolution>>(cell, |mut t: BinsCacheTable| -> Option<BinResolution> {
+            match t.entries.get_view(key) {
+                .Some(e) => {
+                    if e.done {
+                        return .Some(BinResolution { rg: e.rg.clone(), fd: e.fd.clone() })
+                    }
+                    .None
+                },
+                .None => .None,
+            }
+        })
+    }
+    fn reset() {
+        std.sync.Shared.with_mutex<BinsCacheTable, ()>(cell, |mut t: BinsCacheTable| -> () {
+            t.entries.clear()
+            t.generation += 1u64
+        })
+    }
+}
+
 pub struct ArchiveSpec {
     pub triple: str = "",
     pub extension: str = "",
@@ -230,7 +321,7 @@ priv fn rt_godebug_setting(name: str) -> Option<str> needs { std.sys.Env } {
 // GODEBUG=execerrdot=0; on that refusal, and when nothing is found, the answer
 // is None. Existence and the execute permission come from stat, the portable
 // stand-in for access(2) here.
-pub fn look_path(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+pub fn look_path(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let allow_dot = match rt_godebug_setting("execerrdot") {
         .Some(value) => value == "0",
         .None => false,
@@ -256,9 +347,12 @@ pub fn look_path(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     .None
 }
 
-// rt_bins_is_executable_stat answers whether path is an existing non-directory
-// with an execute bit (the permission-bits fallback of Go's findExecutable).
-priv fn rt_bins_is_executable_stat(path: str) -> bool needs { std.sys.Fs } {
+// rt_bins_is_executable_stat answers whether path is a non-directory the
+// current user may execute. Go's findExecutable stats (rejecting directories)
+// and then checks access(X_OK). For root/other-unambiguous modes the mode bits
+// answer directly; ambiguous owner-only or group-only bits consult the same
+// access check through the shell's test -x.
+priv fn rt_bins_is_executable_stat(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let st = try {
         std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
     } catch {
@@ -267,7 +361,38 @@ priv fn rt_bins_is_executable_stat(path: str) -> bool needs { std.sys.Fs } {
     if st.kind == std.sys.FileKind.Dir {
         return false
     }
-    st.mode == 0u16 || (st.mode & 0o111u16) != 0u16
+    let perm: u16 = st.mode & 0o777u16
+    let is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => false,
+    }
+    if is_root {
+        return (perm & 0o111u16) != 0u16
+    }
+    let owner_x = (perm & 0o100u16) != 0u16
+    let any_other_x = (perm & 0o011u16) != 0u16
+    if !owner_x && !any_other_x {
+        return false
+    }
+    if owner_x && any_other_x {
+        return true
+    }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "test -x \"$1\"")
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, path)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        match out.status {
+            std.sys.Exit.Code { code } => !out.timed_out && code == 0u8,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
 }
 
 priv fn rt_hex_lo(n: u8) -> u8 {
@@ -361,7 +486,7 @@ priv fn rt_extract_archive_impl(archive_path: str, dest_dir: str, extension: str
         code = c
         stderr = s
         if code != 0 {
-            let t = rt_js_trim(stderr)
+            let t = cave.jsre.trim(stderr)
             fail RuntimeError { message: if t != "" { t } else { "tar extract failed" } }
         }
         return ()
@@ -377,7 +502,7 @@ priv fn rt_extract_archive_impl(archive_path: str, dest_dir: str, extension: str
     if code == 0 {
         return ()
     }
-    let t = rt_js_trim(stderr)
+    let t = cave.jsre.trim(stderr)
     fail RuntimeError { message: if t != "" { t } else { "zip extract failed" } }
 }
 
@@ -490,7 +615,7 @@ priv fn rt_download_impl(url: str) -> Vec<u8> needs { std.sys.Process, std.sys.F
         _ => false,
     }
     if !exit_ok || write_failed {
-        let err_trim = rt_js_trim(out.stderr)
+        let err_trim = cave.jsre.trim(out.stderr)
         if err_trim != "" {
             fail RuntimeError { message: err_trim }
         }
@@ -640,26 +765,48 @@ priv fn rt_resolve_tool(ctx: CallContext, tool: str, user_path: str, log: (str) 
     }
 }
 
-// ensureBins (bins.go:EnsureBins). Without mutable globals in Blood there is no
-// per-PATH process cache; resolution checks user PATH and cached bin dir each
-// time and only downloads when both are absent, yielding identical results.
+// ensureBins (bins.go:EnsureBins). Results are cached per PATH in BinsState,
+// mirroring Go's per-PATH pending cache (including negative results and the
+// 32-entry reset), so deleted PATH entries stay resolved until the cache is
+// reset.
 priv fn rt_ensure_bins_impl(ctx: CallContext, log: (str) -> () from { log }) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
-    let rg_names = Vec.new<str>()
-    if std.os.target() is std.os.Os.Windows {
-        rg_names.push("rg.exe")
+    let key = get_env(ctx).get_cloned_str("PATH") ?? ""
+    loop {
+        match BinsState.claim(key) {
+            .Hit { resolution } => return resolution,
+            .Wait => {
+                let sleeper = std.sync.WaitFlag.new()
+                let _ = sleeper.wait_timeout(1000000u64)
+                match BinsState.lookup(key) {
+                    .Some(resolution) => return resolution,
+                    .None => continue,
+                }
+            },
+            .Owner { generation } => {
+                let rg_names = Vec.new<str>()
+                if std.os.target() is std.os.Os.Windows {
+                    rg_names.push("rg.exe")
+                }
+                rg_names.push("rg")
+                let rg_user = rt_which_on_path_impl(ctx, rg_names)
+                let rg = rt_resolve_tool(ctx, BIN_RG, rg_user, log)
+                let fd_names = Vec.new<str>()
+                if std.os.target() is std.os.Os.Windows {
+                    fd_names.push("fd.exe")
+                }
+                fd_names.push("fd")
+                fd_names.push("fdfind")
+                let fd_user = rt_which_on_path_impl(ctx, fd_names)
+                let fd = rt_resolve_tool(ctx, BIN_FD, fd_user, log)
+                let resolution = BinResolution { rg, fd }
+                BinsState.complete(key, generation, BinResolution {
+                    rg: resolution.rg.clone(),
+                    fd: resolution.fd.clone(),
+                })
+                return resolution
+            },
+        }
     }
-    rg_names.push("rg")
-    let rg_user = rt_which_on_path_impl(ctx, rg_names)
-    let rg = rt_resolve_tool(ctx, BIN_RG, rg_user, log)
-    let fd_names = Vec.new<str>()
-    if std.os.target() is std.os.Os.Windows {
-        fd_names.push("fd.exe")
-    }
-    fd_names.push("fd")
-    fd_names.push("fdfind")
-    let fd_user = rt_which_on_path_impl(ctx, fd_names)
-    let fd = rt_resolve_tool(ctx, BIN_FD, fd_user, log)
-    BinResolution { rg, fd }
 }
 
 pub fn ensure_bins_with_log(ctx: CallContext, options: EnsureBinsOptions, log: (str) -> () from { log }) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
@@ -678,5 +825,7 @@ pub fn resolve_fd(ctx: CallContext) -> str needs { std.sys.Process, std.sys.Fs, 
     rt_ensure_bins_impl(ctx, { msg => { let _ = msg } }).fd
 }
 
-// ResetBinsCache (bins.go): no-op because EnsureBins is uncached in Blood.
-pub fn reset_bins_cache() -> () {}
+// ResetBinsCache (bins.go): clears the per-PATH cache.
+pub fn reset_bins_cache() -> () needs { cave.runtime.Posix } {
+    BinsState.reset()
+}

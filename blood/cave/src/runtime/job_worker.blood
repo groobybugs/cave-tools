@@ -19,7 +19,7 @@ pub struct JobWorker {
 
 /// Runs the durable job worker and returns the process exit code. args is
 /// [jobId, logPath, resultPath, shell, command], exactly the Go argv slice.
-pub fn run_job_worker(args: Vec<str>) -> i64 needs { std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+pub fn run_job_worker(args: Vec<str>) -> i64 needs { Posix, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     if args.len() < 5u64 || args[0] == "" || args[1] == "" || args[2] == "" || args[3] == "" {
         std.sys.Stdio.eprintln("cave job worker: invalid arguments")
         return 1
@@ -93,7 +93,7 @@ priv fn spawn_detached_worker(job_id: str, log_path: str, result_path: str, shel
 
 /// Spawns the shell command with stdout and stderr appended to the log and
 /// records completion.
-pub fn JobWorker.run(mut w: JobWorker, shell: str, command: str) -> i64 needs { std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn JobWorker.run(mut w: JobWorker, shell: str, command: str) -> i64 needs { Posix, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Clock } {
     // The worker outlives stop_job's group signal long enough to let the shell
     // die, record completion and preserve a killed row. The shell resets these
     // signals to default in worker_spawn.
@@ -174,7 +174,7 @@ priv fn worker_spawn(shell: str, command: str, log_fd: i32) -> std.Result<i32, s
 /// Writes the worker-error line, the structured result sidecar and the legacy
 /// exit marker, then fixes the process exit code. Idempotent like TS's
 /// `finished` guard.
-pub fn JobWorker.finish(mut w: JobWorker, exit_code: Option<i64>, signal: Option<str>, worker_error: Option<str>) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn JobWorker.finish(mut w: JobWorker, exit_code: Option<i64>, signal: Option<str>, worker_error: Option<str>) -> i64 needs { Posix, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if w.finished {
         return w.exit_code
     }
@@ -279,9 +279,7 @@ pub fn JobWorker.finish(mut w: JobWorker, exit_code: Option<i64>, signal: Option
     append_log(w, std.text.from_utf8_lossy(marker.view_of()))
     settle_job_completion(w.job_id, ended_at, exit_code, signal)
 
-    // notifyOrcaJobDone is a best-effort, fail-open notice to the Orca
-    // terminal; it never changes the exit code and its file is not part of
-    // this lane (see REPORT.md).
+    notify_orca_job_done(w.job_id, w.log_path, exit_code, signal)
 
     let code = match exit_code {
         .Some(value) => value,

@@ -74,6 +74,30 @@ pub fn trim_end(s: str) -> str {
     s[0..end].clone()
 }
 
+// trim_space_go mirrors Go strings.TrimSpace: Unicode White_Space at both ends.
+pub fn trim_space_go(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let dec = std.text.decode_char(s, start)
+        if std.text.is_whitespace(dec.c) {
+            start += dec.len
+        } else {
+            break
+        }
+    }
+    let end: u64 = s.len()
+    while end > start {
+        let at = std.text.char_start_before(s, end)
+        let dec = std.text.decode_char(s, at)
+        if std.text.is_whitespace(dec.c) {
+            end = at
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
 // split_ws mirrors JavaScript s.split(/\s+/), keeping leading and trailing empty strings.
 pub fn split_ws(s: str) -> Vec<str> {
     let parts: Vec<str> = Vec.new<str>()

@@ -16,7 +16,7 @@ func TestWebfetchTimeoutJSNumberParity(t *testing.T) {
 		"0x10", "0xffffffffffffffff", "0x10000000000000000", "0x10000000000000001", "0x+10",
 		"0o10", "0o2000000000000000000000", "0o+10",
 		"0b10", "0b10000000000000000000000000000000000000000000000000000000000000000", "0b+10",
-		" \uFEFF5\uFEFF ", "\u00855", "5\u0085", "Infinity", "-Infinity", "2e-324",
+		" \uFEFF5\uFEFF ", "\u00855", "5\u0085", "Infinity", "-Infinity", "2e-324", "5e-324",
 		"1_000", "1,000", "abc", "", " ",
 	}
 	for _, value := range values {

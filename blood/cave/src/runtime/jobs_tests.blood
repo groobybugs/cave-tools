@@ -128,7 +128,7 @@ test "bounded file chunk reads" {
 }
 
 test "job worker writes log result and exit marker" {
-    provide { std.sys.Host, std.sys.ProcSys } {
+    provide { std.sys.Host, std.sys.ProcSys, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("cave-jobs-worker")?
         defer tmp.close_quiet()
         let log = cave.storage.filepath_join(tmp.path(), "w.log")
@@ -150,7 +150,7 @@ test "job worker writes log result and exit marker" {
 }
 
 test "worker finish clamps and is idempotent" {
-    provide { std.sys.Host, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("cave-jobs-finish")?
         defer tmp.close_quiet()
         let worker = JobWorker { job_id: "j-clamp", log_path: cave.storage.filepath_join(tmp.path(), "c.log"), result_path: cave.storage.filepath_join(tmp.path(), "c.result.json") }

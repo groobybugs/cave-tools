@@ -31,6 +31,7 @@ needs { std.os.Libc, std.sys.Poll, cave.web.WebRx, cave.runtime.ProgressState, c
 } {
     provide {
         cave.server.JobPiggybackTracker.Live,
+        cave.runtime.Posix,
         cave.storage.StorageState.Live,
         cave.runtime.JobPids.Live,
         cave.compression.State.Live,
