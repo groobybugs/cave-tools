@@ -169,9 +169,9 @@ pub struct BashStartTaskOutcome {
     pub direct: Option<cave.mcp.CallOutcomeData>,
 }
 
-// dispatch_call_tool_for_request is the single seam for go/internal/server
-// index.go's callToolForRequest (the full server dispatcher is not ported yet).
-// It runs one tool request through the merged cave.mcp request executor.
+// dispatch_call_tool_for_request is the probe/bench seam for running one
+// request through an explicit handler. The production MCP server uses
+// ToolDispatch.Real -> call_tool_server instead.
 pub fn dispatch_call_tool_for_request(
     lock: std.sync.Shared<std.sync.Mutex<cave.mcp.ServerCore>>,
     params_raw: str,
@@ -181,7 +181,7 @@ pub fn dispatch_call_tool_for_request(
     kill_on_cancel: bool,
     handler: (cave.mcp.CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, cave.mcp.ToolError>,
 ) -> cave.mcp.CallOutcomeData needs { cave.web.WebRx, cave.compression.StatsRegex, std.sys.Fs, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.CancelState, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.FsSys, cave.runtime.FileMutation, cave.compression.State, cave.compression.StatsState, std.sys.Clock } {
-    cave.mcp.execute_tool_call_for_request(lock, params_raw, req_key, move flag_ref, move out_ref, kill_on_cancel, handler)
+    cave.mcp.execute_tool_call_for_request_with_handler(lock, params_raw, req_key, move flag_ref, move out_ref, kill_on_cancel, handler)
 }
 
 // call_bash_start_as_task implements callBashStartAsTask from job_tasks.go on

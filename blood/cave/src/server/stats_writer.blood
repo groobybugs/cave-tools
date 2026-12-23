@@ -1,0 +1,89 @@
+namespace cave.server
+
+// Server-owned background statistics persistence. A tool call marks pending
+// statistics dirty and returns without waiting for SQLite; one writer task
+// merges pending bucket snapshots into a save and the server flushes once more
+// at shutdown so nothing is lost on EOF or a signal.
+
+pub struct StatsWriterState {
+    pub dirty: bool = false,
+    pub stopped: bool = false,
+}
+
+pub shareable service StatsWriter default StatsWriter.None {
+    fn reset()
+    fn notify()
+    fn take_dirty() -> bool
+    fn stop()
+    fn stopped() -> bool
+    fn flush()
+}
+
+pub layer StatsWriter.None: StatsWriter {
+    fn reset() {}
+    fn notify() {}
+    fn take_dirty() -> bool { false }
+    fn stop() {}
+    fn stopped() -> bool { true }
+    fn flush() {}
+}
+
+pub layer StatsWriter.Live: StatsWriter needs {
+    cave.server.DeliveryEnv,
+    cave.compression.StatsState,
+    cave.runtime.ToolErrorsState,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let cell: std.sync.Shared<std.sync.Mutex<StatsWriterState>> =
+        std.sync.Shared.new_mutex<StatsWriterState>(StatsWriterState {})
+    fn reset() {
+        std.sync.Shared.with_mutex<StatsWriterState, ()>(cell, |mut s: StatsWriterState| {
+            s.dirty = false
+            s.stopped = false
+        })
+    }
+    fn notify() {
+        std.sync.Shared.with_mutex<StatsWriterState, ()>(cell, |mut s: StatsWriterState| {
+            s.dirty = true
+        })
+    }
+    fn take_dirty() -> bool {
+        std.sync.Shared.with_mutex<StatsWriterState, bool>(cell, |mut s: StatsWriterState| {
+            if s.dirty {
+                s.dirty = false
+                return true
+            }
+            false
+        })
+    }
+    fn stop() {
+        std.sync.Shared.with_mutex<StatsWriterState, ()>(cell, |mut s: StatsWriterState| {
+            s.stopped = true
+        })
+    }
+    fn stopped() -> bool {
+        std.sync.Shared.with_mutex<StatsWriterState, bool>(cell, |mut s: StatsWriterState| s.stopped)
+    }
+    fn flush() {
+        let env_map = cave.server.DeliveryEnv.snapshot()
+        provide { std.sys.Env.Fixed(env_map) } {
+            cave.compression.save_pending_stats()
+            cave.runtime.flush_tool_error_queue()
+        }
+    }
+}
+
+// One background writer owned by the server: coalesces all pending dirty
+// statistics into a single save and exits promptly when stopped.
+pub fn stats_writer_loop() needs { StatsWriter, std.sys.Clock } {
+    while !StatsWriter.stopped() {
+        if StatsWriter.take_dirty() {
+            StatsWriter.flush()
+        }
+        std.time.sleep(std.time.millis(2))
+    }
+    if StatsWriter.take_dirty() {
+        StatsWriter.flush()
+    }
+}

@@ -163,6 +163,7 @@ pub struct Promotion {
     pub outcome_message: str,
     pub outcome_data_json: str,
     pub out_result: cave.types.ToolResult,
+    pub metric_state: Option<cave.server.CallMetricState>,
 }
 
 pub struct ServerCore {
@@ -176,6 +177,7 @@ pub struct ServerCore {
     pub exit_code: u8,
     pub version: str,
     pub server_name: str,
+    pub client_name: str,
     pub instructions: str,
     pub capabilities_json: str,
     pub jobs_dir: str,
@@ -212,6 +214,7 @@ pub fn new_server_core(opts: ServerOptions, version: str, jobs_dir: str, tools_j
         exit_code: 0u8,
         version: version.clone(),
         server_name: opts.server_name.clone(),
+        client_name: "",
         instructions: opts.instructions.clone(),
         capabilities_json: opts.capabilities_json.clone(),
         jobs_dir: jobs_dir.clone(),

@@ -965,6 +965,31 @@ priv fn delivery_tool_handler_inner(ctx: cave.mcp.CallContext, args: std.json.Va
     .Err(cave.mcp.ToolError { message: "unhandled delivery fixture: ${name}", code: -32603i64, data_json: "" })
 }
 
+pub layer cave.mcp.ToolDispatch.Delivery: cave.mcp.ToolDispatch needs {
+    JobPiggybackTracker,
+    DeliveryEnv,
+    cave.storage.StorageState,
+    cave.runtime.JobPids,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.tools.bashstatus.Regexes,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.Process,
+    std.sys.Random,
+    cave.runtime.CancelState,
+    cave.runtime.ProgressState,
+} {
+    fn call(ctx: cave.mcp.CallContext, tool_name: str, has_args: bool, args: std.json.Value) -> std.Result<cave.types.ToolResult, cave.mcp.ToolError> {
+        let _ = tool_name
+        let _ = has_args
+        delivery_tool_handler(ctx, args)
+    }
+}
+
 pub fn delivery_mcp_main() -> u8
     needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
         JobPiggybackTracker,
@@ -977,6 +1002,13 @@ pub fn delivery_mcp_main() -> u8
         cave.compression.StatsRegex,
         cave.tools.bashstatus.Regexes,
         cave.mcp.JobTaskHost,
+        cave.mcp.ToolDispatch,
+        cave.mcp.PingResponder,
+        cave.server.CallMetrics,
+        cave.server.StatsWriter,
+        cave.server.Housekeeper,
+        cave.statusline.EmitterState,
+        std.sys.Signals,
         std.sys.Fs,
         std.sys.FsSys,
         std.sys.Env,
@@ -988,7 +1020,7 @@ pub fn delivery_mcp_main() -> u8
         std.tasks.Tasks,
     } {
     let opts = cave.mcp.default_options()
-    cave.mcp.run_stdio(delivery_tools(), "0.1.0", opts, delivery_tool_handler)
+    cave.mcp.run_stdio(delivery_tools(), "0.1.0", opts)
 }
 
 pub fn delivery_probe_main() -> u8
@@ -1003,6 +1035,13 @@ pub fn delivery_probe_main() -> u8
         cave.compression.StatsRegex,
         cave.tools.bashstatus.Regexes,
         cave.mcp.JobTaskHost,
+        cave.mcp.ToolDispatch,
+        cave.mcp.PingResponder,
+        cave.server.CallMetrics,
+        cave.server.StatsWriter,
+        cave.server.Housekeeper,
+        cave.statusline.EmitterState,
+        std.sys.Signals,
         std.sys.Fs,
         std.sys.FsSys,
         std.sys.Env,

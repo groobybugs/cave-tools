@@ -1,6 +1,6 @@
 namespace cave.probe_mcp
 
-pub fn main() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, cave.mcp.JobTaskHost, cave.mcp.FixtureJobs, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
+pub fn main() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, cave.mcp.JobTaskHost, cave.mcp.ToolDispatch, cave.mcp.FixtureJobs, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, cave.mcp.PingResponder } {
     provide {
         std.sys.SystemFs,
         std.sys.Clock.Live,
@@ -20,6 +20,16 @@ pub fn main() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.s
         std.tasks.PoolTasks,
         cave.mcp.FixtureJobs.Live,
         cave.mcp.JobTaskHost.Probe,
+        cave.mcp.ToolDispatch.Fixture,
+        std.sys.Signals.Live,
+        cave.server.CallMetrics.Live,
+        cave.mcp.PingResponder.None,
+        cave.server.JobPiggybackTracker.Live,
+        cave.server.StatsWriter.None,
+        cave.server.Housekeeper.None,
+        cave.statusline.EmitterState.Live,
+        cave.storage.StorageState.Live,
+        cave.runtime.JobPids.Live,
     } {
         cave.mcp.fixture_probe_run()
     }

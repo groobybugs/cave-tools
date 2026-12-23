@@ -1,0 +1,211 @@
+namespace cave.server
+
+// std.sys.Fs-backed call metric writer for the MCP server. Production main
+// does not hold std.os.Libc, so the server records the same sanitized records
+// through the filesystem service while the Libc rooted writer remains for
+// callers/tests that provide std.os.Libc.
+
+priv fn cms_wall_now_ms() -> i64 needs { std.sys.Clock } {
+    call_metric_floor_div_i64(std.sys.Clock.wall().ns, 1000000i64)
+}
+
+priv fn cms_lstat_kind(path: str) -> (bool, u8) needs { std.sys.Fs } {
+    let r: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e),
+    }
+    match r {
+        .Ok(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return (true, 2u8) }
+            if st.kind is std.sys.FileKind.Dir { return (true, 1u8) }
+            if st.kind is std.sys.FileKind.File { return (true, 0u8) }
+            (true, 3u8)
+        },
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.NotFound { return (false, 0u8) }
+            (true, 3u8)
+        },
+    }
+}
+
+priv fn cms_mkdir_all_0700(path: str) -> bool needs { std.sys.Fs } {
+    match cave.mcp.fs_mkdir_all(path, 0o700u32) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn cms_ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let (exists, kind) = cms_lstat_kind(dir)
+    if exists {
+        return kind == 1u8
+    }
+    if !cms_mkdir_all_0700(dir) { return false }
+    let (now_exists, now_kind) = cms_lstat_kind(dir)
+    now_exists && now_kind == 1u8
+}
+
+priv fn cms_read_first_line(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd_res: std.Result<std.os.Fd, std.sys.IoError> = try {
+        std.Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Read, 0u32)?)
+    } catch {
+        std.sys.IoError { .. } => return std.Option.None,
+    }
+    let fd = match fd_res {
+        .Ok(v) => v,
+        .Err(_) => return std.Option.None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(8193u64)
+    let n = try { std.sys.Fs.read_some_max(fd, mut buf, 8193u64)? } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if n == 0u64 { return .None }
+    let raw = buf.view_of()
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] == 10u8 {
+            return .Some(out)
+        }
+        out.push(raw[i])
+        i = i + 1u64
+    }
+    if raw.len() > 8192u64 { return .None }
+    .Some(out)
+}
+
+priv fn cms_prune_old(dir: str, now_unix_ms: i64) needs { std.sys.Fs } {
+    let today = call_metric_floor_div_i64(now_unix_ms, 86400000i64)
+    let cutoff = today - 30i64
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for entry in entries {
+        let name = entry.name
+        if name.len() != 16u64 || !name.ends_with(".jsonl") { continue }
+        let date_str = name[0..10u64].clone()
+        let parsed = call_metric_parse_date_days(date_str.clone())
+        match parsed {
+            .None => continue,
+            .Some(days) => {
+                if days >= cutoff { continue }
+            },
+        }
+        let path = std.path.join(dir, name)
+        let (exists, kind) = cms_lstat_kind(path)
+        if !exists || kind != 0u8 { continue }
+        let line_opt = cms_read_first_line(path)
+        match line_opt {
+            .None => continue,
+            .Some(line) => {
+                if is_valid_call_metric_line(line.view_of(), date_str) {
+                    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+                }
+            },
+        }
+    }
+}
+
+pub fn write_call_metric_fs_at(input: CallMetricInput, dir: str, now_unix_ms: i64) -> bool needs { std.sys.Fs } {
+    let rec = build_call_metric_record(input, now_unix_ms)
+    let line = call_metric_record_line(rec)
+    if !cms_ensure_dir(dir) { return false }
+    let date_str = call_metric_format_date_ms(now_unix_ms)
+    let name = "${date_str}.jsonl"
+    let path = std.path.join(dir, name)
+    let (exists, kind) = cms_lstat_kind(path)
+    if exists && kind != 0u8 { return false }
+    let created = !exists
+    let fd_res: std.Result<std.os.Fd, std.sys.IoError> = if created {
+        try {
+            std.Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o600u32)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.Exists {
+                    try { std.Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, 0u32)?) } catch {
+                        std.sys.IoError { .. } => return false,
+                    }
+                } else {
+                    return false
+                }
+            },
+        }
+    } else {
+        try {
+            std.Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, 0u32)?)
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    let fd = match fd_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e),
+    }
+    let st = match st_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if !(st.kind is std.sys.FileKind.File) { return false }
+    if created {
+        cms_prune_old(dir, now_unix_ms)
+    }
+    try {
+        std.sys.Fs.write_all(fd, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn write_call_metric_fs(input: CallMetricInput) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    if call_metrics_disabled() { return false }
+    let now_ms = match input.now_unix_ms {
+        .Some(ms) => {
+            if ms == -62135596800000i64 { cms_wall_now_ms() } else { ms }
+        },
+        .None => cms_wall_now_ms(),
+    }
+    let dir = call_metrics_dir()
+    if dir == "" { return false }
+    write_call_metric_fs_at(input, dir, now_ms)
+}
+
+// record_fs is recordOK for a middleware state using the Fs-backed writer.
+pub fn call_metric_state_record_ok_fs(state: Option<CallMetricState>, ok: bool, elapsed_ns: i64) -> () needs { CallMetrics, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(s) = state else { return }
+    let .Some(spec) = CallMetrics.claim_state(s.id) else { return }
+    if spec.disabled { return }
+    let raw_ms: f64 = elapsed_ns.to_f64() / 1000000.0
+    let ms = if raw_ms < 0.0 { 0.0 } else { raw_ms }
+    let now_ms = cms_wall_now_ms()
+    let input = CallMetricInput {
+        version: spec.version,
+        host: spec.host,
+        runtime: "go",
+        event: "call",
+        ok: ok,
+        ms: ms,
+        tool: spec.tool,
+        lag_ms: .None,
+        now_unix_ms: .Some(now_ms),
+    }
+    let _ = write_call_metric_fs_at(input, spec.dir, now_ms)
+}
+
+pub fn call_metric_state_record_fs(state: Option<CallMetricState>, result: Option<cave.types.ToolResult>, has_error: bool) -> () needs { CallMetrics, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(s) = state else { return }
+    let elapsed = match CallMetrics.elapsed_ns(s.id, std.perf.now_ns()) {
+        .Some(ns) => ns,
+        .None => return,
+    }
+    let ok = call_outcome_ok(result, has_error)
+    call_metric_state_record_ok_fs(state, ok, elapsed)
+}

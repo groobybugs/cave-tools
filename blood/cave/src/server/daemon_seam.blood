@@ -1,0 +1,42 @@
+namespace cave.server
+
+// Single "try the daemon first" seam for tools/list and tools/call. The
+// daemon lane (src/daemon) is being ported in parallel; this seam currently
+// reports whether CAVE_TOOLS_DAEMON opts in and always answers "not sent",
+// so callers fall back to the in-process path exactly like Go after a daemon
+// error or when the daemon is disabled.
+
+pub const DAEMON_OP_LIST: u8 = 0u8
+pub const DAEMON_OP_CALL: u8 = 1u8
+
+pub struct DaemonAttempt {
+    pub enabled: bool,
+    pub sent: bool,
+    pub tools: Vec<cave.types.ToolDefinition>,
+    pub result: cave.types.ToolResult,
+}
+
+// try_daemon_first: Go's daemon first call/list attempt when CAVE_TOOLS_DAEMON
+// is enabled. Currently answers sent=false (not sent) for both operations.
+pub fn try_daemon_first(
+    op: u8,
+    params_raw: str,
+    args: std.json.Value,
+    call: cave.runtime.CallContext,
+    version: str,
+) -> DaemonAttempt needs { std.sys.Env } {
+    let _ = op
+    let _ = params_raw
+    let _ = args
+    let _ = call
+    let _ = version
+    let value = std.sys.Env.var("CAVE_TOOLS_DAEMON") ?? ""
+    let trimmed = std.text.ascii_lower_str(cave.jsre.trim(value))
+    let enabled = trimmed != "" && trimmed != "0" && trimmed != "false" && trimmed != "off"
+    DaemonAttempt {
+        enabled,
+        sent: false,
+        tools: Vec.new<cave.types.ToolDefinition>(),
+        result: cave.types.ToolResult { content: [] },
+    }
+}

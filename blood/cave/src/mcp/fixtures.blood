@@ -119,6 +119,14 @@ pub layer JobTaskHost.Probe: JobTaskHost needs { FixtureJobs } {
     }
 }
 
+pub layer ToolDispatch.Fixture: ToolDispatch needs { FixtureJobs, std.sys.Clock, cave.runtime.CancelState, cave.runtime.ProgressState } {
+    fn call(ctx: CallContext, tool_name: str, has_args: bool, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> {
+        let _ = tool_name
+        let _ = has_args
+        fixture_handler(ctx, args)
+    }
+}
+
 pub fn fixture_tools() -> Vec<cave.types.ToolDefinition> {
     let tools = Vec.with_capacity<cave.types.ToolDefinition>(6u64)
     tools.push(cave.types.ToolDefinition {
@@ -466,9 +474,9 @@ pub fn probe_setup_preset_key() needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-pub fn fixture_probe_run() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, JobTaskHost, FixtureJobs, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
+pub fn fixture_probe_run() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, FixtureJobs, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
     probe_setup_preset_key()
     let opts = probe_options()
     let version = std.sys.Env.var("CAVE_MCP_VERSION") ?? "1.2.3"
-    run_stdio(fixture_tools(), version, opts, fixture_handler)
+    run_stdio(fixture_tools(), version, opts)
 }

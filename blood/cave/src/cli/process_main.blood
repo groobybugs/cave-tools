@@ -1,15 +1,17 @@
 namespace cave.cli
 
 // Whole-process entry shared by cave.main: the real merged layers, the real
-// tool registry, and cave.cli.run. The root provides cave.runtime.Posix.
-pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
+// tool registry, and cave.cli.run. The root provides cave.runtime.Posix and
+// std.tasks.PoolTasks (the process-wide worker capability).
+pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let env_snapshot = std.sys.Env.snapshot()
     provide {
         std.sys.SystemFs,
         std.sys.FsSys,
         std.sys.Clock.Live,
         std.sys.SystemProcess,
         std.sys.ProcSys,
-        std.sys.SystemEnv,
+        std.sys.Env.Snapshot,
         std.sys.SystemStdio,
         std.sys.Random.Live,
         cave.cli.CliRx.Live,
@@ -29,6 +31,17 @@ pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys
         cave.runtime.JobPids.Live,
         cave.storage.StorageState.Live,
         cave.web.WebRx.Live,
+        cave.server.CallMetrics.Live,
+        cave.server.JobPiggybackTracker.Live,
+        cave.statusline.EmitterState.Live,
+        std.sys.Signals.Live,
+        std.tasks.PoolTasks,
+        cave.mcp.PingResponder.None,
+        cave.server.DeliveryEnv.Fixed(env_snapshot.clone()),
+        cave.mcp.ToolDispatch.Real(env_snapshot.clone()),
+        cave.mcp.JobTaskHost.Live,
+        cave.server.StatsWriter.Live,
+        cave.server.Housekeeper.Live,
     } {
         // Go's internal/server registers these in an init function.
         cave.runtime.set_known_tool_names(cave.server.tool_names())
@@ -37,6 +50,12 @@ pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys
         // runs before any CLI parsing.
         if argv.len() > 0u64 && argv[0] == cave.runtime.JOB_WORKER_COMMAND {
             return (cave.runtime.run_job_worker(args_from(argv, 1u64)) & 255i64).to_u8()
+        }
+        if argv.len() == 0u64 || argv[0] == "mcp" {
+            // Go's cli.Run mcp branch: serve stdio in-process.
+            let code = cave.server.start_server(version)
+            if code != 0u8 { std.sys.Process.exit(code) }
+            return 0u8
         }
         let ctx = cave.runtime.local_context("cli-process")
         let code = run(ctx, argv, version)

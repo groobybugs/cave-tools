@@ -598,6 +598,19 @@ priv fn cm_parse_date_days(s: str) -> Option<i64> {
     .Some(cm_days_from_civil(year, month, day))
 }
 
+// Public date helpers for the std.sys.Fs-backed server writer.
+pub fn call_metric_format_date_ms(ms: i64) -> str {
+    cm_format_date_ms(ms)
+}
+
+pub fn call_metric_parse_date_days(s: str) -> Option<i64> {
+    cm_parse_date_days(s)
+}
+
+pub fn call_metric_floor_div_i64(a: i64, b: i64) -> i64 {
+    cm_floor_div_i64(a, b)
+}
+
 // --- Record construction, JSON encoding and validation ---
 
 pub fn build_call_metric_record(input: CallMetricInput, now_unix_ms: i64) -> CallMetricRecord {
