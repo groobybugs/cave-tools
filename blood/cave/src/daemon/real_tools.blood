@@ -67,7 +67,7 @@ pub fn backend_tool_call(backend: i64, ctx: cave.runtime.CallContext, tool: str,
     fixture_call_dispatch_result(ctx, tool, args)
 }
 
-fn fixture_call_dispatch_result(ctx: cave.runtime.CallContext, tool: str, args: std.json.Value) -> std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> needs { cave.compression.StatsState, cave.compression.StatsRegex, cave.runtime.CancelState, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.os.Libc } {
+fn fixture_call_dispatch_result(ctx: cave.runtime.CallContext, tool: str, args: std.json.Value) -> std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> needs { cave.compression.StatsState, cave.compression.StatsRegex, cave.runtime.CancelState, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.os.Libc, cave.runtime.PosixFfi } {
     try {
         .Ok(fixture_call_dispatch(ctx, tool, args)?)
     } catch {

@@ -15,6 +15,8 @@ pub fn main() -> u8 needs {
     cave.compression.StatsRegex,
     cave.compression.StructuredState,
     cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
 } {
     provide {
         std.sys.SystemProcess,
@@ -31,6 +33,8 @@ pub fn main() -> u8 needs {
         cave.compression.StatsRegex.Live,
         cave.compression.StructuredState.Live,
         cave.tools.bash.BashRegex.Live,
+        cave.runtime.Posix,
+        std.os.Libc,
     } {
         return cave.tools.bash_probe.bash_probe_main()
     }

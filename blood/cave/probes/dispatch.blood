@@ -25,10 +25,12 @@ pub fn main() -> u8
         std.sys.ProcSys,
         std.sys.Stdio,
         std.sys.Random,
+        std.os.Libc,
     }
 {
     provide {
         cave.runtime.Posix,
+        std.os.Libc,
         std.sys.SystemFs,
         std.sys.FsSys,
         std.sys.Clock.Live,

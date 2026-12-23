@@ -28,6 +28,7 @@ pub layer cave.mcp.ToolDispatch.Real(move env_map: std.sys.EnvMap): cave.mcp.Too
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } {
     fn call(ctx: cave.mcp.CallContext, tool_name: str, has_args: bool, args: std.json.Value) -> std.Result<cave.types.ToolResult, cave.mcp.ToolError> {
         provide { std.sys.Env.Fixed(env_map.clone()) } {

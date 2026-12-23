@@ -31,7 +31,7 @@ pub fn run_raw(ctx: cave.runtime.CallContext, command: str, workdir: Option<str>
     match child {
         .Ok(c) => {
             let exit = try {
-                std.Result<std.sys.Exit, std.sys.IoError>.Ok(c.wait()?)
+                std.Result<std.sys.Exit, std.sys.IoError>.Ok(c.close_exit()?)
             } catch {
                 e => std.Result<std.sys.Exit, std.sys.IoError>.Err(e),
             }

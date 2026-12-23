@@ -23,6 +23,12 @@ pub struct PollFdRaw {
 
 // POLLIN is the C `<poll.h>` read-readiness bit (1 on every supported target).
 pub const POLLIN: i16 = 1
+// POLLOUT is the C `<poll.h>` write-readiness bit (4 on every supported target).
+pub const POLLOUT: i16 = 4
+// POLLERR, POLLHUP and POLLNVAL report a broken or hung-up descriptor.
+pub const POLLERR: i16 = 8
+pub const POLLHUP: i16 = 16
+pub const POLLNVAL: i16 = 32
 
 // PipeFds is the two descriptors C `pipe(int fds[2])` writes: read end first.
 @repr(C)
@@ -49,6 +55,9 @@ pub shareable extern service PosixFfi {
     fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
     /// Changes permission bits of `path` (`chmod(2)` on path, not fchmod on fd).
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    /// Opens a pollable descriptor for child `pid` (`pidfd_open(2)`, Linux 5.3+).
+    @target(os: "linux")
+    fn pidfd_open(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open";
 }
 
 pub const F_OK: i32 = 0
@@ -98,6 +107,390 @@ pub fn create_wake_pipe() -> Option<PipeFds> needs { Posix, std.os.Libc } {
     let _ = std.os.Libc.fcntl(fds.read_fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? 0i32
     let _ = std.os.Libc.fcntl(fds.write_fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? 0i32
     .Some(fds)
+}
+
+// SpawnPipes is one started child whose captured pipes are owned by the caller.
+// stdin_fd is -1 when the child's stdin is /dev/null, otherwise the writable pipe end.
+pub struct SpawnPipes {
+    pub pid: u32 = 0,
+    pub stdin_fd: i32 = -1,
+    pub stdout_fd: i32 = -1,
+    pub stderr_fd: i32 = -1,
+}
+
+// fd_close closes a raw descriptor, ignoring closed or invalid values.
+pub fn fd_close(raw: i32) needs { std.os.Libc } {
+    if raw >= 0 {
+        std.sys.close_raw(raw)
+    }
+}
+
+// fd_set_nonblocking switches a raw descriptor to non-blocking mode.
+pub fn fd_set_nonblocking(raw: i32) needs { std.os.Libc } fails { std.sys.IoError } {
+    if raw < 0 {
+        return
+    }
+    try {
+        std.os.fcntl_nonblocking(raw, true)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "fcntl")
+    }
+}
+
+// fd_read_once reads one chunk: bytes read (0 at EOF), -2 when it would block,
+// or -1 on any other error.
+pub fn fd_read_once(raw: i32, mut buf: std.bytes.Bytes) -> i64 needs { std.os.Libc } {
+    let len = buf.len()
+    loop {
+        let res: Result<i64, i32> = try {
+            Result<i64, i32>.Ok(std.os.Libc.read(raw, mut buf.slice_mut(0u64, len))?)
+        } catch {
+            std.os.Errno { code } => Result<i64, i32>.Err(code)
+        };
+        match res {
+            .Ok(n) => return n,
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue()
+                }
+                if code == std.os.EAGAIN {
+                    return -2i64
+                }
+                return -1i64
+            },
+        }
+    }
+}
+
+// fd_write_once writes one chunk: bytes written, -2 when it would block,
+// -3 on EPIPE, or -1 on any other error.
+pub fn fd_write_once(raw: i32, bytes: [u8]) -> i64 needs { std.os.Libc } {
+    loop {
+        let res: Result<i64, i32> = try {
+            Result<i64, i32>.Ok(std.os.Libc.write(raw, bytes)?)
+        } catch {
+            std.os.Errno { code } => Result<i64, i32>.Err(code)
+        };
+        match res {
+            .Ok(n) => return n,
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue()
+                }
+                if code == std.os.EAGAIN {
+                    return -2i64
+                }
+                if code == std.os.EPIPE {
+                    return -3i64
+                }
+                return -1i64
+            },
+        }
+    }
+}
+
+priv fn posix_str_has_nul(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn posix_mark_cloexec_pair(pair: std.sys.PipePair) -> Option<i32> needs { std.os.Libc } {
+    try {
+        std.sys.close_on_exec(pair.read)?
+        std.sys.close_on_exec(pair.write)?
+        Option<i32>.None
+    } catch {
+        std.os.Errno { code } => Option<i32>.Some(code)
+    }
+}
+
+priv fn posix_make_cloexec_pipe(program: str) -> std.sys.PipePair needs { std.sys.ProcSys, std.os.Libc } fails { std.sys.IoError } {
+    let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let failed: Option<i32> = try {
+        if std.os.linux() {
+            std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?
+            Option<i32>.None
+        } else {
+            std.sys.ProcSys.pipe(mut pair)?
+            posix_mark_cloexec_pair(pair)
+        }
+    } catch {
+        std.os.Errno { code } => Option<i32>.Some(code)
+    };
+    match failed {
+        .Some(code) => {
+            fd_close(pair.read)
+            fd_close(pair.write)
+            fail std.sys.io_of(code, program)
+        },
+        .None => pair,
+    }
+}
+
+// proc_try_reap returns the exit status once `pid` has exited, or None while it runs.
+pub fn proc_try_reap(pid: i32) -> Option<std.sys.Exit> needs { std.sys.ProcSys } {
+    if pid <= 0 {
+        return .None
+    }
+    let status = std.sys.SpawnStatus { value: 0i32 }
+    loop {
+        let res: Result<i32, i32> = try {
+            Result<i32, i32>.Ok(std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?)
+        } catch {
+            std.os.Errno { code } => Result<i32, i32>.Err(code)
+        };
+        match res {
+            .Ok(v) => {
+                if v == pid {
+                    return .Some(std.sys.wait_exit(status.value))
+                }
+                if v == 0 {
+                    return .None
+                }
+                return .Some(std.sys.Exit.Unknown)
+            },
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue()
+                }
+                return .Some(std.sys.Exit.Unknown)
+            },
+        }
+    }
+}
+
+// proc_reap_blocking waits for `pid` and returns how it ended.
+pub fn proc_reap_blocking(pid: i32) -> std.sys.Exit needs { std.sys.ProcSys } {
+    if pid <= 0 {
+        return std.sys.Exit.Unknown
+    }
+    let status = std.sys.SpawnStatus { value: 0i32 }
+    loop {
+        let res: Result<i32, i32> = try {
+            Result<i32, i32>.Ok(std.sys.ProcSys.wait(pid, mut status, 0i32)?)
+        } catch {
+            std.os.Errno { code } => Result<i32, i32>.Err(code)
+        };
+        match res {
+            .Ok(v) => {
+                if v == pid {
+                    return std.sys.wait_exit(status.value)
+                }
+                return std.sys.Exit.Unknown
+            },
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue()
+                }
+                return std.sys.Exit.Unknown
+            },
+        }
+    }
+}
+
+// pidfd_supported reports whether PID file descriptors can be opened on this host.
+pub fn pidfd_supported() -> bool needs { PosixFfi, std.os.Libc } {
+    if !(std.os.target() is .Linux) {
+        return false
+    }
+    let res: Result<i32, i32> = try {
+        Result<i32, i32>.Ok(PosixFfi.pidfd_open(0i32, 0u32)?)
+    } catch {
+        std.os.Errno { code } => Result<i32, i32>.Err(code)
+    };
+    match res {
+        .Ok(fd) => {
+            fd_close(fd)
+            true
+        },
+        .Err(code) => code != std.os.ENOSYS,
+    }
+}
+
+// pidfd_open_child returns a pidfd for child `pid` when the kernel allows it.
+pub fn pidfd_open_child(pid: u32) -> Option<i32> needs { PosixFfi } {
+    if !(std.os.target() is .Linux) {
+        return .None
+    }
+    let res: Result<i32, i32> = try {
+        Result<i32, i32>.Ok(PosixFfi.pidfd_open(pid.to_i32(), 0u32)?)
+    } catch {
+        std.os.Errno { code } => Result<i32, i32>.Err(code)
+    };
+    match res {
+        .Ok(fd) => if fd >= 0 { .Some(fd) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+// spawn_pipes starts `program` with `args`, stdout/stderr capture pipes and
+// (when stdin_pipe is true) a stdin pipe, in its own process group with SIGPIPE
+// reset to default. The returned descriptors are non-blocking and owned by the
+// caller.
+pub fn spawn_pipes(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    envp: Vec<str>,
+    stdin_pipe: bool,
+) -> SpawnPipes needs { std.sys.ProcSys, std.os.Libc } fails { std.sys.IoError } {
+    if posix_str_has_nul(program) || posix_str_has_nul(cwd) {
+        fail std.sys.io(std.sys.IoKind.Invalid, program)
+    }
+    for i in 0..args.len() {
+        if posix_str_has_nul(args[i]) {
+            fail std.sys.io(std.sys.IoKind.Invalid, program)
+        }
+    }
+    for i in 0..envp.len() {
+        if posix_str_has_nul(envp[i]) {
+            fail std.sys.io(std.sys.IoKind.Invalid, program)
+        }
+    }
+    let stdin_r: i32 = -1
+    let stdin_w: i32 = -1
+    let stdout_r: i32 = -1
+    let stdout_w: i32 = -1
+    let stderr_r: i32 = -1
+    let stderr_w: i32 = -1
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    let actions_live = false
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let attrs_live = false
+    let pid: i32 = 0
+    let spawned_ok = false
+    let failure: Option<std.sys.IoError> = try {
+        if stdin_pipe {
+            let sp = posix_make_cloexec_pipe(program)?
+            stdin_r = sp.read
+            stdin_w = sp.write
+        }
+        let op = posix_make_cloexec_pipe(program)?
+        stdout_r = op.read
+        stdout_w = op.write
+        let ep = posix_make_cloexec_pipe(program)?
+        stderr_r = ep.read
+        stderr_w = ep.write
+
+        let ai = std.sys.ProcSys.actions_init(mut actions)
+        if ai != 0 {
+            fail std.sys.io_of(ai, program)
+        }
+        actions_live = true
+        let in_rc = if stdin_pipe {
+            std.sys.ProcSys.actions_dup(mut actions, stdin_r, 0i32)
+        } else {
+            std.sys.ProcSys.actions_open(mut actions, 0i32, "/dev/null", std.os.O_RDONLY, 0u16)
+        }
+        if in_rc != 0 {
+            fail std.sys.io_of(in_rc, program)
+        }
+        let out_rc = std.sys.ProcSys.actions_dup(mut actions, stdout_w, 1i32)
+        if out_rc != 0 {
+            fail std.sys.io_of(out_rc, program)
+        }
+        let err_rc = std.sys.ProcSys.actions_dup(mut actions, stderr_w, 2i32)
+        if err_rc != 0 {
+            fail std.sys.io_of(err_rc, program)
+        }
+        if cwd != "" {
+            let cd: i32 = try {
+                std.sys.ProcSys.actions_dir(mut actions, cwd)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, program),
+            }
+            if cd != 0 {
+                fail std.sys.io_of(cd, program)
+            }
+        }
+
+        let ati = std.sys.ProcSys.attrs_init(mut attrs)
+        if ati != 0 {
+            fail std.sys.io_of(ati, program)
+        }
+        attrs_live = true
+        let flags: i16 = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+        let _ = std.sys.ProcSys.attrs_flags(mut attrs, flags)
+        let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32)
+        let sigpipe_set = std.sys.SigSet { words: [4096u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+        let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut sigpipe_set)
+        let empty_set = std.sys.SigSet { words: [0u64; 16] }
+        let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut empty_set)
+
+        let argv = Vec.with_capacity(args.len() + 1u64)
+        argv.push(program.clone())
+        for i in 0..args.len() {
+            argv.push(args[i].clone())
+        }
+        let sp = std.sys.SpawnPid { value: 0i32 }
+        let rc: Result<i32, i32> = try {
+            Result<i32, i32>.Ok(std.sys.ProcSys.spawn_attrs(mut sp, program, .Some(actions), .Some(attrs), argv, envp)?)
+        } catch {
+            std.os.Errno { code } => Result<i32, i32>.Err(code)
+        }
+        match rc {
+            .Ok(v) => {
+                if v != 0 {
+                    fail std.sys.io_of(v, program)
+                }
+                if sp.value <= 0 {
+                    fail std.sys.io_of(1i32, program)
+                }
+                pid = sp.value
+                spawned_ok = true
+            },
+            .Err(code) => fail std.sys.io_of(code, program),
+        }
+        // Parent closes the child's pipe ends; the child keeps its dups.
+        if stdin_r >= 0 {
+            fd_close(stdin_r)
+            stdin_r = -1
+        }
+        fd_close(stdout_w)
+        stdout_w = -1
+        fd_close(stderr_w)
+        stderr_w = -1
+        fd_set_nonblocking(stdout_r)?
+        fd_set_nonblocking(stderr_r)?
+        if stdin_pipe {
+            fd_set_nonblocking(stdin_w)?
+        }
+        Option<std.sys.IoError>.None
+    } catch {
+        e => Option<std.sys.IoError>.Some(e),
+    };
+    if actions_live {
+        std.sys.ProcSys.actions_destroy(mut actions)
+    }
+    if attrs_live {
+        std.sys.ProcSys.attrs_destroy(mut attrs)
+    }
+    match failure {
+        .Some(err) => {
+            fd_close(stdin_r)
+            fd_close(stdin_w)
+            fd_close(stdout_r)
+            fd_close(stdout_w)
+            fd_close(stderr_r)
+            fd_close(stderr_w)
+            if spawned_ok && pid > 0 {
+                let _ = std.sys.ProcSys.kill(-pid, 9i32)
+                let _ = proc_reap_blocking(pid)
+            }
+            fail err
+        },
+        .None => SpawnPipes {
+            pid: pid.to_u32(),
+            stdin_fd: if stdin_pipe { stdin_w } else { -1i32 },
+            stdout_fd: stdout_r,
+            stderr_fd: stderr_r,
+        },
+    }
 }
 
 // wake_write signals a wake pipe; EAGAIN means a wakeup is already pending.

@@ -31,10 +31,52 @@ test "curl child env drops tls key log and proxy variables" {
 }
 
 test "missing curl executable is reported as such" {
-    provide { std.sys.Host, std.sys.ProcSys, cave.runtime.CancelState.Live } {
+    provide { std.sys.Host, std.sys.ProcSys, cave.runtime.CancelState.Live, cave.runtime.Posix, std.os.Libc } {
         let ctx = cave.runtime.CallContext { has_call: true }
         let run = run_curl_with(ctx, "definitely-not-curl-xyz", "url = \"http://127.0.0.1:1/\"\n", 1000u64, 1024u64)
         assert run.spawn_not_found
         assert cave.http.HttpError.message(cave.http.HttpError.CurlNotFound) == "fetch failed (curl executable not found)"
+    }
+}
+
+test "curl event wait runs, times out, cancels and caps stdout" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.CancelState.Live, cave.runtime.Posix, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("curl-event")?
+        defer std.r#test.TempDir.close(move dir)?
+        let ok_script = std.path.join(dir.path(), "ok.sh")
+        std.sys.write_text(ok_script.clone(), "#!/bin/sh\ncat >/dev/null\nprintf 'body-ok'\n")?
+        cave.runtime.chmod_path(ok_script.clone(), 0o755u32)?
+        let ctx = cave.runtime.CallContext { has_call: true }
+        let ok = run_curl_with(ctx, ok_script, "url = \"http://example.test/\"\n", 1000u64, 1024u64)
+        assert ok.exit_code == 0i64 && !ok.timed_out && !ok.too_large
+        assert std.text.from_utf8_lossy(ok.stdout.view_of()) == "body-ok"
+
+        let slow_script = std.path.join(dir.path(), "slow.sh")
+        std.sys.write_text(slow_script.clone(), "#!/bin/sh\ncat >/dev/null\nsleep 5\n")?
+        cave.runtime.chmod_path(slow_script.clone(), 0o755u32)?
+        let started = std.sys.Clock.now()
+        let slow = run_curl_with(ctx, slow_script, "url = \"http://example.test/\"\n", 100u64, 1024u64)
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1000000u64
+        assert slow.timed_out
+        assert elapsed_ms < 2500u64
+
+        let big_script = std.path.join(dir.path(), "big.sh")
+        std.sys.write_text(big_script.clone(), "#!/bin/sh\ncat >/dev/null\nhead -c 5000 /dev/zero | tr '\\0' 'x'\n")?
+        cave.runtime.chmod_path(big_script.clone(), 0o755u32)?
+        let big = run_curl_with(ctx, big_script, "url = \"http://example.test/\"\n", 1000u64, 100u64)
+        assert big.too_large
+        assert big.stdout.len() <= 100u64
+
+        let cancel_script = std.path.join(dir.path(), "cancel.sh")
+        std.sys.write_text(cancel_script.clone(), "#!/bin/sh\ncat >/dev/null\nsleep 5\n")?
+        cave.runtime.chmod_path(cancel_script.clone(), 0o755u32)?
+        let cctx = cave.runtime.with_kill_on_cancel(ctx)
+        cctx.cancel_after_ms = 80i64
+        let started2 = std.sys.Clock.now()
+        let cancelled = run_curl_with(cctx, cancel_script, "url = \"http://example.test/\"\n", 5000u64, 1024u64)
+        let elapsed_ms2 = (std.sys.Clock.now() - started2) / 1000000u64
+        assert !cancelled.timed_out
+        assert cancelled.exit_code == -1i64
+        assert elapsed_ms2 < 2500u64
     }
 }

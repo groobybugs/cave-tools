@@ -10,6 +10,7 @@ pub fn main() -> u8 needs {
     std.sys.ProcSys,
     std.sys.Process,
     std.sys.Stdio,
+    std.os.Libc,
 } {
     provide {
         cave.compression.StatsState.Live,
@@ -22,6 +23,7 @@ pub fn main() -> u8 needs {
         std.sys.SystemStdio,
         std.sys.SystemProcess,
         std.sys.ProcSys,
+        std.os.Libc,
     } {
         return cave.statusline.statusline_probe_main()
     }

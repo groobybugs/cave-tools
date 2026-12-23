@@ -51,6 +51,9 @@ test "status report and ordering" {
     provide {
         std.sys.Host,
         std.sys.FsSys,
+        std.sys.ProcSys,
+        std.os.Libc,
+        cave.runtime.PosixFfi,
         cave.compression.State.Live,
         cave.compression.StatsState.Live,
         cave.compression.StatsRegex.Live,

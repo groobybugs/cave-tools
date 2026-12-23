@@ -19,7 +19,7 @@ priv struct BounceRow {
 }
 
 pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
-    needs { cave.compression.StatsState, cave.compression.State, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
+    needs { cave.compression.StatsState, cave.compression.State, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, cave.runtime.PosixFfi, std.os.Libc, std.sys.ProcSys }
     fails { cave.runtime.RuntimeError } {
     let _ = args
     let stats = cave.compression.get_cache_stats(ctx)

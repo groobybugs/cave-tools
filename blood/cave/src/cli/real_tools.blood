@@ -12,6 +12,7 @@ priv fn real_call_tool(name: str, args: std.json.Value, call: cave.runtime.CallC
     cave.runtime.CancelState, cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes, cave.runtime.FileMutation,
     cave.runtime.JobPids, cave.storage.StorageState, cave.web.WebRx,
+    std.os.Libc,
 } fails { CliError } {
     // Like Go's CLI, the call names only its session: the dispatcher fills the
     // directory and the environment from this process.

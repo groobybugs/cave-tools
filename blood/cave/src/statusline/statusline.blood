@@ -458,7 +458,7 @@ pub fn build_core() -> Summary
 // Build returns the full summary: core aggregates plus the rtk probe and the
 // by-tool table the status renderer needs.
 pub fn build() -> Summary
-    needs { cave.compression.StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+    needs { cave.compression.StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, cave.runtime.PosixFfi, std.os.Libc } {
     cave.compression.prune_dead_sessions()
     let lifetime = cave.compression.get_lifetime_stats()
     let all_sessions = cave.compression.list_session_stats(true)

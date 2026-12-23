@@ -460,14 +460,461 @@ priv fn rt_proc_min_deadline(current: u64, candidate: Option<u64>) -> u64 {
     }
 }
 
+priv fn rt_proc_capture_fd(
+    fd: i32,
+    mut buf: std.bytes.Bytes,
+    mut cap: RtCapture,
+) -> (bool, u64) needs { std.os.Libc } {
+    let eof = false
+    let got: u64 = 0u64
+    loop {
+        let r = fd_read_once(fd, mut buf)
+        if r > 0i64 {
+            let n = r.to_u64()
+            rt_capture_push(mut cap, buf.view_of()[0..n])
+            got += n
+            continue()
+        }
+        if r == -2i64 {
+            break
+        }
+        eof = true
+        break
+    }
+    (eof, got)
+}
+
+// rt_run_command_event_impl waits in poll(2) over both capture pipes and the
+// child's pidfd, handling timeout, cancellation and force-kill deadlines with
+// bounded poll timeouts so an idle wait consumes no CPU.
+priv fn rt_run_command_event_impl(
+    ctx: CallContext,
+    command: str,
+    options: RunCommandOptions,
+    env_map: Map<str, str>,
+) -> RunCommandResult needs { std.sys.ProcSys, std.sys.Clock, CancelState, PosixFfi, std.os.Libc } fails { RuntimeError } {
+    if command == "" {
+        fail RuntimeError { message: ERR_EMPTY_COMMAND }
+    }
+    let shell = if options.shell == "" { rt_default_shell_impl(ctx) } else { options.shell.clone() }
+    let max_bytes = if options.max_bytes == 0 { DEFAULT_MAX_BYTES } else { options.max_bytes }
+    let max_lines = if options.max_lines == 0 { DEFAULT_MAX_LINES } else { options.max_lines }
+    let grace_ms = if options.force_kill_after_ms == 0 { DEFAULT_FORCE_KILL_MS } else { options.force_kill_after_ms }
+
+    let args = Vec.new<str>()
+    args.push("-c")
+    args.push(command.clone())
+    let spawned = try {
+        std.Result<SpawnPipes, std.sys.IoError>.Ok(spawn_pipes(shell.clone(), args, options.cwd.clone(), env_slice(env_map), false)?)
+    } catch {
+        e => std.Result<SpawnPipes, std.sys.IoError>.Err(e),
+    }
+    let child = match spawned {
+        .Ok(value) => value,
+        .Err(error) => {
+            let kind = match error {
+                std.sys.IoError { kind, path: _ } => kind,
+            }
+            fail RuntimeError { message: rt_proc_spawn_error_text(shell, kind) }
+        },
+    }
+
+    let pid = child.pid
+    let pidfd: i32 = match pidfd_open_child(pid) {
+        .Some(fd) => fd,
+        .None => -1i32,
+    }
+    let stdout_fd = child.stdout_fd
+    let stderr_fd = child.stderr_fd
+
+    let stdout_cap = rt_new_capture(max_bytes, max_lines)
+    let stderr_cap = rt_new_capture(max_bytes, max_lines)
+    let out_buf = std.bytes.Bytes.zeroed(65536u64)
+    let err_buf = std.bytes.Bytes.zeroed(65536u64)
+
+    let start_ns = std.sys.Clock.now()
+    let timeout_deadline: Option<u64> = if options.timeout > 0 {
+        .Some(rt_proc_deadline_after(start_ns, options.timeout))
+    } else {
+        .None
+    }
+    let cancel_deadline: Option<u64> = if ctx.kill_on_cancel && ctx.cancel_after_ms >= 0 {
+        .Some(rt_proc_deadline_after(start_ns, ctx.cancel_after_ms))
+    } else {
+        .None
+    }
+    let cancel_immediate = ctx.kill_on_cancel && rt_is_cancelled_impl(ctx)
+
+    let timed_out = false
+    let term_sent = false
+    let kill_sent = false
+    let term_deadline: Option<u64> = .None
+    let stdout_eof = false
+    let stderr_eof = false
+    let exited = false
+    let exit_value: std.sys.Exit = std.sys.Exit.Unknown
+    let backoff_ns = PROC_BACKOFF_INITIAL_NS
+    let out_open = stdout_fd
+    let err_open = stderr_fd
+
+    while !(exited && stdout_eof && stderr_eof) {
+        let now = std.sys.Clock.now()
+        if !term_sent && !kill_sent {
+            if timeout_deadline is .Some(deadline) {
+                if now >= deadline {
+                    timed_out = true
+                    rt_proc_send_group_signal(pid, 15i32)
+                    term_sent = true
+                    term_deadline = .Some(rt_proc_deadline_after(now, grace_ms))
+                }
+            }
+            if !term_sent && ctx.kill_on_cancel {
+                if cancel_immediate || rt_is_cancelled_impl(ctx) || (cancel_deadline is .Some(deadline) && now >= deadline) {
+                    rt_proc_send_group_signal(pid, 15i32)
+                    term_sent = true
+                    term_deadline = .Some(rt_proc_deadline_after(now, grace_ms))
+                }
+            }
+        }
+        if term_sent && !kill_sent && term_deadline is .Some(deadline) {
+            if now >= deadline {
+                rt_proc_send_group_signal(pid, 9i32)
+                kill_sent = true
+            }
+        }
+
+        let mut_wait: u64 = 18446744073709551615u64
+        if !term_sent && !kill_sent {
+            mut_wait = rt_proc_min_deadline(mut_wait, match timeout_deadline {
+                .Some(d) => if d > now { .Some(d - now) } else { .Some(0u64) },
+                .None => .None,
+            })
+            if ctx.kill_on_cancel {
+                if CANCEL_POLL_NS < mut_wait {
+                    mut_wait = CANCEL_POLL_NS
+                }
+                mut_wait = rt_proc_min_deadline(mut_wait, match cancel_deadline {
+                    .Some(d) => if d > now { .Some(d - now) } else { .Some(0u64) },
+                    .None => .None,
+                })
+            }
+        }
+        if term_sent && !kill_sent && term_deadline is .Some(deadline) {
+            let rem = if deadline > now { deadline - now } else { 0u64 }
+            if rem < mut_wait {
+                mut_wait = rem
+            }
+        }
+        if pidfd < 0 {
+            let cap = if backoff_ns > PROC_BACKOFF_MAX_NS { PROC_BACKOFF_MAX_NS } else { backoff_ns }
+            if cap < mut_wait {
+                mut_wait = cap
+            }
+        }
+        let timeout_ms: i32 = if mut_wait == 18446744073709551615u64 {
+            -1i32
+        } else if mut_wait == 0u64 {
+            0i32
+        } else {
+            let ms = (mut_wait + 999999u64) / 1000000u64
+            if ms > 2147483647u64 { 2147483647i32 } else { ms.to_i32() }
+        }
+
+        let fds: [PollFdRaw; 3] = [
+            PollFdRaw { fd: if !stdout_eof { out_open } else { -1i32 }, events: POLLIN, revents: 0i16 },
+            PollFdRaw { fd: if !stderr_eof { err_open } else { -1i32 }, events: POLLIN, revents: 0i16 },
+            PollFdRaw { fd: if !exited { pidfd } else { -1i32 }, events: POLLIN, revents: 0i16 },
+        ]
+        let polled = try {
+            std.Result<i32, std.os.Errno>.Ok(PosixFfi.poll(mut fds, timeout_ms)?)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { std.Result<i32, std.os.Errno>.Ok(0i32) } else { std.Result<i32, std.os.Errno>.Ok(0i32) },
+        }
+        let ready: i32 = match polled {
+            .Ok(n) => if n > 0 { n } else { 0i32 },
+            .Err(_) => 0i32,
+        }
+        let progress = false
+
+        if ready > 0i32 {
+            if !stdout_eof && fds[0].revents != 0i16 {
+                let (eof, got) = rt_proc_capture_fd(out_open, mut out_buf, mut stdout_cap)
+                if got > 0u64 {
+                    progress = true
+                }
+                if eof {
+                    fd_close(out_open)
+                    out_open = -1i32
+                    stdout_eof = true
+                    progress = true
+                }
+            }
+            if !stderr_eof && fds[1].revents != 0i16 {
+                let (eof, got) = rt_proc_capture_fd(err_open, mut err_buf, mut stderr_cap)
+                if got > 0u64 {
+                    progress = true
+                }
+                if eof {
+                    fd_close(err_open)
+                    err_open = -1i32
+                    stderr_eof = true
+                    progress = true
+                }
+            }
+            if !exited && pidfd >= 0 && fds[2].revents != 0i16 {
+                match proc_try_reap(pid.to_i32()) {
+                    .Some(value) => {
+                        exited = true
+                        exit_value = value
+                        progress = true
+                    },
+                    .None => (),
+                }
+            }
+        }
+        if !exited && pidfd < 0 {
+            match proc_try_reap(pid.to_i32()) {
+                .Some(value) => {
+                    exited = true
+                    exit_value = value
+                    progress = true
+                },
+                .None => (),
+            }
+        }
+
+        if progress {
+            backoff_ns = PROC_BACKOFF_INITIAL_NS
+        } else if pidfd < 0 {
+            backoff_ns = backoff_ns * 2u64
+            if backoff_ns > PROC_BACKOFF_MAX_NS {
+                backoff_ns = PROC_BACKOFF_MAX_NS
+            }
+        }
+        // pidfd is closed only after reaping; loop ends once pipes reach EOF.
+        if exited && pidfd >= 0 {
+            fd_close(pidfd)
+            pidfd = -1i32
+        }
+    }
+
+    if pidfd >= 0 {
+        fd_close(pidfd)
+    }
+    if out_open >= 0 {
+        fd_close(out_open)
+    }
+    if err_open >= 0 {
+        fd_close(err_open)
+    }
+    if !exited {
+        exit_value = proc_reap_blocking(pid.to_i32())
+    }
+    let exit_code: Option<i64> = match exit_value {
+        std.sys.Exit.Code { code } => .Some(code.to_i64()),
+        _ => .None,
+    }
+    let signal: Option<str> = match exit_value {
+        std.sys.Exit.Signal { number } => .Some(rt_proc_signal_number_name(number)),
+        _ => .None,
+    }
+    let (out_str, out_cut) = rt_capture_finalize(stdout_cap)
+    let (err_str, err_cut) = rt_capture_finalize(stderr_cap)
+    RunCommandResult {
+        stdout: out_str.clone(),
+        stderr: err_str.clone(),
+        output: rt_compact_output_impl(out_str, err_str),
+        exit_code,
+        signal,
+        timed_out,
+        stdout_truncated: out_cut,
+        stderr_truncated: err_cut,
+    }
+}
+
+// SimpleCommandResult is the compact completion result of run_simple_command.
+pub struct SimpleCommandResult {
+    pub stdout: str = "",
+    pub exit_code: Option<i64> = .None,
+    pub timed_out: bool = false,
+}
+
+// run_simple_command runs a program with event-driven pipe/pidfd waiting for
+// callers that only need its exit status and optionally its stdout.
+pub fn run_simple_command(
+    program: str,
+    args: Vec<str>,
+    envp: Vec<str>,
+    timeout_ns: u64,
+    capture_stdout: bool,
+) -> SimpleCommandResult needs { std.sys.ProcSys, std.sys.Clock, PosixFfi, std.os.Libc } fails { std.sys.IoError } {
+    let child = spawn_pipes(program.clone(), args, "", envp, false)?
+    let pid = child.pid
+    let pidfd: i32 = match pidfd_open_child(pid) {
+        .Some(fd) => fd,
+        .None => -1i32,
+    }
+    let out_open = child.stdout_fd
+    let err_open = child.stderr_fd
+    let out_buf = std.bytes.Bytes.zeroed(65536u64)
+    let err_buf = std.bytes.Bytes.zeroed(65536u64)
+    let out_bytes = std.bytes.Bytes.new()
+    let start_ns = std.sys.Clock.now()
+    let deadline: Option<u64> = if timeout_ns > 0u64 {
+        .Some(if start_ns > 18446744073709551615u64 - timeout_ns { 18446744073709551615u64 } else { start_ns + timeout_ns })
+    } else {
+        .None
+    }
+    let timed_out = false
+    let too_big = false
+    let stdout_eof = false
+    let stderr_eof = false
+    let exited = false
+    let exit_value: std.sys.Exit = std.sys.Exit.Unknown
+
+    while !(exited && stdout_eof && stderr_eof) {
+        let now = std.sys.Clock.now()
+        if deadline is .Some(d) && now >= d {
+            timed_out = true
+            rt_proc_send_group_signal(pid, 9i32)
+            break
+        }
+        let mut_wait: u64 = 18446744073709551615u64
+        match deadline {
+            .Some(d) => {
+                let rem = if d > now { d - now } else { 0u64 }
+                if rem < mut_wait {
+                    mut_wait = rem
+                }
+            },
+            .None => (),
+        }
+        let timeout_ms: i32 = if mut_wait == 18446744073709551615u64 {
+            -1i32
+        } else if mut_wait == 0u64 {
+            0i32
+        } else {
+            let ms = (mut_wait + 999999u64) / 1000000u64
+            if ms > 2147483647u64 { 2147483647i32 } else { ms.to_i32() }
+        }
+        let fds: [PollFdRaw; 3] = [
+            PollFdRaw { fd: if !stdout_eof { out_open } else { -1i32 }, events: POLLIN, revents: 0i16 },
+            PollFdRaw { fd: if !stderr_eof { err_open } else { -1i32 }, events: POLLIN, revents: 0i16 },
+            PollFdRaw { fd: if !exited { pidfd } else { -1i32 }, events: POLLIN, revents: 0i16 },
+        ]
+        let polled = try {
+            std.Result<i32, std.os.Errno>.Ok(PosixFfi.poll(mut fds, timeout_ms)?)
+        } catch {
+            std.os.Errno { code } => std.Result<i32, std.os.Errno>.Ok(0i32),
+        }
+        let ready: i32 = match polled {
+            .Ok(n) => if n > 0 { n } else { 0i32 },
+            .Err(_) => 0i32,
+        }
+        if ready > 0i32 {
+            if !stdout_eof && fds[0].revents != 0i16 {
+                loop {
+                    let r = fd_read_once(out_open, mut out_buf)
+                    if r > 0i64 {
+                        let n = r.to_u64()
+                        if capture_stdout {
+                            if out_bytes.len() + n > std.sys.MAX_CAPTURE_BYTES {
+                                too_big = true
+                            } else {
+                                out_bytes.push_bytes(out_buf.view_of()[0..n])
+                            }
+                        }
+                        continue()
+                    }
+                    if r == -2i64 {
+                        break
+                    }
+                    fd_close(out_open)
+                    stdout_eof = true
+                    break
+                }
+            }
+            if !stderr_eof && fds[1].revents != 0i16 {
+                loop {
+                    let r = fd_read_once(err_open, mut err_buf)
+                    if r > 0i64 {
+                        continue()
+                    }
+                    if r == -2i64 {
+                        break
+                    }
+                    fd_close(err_open)
+                    stderr_eof = true
+                    break
+                }
+            }
+            if !exited && pidfd >= 0 && fds[2].revents != 0i16 {
+                match proc_try_reap(pid.to_i32()) {
+                    .Some(value) => {
+                        exited = true
+                        exit_value = value
+                    },
+                    .None => (),
+                }
+            }
+        }
+        if !exited && pidfd < 0 {
+            match proc_try_reap(pid.to_i32()) {
+                .Some(value) => {
+                    exited = true
+                    exit_value = value
+                },
+                .None => (),
+            }
+        }
+        if too_big {
+            rt_proc_send_group_signal(pid, 9i32)
+            break
+        }
+        if exited && pidfd >= 0 {
+            fd_close(pidfd)
+            pidfd = -1i32
+        }
+    }
+
+    if pidfd >= 0 {
+        fd_close(pidfd)
+    }
+    if !stdout_eof && out_open >= 0 {
+        fd_close(out_open)
+    }
+    if !stderr_eof && err_open >= 0 {
+        fd_close(err_open)
+    }
+    if !exited {
+        let _ = proc_reap_blocking(pid.to_i32())
+    }
+    if timed_out || too_big {
+        return SimpleCommandResult { stdout: "", exit_code: .None, timed_out }
+    }
+    let exit_code: Option<i64> = match exit_value {
+        std.sys.Exit.Code { code } => .Some(code.to_i64()),
+        _ => .None,
+    }
+    let stdout: str = if capture_stdout {
+        std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out_bytes))
+    } else {
+        ""
+    }
+    SimpleCommandResult { stdout, exit_code, timed_out: false }
+}
+
 priv fn rt_run_command_with_env_impl(
     ctx: CallContext,
     command: str,
     options: RunCommandOptions,
     env_map: Map<str, str>,
-) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, CancelState } fails { RuntimeError } {
+) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, CancelState, PosixFfi, std.os.Libc } fails { RuntimeError } {
     if command == "" {
         fail RuntimeError { message: ERR_EMPTY_COMMAND }
+    }
+    if pidfd_supported() {
+        return rt_run_command_event_impl(ctx, command, options, env_map)?
     }
     let shell = if options.shell == "" { rt_default_shell_impl(ctx) } else { options.shell.clone() }
     let max_bytes = if options.max_bytes == 0 { DEFAULT_MAX_BYTES } else { options.max_bytes }
@@ -662,7 +1109,7 @@ priv fn rt_run_command_impl(
     ctx: CallContext,
     command: str,
     options: RunCommandOptions,
-) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, CancelState } fails { RuntimeError } {
+) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, CancelState, PosixFfi, std.os.Libc } fails { RuntimeError } {
     let env_map = rt_proc_effective_env(ctx)
     rt_run_command_with_env_impl(ctx, command, options, env_map)?
 }
@@ -671,7 +1118,7 @@ pub fn run_command(
     ctx: CallContext,
     command: str,
     options: RunCommandOptions,
-) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, CancelState } fails { RuntimeError } {
+) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, CancelState, PosixFfi, std.os.Libc } fails { RuntimeError } {
     rt_run_command_impl(ctx, command, options)?
 }
 

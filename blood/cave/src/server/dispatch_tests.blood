@@ -82,6 +82,7 @@ test "dispatch schema_property_names declaration order and js_string" {
 
 test "dispatch call_tool session namespacing errors and save_pending_stats" {
     provide { cave.runtime.ProgressState.Live, cave.runtime.Posix,
+        std.os.Libc,
         std.sys.SystemFs,
         std.sys.FsSys,
         std.sys.Clock.Live,
@@ -242,6 +243,7 @@ fn disp_parallel_worker(w: view std.json.Value, wid: u64) -> (u64, str) needs { 
     std.sys.ProcSys,
     std.sys.Stdio,
     std.sys.Random,
+    std.os.Libc,
 } {
     let kind = match w.get_view("kind") {
         .Some(k) => k.as_str() ?? "",
@@ -288,6 +290,7 @@ fn disp_parallel_worker(w: view std.json.Value, wid: u64) -> (u64, str) needs { 
 // so save_pending_stats flushes zero dirty buckets and never touches real disk data.
 test "dispatch call_tool inside scope fork 16 workers with Env.Snapshot" {
     provide { cave.runtime.ProgressState.Live, cave.runtime.Posix,
+        std.os.Libc,
         std.sys.SystemFs,
         std.sys.FsSys,
         std.sys.Clock.Live,
