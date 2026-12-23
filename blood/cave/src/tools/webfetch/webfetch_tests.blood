@@ -106,7 +106,7 @@ test "webfetch list markers and inherited tag names" {
 }
 
 test "webfetch handler validates arguments" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.web.WebRx.Live, cave.compression.State.Live } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.web.WebRx.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.CancelState.Live } {
         let ctx = cave.runtime.CallContext {}
         let missing = handle(ctx, json_args("{\"format\":\"markdown\"}"))?
         assert missing.is_error

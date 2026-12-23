@@ -1,0 +1,828 @@
+//go:build parityblood
+
+// Injected into a temporary copy of go/internal/cli by go/parityblood/cliui.
+// It speaks the same JSON-lines protocol as blood/cave/probes/cliui.blood and
+// calls the real (unexported) CLI functions.
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+	"unicode/utf16"
+
+	rt "github.com/groobybugs/cave-tools/go/internal/runtime"
+	"github.com/groobybugs/cave-tools/go/internal/storage"
+	"github.com/groobybugs/cave-tools/go/internal/types"
+)
+
+const bridgePrefix = "@@"
+
+type bridgeResp struct {
+	OK     bool            `json:"ok"`
+	Result json.RawMessage `json:"result"`
+	Error  string          `json:"error"`
+}
+
+type bridgeReq struct {
+	Fn   string          `json:"fn"`
+	Args json.RawMessage `json:"args"`
+}
+
+func writeResp(w io.Writer, resp bridgeResp) {
+	data, err := json.Marshal(resp)
+	if err != nil {
+		data = []byte(`{"ok":false,"error":"marshal"}`)
+	}
+	fmt.Fprintf(w, "%s%s\n", bridgePrefix, data)
+}
+
+func okResult(raw []byte) bridgeResp {
+	return bridgeResp{OK: true, Result: json.RawMessage(raw)}
+}
+
+func okString(s string) bridgeResp {
+	raw, _ := json.Marshal(s)
+	return okResult(raw)
+}
+
+func okInt(n int64) bridgeResp {
+	return okResult([]byte(strconv.FormatInt(n, 10)))
+}
+
+func okBool(b bool) bridgeResp {
+	if b {
+		return okResult([]byte("true"))
+	}
+	return okResult([]byte("false"))
+}
+
+func errResp(message string) bridgeResp {
+	return bridgeResp{OK: false, Error: message}
+}
+
+// jsonNumber encodes a float the way the Blood probe's number_json does.
+func jsonNumber(x float64) bridgeResp {
+	switch {
+	case math.IsNaN(x):
+		return okString("NaN")
+	case math.IsInf(x, 1):
+		return okString("Infinity")
+	case math.IsInf(x, -1):
+		return okString("-Infinity")
+	}
+	raw, _ := json.Marshal(x)
+	return okResult(raw)
+}
+
+// argString reads one string field.
+func argString(args map[string]any, key, fallback string) string {
+	if v, ok := args[key].(string); ok {
+		return v
+	}
+	return fallback
+}
+
+func argFloat(args map[string]any, key string) float64 {
+	switch v := args[key].(type) {
+	case float64:
+		return v
+	case string:
+		switch v {
+		case "NaN":
+			return math.NaN()
+		case "Infinity":
+			return math.Inf(1)
+		case "-Infinity":
+			return math.Inf(-1)
+		}
+	}
+	return 0
+}
+
+func argInt(args map[string]any, key string, fallback int64) int64 {
+	if v, ok := args[key].(float64); ok {
+		return int64(v)
+	}
+	return fallback
+}
+
+func argBool(args map[string]any, key string, fallback bool) bool {
+	if v, ok := args[key].(bool); ok {
+		return v
+	}
+	return fallback
+}
+
+func argStrings(args map[string]any, key string) []string {
+	out := []string{}
+	if list, ok := args[key].([]any); ok {
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func optString(args map[string]any, key string) *string {
+	if v, ok := args[key].(string); ok {
+		return &v
+	}
+	return nil
+}
+
+// toolFromJSON mirrors the probe's tool_from_json.
+func toolFromJSON(v any) types.ToolDefinition {
+	obj, _ := v.(map[string]any)
+	tool := types.ToolDefinition{}
+	if s, ok := obj["name"].(string); ok {
+		tool.Name = s
+	}
+	if s, ok := obj["inputSchema"].(string); ok {
+		tool.InputSchema = json.RawMessage(s)
+	}
+	if s, ok := obj["description"].(string); ok {
+		tool.Description = s
+	}
+	if s, ok := obj["annotations"].(string); ok {
+		tool.Annotations = json.RawMessage(s)
+	}
+	return tool
+}
+
+// toolResultFromJSON builds a ToolResult from the shared blocks spec.
+func toolResultFromJSON(v any) types.ToolResult {
+	obj, _ := v.(map[string]any)
+	result := types.ToolResult{}
+	if b, ok := obj["isError"].(bool); ok {
+		result.IsError = b
+	}
+	if meta, ok := obj["meta"].(map[string]any); ok {
+		result.Meta = meta
+	}
+	if blocks, ok := obj["blocks"].([]any); ok {
+		for _, raw := range blocks {
+			block, _ := raw.(map[string]any)
+			kind, _ := block["kind"].(string)
+			switch kind {
+			case "text":
+				text, _ := block["text"].(string)
+				result.Content = append(result.Content, types.Text(text))
+			case "image":
+				data, _ := block["data"].(string)
+				mime, _ := block["mimeType"].(string)
+				result.Content = append(result.Content, types.Image(data, mime))
+			case "resource":
+				uri, _ := block["uri"].(string)
+				mime, _ := block["mimeType"].(string)
+				blob, _ := block["blob"].(string)
+				result.Content = append(result.Content, types.ResourceBlock(uri, mime, blob))
+			}
+		}
+	}
+	return result
+}
+
+// statusInputFromJSON mirrors the probe's status_render_from_json.
+func statusInputFromJSON(v any) StatusRenderInput {
+	obj, _ := v.(map[string]any)
+	input := StatusRenderInput{}
+	input.RtkAvailable = argBool(obj, "rtkAvailable", false)
+	input.ReductionPct = argFloat(obj, "reductionPct")
+	input.HitRatePct = argFloat(obj, "hitRatePct")
+	input.CacheHits = argInt(obj, "cacheHits", 0)
+	input.CacheMisses = argInt(obj, "cacheMisses", 0)
+	input.FilesTracked = argInt(obj, "filesTracked", 0)
+	input.RtkRewrites = argInt(obj, "rtkRewrites", 0)
+	input.RtkAlreadyWrapped = argInt(obj, "rtkAlreadyWrapped", 0)
+	input.RtkPassthrough = argInt(obj, "rtkPassthrough", 0)
+	input.TotalCalls = argInt(obj, "totalCalls", 0)
+	input.RawChars = argInt(obj, "rawChars", 0)
+	input.CompressedChars = argInt(obj, "compressedChars", 0)
+	input.CompressionSavedChars = argInt(obj, "compressionSavedChars", 0)
+	input.DedupSavedChars = argInt(obj, "dedupSavedChars", 0)
+	input.SavedChars = argInt(obj, "savedChars", 0)
+	input.TokensSaved = argInt(obj, "tokensSaved", 0)
+	input.LiveSessions = argInt(obj, "liveSessions", 0)
+	input.EndedSessions = argInt(obj, "endedSessions", 0)
+	input.LastUpdate = argInt(obj, "lastUpdate", 0)
+	input.HasData = argBool(obj, "hasData", false)
+	input.RtkGainSkipped = argBool(obj, "rtkGainSkipped", false)
+	input.Verbose = argBool(obj, "verbose", false)
+	if list, ok := obj["budgets"].([]any); ok {
+		for _, raw := range list {
+			entry, _ := raw.(map[string]any)
+			input.Budgets = append(input.Budgets, BudgetEntry{
+				Name: argString(entry, "name", ""),
+				Value: Budget{
+					MaxLines:  argFloat(entry, "maxLines"),
+					HeadLines: argFloat(entry, "headLines"),
+					TailLines: argFloat(entry, "tailLines"),
+				},
+			})
+		}
+	}
+	if list, ok := obj["byTool"].([]any); ok {
+		for _, raw := range list {
+			tool, _ := raw.(map[string]any)
+			input.ByTool = append(input.ByTool, ToolBreakdown{
+				Name:       argString(tool, "name", ""),
+				Calls:      argInt(tool, "calls", 0),
+				RawChars:   argInt(tool, "rawChars", 0),
+				SavedChars: argInt(tool, "savedChars", 0),
+			})
+		}
+	}
+	if gain, ok := obj["rtkGain"].(map[string]any); ok {
+		input.RtkGain = &RtkGainSummary{
+			TotalCommands: argInt(gain, "totalCommands", 0),
+			TotalInput:    argInt(gain, "totalInput", 0),
+			TotalOutput:   argInt(gain, "totalOutput", 0),
+			TotalSaved:    argInt(gain, "totalSaved", 0),
+			AvgSavingsPct: argFloat(gain, "avgSavingsPct"),
+			TotalTimeMs:   argInt(gain, "totalTimeMs", 0),
+			AvgTimeMs:     argInt(gain, "avgTimeMs", 0),
+		}
+	}
+	return input
+}
+
+// fixtureHooks installs the same fixture surface the Blood probe's CliHost.Probe
+// provides and returns the previous hooks.
+func fixtureHooks(fixture map[string]any) integration {
+	old := hooks
+	next := integration{}
+	if tools, ok := fixture["tools"].([]any); ok {
+		byName := map[string]types.ToolDefinition{}
+		names := []string{}
+		for _, raw := range tools {
+			tool := toolFromJSON(raw)
+			byName[tool.Name] = tool
+			names = append(names, tool.Name)
+		}
+		next.ToolNames = func() []string { return names }
+		next.IsToolName = func(name string) bool { _, ok := byName[name]; return ok }
+		next.LoadTool = func(name string) (types.ToolDefinition, error) {
+			tool, ok := byName[name]
+			if !ok {
+				return types.ToolDefinition{}, fmt.Errorf("unknown tool")
+			}
+			return tool, nil
+		}
+		settings, _ := fixture["settings"].(map[string]any)
+		callResult := toolResultFromJSON(settings["call_result"])
+		callError := argString(settings, "call_error", "")
+		next.CallTool = func(ctx context.Context, name string, args map[string]any, call *rt.CallContext) (types.ToolResult, error) {
+			if callError != "" {
+				return types.ToolResult{}, fmt.Errorf("%s", callError)
+			}
+			return callResult, nil
+		}
+		if enabled, ok := settings["daemon_enabled"].(bool); ok && enabled {
+			next.DaemonEnabled = func() bool { return true }
+		}
+		if outcome, ok := settings["daemon_outcome"].(map[string]any); ok {
+			sent := argBool(outcome, "sent", false)
+			result := toolResultFromJSON(outcome["result"])
+			next.DaemonCall = func(ctx context.Context, name string, args map[string]any, call *rt.CallContext, explicit bool) (daemonCallOutcome, error) {
+				return daemonCallOutcome{Sent: sent, Result: result}, nil
+			}
+		}
+		if msg := argString(settings, "daemon_error", ""); msg != "" {
+			next.DaemonCall = func(ctx context.Context, name string, args map[string]any, call *rt.CallContext, explicit bool) (daemonCallOutcome, error) {
+				return daemonCallOutcome{}, fmt.Errorf("%s", msg)
+			}
+		}
+		if msg := argString(settings, "start_daemon_error", ""); msg != "" {
+			next.StartDaemon = func(ctx context.Context, stdout, stderr io.Writer) error {
+				return fmt.Errorf("%s", msg)
+			}
+		}
+		if msg := argString(settings, "start_server_error", ""); msg != "" {
+			next.StartServer = func(ctx context.Context, version string, stdin io.Reader, stdout, stderr io.Writer) error {
+				return fmt.Errorf("%s", msg)
+			}
+		}
+	}
+	hooks = next
+	return old
+}
+
+// runCaptured calls Run with buffers and returns the probe's run output shape.
+func runCaptured(argv []string, stdin string, version string) json.RawMessage {
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), argv, bytes.NewReader([]byte(stdin)), &stdout, &stderr, version)
+	raw, _ := json.Marshal(map[string]any{
+		"code":   code,
+		"stdout": stdout.String(),
+		"stderr": stderr.String(),
+	})
+	return raw
+}
+
+func applyEnv(env map[string]any, fn func()) {
+	type saved struct {
+		value string
+		set   bool
+	}
+	old := map[string]saved{}
+	for key := range env {
+		value, ok := os.LookupEnv(key)
+		old[key] = saved{value: value, set: ok}
+	}
+	for key, raw := range env {
+		if text, ok := raw.(string); ok {
+			os.Setenv(key, text)
+		} else {
+			os.Unsetenv(key)
+		}
+	}
+	fn()
+	for key, prev := range old {
+		if prev.set {
+			os.Setenv(key, prev.value)
+		} else {
+			os.Unsetenv(key)
+		}
+	}
+}
+
+// dispatch answers one request, applying any per-case environment first.
+func dispatch(fn string, args map[string]any) bridgeResp {
+	if env, ok := args["env"].(map[string]any); ok {
+		var resp bridgeResp
+		applyEnv(env, func() { resp = dispatchInner(fn, args) })
+		return resp
+	}
+	return dispatchInner(fn, args)
+}
+
+func dispatchInner(fn string, args map[string]any) bridgeResp {
+	switch fn {
+	case "join_command_args":
+		argv := argStrings(args, "argv")
+		var joined string
+		var err error
+		if platform := optString(args, "platform"); platform != nil {
+			joined, err = joinCommandArgs(argv, *platform)
+		} else {
+			joined, err = joinCommandArgs(argv)
+		}
+		if err != nil {
+			return usageResp(err)
+		}
+		return okString(joined)
+	case "parse_boolean":
+		value, err := parseBoolean(argString(args, "flag", ""), argString(args, "value", ""))
+		if err != nil {
+			return usageResp(err)
+		}
+		return okBool(value)
+	case "js_to_number":
+		return jsonNumber(jsToNumber(argString(args, "value", "")))
+	case "coerce":
+		tool := toolFromJSON(args["tool"])
+		schema := schemaOf(tool)
+		flag := argString(args, "flag", "")
+		prop := schema.prop(flag)
+		if prop == nil {
+			return errResp("unknown flag --" + flag)
+		}
+		value, err := coerceFlagValue(flag, prop, argString(args, "value", ""))
+		if err != nil {
+			return usageResp(err)
+		}
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return errResp(err.Error())
+		}
+		return okResult(raw)
+	case "parse_tool_args":
+		tool := toolFromJSON(args["tool"])
+		stdin := argString(args, "stdin", "")
+		stdinError := argBool(args, "stdinError", false)
+		reader := func() (string, error) {
+			if stdinError {
+				return "", fmt.Errorf("invalid argument")
+			}
+			return stdin, nil
+		}
+		parsed, err := parseToolArgs(tool, argStrings(args, "argv"), reader)
+		if err != nil {
+			return argErrResp(err)
+		}
+		argsRaw, err := json.Marshal(parsed.Args)
+		if err != nil {
+			return errResp(err.Error())
+		}
+		payload := map[string]json.RawMessage{
+			"ok":         json.RawMessage("true"),
+			"help":       json.RawMessage(strconv.FormatBool(parsed.Help)),
+			"session":    mustJSON(parsed.SessionID),
+			"hasSession": json.RawMessage(strconv.FormatBool(parsed.HasSession)),
+			"args":       argsRaw,
+		}
+		raw, _ := json.Marshal(payload)
+		return okResult(raw)
+	case "tool_help":
+		return okString(toolHelp(toolFromJSON(args["tool"])))
+	case "general_help":
+		tools := []types.ToolDefinition{}
+		if list, ok := args["tools"].([]any); ok {
+			for _, raw := range list {
+				tools = append(tools, toolFromJSON(raw))
+			}
+		}
+		old := fixtureHooks(map[string]any{"tools": args["tools"]})
+		text, err := generalHelp()
+		hooks = old
+		if err != nil {
+			return errResp(err.Error())
+		}
+		return okString(text)
+	case "format_result":
+		return okString(formatResult(toolResultFromJSON(args["result"])))
+	case "base64_byte_length":
+		return okInt(int64(base64ByteLength(argString(args, "data", ""))))
+	case "first_sentence":
+		return okString(firstSentence(argString(args, "description", "")))
+	case "pad_end_js":
+		return okString(padEndJS(argString(args, "value", ""), int(argInt(args, "width", 0))))
+	case "utf16_length":
+		return okInt(int64(jsUTF16Length(argString(args, "value", ""))))
+	case "utf16_slice":
+		return okString(jsSliceUTF16(argString(args, "value", ""), int(argInt(args, "start", 0)), int(argInt(args, "end", 0))))
+	case "format_compact":
+		return okString(FormatCompact(argInt(args, "n", 0), argInt(args, "digits", 1)))
+	case "colored_meter":
+		return okString(ColoredMeter(argFloat(args, "percent"), int(argInt(args, "width", 0)), argBool(args, "color", false)))
+	case "pad":
+		return okString(pad(argString(args, "value", ""), int(argInt(args, "width", 0)), argBool(args, "right", false)))
+	case "visible_len":
+		return okInt(int64(visibleLen(argString(args, "value", ""))))
+	case "age_string_at":
+		return okString(ageStringAt(argInt(args, "lastUpdate", 0), argInt(args, "now", 0)))
+	case "js_number_to_string":
+		return okString(jsNumberToString(argFloat(args, "value")))
+	case "render_status":
+		return okString(RenderStatusCLI(statusInputFromJSON(args["input"])))
+	case "js_to_fixed":
+		return okString(jsToFixed(argFloat(args, "x"), int(argInt(args, "digits", 0))))
+	case "js_math_round":
+		return okInt(jsMathRound(argFloat(args, "value")))
+	case "go_format_g":
+		return okString(fmt.Sprintf("%g", argFloat(args, "x")))
+	case "js_display_string":
+		return okString(jsDisplayString(args["value"]))
+	case "js_stringify_str":
+		return okString(jsStringify(argString(args, "value", "")))
+	case "decimal_mul_add":
+		return okString(decimalMulAdd(argString(args, "dec", "0"), uint64(argInt(args, "mul", 0)), uint64(argInt(args, "add", 0))))
+	case "big_digits_to_f64":
+		return jsonNumber(bigDigitsToF64(argString(args, "digits", ""), int(argInt(args, "base", 10))))
+	case "trim_zero_fraction":
+		return okString(trimZeroFraction(argString(args, "value", "")))
+	case "js_slice":
+		return okString(jsSlice(argString(args, "value", ""), int(argInt(args, "end", 0))))
+	case "utf16_encode":
+		units := utf16.Encode([]rune(argString(args, "value", "")))
+		raw, _ := json.Marshal(units)
+		return okResult(raw)
+	case "read_all_stdin":
+		raw, err := hex.DecodeString(argString(args, "hex", ""))
+		if err != nil {
+			raw = nil
+		}
+		text, _ := readAllStdin(bytes.NewReader(raw))
+		return okString(text)
+	case "bench":
+		return okInt(benchRun(argString(args, "case", ""), argString(args, "text", ""), argInt(args, "n", 0), argInt(args, "digits", 0), argInt(args, "iterations", 1)))
+	case "run":
+		fixture, _ := args["fixture"].(map[string]any)
+		env, _ := fixture["env"].(map[string]any)
+		var result json.RawMessage
+		applyEnv(env, func() {
+			old := hooks
+			if unlinked, ok := fixture["unlinked"].(bool); ok && unlinked {
+				hooks = integration{}
+			} else {
+				fixtureHooks(fixture)
+			}
+			result = runCaptured(argStrings(args, "argv"), argString(args, "stdin", ""), argString(args, "version", "test"))
+			hooks = old
+		})
+		return okResult(result)
+	case "init_in":
+		dir := argString(args, "dir", "")
+		wd, _ := os.Getwd()
+		os.Chdir(dir)
+		var stdout, stderr bytes.Buffer
+		code := runInitCommand(&stdout, &stderr)
+		os.Chdir(wd)
+		claude, _ := os.ReadFile(filepath.Join(dir, "CLAUDE.md"))
+		agents, _ := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+		raw, _ := json.Marshal(map[string]any{
+			"code": code, "stdout": stdout.String(), "stderr": stderr.String(),
+			"claude": string(claude), "agents": string(agents),
+		})
+		return okResult(raw)
+	case "bins_run":
+		fixture, _ := args["fixture"].(map[string]any)
+		env, _ := fixture["env"].(map[string]any)
+		var result json.RawMessage
+		applyEnv(env, func() {
+			result = runCaptured([]string{"bins"}, "", "test")
+		})
+		return okResult(result)
+	case "jobs_run":
+		fixture, _ := args["fixture"].(map[string]any)
+		env, _ := fixture["env"].(map[string]any)
+		var result json.RawMessage
+		applyEnv(env, func() {
+			old := fixtureHooks(fixture)
+			seedJobs(args)
+			result = runCaptured(append([]string{"jobs"}, argStrings(args, "argv")...), "", "test")
+			hooks = old
+		})
+		return okResult(result)
+	case "filter_run":
+		fixture, _ := args["fixture"].(map[string]any)
+		env, _ := fixture["env"].(map[string]any)
+		var result json.RawMessage
+		applyEnv(env, func() {
+			result = runCaptured(append([]string{"filter"}, argStrings(args, "argv")...), argString(args, "stdin", ""), "test")
+		})
+		return okResult(result)
+	case "daemon_run":
+		fixture, _ := args["fixture"].(map[string]any)
+		env, _ := fixture["env"].(map[string]any)
+		var result json.RawMessage
+		applyEnv(env, func() {
+			old := fixtureHooks(fixture)
+			result = runCaptured(append([]string{"daemon"}, argStrings(args, "argv")...), "", "test")
+			hooks = old
+		})
+		return okResult(result)
+	case "tool_run":
+		fixture, _ := args["fixture"].(map[string]any)
+		env, _ := fixture["env"].(map[string]any)
+		short := optString(args, "short")
+		argv := append([]string{"tool"}, argStrings(args, "argv")...)
+		if short != nil {
+			argv = append([]string{*short}, argStrings(args, "argv")...)
+		}
+		var result json.RawMessage
+		applyEnv(env, func() {
+			old := fixtureHooks(fixture)
+			result = runCaptured(argv, argString(args, "stdin", ""), "test")
+			hooks = old
+		})
+		return okResult(result)
+	case "help_run":
+		fixture, _ := args["fixture"].(map[string]any)
+		env, _ := fixture["env"].(map[string]any)
+		argv := []string{"help"}
+		if short := optString(args, "short"); short != nil {
+			argv = append(argv, *short)
+		}
+		var result json.RawMessage
+		applyEnv(env, func() {
+			old := fixtureHooks(fixture)
+			result = runCaptured(argv, "", "test")
+			hooks = old
+		})
+		return okResult(result)
+	case "raw_run":
+		fixture, _ := args["fixture"].(map[string]any)
+		env, _ := fixture["env"].(map[string]any)
+		var result json.RawMessage
+		applyEnv(env, func() {
+			result = runCaptured(append([]string{"raw"}, argStrings(args, "argv")...), "", "test")
+		})
+		return okResult(result)
+	}
+	return errResp("unknown fn: " + fn)
+}
+
+func usageResp(err error) bridgeResp {
+	usage := false
+	if _, ok := err.(*UsageError); ok {
+		usage = true
+	}
+	raw, _ := json.Marshal(map[string]any{"ok": false, "usage": usage, "error": err.Error()})
+	return okResult(raw)
+}
+
+func argErrResp(err error) bridgeResp {
+	usage := false
+	if _, ok := err.(*UsageError); ok {
+		usage = true
+	}
+	raw, _ := json.Marshal(map[string]any{"ok": false, "usage": usage, "error": err.Error()})
+	return okResult(raw)
+}
+
+func mustJSON(s string) json.RawMessage {
+	raw, _ := json.Marshal(s)
+	return raw
+}
+
+// benchOnce runs one benchmark case and returns a checksum.
+func benchOnce(caseName, text string, n, digits int64) uint64 {
+	switch caseName {
+	case "parse_tool_schema":
+		return uint64(len(parseToolSchema(json.RawMessage(text)).props))
+	case "first_sentence":
+		return uint64(len(firstSentence(text)))
+	case "base64_byte_length":
+		return uint64(base64ByteLength(text))
+	case "js_slice":
+		return uint64(len(jsSlice(text, 77)))
+	case "visible_len":
+		return uint64(visibleLen(text))
+	case "pad":
+		return uint64(len(pad(text, 40)))
+	case "js_stringify_str":
+		return uint64(len(jsStringify(text)))
+	case "js_to_number":
+		return math.Float64bits(jsToNumber(text))
+	case "trim_zero_fraction":
+		return uint64(len(trimZeroFraction(text)))
+	case "format_compact":
+		return uint64(len(FormatCompact(n, digits)))
+	case "js_to_fixed":
+		return uint64(len(jsToFixed(float64(n)/7.0, int(digits))))
+	case "go_format_g":
+		return uint64(len(fmt.Sprintf("%g", float64(n)/7.0)))
+	case "js_math_round":
+		return uint64(jsMathRound(float64(n) / 7.0))
+	case "js_number_to_string":
+		return uint64(len(jsNumberToString(float64(n) / 7.0)))
+	case "tool_help":
+		return uint64(len(toolHelp(types.ToolDefinition{Name: "cave__bench", Description: "Bench tool.", InputSchema: json.RawMessage(text)})))
+	case "parse_tool_args":
+		tool := types.ToolDefinition{Name: "cave__bench", Description: "Bench tool.", InputSchema: json.RawMessage(text)}
+		parsed, err := parseToolArgs(tool, []string{"/tmp/x.txt", "--line_numbers", "--limit", "20", "--offset", "3"}, func() (string, error) {
+			return "stdin text", nil
+		})
+		if err != nil {
+			return 0
+		}
+		return uint64(len(parsed.Args))
+	}
+	return 0
+}
+
+// benchRun times iterations and returns elapsed nanoseconds.
+func benchRun(caseName, text string, n, digits, iterations int64) int64 {
+	checksum := uint64(0)
+	start := time.Now()
+	for i := int64(0); i < iterations; i++ {
+		checksum ^= benchOnce(caseName, text, n, digits)
+	}
+	elapsed := time.Since(start)
+	if checksum == ^uint64(0) {
+		return -1
+	}
+	return elapsed.Nanoseconds()
+}
+
+func anyFromJSON(raw json.RawMessage) any {
+	var value any
+	_ = json.Unmarshal(raw, &value)
+	return value
+}
+
+// jsStringify is JSON.stringify for one string.
+func jsStringify(s string) string {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(s)
+	return string(bytes.TrimSuffix(buffer.Bytes(), []byte("\n")))
+}
+
+// decimalMulAdd computes dec*mul+add on a decimal digit string.
+func decimalMulAdd(dec string, mul, add uint64) string {
+	digits := []byte(dec)
+	out := make([]byte, 0, len(digits)+20)
+	carry := add
+	for i := len(digits) - 1; i >= 0; i-- {
+		value := uint64(digits[i]-'0')*mul + carry
+		out = append(out, byte('0'+value%10))
+		carry = value / 10
+	}
+	for carry > 0 {
+		out = append(out, byte('0'+carry%10))
+		carry /= 10
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return string(out)
+}
+
+// bigDigitsToF64 is the Go reference for arbitrary-precision base literals.
+func bigDigitsToF64(digits string, base int) float64 {
+	value := new(big.Int)
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		var d int
+		switch {
+		case c >= '0' && c <= '9':
+			d = int(c - '0')
+		case c >= 'a' && c <= 'z':
+			d = int(c-'a') + 10
+		case c >= 'A' && c <= 'Z':
+			d = int(c-'A') + 10
+		default:
+			return math.NaN()
+		}
+		if d >= base {
+			return math.NaN()
+		}
+		value.Mul(value, big.NewInt(int64(base)))
+		value.Add(value, big.NewInt(int64(d)))
+	}
+	f, _ := new(big.Float).SetInt(value).Float64()
+	return f
+}
+
+// seedJobs inserts the seeded job rows the probe also inserts.
+func seedJobs(args map[string]any) {
+	if argBool(args, "clearJobs", false) {
+		if existing, err := storage.ListJobs(nil); err == nil {
+			for _, job := range existing {
+				_ = storage.DeleteJob(job.JobID)
+			}
+		}
+	}
+	list, _ := args["seedJobs"].([]any)
+	for _, raw := range list {
+		row, _ := raw.(map[string]any)
+		record := storage.JobRecord{
+			JobID:     argString(row, "jobId", ""),
+			Pid:       argInt(row, "pid", 0),
+			SessionID: argString(row, "sessionId", ""),
+			Command:   argString(row, "command", ""),
+			StartedAt: argInt(row, "startedAt", 0),
+			State:     storage.JobState(argString(row, "state", "")),
+			LogPath:   argString(row, "logPath", ""),
+		}
+		if s := optString(row, "workdir"); s != nil {
+			record.Workdir = s
+		}
+		if v, ok := row["endedAt"].(float64); ok {
+			n := int64(v)
+			record.EndedAt = &n
+		}
+		if v, ok := row["exitCode"].(float64); ok {
+			n := int64(v)
+			record.ExitCode = &n
+		}
+		if s := optString(row, "signal"); s != nil {
+			record.Signal = s
+		}
+		_ = storage.InsertJob(record)
+	}
+}
+
+// TestParityBloodBridge is the JSON-lines loop the harness drives.
+func TestParityBloodBridge(t *testing.T) {
+	reader := bufio.NewReaderSize(os.Stdin, 1<<20)
+	writer := os.Stdout
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace([]byte(line))
+			if len(trimmed) > 0 {
+				var req bridgeReq
+				if jsonErr := json.Unmarshal(trimmed, &req); jsonErr != nil {
+					writeResp(writer, errResp("invalid JSON request"))
+				} else {
+					args := map[string]any{}
+					if len(req.Args) > 0 {
+						_ = json.Unmarshal(req.Args, &args)
+					}
+					writeResp(writer, dispatch(req.Fn, args))
+				}
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}

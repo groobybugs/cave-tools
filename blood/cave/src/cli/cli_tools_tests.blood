@@ -1,0 +1,308 @@
+namespace cave.cli
+
+// Port of go/internal/cli/cli_tools_test.go.
+
+fn read_fixture() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__read",
+        description: "Read files.",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\"},\"offset\":{\"type\":\"number\",\"default\":1},\"limit\":{\"type\":\"number\"},\"mode\":{\"type\":\"string\",\"enum\":[\"full\",\"signatures\"]},\"line_numbers\":{\"type\":\"boolean\"},\"force\":{\"type\":\"boolean\"}},\"required\":[\"file_path\"]}",
+    }
+}
+
+fn bash_fixture() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__bash",
+        description: "Shell.",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"workdir\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\"}},\"required\":[\"command\"]}",
+    }
+}
+
+fn write_fixture() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__write",
+        description: "Write.",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"file_path\",\"content\"]}",
+    }
+}
+
+fn comp_fixture() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__compress",
+        description: "Compress.",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"language\":{\"type\":\"string\"}},\"required\":[\"text\"]}",
+    }
+}
+
+fn edit_fixture() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__edit",
+        description: "Edit.",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+    }
+}
+
+fn status_fixture() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__status",
+        description: "Status.",
+        input_schema: "{\"type\":\"object\",\"properties\":{}}",
+    }
+}
+
+fn no_stdin() -> std.Result<str, std.sys.IoError> {
+    .Ok("from stdin")
+}
+
+test "join_command_args quotes unsafe args" {
+    provide { CliRx.Live } {
+        assert join_command_args(["git", "log", "--oneline", "-n", "3"], .None)? == "git log --oneline -n 3"
+        assert join_command_args(["echo", "it's", ""], .None)? == "echo 'it'\\''s' ''"
+        assert join_command_args(["printf", "%s|", "a b"], .None)? == "printf '%s|' 'a b'"
+        assert join_command_args([], .None)? == ""
+        assert join_command_args(["a"], .Some("linux"))? == "a"
+    }
+}
+
+test "join_command_args rejects win32" {
+    provide { CliRx.Live } {
+        let failed = try {
+            join_command_args(["dir", "x"], .Some("win32"))?
+            false
+        } catch {
+            UsageError.Message { text } => {
+                assert text == "on Windows pass the command as one quoted string, e.g. \"dir | findstr x\""
+                true
+            },
+        }
+        assert failed
+    }
+}
+
+test "parse_boolean spellings" {
+    assert parse_boolean("force", "true")?
+    assert parse_boolean("force", "1")?
+    assert !parse_boolean("force", "false")?
+    assert !parse_boolean("force", "0")?
+    let failed = try {
+        parse_boolean("force", "maybe")?
+        false
+    } catch {
+        UsageError.Message { text } => {
+            assert text == "--force expects true or false, got \"maybe\""
+            true
+        },
+    }
+    assert failed
+}
+
+test "js_to_number matches Number(string)" {
+    provide { CliRx.Live } {
+        assert js_to_number("") == 0.0
+        assert js_to_number("  ") == 0.0
+        assert js_to_number("12") == 12.0
+        assert js_to_number("-12.5") == -12.5
+        assert js_to_number("0x10") == 16.0
+        assert js_to_number("0b11") == 3.0
+        assert js_to_number("0o17") == 15.0
+        assert js_to_number("1e3") == 1000.0
+        assert js_to_number("Infinity") == std.f64.INFINITY
+        assert js_to_number("-Infinity") == std.f64.NEG_INFINITY
+        assert std.f64.is_nan(js_to_number("12abc"))
+        assert std.f64.is_nan(js_to_number("0x"))
+        assert std.f64.is_nan(js_to_number("nan"))
+        assert js_to_number(" 42 ") == 42.0
+    }
+}
+
+test "parse_tool_args positionals and coercion" {
+    provide { CliRx.Live } {
+        let parsed = parse_tool_args(read_fixture(), ["/x/file.ts", "--line-numbers", "--limit", "20", "--force=false"], { => no_stdin() })?
+        assert parsed.args.len() == 4u64
+        match (parsed.args.lookup("file_path") ?? ArgValue.Flag { value: false }) {
+            ArgValue.Text { value } => assert value == "/x/file.ts",
+            _ => assert false,
+        }
+        match (parsed.args.lookup("line_numbers") ?? ArgValue.Flag { value: false }) {
+            ArgValue.Flag { value } => assert value,
+            _ => assert false,
+        }
+        match (parsed.args.lookup("limit") ?? ArgValue.Flag { value: false }) {
+            ArgValue.Num { value } => assert value == 20.0,
+            _ => assert false,
+        }
+        match (parsed.args.lookup("force") ?? ArgValue.Flag { value: true }) {
+            ArgValue.Flag { value } => assert !value,
+            _ => assert false,
+        }
+    }
+}
+
+test "parse_tool_args session and stdin" {
+    provide { CliRx.Live } {
+        let parsed = parse_tool_args(read_fixture(), ["/f", "--session", "abc"], { => no_stdin() })?
+        assert parsed.has_session && parsed.session_id == "abc"
+        let written = parse_tool_args(write_fixture(), ["/f", "-"], { => no_stdin() })?
+        match (written.args.lookup("content") ?? ArgValue.Flag { value: false }) {
+            ArgValue.Text { value } => assert value == "from stdin",
+            _ => assert false,
+        }
+        let hexed = parse_tool_args(read_fixture(), ["/f", "--limit", "0x10", "--offset", "0b11"], { => no_stdin() })?
+        match (hexed.args.lookup("limit") ?? ArgValue.Flag { value: false }) {
+            ArgValue.Num { value } => assert value == 16.0,
+            _ => assert false,
+        }
+        match (hexed.args.lookup("offset") ?? ArgValue.Flag { value: false }) {
+            ArgValue.Num { value } => assert value == 3.0,
+            _ => assert false,
+        }
+        let twice = parse_tool_args(read_fixture(), ["/f", "--limit", "10", "--limit", "20"], { => no_stdin() })?
+        match (twice.args.lookup("limit") ?? ArgValue.Flag { value: false }) {
+            ArgValue.Num { value } => assert value == 20.0,
+            _ => assert false,
+        }
+        let helped = parse_tool_args(read_fixture(), ["--help"], { => no_stdin() })?
+        assert helped.help && helped.args.len() == 0u64
+    }
+}
+
+test "parse_tool_args bash command remainder" {
+    provide { CliRx.Live } {
+        let parsed = parse_tool_args(bash_fixture(), ["--timeout", "5000", "git", "log", "--oneline", "-n", "3"], { => no_stdin() })?
+        match (parsed.args.lookup("command") ?? ArgValue.Flag { value: false }) {
+            ArgValue.Text { value } => assert value == "git log --oneline -n 3",
+            _ => assert false,
+        }
+        match (parsed.args.lookup("description") ?? ArgValue.Flag { value: false }) {
+            ArgValue.Text { value } => assert value == DEFAULT_CLI_DESCRIPTION,
+            _ => assert false,
+        }
+        let separated = parse_tool_args(bash_fixture(), ["--session", "s1", "--", "echo", "--timeout"], { => no_stdin() })?
+        match (separated.args.lookup("command") ?? ArgValue.Flag { value: false }) {
+            ArgValue.Text { value } => assert value == "echo --timeout",
+            _ => assert false,
+        }
+        assert separated.has_session && separated.session_id == "s1"
+    }
+}
+
+test "parse_tool_args usage errors" {
+    provide { CliRx.Live } {
+        let cases: Vec<(cave.types.ToolDefinition, Vec<str>, str)> = [
+            (read_fixture(), [], "missing required: file_path"),
+            (read_fixture(), ["/f", "--bogus", "1"], "unknown flag --bogus"),
+            (read_fixture(), ["/f", "--limit", "abc"], "--limit expects a number, got \"abc\""),
+            (read_fixture(), ["/f", "--force=maybe"], "--force expects true or false, got \"maybe\""),
+            (read_fixture(), ["/f", "--limit"], "--limit needs a value"),
+            (status_fixture(), ["extra"], "unexpected argument \"extra\""),
+            (edit_fixture(), ["--edits", "nope"], "--edits expects a JSON array"),
+            (edit_fixture(), ["--edits", "{\"a\":1}"], "--edits expects a JSON array"),
+            (comp_fixture(), ["-", "-"], "only one value can be read from stdin (-)"),
+            (read_fixture(), ["/f", "--session"], "--session needs a value"),
+            (bash_fixture(), ["--command", "x", "--", "y"], "give the command either positionally or with --command"),
+        ]
+        for i in 0..cases.len() {
+            let (tool, argv, want) = cases[i].clone()
+            let got = try {
+                parse_tool_args(tool, argv, { => no_stdin() })?
+                "no error"
+            } catch {
+                ArgError.Usage { text } => text.clone(),
+                ArgError.Read { text } => text.clone(),
+            }
+            assert got == want
+        }
+    }
+}
+
+test "tool_help golden" {
+    provide { CliRx.Live } {
+        let help = tool_help(cave.types.ToolDefinition {
+            name: "cave__demo",
+            description: "Demo tool.",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Who.\"},\"count\":{\"type\":\"number\",\"default\":2},\"flag\":{\"type\":\"boolean\"},\"mode\":{\"type\":\"string\",\"enum\":[\"a\",\"b\"]}},\"required\":[\"name\"]}",
+        })
+        let want = "demo: Demo tool.\n\nusage: cave-tools demo <name> [--count <number>] [--flag] [--mode <string>]\n\n  --name                     string, required — Who.\n  --count                    number, default 2\n  --flag                     boolean\n  --mode                     string, one of a|b\n\nPositionals fill required params, then optional ones, in the order above.\nA value of - reads that param from stdin. --session <id> reuses read state across calls (needs CAVE_TOOLS_DAEMON=1)."
+        assert help == want
+    }
+}
+
+test "general_help lists the registry" {
+    provide { std.sys.Host, CliRx.Live, CliFixtures.Live, CliHost.Probe } {
+        CliFixtures.set_tools([read_fixture(), bash_fixture()])
+        let help = general_help()?
+        assert std.text.starts_with(help, "cave-tools <tool> [args...] [--param value...]   (run `cave-tools help <tool>` for params)\n\n")
+        assert std.text.contains(help, "  read         Read files.\n")
+        assert std.text.contains(help, "  bash         Shell.\n")
+        assert std.text.ends_with(help, "Other commands: mcp, status, jobs, bins, init, raw <command...> (no rewrite or compression), filter --json (compress given output).")
+    }
+}
+
+test "format_result renders content blocks" {
+    let result = cave.types.ToolResult { content: [
+        cave.types.Content.Text(cave.types.text("hello")),
+        cave.types.Content.Text(cave.types.text("world")),
+        cave.types.Content.Image(cave.types.image("YWJjZA==", "image/png")),
+        cave.types.Content.Resource(cave.types.resource_block("file:///x", "", "YWJjZA==")),
+    ] }
+    assert format_result(result) == "hello\nworld\n[image image/png 4 B]\n[resource unknown 4 B]"
+}
+
+test "base64_byte_length mirrors Buffer.from" {
+    assert base64_byte_length("") == 0
+    assert base64_byte_length("YQ==") == 1
+    assert base64_byte_length("YWI=") == 2
+    assert base64_byte_length("YWJj") == 3
+    assert base64_byte_length("Y W J j") == 3
+    assert base64_byte_length("YQ") == 1
+    assert base64_byte_length("!!!!") == 0
+}
+
+test "read_all_stdin replaces invalid utf8 like Node" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed([0x61u8, 0xffu8, 0x62u8])
+            assert read_all_stdin()? == "a\u{fffd}b"
+        }
+    }
+}
+
+test "first_sentence splits after a dot and whitespace" {
+    assert first_sentence("Demo tool.") == "Demo tool."
+    assert first_sentence("Demo tool. More") == "Demo tool."
+    assert first_sentence("No dot") == "No dot"
+    assert first_sentence("A.B. C") == "A.B."
+    assert first_sentence("Tab.\tNext") == "Tab."
+    assert first_sentence("") == ""
+    assert first_sentence("😀. Next") == "😀."
+}
+
+test "go_format_g is strconv g" {
+    assert go_format_g(1000000.0) == "1e+06"
+    assert go_format_g(123456.0) == "123456"
+    assert go_format_g(0.00001) == "1e-05"
+    assert go_format_g(0.0001) == "0.0001"
+    assert go_format_g(1.5) == "1.5"
+    assert go_format_g(0.0) == "0"
+    assert go_format_g(1e21) == "1e+21"
+}
+
+test "js_display_string follows Go's any values" {
+    assert js_display_string(std.json.Value.Null) == "null"
+    assert js_display_string(std.json.Value.parse("\"x\"") ?? std.json.Value.Null) == "x"
+    assert js_display_string(std.json.Value.parse("true") ?? std.json.Value.Null) == "true"
+    assert js_display_string(std.json.Value.parse("1000000") ?? std.json.Value.Null) == "1e+06"
+}
+
+test "parse_tool_schema keeps property order" {
+    let schema = parse_tool_schema("{\"properties\":{\"b\":{\"type\":\"string\"},\"a\":{\"type\":\"number\"}},\"required\":[\"b\"]}")
+    assert schema.props.len() == 2u64
+    assert schema.props[0] == "b" && schema.props[1] == "a"
+    assert schema.required[0] == "b"
+    let empty = parse_tool_schema("  ")
+    assert empty.props.len() == 0u64
+    let invalid = parse_tool_schema("not json")
+    assert invalid.props.len() == 0u64
+    let weird = parse_tool_schema("{\"properties\":3,\"required\":\"x\",\"other\":[1]}")
+    assert weird.props.len() == 0u64 && weird.required.len() == 0u64
+}

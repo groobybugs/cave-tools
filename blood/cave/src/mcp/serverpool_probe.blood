@@ -1,0 +1,100 @@
+namespace cave.serverpool_probe
+
+// Real merged tools served through src/mcp for the serverpool parity test.
+
+pub fn serverpool_tools() -> Vec<cave.types.ToolDefinition> {
+    let tools = Vec.with_capacity<cave.types.ToolDefinition>(6u64)
+    tools.push(cave.tools.grep.definition())
+    tools.push(cave.tools.find.definition())
+    tools.push(cave.tools.ls.definition())
+    tools.push(cave.tools.edit.definition())
+    tools.push(cave.tools.write.definition())
+    tools.push(cave.tools.webfetch.definition())
+    tools
+}
+
+priv fn tool_error_from(message: str) -> cave.mcp.ToolError {
+    cave.mcp.ToolError { message: message.clone(), code: -32603i64, data_json: "" }
+}
+
+pub fn handler(ctx: cave.mcp.CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, cave.mcp.ToolError> needs { cave.runtime.Posix, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.runtime.CancelState } {
+    let name = ctx.tool_name.clone()
+    let rctx = ctx.runtime.clone()
+    if name == "cave__grep" {
+        let outcome: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.grep.handle(rctx, args)?)
+        } catch {
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+        return match outcome {
+            .Ok(r) => .Ok(r),
+            .Err(e) => .Err(tool_error_from(e.message)),
+        }
+    }
+    if name == "cave__find" {
+        let outcome: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.find.handle(rctx, args)?)
+        } catch {
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+        return match outcome {
+            .Ok(r) => .Ok(r),
+            .Err(e) => .Err(tool_error_from(e.message)),
+        }
+    }
+    if name == "cave__ls" {
+        let outcome: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.ls.handle(rctx, args)?)
+        } catch {
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+        return match outcome {
+            .Ok(r) => .Ok(r),
+            .Err(e) => .Err(tool_error_from(e.message)),
+        }
+    }
+    if name == "cave__edit" {
+        let outcome: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.edit.handle(rctx, args)?)
+        } catch {
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+        return match outcome {
+            .Ok(r) => .Ok(r),
+            .Err(e) => .Err(tool_error_from(e.message)),
+        }
+    }
+    if name == "cave__write" {
+        let outcome: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.write.handle(rctx, args)?)
+        } catch {
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+        return match outcome {
+            .Ok(r) => .Ok(r),
+            .Err(e) => .Err(tool_error_from(e.message)),
+        }
+    }
+    if name == "cave__webfetch" {
+        let outcome: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.webfetch.handle(rctx, args)?)
+        } catch {
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+        return match outcome {
+            .Ok(r) => .Ok(r),
+            .Err(e) => .Err(tool_error_from(e.message)),
+        }
+    }
+    .Err(cave.mcp.ToolError { message: "Unknown tool: ${name}", code: -32603i64, data_json: "" })
+}
+
+pub fn serverpool_probe_run() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, cave.mcp.JobTaskHost, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
+    let opts = cave.mcp.default_options()
+    let version = std.sys.Env.var("CAVE_MCP_VERSION") ?? "1.2.3"
+    let code = cave.mcp.serve_real(serverpool_tools(), version, opts)
+    let keys = cave.runtime.cancel_state_count()
+    let progress = cave.runtime.progress_entry_count()
+    std.sys.Stdio.eprintln("{\"serverpool\":{\"cancel_keys\":${keys},\"progress_entries\":${progress}}}")
+    code
+}

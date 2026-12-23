@@ -121,7 +121,7 @@ test "websearch argument bodies match JSON.stringify" {
 }
 
 test "websearch handler validates query" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.web.WebRx.Live, cave.compression.State.Live } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.web.WebRx.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.CancelState.Live } {
         let result = handle(cave.runtime.CallContext {}, json_args("{}"))?
         assert result.is_error
         assert handle(cave.runtime.CallContext {}, json_args("{\"query\":\"   \"}"))?.is_error

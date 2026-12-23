@@ -238,7 +238,7 @@ priv fn cp_cancel_flow_json(root: std.json.DocNode) -> str
 
     let closed = h.close()
     let late_cancel = h.cancel()
-    let after_release_cancelled = is_cancelled(attached) || is_cancelled(derived) || is_cancelled(cloned)
+    let after_release_cancelled = is_cancelled(attached) && is_cancelled(derived) && is_cancelled(cloned)
     let close_again = h.close()
     let state_after = cancel_state_count()
 

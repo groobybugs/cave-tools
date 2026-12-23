@@ -169,7 +169,7 @@ test "bashstatus lists session jobs, filters sessions and validates args" {
             std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
             std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
             std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
-            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
                 st_insert(cave.storage.JobRecord {
                     job_id: "j-list-a", pid: 4242, session_id: "test-jobs", command: "echo hello-bg",
                     started_at: 1000000, ended_at: .Some(1004500), exit_code: .Some(0i64),
@@ -270,7 +270,7 @@ test "bashstatus tail, cursor, reset and empty log" {
             std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
             std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
             std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
-            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
                 st_insert(cave.storage.JobRecord { job_id: "j-cur", pid: 4242, session_id: "s1", command: "cmd", started_at: 1000, ended_at: .Some(2000), exit_code: .Some(0i64), state: cave.storage.JobExited, log_path: log_path.clone() })?
                 st_insert(cave.storage.JobRecord { job_id: "j-empty", pid: 4242, session_id: "s1", command: "cmd", started_at: 1000, ended_at: .Some(2000), exit_code: .Some(0i64), state: cave.storage.JobExited, log_path: empty_path.clone() })?
                 st_insert(cave.storage.JobRecord { job_id: "j-multi", pid: 4242, session_id: "s1", command: "cmd", started_at: 1000, ended_at: .Some(2000), exit_code: .Some(0i64), state: cave.storage.JobExited, log_path: multi_path.clone() })?
@@ -355,7 +355,7 @@ test "bashstatus secrets, exit errors and killed/lost states" {
             std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
             std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
             std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
-            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
                 st_insert(cave.storage.JobRecord {
                     job_id: "j-secret", pid: 4242, session_id: "s1",
                     command: "printf safe-output # token=0123456789abcdef0123456789abcdef",
@@ -449,7 +449,7 @@ test "bashstatus huge log tail and cursor stay bounded" {
             std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
             std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
             std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
-            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
                 st_insert(cave.storage.JobRecord { job_id: "j-huge", pid: 4242, session_id: "s1", command: "cmd", started_at: 1000, ended_at: .Some(5000), exit_code: .Some(0i64), state: cave.storage.JobExited, log_path: log_path.clone() })?
                 let ctx = cave.runtime.local_context("bs-test")
                 let tail_args = std.json.object()
@@ -499,7 +499,7 @@ test "bashstatus running wait limit and cancellation" {
             std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
             std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
             std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
-            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
                 std.sys.Fs.make_dir_all(cave.storage.jobs_dir())?
                 // pid 1 with its real birth identity stays "running" without
                 // spawning anything in the test process.
@@ -576,7 +576,7 @@ test "bashstatus waits for completion while parallel tasks use status, start and
             std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
             std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
             std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
-            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
                 let handle_a = st_start_fake("j-conc-a", "conc", "sleep 0.6; echo A-done; printf '[cave-job exit=0]\\n'", log_a)?
                 st_insert(cave.storage.JobRecord { job_id: "j-conc-b", pid: 4242, session_id: "conc", command: "already done", started_at: 1000, ended_at: .Some(2000), exit_code: .Some(0i64), state: cave.storage.JobExited, log_path: log_b.clone() })?
                 let waiter_result: i64 = 0

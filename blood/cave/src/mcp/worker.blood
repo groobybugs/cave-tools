@@ -185,11 +185,11 @@ pub fn tracker_join_all(mut tr: TaskTracker) needs { std.tasks.Tasks } {
 }
 
 // taskTracker handles parallel cleanup of linear Vec safely; release inner map keys done via fields.
-pub fn rel_core_lock_h(move m: std.sync.Shared<std.sync.Mutex<ServerCore>>) {
+pub fn rel_core_lock_h(move m: std.sync.Shared<std.sync.Mutex<ServerCore>>) needs { cave.runtime.CancelState } {
     release_core_handle(move m)
 }
 
-pub fn rel_wire_rx(move r: std.sync.Receiver<WireOut>) {
+pub fn rel_wire_rx(move r: std.sync.Receiver<cave.runtime.OutputItem>) {
     std.sync.Receiver.release(move r)
 }
 
@@ -201,7 +201,7 @@ pub fn rel_u64_snk(move s: std.sync.Sink<u64>) {
     std.sync.Sink.release(move s)
 }
 
-pub fn rel_wire_snk(move s: std.sync.Sink<WireOut>) {
+pub fn rel_wire_snk(move s: std.sync.Sink<cave.runtime.OutputItem>) {
     std.sync.Sink.release(move s)
 }
 
@@ -223,12 +223,12 @@ pub fn write_line_bytes(text: str, end_with_nl: bool, mut wbuf: std.bytes.Bytes)
     }
 }
 
-pub fn writer_worker(move out_rx: std.sync.Receiver<WireOut>) needs { std.sys.Stdio } {
+pub fn writer_worker(move out_rx: std.sync.Receiver<cave.runtime.OutputItem>) needs { std.sys.Stdio } {
     defer rel_wire_rx(move out_rx)
     let batches = Map.new<u64, WriterBatch>()
     let wbuf = std.bytes.Bytes.with_capacity(8192)
     while true {
-        let item_opt: std.Option<WireOut> = try {
+        let item_opt: std.Option<cave.runtime.OutputItem> = try {
             std.Option.Some(out_rx.recv()?)
         } catch {
             std.sync.ChannelClosed { .. } => std.Option.None,
@@ -282,14 +282,14 @@ pub fn writer_worker(move out_rx: std.sync.Receiver<WireOut>) needs { std.sys.St
 // gate atomically with enqueue, and releases removed flag handles outside the mutex.
 pub fn send_call_response(
     lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
-    out_snk: std.sync.Sink<WireOut>,
+    out_snk: std.sync.Sink<cave.runtime.OutputItem>,
     id_key: str,
     text: str,
     is_batch_part: bool,
     batch_id: u64,
     slot: u64,
-) {
-    let rf: std.Option<std.sync.Shared<std.sync.WaitFlag>> = Shared.with_mutex(lock) { mut s =>
+) needs { cave.runtime.CancelState } {
+    let (rf, fk): (std.Option<std.sync.Shared<std.sync.WaitFlag>>, str) = Shared.with_mutex(lock) { mut s =>
         let r = remove_inflight_locked(mut s, id_key)
         if !s.closing {
             if id_key != "" {
@@ -297,7 +297,7 @@ pub fn send_call_response(
             }
             if text != "" {
                 let k = if is_batch_part { WO_BATCH_PART } else { WO_LINE }
-                let item = WireOut { kind: k, batch_id, slot, text: text.clone() }
+                let item = cave.runtime.OutputItem { kind: k, batch_id, slot, text: text.clone() }
                 let _ = std.sync.Sink.try_send(out_snk, move item)
             }
         }
@@ -306,6 +306,9 @@ pub fn send_call_response(
     match rf {
         .Some(f) => close_flag_handle(move f),
         .None => (),
+    }
+    if fk != "" {
+        let _ = cave.runtime.release_cancel_key(fk)
     }
 }
 
@@ -394,7 +397,7 @@ pub fn promote_locked(mut s: ServerCore, call_uid: u64, minted: str, now_ns: i64
     }
 }
 
-pub fn run_manager(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<WireOut>) -> () needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+pub fn run_manager(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>) -> () needs { std.sys.Clock, std.sys.Random, std.sys.Fs, cave.runtime.CancelState } {
     let call_uid = item.call_uid
     let tflag_key = task_flag_key_of(call_uid)
     let dflag_key = done_flag_key_of(call_uid)
@@ -438,6 +441,7 @@ pub fn run_manager(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCo
         let req_cancelled = Shared.with(mf.req) { f => f.is_set() }
         if req_cancelled && !c_notified {
             Shared.with(mf.task) { f => f.notify_all() }
+            let _ = cave.runtime.cancel_key(tflag_key)
             c_notified = true
         }
         if !c_notified {
@@ -485,7 +489,7 @@ pub fn decode_arguments_has(params_raw: str) -> bool {
     j_find_key(t, jtree_root(t), "arguments") != J_NONE
 }
 
-pub fn run_promoted_tool(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<WireOut>, handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost } {
+pub fn run_promoted_tool(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>, handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>) -> () needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
     let call_uid = item.call_uid
     let tflag_key = task_flag_key_of(call_uid)
     let dflag_key = done_flag_key_of(call_uid)
@@ -493,21 +497,8 @@ pub fn run_promoted_tool(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<Se
     let done_flag = get_flag_or_new(lock, dflag_key)
     defer close_flag_handle(move done_flag)
 
-    let pt_pair = progress_token_from_params(item.params_raw)
-    let ctx = CallContext {
-        tool_name: tool_name_of_params(item.params_raw),
-        session_id: session_id_from_params(item.params_raw),
-        meta: params_meta_value(item.params_raw),
-        has_args: decode_arguments_has(item.params_raw),
-        protocol_version: request_protocol_version_of(item.params_raw, ""),
-        request_id_json: "",
-        has_progress_token: pt_pair.0,
-        progress_token_json: pt_pair.1,
-        flag: task_flag,
-        out: std.sync.Sink.share(out_snk),
-    }
-    defer close_call_ctx(move ctx)
-    let outcome = run_tool_core_with_ctx(lock, item.params_raw, ctx, handler)
+    let out_ref = std.sync.Sink.share(out_snk)
+    let outcome = execute_tool_call_for_request(lock, item.params_raw, tflag_key.clone(), move task_flag, move out_ref, true, handler)
     let now_ns = core_now_ns(lock)
 
     let rel_pair: (bool, str, str) = Shared.with_mutex(lock) { mut s =>
@@ -550,18 +541,28 @@ pub fn run_promoted_tool(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<Se
     Shared.with(done_flag) { f => f.notify_all() }
 }
 
-pub fn run_plain_request(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<WireOut>, handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost } {
+pub fn run_plain_request(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>, handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>) -> () needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
     let method = item.method.clone()
     if method == "tools/call" {
         let flag_ref = get_flag_or_new(lock, item.req_flag_key)
         let out_ref = std.sync.Sink.share(out_snk)
-        let outcome = execute_tool_call_for_request(lock, item.params_raw, move flag_ref, move out_ref, handler)
+        let outcome = execute_tool_call_for_request(lock, item.params_raw, item.req_flag_key.clone(), move flag_ref, move out_ref, false, handler)
         let (sname, sver) = server_name_version(lock)
         let resp = direct_tool_outcome_response(item.id_kind, item.id_num, item.id_str, outcome, item.is_modern_meta, item.uses_new, sname, sver)
         send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
         return
     }
     if method == "ping" {
+        let real = Shared.with_mutex(lock) { s => s.real_dispatch }
+        if real && item.params_raw.contains("\"serverpool_stats\":true") {
+            let total = cave.runtime.cancel_state_count()
+            let keys = if total > 0u64 { total - 1u64 } else { 0u64 }
+            let progress = cave.runtime.progress_entry_count()
+            let body = "{\"keys\":${keys},\"progress\":${progress}}"
+            let resp = response_ok_json(item.id_kind, item.id_num, item.id_str, body)
+            send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+            return
+        }
         let resp = response_ok_json(item.id_kind, item.id_num, item.id_str, "{}")
         send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
         return
@@ -692,16 +693,16 @@ pub fn complete_ref_and_arg(params_raw: str) -> (bool, str) {
     (has_ref, arg_name)
 }
 
-pub fn run_bash_start_item(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<WireOut>, handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost } {
+pub fn run_bash_start_item(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>, handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>) -> () needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
     let flag_ref = get_flag_or_new(lock, item.req_flag_key)
     let out_ref = std.sync.Sink.share(out_snk)
-    let outcome = execute_tool_call_for_request(lock, item.params_raw, move flag_ref, move out_ref, handler)
+    let outcome = execute_tool_call_for_request(lock, item.params_raw, item.req_flag_key.clone(), move flag_ref, move out_ref, false, handler)
     let jobs_dir = Shared.with_mutex(lock) { s => s.jobs_dir.clone() }
     let resp = bash_start_task_response(lock, outcome, session_id_from_params(item.params_raw), item.is_modern_meta, item.uses_new, item.id_kind, item.id_num, item.id_str, jobs_dir)
     send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
 }
 
-pub fn run_work_item(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<WireOut>, handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost } {
+pub fn run_work_item(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>, handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>) -> () needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
     if item.kind == WK_MANAGER {
         run_manager(item, lock, out_snk)
     } else if item.kind == WK_TOOL {
@@ -726,11 +727,11 @@ pub fn wait_worker_ready(ready_rx: std.sync.Receiver<u64>) {
 pub fn pool_worker(
     move rx: std.sync.Receiver<WorkItem>,
     move lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
-    move out_snk: std.sync.Sink<WireOut>,
+    move out_snk: std.sync.Sink<cave.runtime.OutputItem>,
     move done_snk: std.sync.Sink<u64>,
     move ready_snk: std.sync.Sink<u64>,
     handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, JobTaskHost } {
+) needs { cave.runtime.Posix, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, JobTaskHost, std.sys.Env, std.sys.Process, std.sys.ProcSys, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
     defer rel_work_rx(move rx)
     defer rel_core_lock_h(move lock)
     defer rel_wire_snk(move out_snk)

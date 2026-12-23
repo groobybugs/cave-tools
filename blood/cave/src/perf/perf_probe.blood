@@ -1,0 +1,445 @@
+namespace cave.perf
+
+// Probe driver for go/parityblood/perf. Built via probes/perf.blood.
+// Input: one JSON object per line. Output: one JSON reply per line.
+
+@derive(std.Json)
+priv struct PerfReq {
+    f: str = "",
+    s1: str = "",
+    s2: str = "",
+    s3: str = "",
+    i1: i64 = 0,
+    bench_fn: str = "",
+    tool: str = "",
+    args_json: str = "",
+}
+
+priv fn perf_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn perf_push_signatures(mut out: std.bytes.Bytes, sigs: [cave.compression.Signature]) {
+    out.push_str("[")
+    for i in 0..sigs.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let sig = sigs[i]
+        out.push_str("{\"kind\":")
+        std.json.push_str(mut out, sig.kind)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, sig.name)
+        out.push_str(",\"params\":")
+        std.json.push_str(mut out, sig.params)
+        out.push_str(",\"return_type\":")
+        std.json.push_str(mut out, sig.return_type)
+        out.push_str(",\"is_async\":")
+        perf_bool(mut out, sig.is_async)
+        out.push_str(",\"is_exported\":")
+        perf_bool(mut out, sig.is_exported)
+        out.push_str(",\"indent\":")
+        out.push_i64(sig.indent)
+        out.push_str("}")
+    }
+    out.push_str("]")
+}
+
+priv fn perf_ctx(cwd: str) -> cave.runtime.CallContext {
+    let real_cwd = if cwd == "" { "/" } else { cwd.clone() }
+    cave.runtime.CallContext {
+        session_id: "perf-probe",
+        cwd: real_cwd,
+        has_call: true,
+    }
+}
+
+priv fn perf_args(root: PerfReq) -> std.json.Value {
+    let raw = if root.args_json != "" { root.args_json.clone() } else { root.s1.clone() }
+    std.json.Value.parse(raw) ?? std.json.Value.Null
+}
+
+priv fn perf_push_tool_result(mut out: std.bytes.Bytes, result: cave.types.ToolResult) {
+    out.push_str(cave.types.encode_tool_result_opts(result, true))
+}
+
+priv fn perf_apply_patch(root: PerfReq) -> cave.types.ToolResult needs {
+    cave.runtime.FileMutation,
+    cave.compression.StatsState,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Clock,
+} {
+    let ctx = perf_ctx(root.s3)
+    let args = perf_args(root)
+    let outcome: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+        .Ok(cave.tools.applypatch.handle(ctx, args)?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Ok(r) => r,
+        .Err(e) => cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text("PROBE_FAIL:${e.message}"))],
+            is_error: true,
+        },
+    }
+}
+
+priv fn perf_edit(root: PerfReq) -> cave.types.ToolResult needs {
+    cave.runtime.FileMutation,
+    cave.compression.StatsState,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Clock,
+} {
+    let ctx = perf_ctx(root.s3)
+    let args = perf_args(root)
+    let outcome: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+        .Ok(cave.tools.edit.handle(ctx, args)?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Ok(r) => r,
+        .Err(e) => cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text("PROBE_FAIL:${e.message}"))],
+            is_error: true,
+        },
+    }
+}
+
+priv fn perf_tool_handle(root: PerfReq) -> cave.types.ToolResult needs {
+    cave.runtime.FileMutation,
+    cave.compression.StatsState,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Clock,
+} {
+    if root.tool == "apply_patch" {
+        return perf_apply_patch(root)
+    }
+    if root.tool == "edit" {
+        return perf_edit(root)
+    }
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text("unknown tool"))],
+        is_error: true,
+    }
+}
+
+priv fn perf_bench_pure(root: PerfReq) -> str needs {
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.ProcSys,
+} {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let ctx = perf_ctx(root.s3)
+    let sink: i64 = 0
+    let allocs_before = std.perf.heap_allocs()
+    let copies_before = std.perf.buffer_copies()
+    let steps_before = std.perf.steps()
+    let heap_before = std.perf.heap_bytes()
+    let timer = std.time.Timer.start()
+    let it: i64 = 0
+    while it < root.i1 {
+        if root.bench_fn == "redact_secrets" {
+            sink += cave.compression.redact_secrets(root.s1).len().to_i64()
+        } else if root.bench_fn == "aggressive_compress" {
+            sink += cave.compression.aggressive_compress(root.s1, root.s2).len().to_i64()
+        } else if root.bench_fn == "extract_signatures" {
+            sink += cave.compression.extract_signatures(root.s1, root.s2).len().to_i64()
+        } else if root.bench_fn == "format_signatures" {
+            sink += cave.compression.format_signatures(root.s1, root.s2).len().to_i64()
+        } else if root.bench_fn == "apply_budget" {
+            sink += cave.compression.apply_budget(ctx, root.s1, root.s2).len().to_i64()
+        } else if root.bench_fn == "apply_budget_save" {
+            let result = cave.compression.apply_budget(ctx, root.s1, root.s2)
+            cave.compression.save_pending_stats()
+            sink += result.len().to_i64()
+        } else if root.bench_fn == "extract_structured_data" {
+            sink += cave.compression.extract_structured_data(root.s1, root.s2).len().to_i64()
+        } else if root.bench_fn == "compress_structured_semantic" {
+            let (text, ok) = cave.compression.compress_structured_semantic(ctx, root.s1, root.s2)
+            sink += text.len().to_i64()
+            if ok {
+                sink += 1i64
+            }
+        } else if root.bench_fn == "filter_shell_output" {
+            let input = cave.tools.bash.ShellOutput {
+                command: root.s2.clone(),
+                stdout: root.s1.clone(),
+            }
+            let result = cave.tools.bash.filter_shell_output(ctx, input)
+            sink += result.stdout.len().to_i64() + result.stderr.len().to_i64()
+        } else if root.bench_fn == "compress_with_codebook" {
+            let (text, legend, refs) = cave.compression.compress_with_codebook(root.s1)
+            sink += text.len().to_i64() + legend.len().to_i64() + refs.len().to_i64()
+        } else if root.bench_fn == "save_pending_stats" {
+            cave.compression.save_pending_stats()
+            sink += 1i64
+        }
+        it += 1i64
+    }
+    let ns = timer.elapsed_ns()
+    let allocs_after = std.perf.heap_allocs()
+    let copies_after = std.perf.buffer_copies()
+    let steps_after = std.perf.steps()
+    let heap_after = std.perf.heap_bytes()
+    out.push_str("{\"ok\":true,\"value\":{\"ns\":")
+    out.push_u64(ns)
+    out.push_str(",\"sink\":")
+    out.push_i64(sink)
+    out.push_str(",\"allocs\":")
+    out.push_u64(allocs_after - allocs_before)
+    out.push_str(",\"copies\":")
+    out.push_u64(copies_after - copies_before)
+    out.push_str(",\"steps\":")
+    out.push_u64(steps_after - steps_before)
+    out.push_str(",\"heap_bytes\":")
+    out.push_u64(if heap_after > heap_before { heap_after - heap_before } else { 0u64 })
+    out.push_str("}}")
+    out.to_str() ?? ""
+}
+
+priv fn perf_dispatch(root: PerfReq) -> str needs {
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.runtime.FileMutation,
+    cave.tools.bash.BashRegex,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.ProcSys,
+} {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let f = root.f
+    if f == "bench" {
+        return perf_bench_pure(root)
+    }
+    if f == "handle_tool" {
+        let result = perf_tool_handle(root)
+        out.push_str("{\"ok\":true,\"value\":")
+        perf_push_tool_result(mut out, result)
+        out.push_str("}")
+        return out.to_str() ?? ""
+    }
+    if f == "bench_tool" {
+        let allocs_before = std.perf.heap_allocs()
+        let copies_before = std.perf.buffer_copies()
+        let steps_before = std.perf.steps()
+        let timer = std.time.Timer.start()
+        let result = perf_tool_handle(root)
+        let ns = timer.elapsed_ns()
+        let allocs_after = std.perf.heap_allocs()
+        let copies_after = std.perf.buffer_copies()
+        let steps_after = std.perf.steps()
+        let encoded = cave.types.encode_tool_result_opts(result, true)
+        out.push_str("{\"ok\":true,\"value\":{\"ns\":")
+        out.push_u64(ns)
+        out.push_str(",\"allocs\":")
+        out.push_u64(allocs_after - allocs_before)
+        out.push_str(",\"copies\":")
+        out.push_u64(copies_after - copies_before)
+        out.push_str(",\"steps\":")
+        out.push_u64(steps_after - steps_before)
+        out.push_str(",\"result\":")
+        out.push_str(encoded)
+        out.push_str("}}")
+        return out.to_str() ?? ""
+    }
+    if f == "redact_secrets" {
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, cave.compression.redact_secrets(root.s1))
+        out.push_str("}")
+    } else if f == "aggressive_compress" {
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, cave.compression.aggressive_compress(root.s1, root.s2))
+        out.push_str("}")
+    } else if f == "extract_signatures" {
+        out.push_str("{\"ok\":true,\"value\":")
+        perf_push_signatures(mut out, cave.compression.extract_signatures(root.s1, root.s2))
+        out.push_str("}")
+    } else if f == "format_signatures" {
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, cave.compression.format_signatures(root.s1, root.s2))
+        out.push_str("}")
+    } else if f == "apply_budget" {
+        let ctx = perf_ctx(root.s3)
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, cave.compression.apply_budget(ctx, root.s1, root.s2))
+        out.push_str("}")
+    } else if f == "apply_budget_save" {
+        let ctx = perf_ctx(root.s3)
+        let result = cave.compression.apply_budget(ctx, root.s1, root.s2)
+        cave.compression.save_pending_stats()
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, result)
+        out.push_str("}")
+    } else if f == "extract_structured_data" {
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, cave.compression.extract_structured_data(root.s1, root.s2))
+        out.push_str("}")
+    } else if f == "compress_structured_semantic" {
+        let ctx = perf_ctx(root.s3)
+        let (text, ok) = cave.compression.compress_structured_semantic(ctx, root.s1, root.s2)
+        out.push_str("{\"ok\":true,\"value\":{\"ok\":")
+        perf_bool(mut out, ok)
+        out.push_str(",\"text\":")
+        std.json.push_str(mut out, text)
+        out.push_str("}}")
+    } else if f == "filter_shell_output" {
+        let ctx = perf_ctx(root.s3)
+        let input = cave.tools.bash.ShellOutput {
+            command: root.s2.clone(),
+            stdout: root.s1.clone(),
+        }
+        let result = cave.tools.bash.filter_shell_output(ctx, input)
+        out.push_str("{\"ok\":true,\"value\":{\"stdout\":")
+        std.json.push_str(mut out, result.stdout)
+        out.push_str(",\"stderr\":")
+        std.json.push_str(mut out, result.stderr)
+        out.push_str("}}")
+    } else if f == "reset_codebook" {
+        cave.compression.reset_codebook()
+        out.push_str("{\"ok\":true,\"value\":true}")
+    } else if f == "add_codebook_file" {
+        cave.compression.add_codebook_file(root.s1, root.s2)
+        out.push_str("{\"ok\":true,\"value\":true}")
+    } else if f == "compress_with_codebook" {
+        let (text, legend, refs) = cave.compression.compress_with_codebook(root.s1)
+        out.push_str("{\"ok\":true,\"value\":{\"text\":")
+        std.json.push_str(mut out, text)
+        out.push_str(",\"legend\":")
+        std.json.push_str(mut out, legend)
+        out.push_str(",\"refs\":[")
+        for i in 0..refs.len() {
+            if i > 0u64 {
+                out.push_str(",")
+            }
+            std.json.push_str(mut out, refs[i])
+        }
+        out.push_str("]}}")
+    } else if f == "reset_redaction_count" {
+        cave.compression.reset_redaction_count()
+        out.push_str("{\"ok\":true,\"value\":true}")
+    } else if f == "redaction_count" {
+        out.push_str("{\"ok\":true,\"value\":")
+        out.push_i64(cave.compression.redaction_count())
+        out.push_str("}")
+    } else {
+        out.push_str("{\"ok\":false,\"error\":\"unknown fn\"}")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn perf_run() -> u8 needs {
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.runtime.ReadRegistry,
+    cave.runtime.FileMutation,
+    cave.tools.bash.BashRegex,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+} {
+    let auto_req = std.sys.Env.var_non_empty("PERF_AUTO_REQ") ?? ""
+    if auto_req != "" {
+        let reset_from = std.sys.Env.var_non_empty("PERF_AUTO_RESET_FROM") ?? ""
+        let reset_to = std.sys.Env.var_non_empty("PERF_AUTO_RESET_TO") ?? ""
+        if reset_from != "" && reset_to != "" {
+            let src = try { std.sys.Fs.read(reset_from)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+            let _ = try { std.sys.Fs.write(reset_to, src)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let raw = std.sys.Fs.read_text(auto_req) ?? ""
+        if raw != "" {
+            let req = std.json.decode<PerfReq>(raw) ?? PerfReq { f: "" }
+            let resp = perf_dispatch(req)
+            let rb = std.bytes.Bytes.with_capacity(resp.len() + 4u64)
+            rb.push_str(resp)
+            rb.push_byte(10u8)
+            std.sys.Stdio.write_out(rb.view_of()) ?? return 1u8
+        }
+        return 0u8
+    }
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let read_more = true
+    while read_more {
+        chunk.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if line.len() > 0u64 {
+                let req = std.json.decode<PerfReq>(std.text.from_utf8_lossy(line.view_of())) ?? PerfReq { f: "" }
+                let resp = perf_dispatch(req)
+                let rb = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
+                rb.push_str(resp)
+                rb.push_byte(10u8)
+                std.sys.Stdio.write_out(rb.view_of()) ?? return 1u8
+            }
+            read_more = false
+            break
+        }
+        let cb: [u8] = chunk.view_of()
+        let at: u64 = 0
+        while at < cb.len() {
+            let nl = std.bytes.find_byte(cb, at, cb.len(), 10u8)
+            line.push_bytes(cb[at..nl])
+            if nl < cb.len() {
+                if line.len() > 0u64 {
+                    let req = std.json.decode<PerfReq>(std.text.from_utf8_lossy(line.view_of())) ?? PerfReq { f: "" }
+                    let resp = perf_dispatch(req)
+                    let rb = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
+                    rb.push_str(resp)
+                    rb.push_byte(10u8)
+                    std.sys.Stdio.write_out(rb.view_of()) ?? return 1u8
+                }
+                line.clear()
+            }
+            at = if nl < cb.len() { nl + 1u64 } else { cb.len() }
+        }
+    }
+    0u8
+}
+
+pub fn probe_main() -> u8 needs {
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.runtime.ReadRegistry,
+    cave.runtime.FileMutation,
+    cave.tools.bash.BashRegex,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+} {
+    perf_run()
+}

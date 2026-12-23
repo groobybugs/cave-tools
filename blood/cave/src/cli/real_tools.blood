@@ -1,0 +1,69 @@
+namespace cave.cli
+
+// The real tool registry: cave.server owns the tool list and the dispatcher.
+// The free function holds the call so more than one CliHost layer can use it.
+
+priv fn real_call_tool(name: str, args: std.json.Value, call: cave.runtime.CallContext) -> cave.types.ToolResult needs { cave.runtime.ProgressState,
+    std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    std.sys.Process, std.sys.ProcSys, std.sys.Random, cave.runtime.Posix,
+    cave.compression.StatsState, cave.compression.StatsRegex,
+    cave.compression.State, cave.compression.StructuredState,
+    cave.compression.Snapshots, cave.runtime.ReadRegistry, cave.runtime.ToolErrorsState,
+    cave.runtime.CancelState, cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes, cave.runtime.FileMutation,
+    cave.runtime.JobPids, cave.storage.StorageState, cave.web.WebRx,
+} fails { CliError } {
+    // Like Go's CLI, the call names only its session: the dispatcher fills the
+    // directory and the environment from this process.
+    let partial = call.clone()
+    partial.has_call = true
+    try {
+        cave.server.call_tool_with_env_state(partial, name, args, cave.server.ArgsState.Present, partial, true)?
+    } catch {
+        e => fail CliError.Failed { message: e.message },
+    }
+}
+
+pub layer CliHost.RealTools: CliHost needs {
+    std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    std.sys.Process, std.sys.ProcSys, std.sys.Random, cave.runtime.Posix,
+    cave.compression.StatsState, cave.compression.StatsRegex,
+    cave.compression.State, cave.compression.StructuredState,
+    cave.compression.Snapshots, cave.runtime.ReadRegistry, cave.runtime.ToolErrorsState,
+    cave.runtime.CancelState, cave.runtime.ProgressState, cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes, cave.runtime.FileMutation,
+    cave.runtime.JobPids, cave.storage.StorageState, cave.web.WebRx,
+} {
+    fn tool_names() -> Vec<str> {
+        cave.server.tool_names()
+    }
+    fn is_tool_name(name: str) -> bool {
+        cave.server.is_tool_name(name)
+    }
+    fn load_tool(name: str) -> cave.types.ToolDefinition fails { CliError } {
+        try {
+            cave.server.load_tool(name)?
+        } catch {
+            e => fail CliError.Failed { message: e.message },
+        }
+    }
+    fn call_tool(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext) -> cave.types.ToolResult fails { CliError } {
+        real_call_tool(name, args, call)?
+    }
+    fn daemon_enabled() -> bool { false }
+    fn daemon_call(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext, explicit_session: bool) -> DaemonCallOutcome fails { CliError } {
+        DaemonCallOutcome { sent: false, result: cave.types.ToolResult { content: [] } }
+    }
+    fn start_daemon() fails { CliError } {
+        fail CliError.Failed { message: "daemon not linked" }
+    }
+    fn daemon_stop() -> DaemonControl fails { CliError } {
+        DaemonControl { code: 0, text: "" }
+    }
+    fn daemon_status() -> DaemonControl fails { CliError } {
+        DaemonControl { code: 1, text: "not running\n" }
+    }
+    fn start_server(version: str) fails { CliError } {
+        fail CliError.Failed { message: "server runtime not linked" }
+    }
+}

@@ -8,8 +8,12 @@ pub fn reset_rtk_availability_cache() needs { StatsState } {
     StatsState.reset_rtk_available_cache()
 }
 
-priv fn st_probe_rtk() -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command("rtk")
+priv fn st_probe_rtk() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let program = match cave.runtime.look_path("rtk") {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, "--version")
     cmd.stdout = std.sys.Stream.Null
     cmd.stderr = std.sys.Stream.Null
@@ -27,7 +31,7 @@ priv fn st_probe_rtk() -> bool needs { std.sys.Process } {
 }
 
 // IsRtkAvailable probes `rtk --version` once per process.
-pub fn is_rtk_available() -> bool needs { StatsState, std.sys.Process } {
+pub fn is_rtk_available() -> bool needs { StatsState, std.sys.Process, std.sys.Fs, std.sys.Env } {
     match StatsState.rtk_available_cached() {
         .Some(value) => return value,
         .None => (),
@@ -39,8 +43,12 @@ pub fn is_rtk_available() -> bool needs { StatsState, std.sys.Process } {
 
 // run_rtk_rewrite runs `rtk rewrite <command>` with the 3s timeout.
 priv fn st_run_rtk_rewrite(ctx: cave.runtime.CallContext, command: str)
-    -> (str, bool) needs { std.sys.Process, std.sys.Env } {
-    let cmd = std.sys.command("rtk")
+    -> (str, bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let program = match cave.runtime.look_path("rtk") {
+        .Some(found) => found,
+        .None => return ("", false),
+    }
+    let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, "rewrite")
     std.sys.arg(mut cmd, command)
     let env = cave.runtime.get_env(ctx)
@@ -94,7 +102,7 @@ pub fn rewrite_command_with_rtk(
     ctx: cave.runtime.CallContext,
     command: str,
     incoming_already_wrapped: bool,
-) -> str needs { StatsState, StatsRegex, State, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+) -> str needs { StatsState, StatsRegex, State, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let (peeled_command, peeled) = strip_leading_rtk(command)
     let to_rewrite = peeled_command
     let incoming_wrapped = incoming_already_wrapped || peeled
