@@ -64,6 +64,7 @@ pub fn main() -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll,
             cave.server.StatsWriter.Live,
             cave.server.Housekeeper.Live,
             std.sys.Signals.Live,
+            std.sys.Poll.Live,
             cave.mcp.PingResponder.Probe,
         } {
             cave.serverpool_probe.serverpool_probe_run()

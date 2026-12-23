@@ -420,6 +420,20 @@ pub struct SignalTaskState {
     pub signal_num: i32 = 0i32,
 }
 
+fn drain_signal_watcher(w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    loop {
+        let drained: std.Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(w)?
+        } catch {
+            std.sys.IoError { .. } => std.Option.None,
+        }
+        match drained {
+            .Some(_) => (),
+            .None => break,
+        }
+    }
+}
+
 fn signal_reader_loop(
     move snk: std.sync.Sink<StdinMsg>,
     move state: std.sync.Shared<std.sync.Mutex<SignalTaskState>>,
@@ -456,24 +470,13 @@ fn signal_reader_loop(
                 std.sync.Shared.with_mutex<SignalTaskState, ()>(state, |mut s: SignalTaskState| {
                     s.signal_num = sn
                 })
-                let sent = snk.send(StdinMsg { kind: 3u8, data: Vec.new<u8>(), code: sn.to_i64() })
-                if sent.is_err() { break }
+                let _ = snk.try_send(StdinMsg { kind: 3u8, data: Vec.new<u8>(), code: sn.to_i64() })
             },
             .None => break,
         }
     }
     // Drain a shutdown wake signal (if any) so close restores default disposition cleanly.
-    loop {
-        let drained: std.Option<std.sys.Signal> = try {
-            std.sys.Signals.try_recv(w)?
-        } catch {
-            std.sys.IoError { .. } => std.Option.None,
-        }
-        match drained {
-            .Some(_) => (),
-            .None => break,
-        }
-    }
+    drain_signal_watcher(w)
     let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
 }
 
@@ -560,6 +563,7 @@ fn serve_impl(
                                 signal_num = pending_sig
                                 break
                             }
+                            let _ = drain_completed_uids(mut tr, lock)
                             if msg_pos < pending_msgs.len() {
                                 let route = batch_routes[msg_pos]
                                 let h = handle_one_message(pending_msgs[msg_pos], route, lock, out_snk, uid_base)
@@ -688,7 +692,7 @@ fn serve_impl(
                                                 } else if ev.kind == 3u8 {
                                                     signal_num = ev.code.to_i32()
                                                 } else if ev.kind == 4u8 {
-                                                    let _ = tracker_complete_uid(mut tr, ev.code.to_u64())
+                                                    let _ = drain_completed_uids(mut tr, lock)
                                                 }
                                             },
                                         }
@@ -739,6 +743,7 @@ fn serve_impl(
                                 let _ = try { std.sys.ProcSys.send_signal(std.sys.Process.pid().to_i32(), 15i32)?; true } catch { std.os.Errno { .. } => false }
                             }
                             std.tasks.Task.join_ok(move signal_task)
+                            drain_signal_watcher(w)
                             let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
                             // Signal exit still flushes pending statistics, waits for the
                             // startup housekeeping task, and writes a pending statusline.
@@ -747,6 +752,7 @@ fn serve_impl(
                             std.tasks.Task.join_ok(move writer_task)
                             std.tasks.Task.join_ok(move stats_task)
                             cave.server.StatsWriter.flush()
+                            cave.server.StatsWriter.close()
                             std.tasks.Task.join_ok(move hk_task)
                             if real_dispatch {
                                 cave.statusline.flush()
@@ -761,7 +767,7 @@ fn serve_impl(
                             Shared.with_mutex(lock) { mut s => s.closing = true }
                             if !crash_now {
                                 signal_all_inflight_flags(lock)
-                                let _ = tracker_drain_sync(mut tr, stdin_rx)
+                                let _ = tracker_drain_sync(mut tr, stdin_rx, lock)
                             }
                             let need_wake_sig = Shared.with_mutex(sig_state) { mut s => {
                                 s.stop = true
@@ -772,12 +778,14 @@ fn serve_impl(
                                 let _ = try { std.sys.ProcSys.send_signal(std.sys.Process.pid().to_i32(), 15i32)?; true } catch { std.os.Errno { .. } => false }
                             }
                             std.tasks.Task.join_ok(move signal_task)
+                            drain_signal_watcher(w)
                             let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
                             std.sync.Channel.close(out_ch)
                             std.tasks.Task.join_ok(move writer_task)
                             cave.server.StatsWriter.stop()
                             std.tasks.Task.join_ok(move stats_task)
                             cave.server.StatsWriter.flush()
+                            cave.server.StatsWriter.close()
                             std.tasks.Task.join_ok(move hk_task)
                             if real_dispatch {
                                 cave.statusline.flush()

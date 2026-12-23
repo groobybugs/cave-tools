@@ -57,6 +57,7 @@ needs { std.os.Libc, std.sys.Poll, cave.web.WebRx, cave.runtime.ProgressState, c
             cave.mcp.JobTaskHost.Live,
             cave.mcp.ToolDispatch.Delivery,
             std.sys.Signals.Live,
+            std.sys.Poll.Live,
             cave.mcp.PingResponder.None,
             cave.server.CallMetrics.Live,
             cave.server.StatsWriter.None,

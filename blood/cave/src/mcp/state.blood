@@ -201,6 +201,7 @@ pub struct ServerCore {
     pub promotions: Map<u64, Promotion>,
     pub real_dispatch: bool,
     pub statusline_deadline_ns: u64,
+    pub completed_uids: Vec<u64>,
 }
 
 pub fn new_server_core(opts: ServerOptions, version: str, jobs_dir: str, tools_json: str, move names: Map<str, bool>, real_dispatch: bool) -> ServerCore {
@@ -239,6 +240,7 @@ pub fn new_server_core(opts: ServerOptions, version: str, jobs_dir: str, tools_j
         promotions: Map.new<u64, Promotion>(),
         real_dispatch,
         statusline_deadline_ns: 0u64,
+        completed_uids: Vec.new<u64>(),
     }
 }
 
@@ -348,6 +350,20 @@ pub fn core_flag_is_set(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, key: 
             false
         }
     }
+}
+
+pub fn core_push_completed(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, uid: u64) {
+    Shared.with_mutex(lock) { mut s => {
+        s.completed_uids.push(uid)
+    } }
+}
+
+pub fn core_take_completed(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>) -> Vec<u64> {
+    Shared.with_mutex(lock) { mut s => {
+        let out = s.completed_uids.clone()
+        s.completed_uids.clear()
+        out
+    } }
 }
 
 // next_task_id_mint returns deterministic counter IDs when configured, else random 16-byte hex.

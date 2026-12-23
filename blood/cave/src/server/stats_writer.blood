@@ -22,6 +22,7 @@ pub shareable service StatsWriter default StatsWriter.None {
     fn stopped() -> bool
     fn wait_event()
     fn flush()
+    fn close()
 }
 
 pub layer StatsWriter.None: StatsWriter {
@@ -32,15 +33,23 @@ pub layer StatsWriter.None: StatsWriter {
     fn stopped() -> bool { true }
     fn wait_event() {}
     fn flush() {}
+    fn close() {}
 }
 
-priv fn sw_make_pipe() -> std.sys.PipePair needs { std.sys.ProcSys } {
+priv fn sw_make_pipe() -> std.sys.PipePair needs { std.sys.ProcSys, std.os.Libc } {
     let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
-    let _ = try {
+    let ok = try {
         std.sys.ProcSys.pipe(mut pair)?
+        std.sys.close_on_exec(pair.read)?
+        std.sys.close_on_exec(pair.write)?
         true
     } catch {
         std.os.Errno { .. } => false,
+    }
+    if !ok {
+        std.sys.close_raw(pair.read)
+        std.sys.close_raw(pair.write)
+        return std.sys.PipePair { read: -1i32, write: -1i32 }
     }
     pair
 }
@@ -54,12 +63,16 @@ priv fn sw_wake_write(fd: i32) needs { std.os.Libc } {
     }
 }
 
+priv const SW_WAKE_WAIT_NS: u64 = 31536000000000000u64
+
 priv fn sw_wake_read(fd: i32) needs { std.os.Libc } {
-    let buf = [0u8]
-    let _: u64 = try {
-        std.sys.read_raw(fd, mut buf)?
+    if fd < 0i32 { return }
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    let _ = try {
+        std.sys.read_fd_within(fd, "stats-wake", mut buf, SW_WAKE_WAIT_NS, false)?
+        true
     } catch {
-        std.os.Errno { .. } => 0u64,
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -120,6 +133,15 @@ pub layer StatsWriter.Live: StatsWriter needs {
         let fd = std.sync.Shared.with_mutex<StatsWriterState, i32>(cell, |mut s: StatsWriterState| s.read_fd)
         sw_wake_read(fd)
         std.sync.Shared.with_mutex<StatsWriterState, ()>(cell, |mut s: StatsWriterState| {
+            s.wake_pending = false
+        })
+    }
+    fn close() {
+        std.sync.Shared.with_mutex<StatsWriterState, ()>(cell, |mut s: StatsWriterState| {
+            std.sys.close_raw(s.read_fd)
+            std.sys.close_raw(s.write_fd)
+            s.read_fd = -1i32
+            s.write_fd = -1i32
             s.wake_pending = false
         })
     }

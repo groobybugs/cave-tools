@@ -17,6 +17,7 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Poll, cave.runtime.Posix, std.s
         std.sys.SystemStdio,
         std.sys.Random.Live,
         std.sys.ProcSys,
+        std.sys.Poll.Live,
         std.tasks.PoolTasks,
         cave.mcp.FixtureJobs.Live,
         cave.mcp.JobTaskHost.Probe,

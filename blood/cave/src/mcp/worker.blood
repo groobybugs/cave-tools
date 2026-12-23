@@ -166,10 +166,19 @@ pub fn tracker_complete_uid(mut tr: TaskTracker, uid: u64) -> bool needs { std.t
 }
 
 // tracker_drain_sync blocks until all non-detached (is_sync) workers have finished and joins them.
-// Completion tokens and other server events share the same bounded event channel.
-pub fn tracker_drain_sync(mut tr: TaskTracker, event_rx: std.sync.Receiver<StdinMsg>) -> u64 needs { std.tasks.Tasks } {
+// Completion tokens and other server events share the same bounded event channel;
+// completions that could not enter a full channel wait in ServerCore.completed_uids.
+pub fn tracker_drain_sync(mut tr: TaskTracker, event_rx: std.sync.Receiver<StdinMsg>, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>) -> u64 needs { std.tasks.Tasks } {
     let remaining = tracker_sync_count(tr)
     while remaining > 0u64 {
+        let uids = core_take_completed(lock)
+        for i in 0..uids.len() {
+            let was_sync = tracker_complete_uid(mut tr, uids[i])
+            if was_sync && remaining > 0u64 {
+                remaining = remaining - 1u64
+            }
+        }
+        if remaining == 0u64 { break }
         let next: std.Option<StdinMsg> = try {
             std.Option.Some(event_rx.recv()?)
         } catch {
@@ -179,7 +188,8 @@ pub fn tracker_drain_sync(mut tr: TaskTracker, event_rx: std.sync.Receiver<Stdin
             .None => break,
             .Some(ev) => {
                 if ev.kind == 4u8 {
-                    if tracker_complete_uid(mut tr, ev.code.to_u64()) && remaining > 0u64 {
+                    let uid = ev.code.to_u64()
+                    if uid != 0u64 && tracker_complete_uid(mut tr, uid) && remaining > 0u64 {
                         remaining = remaining - 1u64
                     }
                 }
@@ -187,6 +197,19 @@ pub fn tracker_drain_sync(mut tr: TaskTracker, event_rx: std.sync.Receiver<Stdin
         }
     }
     remaining
+}
+
+// drain_completed_uids joins any workers whose completion notification did not
+// fit in the bounded event channel while the main loop was busy.
+pub fn drain_completed_uids(mut tr: TaskTracker, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>) -> u64 needs { std.tasks.Tasks } {
+    let uids = core_take_completed(lock)
+    let count = 0u64
+    for i in 0..uids.len() {
+        let was_sync = tracker_complete_uid(mut tr, uids[i])
+        let _ = was_sync
+        count = count + 1u64
+    }
+    count
 }
 
 // tracker_cancel_leftover consumes remaining Task handles without joining (Task.cancel never joins).
@@ -871,7 +894,8 @@ pub fn pool_worker(
             // Handshake so the spawner knows which item this worker claimed.
             let _ = std.sync.Sink.try_send(ready_snk, uid)
             run_work_item(item, lock, out_snk)
-            let _ = std.sync.Sink.send(done_snk, StdinMsg { kind: 4u8, data: Vec.new<u8>(), code: uid.to_i64() })
+            core_push_completed(lock, uid)
+            let _ = std.sync.Sink.try_send(done_snk, StdinMsg { kind: 4u8, data: Vec.new<u8>(), code: uid.to_i64() })
         },
     }
 }
