@@ -177,6 +177,9 @@ func runScenario(t *testing.T, label string, slow *httptestServer, tracker *slow
 			t.Fatalf("%s timed out waiting for slow requests; saw %v; stderr=%s", label, seenTags, proc.stderr.String())
 		}
 	}
+	// The server has written the headers, but each client still has to read
+	// them; the error text depends on that, so give both sides time.
+	time.Sleep(250 * time.Millisecond)
 	for _, call := range calls {
 		if call.cancel {
 			proc.sendJSON(t, map[string]any{

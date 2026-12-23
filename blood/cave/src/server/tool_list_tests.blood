@@ -1,0 +1,62 @@
+namespace cave.server
+
+test "tool_list TOOL_NAMES and all_tools exact 17 order and object schemas" {
+    let names = tool_names()
+    assert names.len() == 17u64
+    assert names[0] == "cave__read"
+    assert names[1] == "cave__bash"
+    assert names[16] == "cave__configure"
+
+    let expected = [
+        "cave__read", "cave__bash", "cave__bash_start", "cave__bash_status",
+        "cave__bash_stop", "cave__grep", "cave__find", "cave__ls",
+        "cave__write", "cave__invalidate", "cave__edit", "cave__apply_patch",
+        "cave__websearch", "cave__webfetch", "cave__compress", "cave__status",
+        "cave__configure",
+    ]
+    for i in 0u64..17u64 {
+        assert names[i] == expected[i]
+        assert is_tool_name(expected[i])
+    }
+    assert !is_tool_name("toString") && !is_tool_name("__proto__") && !is_tool_name("cave__nope")
+
+    provide { std.sys.Clock.Live } {
+        let defs = all_tools()
+        assert defs.len() == 17u64
+        for i in 0u64..17u64 {
+            assert defs[i].name == expected[i]
+            let parsed = std.json.Value.parse(defs[i].input_schema)?
+            assert (parsed.get("type")?.as_str() ?? "") == "object"
+            assert parsed.get_view("anyOf").is_none() && parsed.get_view("oneOf").is_none()
+            let props = schema_property_names(defs[i].input_schema)
+            // Every schema with properties yields a non-negative Vec; status has {} properties.
+            if expected[i] == "cave__status" {
+                assert props.len() == 0u64
+            }
+        }
+    }
+}
+
+test "tool_list listed_tools and list_tools_for_request profiles" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.unset("CAVE_TOOLS_PROFILE")
+            let full = listed_tools(["full"])
+            assert full.len() == 17u64
+            let standard = listed_tools(["standard"])
+            assert standard.len() == 14u64
+            for t in standard {
+                assert t.name != "cave__configure" && t.name != "cave__compress" && t.name != "cave__status"
+            }
+            assert listed_tools([" FULL "]).len() == 17u64
+            assert listed_tools([""]).len() == 14u64
+            assert listed_tools(["bogus"]).len() == 14u64
+
+            std.sys.Env.Test.set("CAVE_TOOLS_PROFILE", "full")
+            assert listed_tools([]).len() == 17u64
+            assert list_tools_for_request().len() == 17u64
+            std.sys.Env.Test.set("CAVE_TOOLS_PROFILE", " Standard ")
+            assert list_tools_for_request().len() == 14u64
+        }
+    }
+}

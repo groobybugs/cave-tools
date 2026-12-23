@@ -1,0 +1,409 @@
+namespace cave.server
+
+// Port of the pure helpers in go/internal/server/index.go (plus ArgsState shared
+// with dispatch.go):
+//   sessionIDFromMeta, progressTokenFromCallParams, usesModernProtocol,
+//   decodeCallArgumentsDetailed, decodeCallArguments, rawJSONCleanForDaemon,
+//   zodArgumentsError, toolCallResult, and the local branch of listToolsForRequest.
+// Daemon branches, StartServer and newMCPServer are intentionally not ported here.
+//
+// Reuses from merged src/mcp and src/types:
+//   cave.mcp.META_KEY_PROTOCOL_VERSION, cave.mcp.MIN_MODERN_PROTOCOL (protocol key/version),
+//   cave.types.encode_mcp_call_result (mcpToolCallResult.MarshalJSON byte order and escaping),
+//   cave.types.nonfinite_go_json_error (json.Marshal non-finite float rejection),
+//   cave.types.push_json_str_opts (Go encoding/json string escaping with escapeHTML),
+//   cave.types.js_number_string (ECMAScript Number::toString via dispatch.js_number_string).
+
+@derive(Copy, Eq)
+pub enum ArgsState {
+    Present,
+    Undefined,
+    Null,
+}
+
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: str,
+}
+
+// McpToolCallResult is index.go's mcpToolCallResult value produced by toolCallResult
+// (ResultType "", ResultBase.Meta = result.Meta, Content = result.Content or []).
+// In Blood ToolResult.content is a Vec so it is never nil and encodes as [] when empty.
+pub struct McpToolCallResult {
+    pub result_type: str = "",
+    pub result: cave.types.ToolResult,
+}
+
+fn ca_empty_object() -> std.json.Value {
+    let ob = std.json.object()
+    ob.finish()
+}
+
+// js_string is in dispatch.blood (same namespace); sessionIDFromMeta coerces with
+// JS String(...) exactly as dispatch.go's jsString does.
+pub fn session_id_from_meta(meta: std.json.Value) -> str {
+    if !meta.is_object() {
+        return "default"
+    }
+    match meta.get_view("ai.opencode/sessionID") {
+        .Some(v) => {
+            if !v.is_null() {
+                return disp_js_string_view(v)
+            }
+        },
+        .None => (),
+    }
+    match meta.get_view("sessionID") {
+        .Some(v) => {
+            if !v.is_null() {
+                return disp_js_string_view(v)
+            }
+        },
+        .None => (),
+    }
+    "default"
+}
+
+// progress_token_from_call_params takes params as a JSON object (std.json.Value;
+// .Null for Go params == nil). Returns (ok, token) where ok is false and token is
+// .Null unless _meta is a non-nil map containing a non-null "progressToken".
+pub fn progress_token_from_call_params(params: std.json.Value) -> (bool, std.json.Value) {
+    if !params.is_object() {
+        return (false, std.json.Value.Null)
+    }
+    match params.get_view("_meta") {
+        .Some(m) => {
+            if m.is_object() {
+                match m.get_view("progressToken") {
+                    .Some(t) => {
+                        if !t.is_null() {
+                            return (true, t.to_owned())
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    (false, std.json.Value.Null)
+}
+
+// uses_modern_protocol takes request params as JSON (std.json.Value; .Null for
+// nil request, nil params or typed-nil *Params pointer — Go returns false for all).
+// Returns true iff params._meta["io.modelcontextprotocol/protocolVersion"] is a
+// string >= "2026-07-28" (Go byte-wise string comparison).
+pub fn uses_modern_protocol(params: std.json.Value) -> bool {
+    if !params.is_object() {
+        return false
+    }
+    match params.get_view("_meta") {
+        .Some(m) => {
+            if !m.is_object() {
+                return false
+            }
+            match m.get_view(cave.mcp.META_KEY_PROTOCOL_VERSION) {
+                .Some(v) => match v {
+                    .Str { value } => value >= cave.mcp.MIN_MODERN_PROTOCOL,
+                    _ => false,
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+// Go unicode.IsSpace rune predicate (Unicode White_Space property).
+fn ca_is_unicode_space(cp: u32) -> bool {
+    (cp >= 9u32 && cp <= 13u32) ||
+        cp == 32u32 ||
+        cp == 0x85u32 ||
+        cp == 0xA0u32 ||
+        cp == 0x1680u32 ||
+        (cp >= 0x2000u32 && cp <= 0x200Au32) ||
+        cp == 0x2028u32 ||
+        cp == 0x2029u32 ||
+        cp == 0x202Fu32 ||
+        cp == 0x205Fu32 ||
+        cp == 0x3000u32
+}
+
+// Exact Go utf8.DecodeRune byte-width and rune decode (invalid byte -> U+FFFD, width 1).
+fn ca_decode_rune_at(b: [u8], i: u64) -> (u32, u64) {
+    let n = b.len()
+    if i >= n {
+        return (0xFFFDu32, 0u64)
+    }
+    let c0 = b[i]
+    if c0 < 0x80u8 {
+        return (c0.to_u32(), 1u64)
+    }
+    if c0 >= 0xC2u8 && c0 <= 0xDFu8 {
+        if i + 1u64 >= n { return (0xFFFDu32, 1u64) }
+        let c1 = b[i + 1u64]
+        if (c1 & 0xC0u8) != 0x80u8 { return (0xFFFDu32, 1u64) }
+        return ((((c0 & 0x1Fu8).to_u32()) << 6u32) | ((c1 & 0x3Fu8).to_u32()), 2u64)
+    }
+    if c0 >= 0xE0u8 && c0 <= 0xEFu8 {
+        if i + 2u64 >= n { return (0xFFFDu32, 1u64) }
+        let c1 = b[i + 1u64]
+        let c2 = b[i + 2u64]
+        if (c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8 { return (0xFFFDu32, 1u64) }
+        if c0 == 0xE0u8 && c1 < 0xA0u8 { return (0xFFFDu32, 1u64) }
+        if c0 == 0xEDu8 && c1 >= 0xA0u8 { return (0xFFFDu32, 1u64) }
+        return (
+            (((c0 & 0x0Fu8).to_u32()) << 12u32) | (((c1 & 0x3Fu8).to_u32()) << 6u32) | ((c2 & 0x3Fu8).to_u32()),
+            3u64,
+        )
+    }
+    if c0 >= 0xF0u8 && c0 <= 0xF4u8 {
+        if i + 3u64 >= n { return (0xFFFDu32, 1u64) }
+        let c1 = b[i + 1u64]
+        let c2 = b[i + 2u64]
+        let c3 = b[i + 3u64]
+        if (c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8 || (c3 & 0xC0u8) != 0x80u8 { return (0xFFFDu32, 1u64) }
+        if c0 == 0xF0u8 && c1 < 0x90u8 { return (0xFFFDu32, 1u64) }
+        if c0 == 0xF4u8 && c1 >= 0x90u8 { return (0xFFFDu32, 1u64) }
+        return (
+            (((c0 & 0x07u8).to_u32()) << 18u32) | (((c1 & 0x3Fu8).to_u32()) << 12u32) |
+                (((c2 & 0x3Fu8).to_u32()) << 6u32) | ((c3 & 0x3Fu8).to_u32()),
+            4u64,
+        )
+    }
+    (0xFFFDu32, 1u64)
+}
+
+// Go bytes.TrimSpace bounds over arbitrary bytes (UTF-8 White_Space aware; stops at
+// invalid UTF-8 bytes exactly like bytes.TrimSpace -> TrimFunc(unicode.IsSpace)).
+// Byte offsets only, never slices a str.
+fn ca_trim_space_bounds(b: [u8]) -> (u64, u64) {
+    let n = b.len()
+    let lo: u64 = 0u64
+    while lo < n {
+        let d = ca_decode_rune_at(b, lo)
+        if d.1 == 0u64 || !ca_is_unicode_space(d.0) {
+            break
+        }
+        lo += d.1
+    }
+    let hi = n
+    while hi > lo {
+        let start = hi - 1u64
+        while start > lo && (b[start] & 0xC0u8) == 0x80u8 {
+            start -= 1u64
+        }
+        let d = ca_decode_rune_at(b, start)
+        if d.1 == 0u64 || start + d.1 != hi || !ca_is_unicode_space(d.0) {
+            break
+        }
+        hi = start
+    }
+    (lo, hi)
+}
+
+// ca_go_json_lossy_text converts arbitrary bytes to valid UTF-8 str replacing
+// EACH invalid byte with its own U+FFFD (Go encoding/json unquoteBytes behavior:
+// utf8.DecodeRune returns size 1 per invalid byte, so e2 82 -> two U+FFFDs, unlike
+// maximal-subpart from_utf8_lossy which emits one U+FFFD for e2 82). Outside
+// strings, U+FFFD is also a JSON syntax error in both Go and jsjson so parse outcome
+// is unchanged. Valid multi-byte sequences are copied verbatim. Byte slices only.
+fn ca_go_json_lossy_text(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] < 0x80u8 {
+            out.push_byte(b[i])
+            i += 1u64
+            continue
+        }
+        let d = ca_decode_rune_at(b, i)
+        if d.1 > 1u64 {
+            out.push_bytes(b[i..i + d.1])
+            i += d.1
+        } else {
+            out.push_bytes([0xEFu8, 0xBFu8, 0xBDu8])
+            i += 1u64
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+// raw_json_clean_for_daemon ports rawJSONCleanForDaemon byte-for-byte over [u8].
+// O(n) single pass, zero allocations, never slices a str.
+pub fn raw_json_clean_for_daemon(raw: [u8]) -> bool {
+    let n = raw.len()
+    let in_string = false
+    let escaped = false
+    let i: u64 = 0u64
+    while i < n {
+        let c = raw[i]
+        if in_string {
+            if escaped {
+                escaped = false
+                i += 1u64
+                continue
+            }
+            if c == 0x5Cu8 {
+                escaped = true
+                i += 1u64
+                continue
+            }
+            if c == 0x22u8 {
+                in_string = false
+            }
+            i += 1u64
+            continue
+        }
+        if c == 0x22u8 {
+            in_string = true
+            i += 1u64
+            continue
+        }
+        if c == 0x2Du8 || (c >= 0x30u8 && c <= 0x39u8) {
+            let negative = c == 0x2Du8
+            if negative {
+                i += 1u64
+                if i >= n {
+                    return false
+                }
+                if raw[i] == 0x30u8 {
+                    return false
+                }
+            }
+            let digits: u64 = 0u64
+            while i < n && raw[i] >= 0x30u8 && raw[i] <= 0x39u8 {
+                digits += 1u64
+                i += 1u64
+            }
+            if digits > 300u64 {
+                return false
+            }
+            if i < n && raw[i] == 0x2Eu8 {
+                i += 1u64
+                while i < n && raw[i] >= 0x30u8 && raw[i] <= 0x39u8 {
+                    i += 1u64
+                }
+            }
+            if i < n && (raw[i] == 0x65u8 || raw[i] == 0x45u8) {
+                return false
+            }
+            // i already points at first byte after the number (Go's i-- then i++).
+            continue
+        }
+        i += 1u64
+    }
+    true
+}
+
+// zod_arguments_error reproduces Go zodArgumentsError: *jsonrpc.Error with
+// Code -32603 and Message = json.MarshalIndent(issues, "", "  ").
+// Escapes the message with Go's default escapeHTML=true (exact for ANY received
+// string, unlike raw concatenation; identical to cave.mcp.zod_arguments_message
+// on the five literal received kinds).
+pub fn zod_arguments_error(received: str) -> JsonRpcError {
+    let out = std.bytes.Bytes.with_capacity(256u64 + received.len())
+    out.push_str("[\n  {\n    \"expected\": \"record\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"arguments\"\n    ],\n    \"message\": ")
+    let msg = "Invalid input: expected record, received ${received}"
+    cave.types.push_json_str_opts(mut out, msg, true)
+    out.push_str("\n  }\n]")
+    JsonRpcError { code: -32603i64, message: std.bytes.to_str(out.view_of()) ?? "Invalid arguments" }
+}
+
+// decode_call_arguments_detailed ports decodeCallArgumentsDetailed.
+// raw is the raw `arguments` JSON bytes (len 0 = absent json.RawMessage).
+// Returns (args, state, clean_raw_json) and fails with JsonRpcError on zod type
+// rejection. On unparseable '{' JSON Go returns an empty non-nil map, argsPresent,
+// nil clean and nil error — mirrored by (empty .Object, Present, .None) success.
+pub fn decode_call_arguments_detailed(raw: [u8]) -> (std.json.Value, ArgsState, Option<std.bytes.Bytes>) fails { JsonRpcError } {
+    if raw.len() == 0u64 {
+        return (std.json.Value.Null, ArgsState.Undefined, std.Option.None)
+    }
+    let bounds = ca_trim_space_bounds(raw)
+    if bounds.1 <= bounds.0 {
+        return (std.json.Value.Null, ArgsState.Undefined, std.Option.None)
+    }
+    let trimmed: [u8] = raw[bounds.0..bounds.1]
+    let c = trimmed[0]
+    if c == 0x6Eu8 {
+        fail zod_arguments_error("null")
+    }
+    if c == 0x5Bu8 {
+        fail zod_arguments_error("array")
+    }
+    if c == 0x22u8 {
+        fail zod_arguments_error("string")
+    }
+    if c == 0x74u8 || c == 0x66u8 {
+        fail zod_arguments_error("boolean")
+    }
+    if c == 0x7Bu8 {
+        let text = ca_go_json_lossy_text(trimmed)
+        let parsed_opt: Option<std.json.Value> = try {
+            std.Option.Some(cave.jsjson.parse(text)?)
+        } catch {
+            cave.jsjson.Error { .. } => std.Option.None,
+        }
+        // Go returns early on jsjson.Parse error (or non-object result) with clean=nil,
+        // BEFORE rawJSONCleanForDaemon is evaluated. Mirror that exact branch order.
+        let mut_args = ca_empty_object()
+        let mut_valid_obj = false
+        match parsed_opt {
+            .Some(v) => {
+                if v.is_object() {
+                    mut_args = v
+                    mut_valid_obj = true
+                }
+            },
+            .None => (),
+        }
+        let clean_opt: Option<std.bytes.Bytes> = if mut_valid_obj && raw_json_clean_for_daemon(trimmed) {
+            let cb = std.bytes.Bytes.with_capacity(trimmed.len())
+            cb.push_bytes(trimmed)
+            std.Option.Some(cb)
+        } else {
+            std.Option.None
+        }
+        return (mut_args, ArgsState.Present, clean_opt)
+    }
+    fail zod_arguments_error("number")
+}
+
+// decode_call_arguments ports decodeCallArguments (thin wrapper over detailed).
+pub fn decode_call_arguments(raw: [u8]) -> (std.json.Value, ArgsState) fails { JsonRpcError } {
+    let (args, state, _clean) = decode_call_arguments_detailed(raw)?
+    (args, state)
+}
+
+// tool_call_result ports index.go toolCallResult: converts without touching blocks,
+// preserving _meta and isError and leaving ResultType "" for the caller.
+pub fn tool_call_result(move result: cave.types.ToolResult) -> McpToolCallResult {
+    McpToolCallResult { result_type: "", result: result }
+}
+
+// wire_json serializes with Go mcpToolCallResult.MarshalJSON field order and
+// SetEscapeHTML(false) (reuses cave.types.encode_mcp_call_result). Returns .None
+// when Go's json.Marshal would fail on a non-finite float in _meta.
+pub fn McpToolCallResult.wire_json(r: McpToolCallResult) -> std.Option<str> {
+    if cave.types.nonfinite_go_json_error(r.result.meta) != "" {
+        return std.Option.None
+    }
+    std.Option.Some(cave.types.encode_mcp_call_result(r.result, r.result_type, r.result.meta))
+}
+
+// tool_call_result_json is wire_json directly from a ToolResult without wrapping.
+pub fn tool_call_result_json(result: cave.types.ToolResult, result_type: str) -> std.Option<str> {
+    if cave.types.nonfinite_go_json_error(result.meta) != "" {
+        return std.Option.None
+    }
+    std.Option.Some(cave.types.encode_mcp_call_result(result, result_type, result.meta))
+}
+
+// list_tools_for_request ports the local (non-daemon) branch of listToolsForRequest:
+// tools == nil -> ListedTools() (FilterByProfile over AllTools reading env profile);
+// nil list -> []types.ToolDefinition{} (Blood Vec is never nil and encodes as []).
+pub fn list_tools_for_request() -> Vec<cave.types.ToolDefinition> needs { std.sys.Env, std.sys.Clock } {
+    let no_profile = Vec.new<str>()
+    let tools = listed_tools(no_profile.view_of())
+    tools
+}
