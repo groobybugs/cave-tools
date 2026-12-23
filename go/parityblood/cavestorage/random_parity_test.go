@@ -8,7 +8,6 @@ import (
 	"math"
 	"math/rand"
 	"reflect"
-	"sort"
 	"strconv"
 	"testing"
 
@@ -24,12 +23,8 @@ func assertJobsMatch(t *testing.T, got, want []storage.JobRecord) {
 			}
 		}
 	}
-	gc := append([]storage.JobRecord(nil), got...)
-	wc := append([]storage.JobRecord(nil), want...)
-	sort.Slice(gc, func(i, j int) bool { return gc[i].JobID < gc[j].JobID })
-	sort.Slice(wc, func(i, j int) bool { return wc[i].JobID < wc[j].JobID })
-	if !reflect.DeepEqual(gc, wc) {
-		t.Fatalf("job rows differ (ignoring only tie order)")
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("job rows/order differ:\nGo=%+v\nBlood=%+v", want, got)
 	}
 }
 

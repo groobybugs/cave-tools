@@ -1,0 +1,393 @@
+namespace cave.web
+
+// Shared JavaScript-value semantics for the web lane: the helpers both
+// webfetch and websearch use to read dynamic JSON tool arguments the way the
+// Go reference does (Go mirrors JavaScript coercion here), plus the two
+// Node-compatible UTF-8 decoders.
+
+pub const JS_MAX_SAFE_INTEGER: f64 = 9007199254740991.0
+
+// ---------------------------------------------------------------------------
+// JavaScript value coercions
+// ---------------------------------------------------------------------------
+
+/// String(value) for the JSON value shapes handlers receive. A missing
+/// argument and an explicit null both arrive as Null, like Go's nil.
+pub fn js_string(value: std.json.Value) -> str needs { WebRx } {
+    match value {
+        .Null => "undefined",
+        .Str { value: s } => s.clone(),
+        .Bool { value: b } => if b { "true" } else { "false" },
+        .Number { value: num } => js_number_to_string(number_from_string(num.text)),
+        .List { items } => {
+            let out = std.bytes.Bytes.new()
+            for i in 0..items.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                match items[i] {
+                    .Null => (),
+                    item => out.push_str(js_string(item)),
+                }
+            }
+            out.to_str() ?? ""
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+/// JavaScript truthiness for the JSON value shapes handlers receive.
+pub fn js_truthy(value: std.json.Value) -> bool needs { WebRx } {
+    match value {
+        .Null => false,
+        .Bool { value: b } => b,
+        .Str { value: s } => !s.is_empty(),
+        .Number { value: num } => {
+            let n = number_from_string(num.text)
+            n != 0.0 && !std.f64.is_nan(n)
+        },
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+/// `value === false`.
+pub fn js_is_false(value: std.json.Value) -> bool {
+    if std.json.Value.as_bool(value) is .Some(flag) {
+        return !flag
+    }
+    false
+}
+
+/// `value === want` for a string operand.
+pub fn js_string_equals(value: std.json.Value, want: str) -> bool {
+    match std.json.Value.as_str(value) {
+        .Some(text) => text == want,
+        .None => false,
+    }
+}
+
+/// JavaScript's `value || fallback`.
+pub fn js_or(value: std.json.Value, fallback: std.json.Value) -> std.json.Value needs { WebRx } {
+    if js_truthy(value) {
+        return value.clone()
+    }
+    fallback.clone()
+}
+
+/// Number(value): NaN when the value is not numeric. Null is Number(null) = 0;
+/// callers that need Number(undefined) check key presence before calling.
+pub fn js_number(value: std.json.Value) -> f64 needs { WebRx } {
+    match value {
+        .Null => 0.0,
+        .Bool { value: b } => if b { 1.0 } else { 0.0 },
+        .Number { value: num } => number_from_string(num.text),
+        .Str { value: s } => number_from_string(s),
+        .List { .. } => number_from_string(js_string(value)),
+        .Object { .. } => std.f64.NAN,
+    }
+}
+
+/// ToNumber for strings, including 0x/0o/0b prefixes and Infinity.
+pub fn number_from_string(value: str) -> f64 needs { WebRx } {
+    let trimmed = cave.jsre.trim(value)
+    if trimmed.is_empty() {
+        return 0.0
+    }
+    if trimmed == "Infinity" || trimmed == "+Infinity" {
+        return std.f64.INFINITY
+    }
+    if trimmed == "-Infinity" {
+        return std.f64.NEG_INFINITY
+    }
+    let hex = WebRx.rx(RX_HEX_NUMBER)
+    if hex.is_match(trimmed) {
+        match parse_radix_u64(trimmed[2..trimmed.len()], 16u64) {
+            .Some(n) => return n.to_f64(),
+            .None => return std.f64.NAN,
+        }
+    }
+    let octal = WebRx.rx(RX_OCTAL_NUMBER)
+    if octal.is_match(trimmed) {
+        match parse_radix_u64(trimmed[2..trimmed.len()], 8u64) {
+            .Some(n) => return n.to_f64(),
+            .None => return std.f64.NAN,
+        }
+    }
+    let binary = WebRx.rx(RX_BINARY_NUMBER)
+    if binary.is_match(trimmed) {
+        match parse_radix_u64(trimmed[2..trimmed.len()], 2u64) {
+            .Some(n) => return n.to_f64(),
+            .None => return std.f64.NAN,
+        }
+    }
+    let decimal = WebRx.rx(RX_DECIMAL_NUMBER)
+    if !decimal.is_match(trimmed) {
+        return std.f64.NAN
+    }
+    try {
+        std.num.parse_f64(trimmed)?
+    } catch {
+        std.Malformed { .. } => std.f64.NAN,
+    }
+}
+
+priv fn parse_radix_u64(text: str, radix: u64) -> Option<u64> {
+    let acc: u64 = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 122u8 {
+            (c - 97u8).to_u64() + 10u64
+        } else if c >= 65u8 && c <= 90u8 {
+            (c - 65u8).to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if digit >= radix {
+            return .None
+        }
+        if acc > (std.u64.MAX - digit) / radix {
+            return .None
+        }
+        acc = acc * radix + digit
+    }
+    .Some(acc)
+}
+
+/// Number.parseInt(value, 10): leading whitespace and sign accepted, parsing
+/// stops at the first non-digit.
+pub fn parse_decimal_prefix(value: str) -> (f64, bool) {
+    let i: u64 = 0u64
+    while i < value.len() {
+        let dec = std.text.decode_char(value, i)
+        if !cave.jsre.is_space(dec.c) {
+            break
+        }
+        i += dec.len
+    }
+    let start = i
+    if i < value.len() && (value.byte(i) == 43u8 || value.byte(i) == 45u8) {
+        i += 1u64
+    }
+    let digits = i
+    while i < value.len() && value.byte(i) >= 48u8 && value.byte(i) <= 57u8 {
+        i += 1u64
+    }
+    if i == digits {
+        return (0.0, false)
+    }
+    try {
+        (std.num.parse_f64(value[start..i])?, true)
+    } catch {
+        std.Malformed { .. } => (0.0, false),
+    }
+}
+
+/// Number.isSafeInteger.
+pub fn is_safe_integer(value: f64) -> bool {
+    !std.f64.is_nan(value)
+        && !std.f64.is_infinite(value)
+        && value == std.f64.trunc(value)
+        && std.f64.abs(value) <= JS_MAX_SAFE_INTEGER
+}
+
+/// ECMAScript Number::toString(10).
+pub fn js_number_to_string(value: f64) -> str {
+    if std.f64.is_nan(value) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(value) {
+        if value > 0.0 {
+            return "Infinity"
+        }
+        return "-Infinity"
+    }
+    if value == 0.0 {
+        return "0"
+    }
+    let negative = value < 0.0
+    let magnitude = if negative { -value } else { value }
+    let shown = std.text.show<f64>(magnitude)
+
+    let dot: i64 = -1
+    let epos: i64 = -1
+    for i in 0..shown.len() {
+        let c = shown.byte(i)
+        if c == 46u8 && dot < 0 && epos < 0 {
+            dot = i.to_i64()
+        } else if c == 101u8 && epos < 0 {
+            epos = i.to_i64()
+        }
+    }
+    let mantissa_end: u64 = if epos >= 0 { epos.to_u64() } else { shown.len() }
+    let int_end: u64 = if dot >= 0 && dot.to_u64() < mantissa_end { dot.to_u64() } else { mantissa_end }
+    let int_part: str = shown[0..int_end]
+    let frac_part: str = if dot >= 0 && dot.to_u64() < mantissa_end {
+        shown[dot.to_u64() + 1u64..mantissa_end]
+    } else {
+        ""
+    }
+    let exp10: i64 = 0
+    if epos >= 0 {
+        exp10 = parse_signed_int(shown[epos.to_u64() + 1u64..shown.len()])
+    }
+
+    let raw_digits = std.bytes.Bytes.new()
+    raw_digits.push_str(int_part)
+    raw_digits.push_str(frac_part)
+    let raw = raw_digits.to_str() ?? "0"
+
+    let lead: u64 = 0u64
+    while lead < raw.len() && raw.byte(lead) == 48u8 {
+        lead += 1u64
+    }
+    let tail: u64 = raw.len()
+    while tail > lead && raw.byte(tail - 1u64) == 48u8 {
+        tail -= 1u64
+    }
+    let digits: str = if lead >= tail { "0" } else { raw[lead..tail] }
+    let n = digits.len().to_i64()
+    let k = int_part.len().to_i64() + exp10 - lead.to_i64()
+
+    let out = std.bytes.Bytes.new()
+    if k > 0 && k <= 21 {
+        if n <= k {
+            out.push_str(digits)
+            for _ in 0..(k - n).to_u64() {
+                out.push_byte(48u8)
+            }
+        } else {
+            out.push_str(digits[0..k.to_u64()])
+            out.push_byte(46u8)
+            out.push_str(digits[k.to_u64()..digits.len()])
+        }
+    } else if k <= 0 && k > -6 {
+        out.push_str("0.")
+        for _ in 0..(-k).to_u64() {
+            out.push_byte(48u8)
+        }
+        out.push_str(digits)
+    } else {
+        out.push_str(digits[0..1])
+        if n > 1 {
+            out.push_byte(46u8)
+            out.push_str(digits[1..digits.len()])
+        }
+        out.push_byte(101u8)
+        let exponent_out = k - 1
+        if exponent_out >= 0 {
+            out.push_byte(43u8)
+        } else {
+            out.push_byte(45u8)
+        }
+        out.push_str(show_abs_i64(exponent_out))
+    }
+    let body = out.to_str() ?? ""
+    if negative {
+        return "-${body}"
+    }
+    body
+}
+
+priv fn show_abs_i64(value: i64) -> str {
+    let v = if value < 0 { -value } else { value }
+    "${v}"
+}
+
+priv fn parse_signed_int(text: str) -> i64 {
+    let negative = text.len() > 0 && text.byte(0) == 45u8
+    let start: u64 = if text.len() > 0 && (text.byte(0) == 45u8 || text.byte(0) == 43u8) { 1u64 } else { 0u64 }
+    let acc: i64 = 0
+    for i in start..text.len() {
+        let c = text.byte(i)
+        if c < 48u8 || c > 57u8 {
+            break
+        }
+        acc = acc * 10 + (c - 48u8).to_i64()
+    }
+    if negative { -acc } else { acc }
+}
+
+// ---------------------------------------------------------------------------
+// Node-compatible UTF-8 decoding
+// ---------------------------------------------------------------------------
+
+priv fn decode_utf8_lossy(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let replacement: [u8; 3] = [0xEFu8, 0xBFu8, 0xBDu8]
+    let i: u64 = 0u64
+    while i < data.len() {
+        let first = data[i]
+        if first < 0x80u8 {
+            out.push_byte(first)
+            i += 1u64
+            continue
+        }
+        let need: u64 = 0u64
+        let low: u8 = 0x80u8
+        let high: u8 = 0xBFu8
+        if first >= 0xC2u8 && first <= 0xDFu8 {
+            need = 1u64
+        } else if first == 0xE0u8 {
+            need = 2u64
+            low = 0xA0u8
+        } else if first >= 0xE1u8 && first <= 0xECu8 {
+            need = 2u64
+        } else if first == 0xEDu8 {
+            need = 2u64
+            high = 0x9Fu8
+        } else if first >= 0xEEu8 && first <= 0xEFu8 {
+            need = 2u64
+        } else if first == 0xF0u8 {
+            need = 3u64
+            low = 0x90u8
+        } else if first >= 0xF1u8 && first <= 0xF3u8 {
+            need = 3u64
+        } else if first == 0xF4u8 {
+            need = 3u64
+            high = 0x8Fu8
+        } else {
+            out.push_bytes(replacement)
+            i += 1u64
+            continue
+        }
+        let next = i + 1u64
+        let valid = for consumed in 0..need {
+            if next >= data.len() {
+                break false
+            }
+            let current = data[next]
+            let delta_low: u8 = if consumed == 0 { low } else { 0x80u8 }
+            let delta_high: u8 = if consumed == 0 { high } else { 0xBFu8 }
+            if current < delta_low || current > delta_high {
+                break false
+            }
+            next += 1u64
+        } else {
+            true
+        }
+        if !valid {
+            out.push_bytes(replacement)
+            i = next
+            continue
+        }
+        out.push_bytes(data[i..next])
+        i = next
+    }
+    out.to_str() ?? ""
+}
+
+/// Node's `new TextDecoder()`: a leading BOM is dropped.
+pub fn decode_text_decoder(data: [u8]) -> str {
+    if data.len() >= 3u64 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+        return decode_utf8_lossy(data[3..data.len()])
+    }
+    decode_utf8_lossy(data)
+}
+
+/// Node's `Buffer.toString("utf-8")`: a leading BOM is kept.
+pub fn decode_node_utf8(data: [u8]) -> str {
+    decode_utf8_lossy(data)
+}

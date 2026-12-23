@@ -1,0 +1,15 @@
+namespace errors_probe
+
+pub fn main() -> u8 needs { cave.runtime.ToolErrorsState, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide {
+        cave.runtime.ToolErrorsState.Live,
+        std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemStdio,
+    } {
+        return cave.runtime.errors_probe_main()
+    }
+}

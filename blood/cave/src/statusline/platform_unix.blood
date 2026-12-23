@@ -1,0 +1,13 @@
+namespace cave.statusline
+
+// Port of go/internal/statusline/platform_unix.go.
+
+// dir_owner_ok ports the getuid() ownership check for a symlinked Claude
+// config dir. std.sys.Stat carries no uid and std exposes no getuid, so the
+// owner cannot be compared here: write() takes the safe side and refuses the
+// symlinked directory instead of risking a write into another user's tree.
+// This is a documented difference from Go (see REPORT.md).
+priv fn dir_owner_ok(info: std.sys.Stat) -> bool {
+    let _ = info
+    false
+}
