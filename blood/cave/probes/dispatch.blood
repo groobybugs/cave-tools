@@ -1,0 +1,57 @@
+namespace dispatch_probe
+
+pub fn main() -> u8
+    needs {
+        std.tasks.Tasks,
+        cave.tools.bash.BashRegex,
+        cave.tools.bashstatus.Regexes,
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.compression.State,
+        cave.compression.StructuredState,
+        cave.compression.Snapshots,
+        cave.runtime.CancelState,
+        cave.runtime.FileMutation,
+        cave.runtime.ReadRegistry,
+        cave.runtime.JobPids,
+        cave.runtime.ToolErrorsState,
+        cave.storage.StorageState,
+        cave.web.WebRx,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Process,
+        std.sys.ProcSys,
+        std.sys.Stdio,
+        std.sys.Random,
+    }
+{
+    provide {
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.Clock.Live,
+        std.sys.Env.Snapshot,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        cave.tools.bash.BashRegex.Live,
+        cave.tools.bashstatus.Regexes.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.State.Live,
+        cave.compression.StructuredState.Live,
+        cave.compression.Snapshots.Live,
+        cave.runtime.CancelState.Live,
+        cave.runtime.FileMutation.Live,
+        cave.runtime.ReadRegistry.Live,
+        cave.runtime.JobPids.Live,
+        cave.runtime.ToolErrorsState.Live,
+        cave.storage.StorageState.Live,
+        cave.web.WebRx.Live,
+    } {
+        return cave.server.dispatch_probe_main()
+    }
+}
