@@ -43,7 +43,7 @@ test "run dispatch basics" {
             let _ = sandbox_env("cli-dispatch")?
             let ctx = cave.runtime.background_context()
             assert run(ctx, ["--version"], "1.2.3") == 0i64
-            assert stdout_text() == "cave-tools-go 1.2.3\n"
+            assert stdout_text() == "cave-tools-blood 1.2.3\n"
             clear_capture()
             assert run(ctx, ["bogus"], "1.2.3") == 2i64
             assert stderr_text() == "${USAGE_LINE_CLI}\n"

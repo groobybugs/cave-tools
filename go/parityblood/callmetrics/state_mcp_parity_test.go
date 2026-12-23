@@ -94,6 +94,7 @@ func TestParityRecordOKAndRecordOnceSemantics(t *testing.T) {
 				t.Fatalf("record_ok_seq lines Go=%d Blood=%d want 1 (seq=%v)", len(gLines), len(bLines), seq)
 			}
 			// Compare exact record fields including ms (recordOK elapsed is deterministic) and ts window.
+			acceptBloodRuntime(t, bLines)
 			gm, bm := gLines[0], bLines[0]
 			gmCopy := map[string]any{}
 			bmCopy := map[string]any{}
@@ -142,6 +143,7 @@ func TestParityRecordOKAndRecordOnceSemantics(t *testing.T) {
 		gLines := readAllMetricJSONLinesIfExists(dirGo)
 		bLines := readAllMetricJSONLinesIfExists(dirBlood)
 		gNorm := normalizeRecordsForCompare(gLines, t, false)
+		acceptBloodRuntime(t, bLines)
 		bNorm := normalizeRecordsForCompare(bLines, t, false)
 		if !reflect.DeepEqual(gNorm, bNorm) || len(gNorm) != 1 {
 			t.Fatalf("record_state_seq mismatch: Go=%v Blood=%v (want 1 record)", gNorm, bNorm)
@@ -203,6 +205,7 @@ func TestParityRecordRaces(t *testing.T) {
 			if len(gLines) != 1 || len(bLines) != 1 {
 				t.Fatalf("%s ok=%v expected exactly 1 winning record, got Go=%d Blood=%d", kind, okVal, len(gLines), len(bLines))
 			}
+			acceptBloodRuntime(t, bLines)
 			if kind == "record_ok_race" {
 				gNorm := normalizeRecordsForCompare(gLines, t, true)
 				bNorm := normalizeRecordsForCompare(bLines, t, true)
@@ -341,6 +344,7 @@ func TestParityPublicMCPServerScenarios(t *testing.T) {
 		if len(bloodLines) != expectN {
 			t.Fatalf("scenario %d Blood replay recorded %d lines, want %d: %v", i, len(bloodLines), expectN, bloodLines)
 		}
+		acceptBloodRuntime(t, bloodLines)
 		bNorm := normalizeRecordsForCompare(bloodLines, t, false)
 		if !reflect.DeepEqual(gNorm, bNorm) {
 			t.Fatalf("scenario %d MCP record sets differ:\nGo=%v\nBlood=%v\nfacts=%s", i, gNorm, bNorm, truncJSON(facts))
@@ -426,4 +430,16 @@ func compactTestPassLines(out string) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// acceptBloodRuntime requires Blood's own runtime name in records it wrote for
+// a call and maps it to Go's for the comparison.
+func acceptBloodRuntime(t *testing.T, records []map[string]any) {
+	t.Helper()
+	for _, record := range records {
+		if record["runtime"] != "blood" {
+			t.Fatalf("Blood record runtime = %v, want blood", record["runtime"])
+		}
+		record["runtime"] = "go"
+	}
 }

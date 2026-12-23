@@ -221,6 +221,19 @@ func normalizeProcess(text string, roots map[string]string) string {
 	return out
 }
 
+// acceptVersionName maps Blood's own program name in --version output to Go's;
+// any other text fails.
+func acceptVersionName(t *testing.T, args []string, text string) string {
+	t.Helper()
+	if len(args) != 1 || args[0] != "--version" {
+		return text
+	}
+	if strings.Count(text, "cave-tools-blood ") != 1 {
+		t.Fatalf("Blood --version must name cave-tools-blood once: %q", text)
+	}
+	return strings.Replace(text, "cave-tools-blood ", "cave-tools-go ", 1)
+}
+
 // compareProcess runs the same CLI args on both sides and compares bytes.
 func compareProcess(t *testing.T, args []string, stdin []byte, extra map[string]string, setup func(goSide, bloodSide *processSandbox)) {
 	t.Helper()
@@ -233,7 +246,7 @@ func compareProcess(t *testing.T, args []string, stdin []byte, extra map[string]
 	got := bloodCLI(t, bloodSide, args, stdin, extra, 0)
 	roots := map[string]string{goSide.root: "<ROOT>", bloodSide.root: "<ROOT>"}
 	wantOut := normalizeProcess(want.stdout, roots)
-	gotOut := normalizeProcess(got.stdout, roots)
+	gotOut := acceptVersionName(t, args, normalizeProcess(got.stdout, roots))
 	wantErr := normalizeProcess(want.stderr, roots)
 	gotErr := normalizeProcess(got.stderr, roots)
 	if wantOut != gotOut || wantErr != gotErr || want.code != got.code {

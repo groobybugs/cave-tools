@@ -136,7 +136,7 @@ priv fn cm_is_call_metric_host(s: str) -> bool {
 }
 
 priv fn cm_is_call_metric_runtime(s: str) -> bool {
-    s == "ts" || s == "go" || s == "hook"
+    s == "ts" || s == "go" || s == "blood" || s == "hook"
 }
 
 priv fn cm_is_call_metric_event(s: str) -> bool {

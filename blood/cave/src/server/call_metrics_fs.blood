@@ -294,7 +294,7 @@ pub fn root_first_line_is_valid_metric(dir: str, name: str, date_str: str) -> bo
 }
 
 // recordOK: only the first call on a given state wins (CAS once); fractional ms preserved,
-// negative elapsed clamped to 0; writes with runtime="go", event="call", no lagMs, wall now UTC.
+// negative elapsed clamped to 0; writes with runtime="blood", event="call", no lagMs, wall now UTC.
 // Uses only shareable services so task finishers may call it from fork tasks.
 pub fn call_metric_state_record_ok(state: Option<CallMetricState>, ok: bool, elapsed_ns: i64) -> () needs { CallMetrics, std.sys.Clock, std.os.Libc } {
     let .Some(s) = state else { return }
@@ -306,7 +306,7 @@ pub fn call_metric_state_record_ok(state: Option<CallMetricState>, ok: bool, ela
     let input = CallMetricInput {
         version: spec.version,
         host: spec.host,
-        runtime: "go",
+        runtime: "blood",
         event: "call",
         ok: ok,
         ms: ms,

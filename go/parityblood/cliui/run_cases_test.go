@@ -62,6 +62,7 @@ func TestRunBasics(t *testing.T) {
 			if err != nil {
 				t.Fatalf("blood: %v", err)
 			}
+			bloodResp.Result = []byte(acceptVersionName(t, argv, string(bloodResp.Result)))
 			compareResults(t, goResp, bloodResp, repl)
 		})
 	}

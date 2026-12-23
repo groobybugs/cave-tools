@@ -710,6 +710,12 @@ func readMetricLines(t *testing.T, s *side) []string {
 			norm := reMetricTs.ReplaceAllString(line, `"ts":<TIME>`)
 			norm = reMetricMs.ReplaceAllString(norm, `"ms":<MS>`)
 			norm = reMetricLag.ReplaceAllString(norm, `"lagMs":<MS>`)
+			// Each runtime writes its own name; anything else fails.
+			own := `"runtime":"` + s.label + `"`
+			if strings.Count(norm, own) != 1 {
+				t.Fatalf("%s metric line lacks %s: %s", s.label, own, norm)
+			}
+			norm = strings.Replace(norm, own, `"runtime":<OWN>`, 1)
 			out = append(out, label+":"+norm)
 		}
 	}
@@ -773,8 +779,8 @@ func requireMetrics(t *testing.T, s *side, records []map[string]any, tool string
 	if got, _ := record["event"].(string); got != event {
 		t.Fatalf("%s metric event = %q, want %q", s.label, got, event)
 	}
-	if got, _ := record["runtime"].(string); got != "go" {
-		t.Fatalf("%s metric runtime = %q, want go", s.label, got)
+	if got, _ := record["runtime"].(string); got != s.label {
+		t.Fatalf("%s metric runtime = %q, want %s", s.label, got, s.label)
 	}
 	if got, _ := record["host"].(string); got != "unknown" {
 		t.Fatalf("%s metric host = %q, want unknown", s.label, got)

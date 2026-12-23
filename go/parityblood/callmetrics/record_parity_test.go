@@ -37,7 +37,7 @@ func TestParityWriteCallMetricRecordAndLine(t *testing.T) {
 		"\u00851.2.3\u0085", "\uFEFF1.2.3", "1.2.3\u00a0",
 	}
 	hosts := []string{"codex", "opencode", "cursor", "claude", "unknown", "evil", "Codex", ""}
-	runtimes := []string{"go", "ts", "hook", "evil", "", "GO"}
+	runtimes := []string{"go", "ts", "blood", "hook", "evil", "", "GO"}
 	events := []string{"call", "register", "drain", "notify", "evil", ""}
 	tools := []string{
 		"mcp__cave-tools__cave__bash_status", "cave__nope_secret", "cave__bash", "bash_start",

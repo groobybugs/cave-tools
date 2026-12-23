@@ -566,6 +566,12 @@ func runCLICase(t *testing.T, testCase cliCase) {
 	if testCase.acceptSearchLine {
 		candRun.text = acceptBuiltinStatusLine(t, candRun.text)
 	}
+	if testCase.name == "cli.version" {
+		if strings.Count(candRun.text, "cave-tools-blood ") != 1 {
+			t.Fatalf("Blood --version must name cave-tools-blood once:\n%s", candRun.text)
+		}
+		candRun.text = strings.Replace(candRun.text, "cave-tools-blood ", "cave-tools-go ", 1)
+	}
 	if refRun.text != candRun.text {
 		t.Fatalf("Go and Blood transcripts differ\n--- go ---\n%s\n--- blood ---\n%s", refRun.text, candRun.text)
 	}

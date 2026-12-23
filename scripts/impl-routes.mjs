@@ -18,3 +18,6 @@
 export const TS_ROUTED_TOOLS = Object.freeze(["webfetch", "websearch"]);
 
 export const TS_ROUTED_COMMANDS = Object.freeze(["mcp", "doctor", ...TS_ROUTED_TOOLS]);
+
+// The Blood binary also serves MCP and the web tools; only doctor has no port.
+export const BLOOD_TS_ROUTED_COMMANDS = Object.freeze(["doctor"]);

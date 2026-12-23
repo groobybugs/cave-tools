@@ -622,7 +622,7 @@ function installFakeHome(name = "home with spaces ü") {
   writeFileSync(join(nvm, "alias", "default"), `${process.versions.node}\n`);
   mkdirSync(join(home, ".claude"), { recursive: true });
 
-  const result = spawnSync(process.execPath, [INSTALLER, "--agent", "claude"], {
+  const result = spawnSync(process.execPath, [INSTALLER, "--agent", "claude", "--impl", "ts"], {
     cwd: ROOT,
     env: {
       ...cleanEnv(),
@@ -875,7 +875,7 @@ async function testShimSignal() {
 
 // runInstaller reruns the Claude installer against an existing fake home.
 function runInstaller(context) {
-  const result = spawnSync(process.execPath, [INSTALLER, "--agent", "claude"], {
+  const result = spawnSync(process.execPath, [INSTALLER, "--agent", "claude", "--impl", "ts"], {
     cwd: ROOT,
     env: {
       ...cleanEnv(),

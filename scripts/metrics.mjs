@@ -10,7 +10,7 @@
 //     ts      epoch milliseconds (number)
 //     version semver-ish string (true package version when known)
 //     host    codex | opencode | cursor | claude | unknown
-//     runtime ts | go | hook
+//     runtime ts | go | blood | hook
 //     event   call | register | drain | notify
 //     ok      boolean
 //     ms      wall duration, nonnegative number
@@ -36,7 +36,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const HOSTS = Object.freeze(["codex", "opencode", "cursor", "claude", "unknown"]);
-export const RUNTIMES = Object.freeze(["ts", "go", "hook"]);
+export const RUNTIMES = Object.freeze(["ts", "go", "blood", "hook"]);
 export const EVENTS = Object.freeze(["call", "register", "drain", "notify"]);
 export const KNOWN_TOOLS = Object.freeze([
   "read", "bash", "bash_start", "bash_status", "bash_stop", "grep", "find", "ls",
