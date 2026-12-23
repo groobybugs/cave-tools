@@ -718,7 +718,17 @@ pub fn parse_exit_marker(text: str) -> Option<RecoveredMarker> {
             continue
         }
         mut_i += 1u64
-        if !js_whitespace_to_end(text, mut_i) {
+        let ws_at = mut_i
+        let ws_only = true
+        while ws_at < text.len() {
+            let dec = std.text.decode_char(text, ws_at)
+            if !cave.jsre.is_space(dec.c) {
+                ws_only = false
+                break
+            }
+            ws_at += dec.len
+        }
+        if !ws_only {
             at = found + 1u64
             continue
         }
@@ -749,33 +759,6 @@ priv fn parse_digits_i64(digits: str) -> Option<i64> {
     .Some(value)
 }
 
-priv fn js_whitespace_to_end(text: str, from: u64) -> bool {
-    let bytes: [u8] = text
-    let at = from
-    while at < bytes.len() {
-        let (cp, size) = decode_cp_at(bytes, at)
-        if !rt_is_js_space(cp) { return false }
-        at += size
-    }
-    true
-}
-
-// decode_cp_at decodes one UTF-8 scalar, answering U+FFFD and one byte for an
-// invalid sequence.
-priv fn decode_cp_at(bytes: [u8], at: u64) -> (u32, u64) {
-    let b0 = bytes[at]
-    if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
-    if (b0 & 0xe0u8) == 0xc0u8 && at + 1u64 < bytes.len() {
-        return (((b0 & 0x1fu8).to_u32() << 6u32) | (bytes[at + 1u64] & 0x3fu8).to_u32(), 2u64)
-    }
-    if (b0 & 0xf0u8) == 0xe0u8 && at + 2u64 < bytes.len() {
-        return (((b0 & 0x0fu8).to_u32() << 12u32) | ((bytes[at + 1u64] & 0x3fu8).to_u32() << 6u32) | (bytes[at + 2u64] & 0x3fu8).to_u32(), 3u64)
-    }
-    if (b0 & 0xf8u8) == 0xf0u8 && at + 3u64 < bytes.len() {
-        return (((b0 & 0x07u8).to_u32() << 18u32) | ((bytes[at + 1u64] & 0x3fu8).to_u32() << 12u32) | ((bytes[at + 2u64] & 0x3fu8).to_u32() << 6u32) | (bytes[at + 3u64] & 0x3fu8).to_u32(), 4u64)
-    }
-    (0xfffdu32, 1u64)
-}
 
 // ---------------------------------------------------------------------------
 // Liveness helpers.

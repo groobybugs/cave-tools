@@ -631,7 +631,9 @@ func TestFindWithNodeNonASCIIDifference(t *testing.T) {
 	blPr := pc.callBatch([]map[string]any{req("find_with_node", map[string]any{"cwd": root, "pattern": "*", "limit": 100.0, "hidden": true})})[0]
 	var blRes []string
 	json.Unmarshal(mustResultJSON(t, blPr), &blRes)
-	t.Logf("KNOWN DIFF find_with_node non-ASCII sort: go=%q blood=%q", goRes, blRes)
+	if !slices.Equal(goRes, blRes) {
+		t.Fatalf("find_with_node non-ASCII sort: go=%q blood=%q", goRes, blRes)
+	}
 	// Sorting of single non-ASCII match is exact regardless of comparator:
 	single := refFindWithNode(root, "é.ts", 100, true)
 	singleBl := mustStrSlice(t, pc.callBatch([]map[string]any{req("find_with_node", map[string]any{"cwd": root, "pattern": "é.ts", "limit": 100.0, "hidden": true})})[0])

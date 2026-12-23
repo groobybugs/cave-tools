@@ -672,7 +672,7 @@ priv fn run_json_loop()
 }
 
 pub fn bashjobs_probe_main() -> u8
-    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.runtime.Posix, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     let argv = std.os.args()
     if argv.len() > 0u64 && argv[0] == cave.runtime.JOB_WORKER_COMMAND {

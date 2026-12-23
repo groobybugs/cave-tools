@@ -20,6 +20,7 @@ pub fn main() -> u8 needs { cave.runtime.Posix,
     cave.compression.StatsRegex,
 } {
     provide {
+        cave.runtime.Posix,
         std.sys.SystemFs,
         std.sys.FsSys,
         std.sys.SystemProcess,

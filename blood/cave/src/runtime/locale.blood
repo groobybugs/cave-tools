@@ -889,6 +889,11 @@ pub fn sort_strings_locale(mut s: Vec<str>) needs { std.sys.Env } {
     sort_stable_by_locale_in(tag, mut s, { value => value })
 }
 
+/// Sorts strings in locale order, stably, for an explicit locale tag.
+pub fn sort_strings_locale_in(mut s: Vec<str>, tag: str) {
+    sort_stable_by_locale_in(tag, mut s, { value => value })
+}
+
 /// Sorts items by `name` in locale order, stably, with the process default locale.
 pub fn sort_stable_by_locale<T: ?Discard>(mut items: Vec<T>, name: T -> view str) needs { std.sys.Env } {
     let tag: str = locale_tag()

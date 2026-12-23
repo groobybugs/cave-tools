@@ -12,40 +12,86 @@ pub const ORCA_TERMINAL_MAX_LENGTH: u64 = 128u64
 pub const ORCA_TRUNCATION_HINT_FMT: str = r#"... (truncated; call cave__bash_status { "jobId": "%s" } for full output)"#
 pub const ORCA_REDACTED_PATH_MARKER: str = "[REDACTED:path]"
 
-// Go strings.TrimSpace: Unicode White_Space at both ends.
-priv fn te_trim_space(s: str) -> str {
-    let start: u64 = 0u64
-    while start < s.len() {
-        let dec = std.text.decode_char(s, start)
-        if std.text.is_whitespace(dec.c) {
-            start += dec.len
-        } else {
-            break
-        }
+priv const ORCA_RE_REDACT_COUNT: u64 = 13
+priv const ORCA_REDACT_REPLACEMENTS: [str; 13] = [
+    r#"${1}[REDACTED:Bearer token]"#,
+    r#"${1}[REDACTED:Authorization header]"#,
+    r#"[REDACTED:AWS key]"#,
+    r#"${1}[REDACTED:API key param]"#,
+    r#"${1}[REDACTED:Private key block]${3}"#,
+    r#"[REDACTED:GitHub token]"#,
+    r#"[REDACTED:GitLab PAT]"#,
+    r#"[REDACTED:OpenAI key]"#,
+    r#"[REDACTED:Anthropic key]"#,
+    r#"[REDACTED:npm token]"#,
+    r#"[REDACTED:JWT]"#,
+    r#"${1}[REDACTED:Database URL]${3}"#,
+    r#"${1}[REDACTED:Generic long secret]${3}"#,
+]
+
+priv struct OrcaRegexCache {
+    ready: bool = false,
+    handle_re: cave.jsre.Regexp = cave.jsre.must_compile("^$", ""),
+    redact: Vec<cave.jsre.Regexp> = Vec.new<cave.jsre.Regexp>(),
+}
+
+priv fn orca_compile_regexes(mut cache: OrcaRegexCache) {
+    if cache.ready {
+        return
     }
-    let end: u64 = s.len()
-    while end > start {
-        let at = std.text.char_start_before(s, end)
-        let dec = std.text.decode_char(s, at)
-        if std.text.is_whitespace(dec.c) {
-            end = at
-        } else {
-            break
-        }
+    cache.handle_re = cave.jsre.must_compile(r#"^[A-Za-z0-9_.:-]+$"#, "")
+    cache.redact.push(cave.jsre.must_compile(r#"(bearer\s+)([a-zA-Z0-9\-_.]{8,})"#, "gi"))
+    cache.redact.push(cave.jsre.must_compile(r#"(authorization:\s*(?:basic|bearer|token)\s+)([^\s\r\n\[]+)"#, "gi"))
+    cache.redact.push(cave.jsre.must_compile(r#"(AKIA[0-9A-Z]{16})"#, "g"))
+    cache.redact.push(cave.jsre.must_compile(r#"((?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|token|password|passwd|pwd|secret)\s*[=:]\s*)([^\s\r\n,;&"'\[]+)"#, "gi"))
+    cache.redact.push(cave.jsre.must_compile(r#"(-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----)([\s\S]*?)(-----END\s+(?:RSA\s+)?PRIVATE\s+KEY-----)"#, "g"))
+    cache.redact.push(cave.jsre.must_compile(r#"(gh[pousr]_[a-zA-Z0-9]{20,})"#, "g"))
+    cache.redact.push(cave.jsre.must_compile(r#"(glpat-[A-Za-z0-9_\-]{20,})"#, "g"))
+    cache.redact.push(cave.jsre.must_compile(r#"(sk-[A-Za-z0-9]{20,})"#, "g"))
+    cache.redact.push(cave.jsre.must_compile(r#"(sk-ant-[A-Za-z0-9_\-]{20,})"#, "g"))
+    cache.redact.push(cave.jsre.must_compile(r#"(npm_[A-Za-z0-9]{10,})"#, "g"))
+    cache.redact.push(cave.jsre.must_compile(r#"(eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*)"#, "g"))
+    cache.redact.push(cave.jsre.must_compile(r#"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s]*:)([^\s]+)(@)"#, "g"))
+    cache.redact.push(cave.jsre.must_compile(r#"((?:key|token|secret|password|credential|auth)\s*[=:]\s*['"]?)([a-zA-Z0-9+/=\-_]{32,})(['"]?)"#, "gi"))
+    cache.ready = true
+}
+
+pub shareable service OrcaRegex {
+    fn valid_handle(s: str) -> bool
+    fn redact(input: str) -> str
+}
+
+pub layer OrcaRegex.Live(): OrcaRegex {
+    let cell: std.sync.Shared<std.sync.Mutex<OrcaRegexCache>> =
+        std.sync.Shared.new_mutex<OrcaRegexCache>(OrcaRegexCache {})
+    fn valid_handle(s: str) -> bool {
+        std.sync.Shared.with_mutex<OrcaRegexCache, bool>(cell, |mut cache: OrcaRegexCache| -> bool {
+            orca_compile_regexes(mut cache)
+            cache.handle_re.is_match(s)
+        })
     }
-    s[start..end].clone()
+    fn redact(input: str) -> str {
+        std.sync.Shared.with_mutex<OrcaRegexCache, str>(cell, |mut cache: OrcaRegexCache| -> str {
+            orca_compile_regexes(mut cache)
+            let result = input.clone()
+            for i in 0..ORCA_RE_REDACT_COUNT {
+                result = cache.redact[i].replace_all(result, ORCA_REDACT_REPLACEMENTS[i])
+            }
+            result
+        })
+    }
 }
 
 priv fn te_getenv(name: str) -> str needs { std.sys.Env } {
     std.sys.Env.var(name) ?? ""
 }
 
-pub fn orca_redact_secrets(input: str) -> str needs { ToolErrorsState } {
-    ToolErrorsState.regex_redact(input)
+pub fn orca_redact_secrets(input: str) -> str needs { Posix } {
+    OrcaRegex.redact(input)
 }
 
 pub fn orca_notify_enabled() -> bool needs { std.sys.Env } {
-    let raw = std.text.lower(te_trim_space(te_getenv("CAVE_TOOLS_ORCA_NOTIFY")))
+    let raw = std.text.lower(cave.jsre.trim_space_go(te_getenv("CAVE_TOOLS_ORCA_NOTIFY")))
     raw == "1" || raw == "true" || raw == "on" || raw == "yes"
 }
 
@@ -65,7 +111,7 @@ pub fn orca_job_succeeded(exit_code: Option<i64>, signal: Option<str>) -> bool {
 }
 
 pub fn orca_output_mode() -> str needs { std.sys.Env } {
-    let raw = std.text.lower(te_trim_space(te_getenv("CAVE_TOOLS_JOB_NOTIFY_OUTPUT")))
+    let raw = std.text.lower(cave.jsre.trim_space_go(te_getenv("CAVE_TOOLS_JOB_NOTIFY_OUTPUT")))
     if raw == "off" {
         return "off"
     }
@@ -75,11 +121,11 @@ pub fn orca_output_mode() -> str needs { std.sys.Env } {
     "all"
 }
 
-pub fn valid_orca_terminal_handle(handle: str) -> bool needs { ToolErrorsState } {
+pub fn valid_orca_terminal_handle(handle: str) -> bool needs { Posix } {
     if handle == "" || handle.len() > ORCA_TERMINAL_MAX_LENGTH || handle.starts_with("-") {
         return false
     }
-    ToolErrorsState.regex_terminal_handle_shape(handle)
+    OrcaRegex.valid_handle(handle)
 }
 
 priv fn te_strip_suffix(value: str, suffix: str) -> str {
@@ -91,7 +137,7 @@ priv fn te_strip_suffix(value: str, suffix: str) -> str {
 }
 
 pub fn allowlisted_orca_command(raw: str) -> str {
-    let trimmed = te_trim_space(raw)
+    let trimmed = cave.jsre.trim_space_go(raw)
     if trimmed == "" {
         return ""
     }
@@ -120,7 +166,7 @@ pub fn strip_job_log_header(lines: [str]) -> Vec<str> {
     for i in 1u64..lines.len() {
         if lines[i].starts_with("# started: ") {
             let next: u64 = i + 1u64
-            let after: u64 = if next < lines.len() && te_trim_space(lines[next]) == "" {
+            let after: u64 = if next < lines.len() && cave.jsre.trim_space_go(lines[next]) == "" {
                 next + 1u64
             } else {
                 next
@@ -148,11 +194,11 @@ pub fn strip_job_log_header(lines: [str]) -> Vec<str> {
 
 pub fn scrub_orca_paths(text: str, log_path: str) -> str needs { std.sys.Env } {
     let replacements = Vec.new<str>()
-    let trimmed_log = te_trim_space(log_path)
+    let trimmed_log = cave.jsre.trim_space_go(log_path)
     if trimmed_log != "" {
         replacements.push(trimmed_log)
     }
-    let data_dir = te_trim_space(cave.storage.cave_tools_data_dir())
+    let data_dir = cave.jsre.trim_space_go(cave.storage.cave_tools_data_dir())
     if data_dir != "" {
         replacements.push(data_dir)
     }
@@ -190,7 +236,7 @@ pub fn truncate_orca_runes(text: str, max_chars: i64) -> (str, bool) {
     (text[0..pos].clone(), true)
 }
 
-pub fn read_orca_tail(log_path: str) -> (str, bool) needs { ToolErrorsState, std.sys.Fs, std.sys.Env } {
+pub fn read_orca_tail(log_path: str) -> (str, bool) needs { Posix, std.sys.Fs, std.sys.Env } {
     let info = try {
         std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(log_path)?)
     } catch {
@@ -230,7 +276,7 @@ pub fn read_orca_tail(log_path: str) -> (str, bool) needs { ToolErrorsState, std
     let normalized = redacted.replace("\r\n", "\n")
     let scrubbed = scrub_orca_paths(normalized, log_path)
     let mut_lines = strip_job_log_header(scrubbed.split("\n").view_of())
-    while mut_lines.len() > 0u64 && te_trim_space(mut_lines[mut_lines.len() - 1u64]) == "" {
+    while mut_lines.len() > 0u64 && cave.jsre.trim_space_go(mut_lines[mut_lines.len() - 1u64]) == "" {
         std.Vec.truncate(mut mut_lines, mut_lines.len() - 1u64)
     }
     if mut_lines.len() == 0u64 {
@@ -268,7 +314,7 @@ pub fn build_orca_notification_body(
     log_path: str,
     exit_code: Option<i64>,
     signal: Option<str>,
- ) -> str needs { ToolErrorsState, std.sys.Fs, std.sys.Env } {
+ ) -> str needs { Posix, std.sys.Fs, std.sys.Env } {
     let header = "cave job ${job_id} exited with exit code "
     match exit_code {
         .Some(v) => std.text.push_i64(mut header, v),
@@ -304,14 +350,14 @@ pub fn notify_orca_job_done(
     log_path: str,
     exit_code: Option<i64>,
     signal: Option<str>,
-) needs { ToolErrorsState, std.sys.Process, std.sys.Env, std.sys.Fs } {
+) needs { Posix, std.sys.Process, std.sys.Env, std.sys.Fs } {
     if !orca_notify_enabled() {
         return
     }
-    if std.text.lower(te_trim_space(te_getenv("CAVE_TOOLS_JOB_NOTIFY"))) == "off" {
+    if std.text.lower(cave.jsre.trim_space_go(te_getenv("CAVE_TOOLS_JOB_NOTIFY"))) == "off" {
         return
     }
-    let handle = te_trim_space(te_getenv("ORCA_TERMINAL_HANDLE"))
+    let handle = cave.jsre.trim_space_go(te_getenv("ORCA_TERMINAL_HANDLE"))
     if !valid_orca_terminal_handle(handle) {
         return
     }
@@ -319,7 +365,7 @@ pub fn notify_orca_job_done(
     if orca_cmd == "" {
         return
     }
-    if std.text.lower(te_trim_space(te_getenv("CAVE_TOOLS_JOB_NOTIFY_MODE"))) == "failures" &&
+    if std.text.lower(cave.jsre.trim_space_go(te_getenv("CAVE_TOOLS_JOB_NOTIFY_MODE"))) == "failures" &&
         orca_job_succeeded(exit_code, signal) {
         return
     }

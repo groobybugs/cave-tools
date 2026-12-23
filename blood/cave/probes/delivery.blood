@@ -24,6 +24,7 @@ needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.run
 } {
     provide {
         cave.server.JobPiggybackTracker.Live,
+        cave.runtime.Posix,
         cave.storage.StorageState.Live,
         cave.runtime.JobPids.Live,
         cave.compression.State.Live,

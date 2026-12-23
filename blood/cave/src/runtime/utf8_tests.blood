@@ -42,8 +42,8 @@ test "utf8 length and truncate" {
 }
 
 test "js trim matches ECMAScript whitespace and keeps U+0085" {
-    assert rt_js_trim(" \t\n\u{00a0}\u{feff}x\u{2028}\u{3000} ") == "x"
-    assert rt_js_trim("\u{0085}b\u{0085}") == "\u{0085}b\u{0085}"
-    assert rt_js_trim("\u{feff}") == ""
-    assert rt_js_trim("") == ""
+    assert cave.jsre.trim(" \t\n\u{00a0}\u{feff}x\u{2028}\u{3000} ") == "x"
+    assert cave.jsre.trim("\u{0085}b\u{0085}") == "\u{0085}b\u{0085}"
+    assert cave.jsre.trim("\u{feff}") == ""
+    assert cave.jsre.trim("") == ""
 }

@@ -257,61 +257,6 @@ priv fn rr_same_stat(a: std.sys.Stat, b: std.sys.Stat) -> bool {
     }
 }
 
-priv fn rr_is_js_space(cp: u32) -> bool {
-    if cp >= 9u32 && cp <= 13u32 {
-        return true
-    }
-    if cp == 32u32 || cp == 0xa0u32 || cp == 0x1680u32 || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202fu32 || cp == 0x205fu32 || cp == 0x3000u32 || cp == 0xfeffu32 {
-        return true
-    }
-    cp >= 0x2000u32 && cp <= 0x200au32
-}
-
-priv fn rr_utf8_cp_at(b: [u8], at: u64) -> (u32, u64) {
-    let n = b.len()
-    if at >= n {
-        return (0u32, 0u64)
-    }
-    let b0 = b[at]
-    if b0 < 0x80u8 {
-        return (b0.to_u32(), 1u64)
-    }
-    if b0 >= 0xc2u8 && b0 <= 0xdfu8 && at + 1u64 < n {
-        return (((b0 & 0x1fu8).to_u32() << 6) | (b[at + 1u64] & 0x3fu8).to_u32(), 2u64)
-    }
-    if b0 >= 0xe0u8 && b0 <= 0xefu8 && at + 2u64 < n {
-        return (((b0 & 0x0fu8).to_u32() << 12) | ((b[at + 1u64] & 0x3fu8).to_u32() << 6) | (b[at + 2u64] & 0x3fu8).to_u32(), 3u64)
-    }
-    if b0 >= 0xf0u8 && b0 <= 0xf4u8 && at + 3u64 < n {
-        return (((b0 & 0x07u8).to_u32() << 18) | ((b[at + 1u64] & 0x3fu8).to_u32() << 12) | ((b[at + 2u64] & 0x3fu8).to_u32() << 6) | (b[at + 3u64] & 0x3fu8).to_u32(), 4u64)
-    }
-    (0xfffdu32, 1u64)
-}
-
-// Private copy of jsre.Trim: ECMAScript String.prototype.trim whitespace.
-priv fn rr_js_trim(s: str) -> str {
-    let b: [u8] = s
-    let n = b.len()
-    let start: u64 = 0
-    while start < n {
-        let (cp, w) = rr_utf8_cp_at(b, start)
-        if !rr_is_js_space(cp) {
-            break
-        }
-        start += w
-    }
-    let pos = start
-    let last_non_space_end = start
-    while pos < n {
-        let (cp, w) = rr_utf8_cp_at(b, pos)
-        if !rr_is_js_space(cp) {
-            last_non_space_end = pos + w
-        }
-        pos += w
-    }
-    s[start..last_non_space_end].clone()
-}
-
 priv fn is_registrable_path(file_path: str) -> bool {
     if file_path == "" || utf16_length(file_path) > RR_MAX_PATH_CHARS {
         return false
@@ -322,7 +267,7 @@ priv fn is_registrable_path(file_path: str) -> bool {
             return false
         }
     }
-    if rr_js_trim(file_path) != file_path {
+    if cave.jsre.trim(file_path) != file_path {
         return false
     }
     std.text.starts_with(file_path, "/")
@@ -626,7 +571,7 @@ priv fn rr_seed_known(registry: str) needs { ReadRegistry, std.sys.Fs } {
     }
     let raw = decode_utf8_replace(buffer.view_of())
     for line in raw.split("\n") {
-        let path = rr_js_trim(line)
+        let path = cave.jsre.trim(line)
         if path == "" {
             continue
         }

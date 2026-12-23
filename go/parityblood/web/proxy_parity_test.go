@@ -158,6 +158,18 @@ func TestProxyDecisionParity(t *testing.T) {
 		{"uppercase wins", map[string]string{"HTTPS_PROXY": "http://upper:1", "https_proxy": "http://lower:2"}, []string{"https://example.com/x"}},
 		{"ipv6 no_proxy bracket", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": "[::1]:9"}, []string{"https://[::1]:9/x", "https://[::1]:10/x"}},
 		{"no proxy var", map[string]string{}, []string{"https://example.com/x"}},
+		{"no_proxy unicode leading dot", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": ".示例.com"}, []string{"https://www.示例.com/x", "https://www.xn--fsq092h.com/x", "https://example.com/x"}},
+		{"no_proxy punycode entry unicode host", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": "xn--fsq092h.com"}, []string{"https://www.示例.com/x", "https://www.xn--fsq092h.com/x"}},
+		{"no_proxy unicode entry punycode host", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": "示例.com"}, []string{"https://www.xn--fsq092h.com/x", "https://www.示例.com/x"}},
+		{"no_proxy uppercase unicode", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": ".BÜCHER.example"}, []string{"https://www.bücher.example/x", "https://www.xn--bcher-kva.example/x", "https://other.example/x"}},
+		{"no_proxy punycode entry uppercase unicode host", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": "xn--bcher-kva.example"}, []string{"https://www.BÜCHER.example/x", "https://www.xn--bcher-kva.example/x", "https://other.example/x"}},
+		{"no_proxy unicode port", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": "示例.com:443"}, []string{"https://www.示例.com/x", "https://www.示例.com:8443/x"}},
+		{"no_proxy spaces and empty entries", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": " example.com , ,.foo.com "}, []string{"https://example.com/x", "https://foo.com/x", "https://sub.foo.com/x", "https://other.com/x"}},
+		{"ipv6 zone host", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": "example.com"}, []string{"https://[1000::%25.example.com]:123/x", "https://[1000::%25.other.com]:123/x"}},
+		{"no_proxy wildcard unicode", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": "*.示例.com"}, []string{"https://www.示例.com/x", "https://示例.com/x", "https://other.com/x"}},
+		{"no_proxy unicode decomposed", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": "xn--bcher-kva.example"}, []string{"https://www.bu\u0308cher.example/x", "https://www.bücher.example/x", "https://other.example/x"}},
+		{"no_proxy fullwidth unicode", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": "ＦＯＯ.example"}, []string{"https://www.foo.example/x", "https://www.ＦＯＯ.example/x"}},
+		{"no_proxy multi-mark canonical order", map[string]string{"HTTPS_PROXY": "http://p:1", "NO_PROXY": "xn--lsa752l.com"}, []string{"https://a\u0301\u0323.com/x", "https://a\u0323\u0301.com/x", "https://other.com/x"}},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

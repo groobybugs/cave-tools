@@ -117,6 +117,175 @@ pub fn parse_ip(text: str) -> Option<std.sys.IpAddr> {
     }
 }
 
+// Go netip.ParseAddr accepts an IPv6 zone ("fe80::1%eth0"); the hostname
+// from url.Parse has %25 decoded to %, so a zone suffix still names an IP.
+fn parse_ip_request_host(host: str) -> Option<std.sys.IpAddr> {
+    match parse_ip(host) {
+        .Some(ip) => return .Some(ip),
+        .None => (),
+    }
+    let pct = proxy_index_from(host, 0u64, 37u8)
+    if pct > 0 {
+        let base: str = host[0..pct.to_u64()]
+        if base.contains(":") {
+            return parse_ip(base)
+        }
+    }
+    .None
+}
+
+fn proxy_is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 0x80u8 {
+            return false
+        }
+    }
+    true
+}
+
+// proxy_idna_ascii mirrors x/net/idna Lookup.ToASCII as used by httpproxy's
+// idnaASCII: ASCII passes through untouched; non-ASCII domains use the
+// standard IDNA UTS 46 mapper with Lookup's strict rules.
+fn proxy_nfc_lookup(base: u32, mark: u32) -> Option<u32> {
+    if base >= 0x1100u32 && base <= 0x1112u32 && mark >= 0x1161u32 && mark <= 0x1175u32 {
+        let l: u32 = base - 0x1100u32
+        let v: u32 = mark - 0x1161u32
+        return .Some(0xAC00u32 + (l * 21u32 + v) * 28u32)
+    }
+    if base >= 0xAC00u32 && base <= 0xD7A3u32 && ((base - 0xAC00u32) % 28u32) == 0u32 &&
+        mark >= 0x11A8u32 && mark <= 0x11C2u32 {
+        return .Some(base + (mark - 0x11A7u32))
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = NFC_PAIR_COUNT
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let b: u32 = NFC_BASE[mid]
+        let m: u32 = NFC_MARK[mid]
+        if base < b || (base == b && mark < m) {
+            hi = mid
+        } else if base > b || (base == b && mark > m) {
+            lo = mid + 1u64
+        } else {
+            return .Some(NFC_COMPOSED[mid])
+        }
+    }
+    .None
+}
+
+fn proxy_ccc(cp: u32) -> u32 {
+    let lo: u64 = 0u64
+    let hi: u64 = CCC_COUNT
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let at: u32 = CCC_CP[mid]
+        if cp < at {
+            hi = mid
+        } else if cp > at {
+            lo = mid + 1u64
+        } else {
+            return CCC_VAL[mid].to_u32()
+        }
+    }
+    0u32
+}
+
+fn proxy_uts46_map(value: str) -> str {
+    let b = std.text.Builder.with_capacity(value.len())
+    let i: u64 = 0u64
+    while i < value.len() {
+        let dec = std.text.decode_char(value, i)
+        let cp: u32 = dec.c
+        let mapped: u32 = if cp == 0x3002u32 || cp == 0xFF0Eu32 || cp == 0xFF61u32 {
+            46u32
+        } else if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+            cp - 0xFEE0u32
+        } else {
+            cp
+        }
+        std.text.Builder.push_scalar(mut b, mapped)
+        i += dec.len
+    }
+    std.text.Builder.finish(b)
+}
+
+fn proxy_nfc_normalize(value: str) -> str {
+    let cps = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < value.len() {
+        let dec = std.text.decode_char(value, i)
+        let cp: u32 = dec.c
+        cps.push(cp)
+        i += dec.len
+    }
+    // Canonical ordering of combining marks.
+    let oi: u64 = 1u64
+    while oi < cps.len() {
+        let cc: u32 = proxy_ccc(cps[oi])
+        if cc != 0u32 {
+            let j = oi
+            while j > 0u64 {
+                let pcc: u32 = proxy_ccc(cps[j - 1u64])
+                if pcc == 0u32 || pcc <= cc {
+                    break
+                }
+                let tmp: u32 = cps[j]
+                cps[j] = cps[j - 1u64]
+                cps[j - 1u64] = tmp
+                j -= 1u64
+            }
+        }
+        oi += 1u64
+    }
+    // Canonical composition.
+    let out = Vec.new<u32>()
+    let mut_starter: i64 = -1i64
+    let mut_last_cc: u32 = 0u32
+    for cp in cps.view_of() {
+        let cc: u32 = proxy_ccc(cp)
+        let composed = false
+        if mut_starter >= 0i64 && (mut_last_cc == 0u32 || mut_last_cc < cc) {
+            let at: u64 = mut_starter.to_u64()
+            match proxy_nfc_lookup(out[at], cp) {
+                .Some(comp) => {
+                    out[at] = comp
+                    mut_last_cc = 0u32
+                    composed = true
+                },
+                .None => (),
+            }
+        }
+        if !composed {
+            if cc == 0u32 {
+                mut_starter = out.len().to_i64()
+            }
+            out.push(cp)
+            mut_last_cc = cc
+        }
+    }
+    let b = std.text.Builder.with_capacity(value.len())
+    for cp in out.view_of() {
+        std.text.Builder.push_scalar(mut b, cp)
+    }
+    std.text.Builder.finish(b)
+}
+
+pub fn proxy_idna_ascii(value: str) -> Option<str> {
+    if proxy_is_ascii(value) {
+        return .Some(value.clone())
+    }
+    let mapped = proxy_nfc_normalize(proxy_uts46_map(value))
+    let lowered = std.text.lower(mapped)
+    let options = std.url.IdnaOptions.default()
+    options.use_std3_ascii_rules = true
+    options.verify_dns_length = false
+    try {
+        .Some(std.url.domain_to_ascii_with(lowered, options)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
 fn ip_is_loopback(ip: std.sys.IpAddr) -> bool {
     match ip {
         .V4(v4) => std.sys.Ipv4Addr.octets(v4)[0] == 127u8,
@@ -216,7 +385,7 @@ pub fn proxy_config(env: Map<str, str>) -> ProxyConfig {
 
     let entries = cfg.no_proxy.split(",")
     for i in 0..entries.len() {
-        let p = std.text.lower(cave.jsre.trim(entries[i]))
+        let p = std.text.lower(cave.jsre.trim_space_go(entries[i]))
         if p.is_empty() {
             continue
         }
@@ -259,6 +428,10 @@ pub fn proxy_config(env: Map<str, str>) -> ProxyConfig {
         let match_host = mut_phost.byte(0) != 46u8
         if match_host {
             mut_phost = ".${mut_phost}"
+        }
+        mut_phost = match proxy_idna_ascii(mut_phost) {
+            .Some(converted) => converted,
+            .None => mut_phost,
         }
         cfg.domain_matchers.push(NoProxyDomainMatch { host: mut_phost, port: pport, match_host })
     }
@@ -311,7 +484,11 @@ fn url_hostname(host_field: str) -> str {
 }
 
 pub fn canonical_addr(scheme: str, host_field: str) -> str {
-    let hostname: str = url_hostname(host_field)
+    let raw_hostname: str = url_hostname(host_field)
+    let hostname: str = match proxy_idna_ascii(raw_hostname) {
+        .Some(converted) => converted,
+        .None => raw_hostname,
+    }
     let port: str = match split_host_port(host_field) {
         .Some(pair) => pair.1.clone(),
         .None => host_default_port(scheme),
@@ -345,7 +522,7 @@ fn use_proxy(cfg: ProxyConfig, addr: str) -> bool {
     if host == "localhost" {
         return false
     }
-    let ip = parse_ip(host)
+    let ip = parse_ip_request_host(host)
     match ip {
         .Some(value) => if ip_is_loopback(value) { return false },
         .None => (),
@@ -353,7 +530,7 @@ fn use_proxy(cfg: ProxyConfig, addr: str) -> bool {
     if cfg.all_match {
         return false
     }
-    let lower_host = std.text.lower(cave.jsre.trim(host))
+    let lower_host = std.text.lower(cave.jsre.trim_space_go(host))
     match ip {
         .Some(value) => {
             for i in 0..cfg.cidr_matchers.len() {
