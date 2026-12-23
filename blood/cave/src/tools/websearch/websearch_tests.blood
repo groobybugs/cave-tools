@@ -1,0 +1,129 @@
+namespace cave.tools.websearch
+
+fn json_args(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+fn env_ctx(env: Map<str, str>) -> cave.runtime.CallContext {
+    cave.runtime.CallContext { env: env.clone(), has_call: true }
+}
+
+fn env_map(pairs: [(str, str)]) -> Map<str, str> {
+    let env = Map.new<str, str>()
+    for i in 0..pairs.len() {
+        env.insert(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    env
+}
+
+test "websearch checksum and url encoding" {
+    assert checksum("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert exa_url("") == EXA_URL
+    assert exa_url("abc") == "https://mcp.exa.ai/mcp?exaApiKey=abc"
+    assert exa_url("a b+c/d~e") == "https://mcp.exa.ai/mcp?exaApiKey=a+b%2Bc%2Fd%7Ee"
+    assert search_params_encode("a b+c/d~e") == "a+b%2Bc%2Fd%7Ee"
+    assert search_params_encode("é") == "%C3%A9"
+}
+
+test "websearch json quoting" {
+    assert quote_json_string("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert quote_json_string("\n\t") == "\"\\n\\t\""
+    assert quote_json_string("\u{0001}\u{001f}") == "\"\\u0001\\u001f\""
+    assert quote_json_string("<&>") == "\"<&>\""
+    assert quote_json_string("\u{2028}\u{2029}") == "\"\u{2028}\u{2029}\""
+    assert quote_json_string("plain") == "\"plain\""
+}
+
+test "websearch parse response" {
+    let payload = "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"direct web result\"}]}}"
+    assert parse_websearch_response(payload) == .Some("direct web result")
+    assert parse_websearch_response("event: message\ndata: ${payload}\n\n") == .Some("direct web result")
+    let overflow = "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"overflow ok\"}],\"usage\":{\"count\":1e400,\"ratio\":1e-400}}}"
+    assert parse_websearch_response(overflow) == .Some("overflow ok")
+    assert parse_websearch_response("").is_none()
+    assert parse_websearch_response("not json").is_none()
+    assert parse_websearch_response("[\"array\"]").is_none()
+    assert parse_websearch_response("{\"result\":{}}").is_none()
+    assert parse_websearch_response("{\"result\":{\"content\":[]}}").is_none()
+    assert parse_websearch_response("{\"result\":{\"content\":[{\"text\":\"\"}]}}").is_none()
+    assert parse_websearch_response("{\"result\":{\"content\":[{\"text\":1}]}}").is_none()
+    assert parse_websearch_response("\n\n").is_none()
+}
+
+test "websearch select provider" {
+    provide { std.sys.Host, cave.web.WebRx.Live } {
+        assert select_provider(env_ctx(env_map([("CAVE_TOOLS_ENABLE_PARALLEL", "1")])), "latest cave tools news", "exa") == "exa"
+        assert select_provider(env_ctx(env_map([("CAVE_TOOLS_WEBSEARCH_PROVIDER", "parallel")])), "abc", "") == "parallel"
+        assert select_provider(env_ctx(env_map([("OPENCODE_WEBSEARCH_PROVIDER", "exa")])), "abc", "") == "exa"
+        assert select_provider(env_ctx(env_map([("CAVE_TOOLS_WEBSEARCH_PROVIDER", "bogus")])), "abc", "") == "exa"
+        assert select_provider(env_ctx(env_map([("CAVE_TOOLS_ENABLE_PARALLEL", "yes")])), "abc", "") == "parallel"
+        assert select_provider(env_ctx(env_map([("OPENCODE_ENABLE_PARALLEL", "on")])), "abc", "") == "parallel"
+        assert select_provider(env_ctx(env_map([("CAVE_TOOLS_ENABLE_EXA", "TRUE")])), "query one", "") == "exa"
+        assert select_provider(env_ctx(env_map([("OPENCODE_ENABLE_EXA", "1")])), "query one", "") == "exa"
+        assert select_provider(env_ctx(env_map([("OPENCODE_EXPERIMENTAL_EXA", "On")])), "query one", "") == "exa"
+        assert select_provider(env_ctx(Map.new<str, str>()), "abc", "") == "exa"
+        assert select_provider(env_ctx(Map.new<str, str>()), "hello", "") == "parallel"
+    }
+}
+
+test "websearch parse input and positive int" {
+    provide { cave.web.WebRx.Live } {
+        let defaults = parse_input(json_args("{\"query\":\"  x  \"}"))
+        assert defaults.query == "x"
+        assert defaults.num_results == 8u64
+        assert defaults.livecrawl == "fallback"
+        assert defaults.typ == "auto"
+        assert defaults.timeout == 25u64
+        assert defaults.context_max_characters.is_none()
+        assert defaults.redact_secrets
+
+        let explicit = parse_input(json_args("{\"query\":\"q\",\"provider\":\"parallel\",\"numResults\":2,\"livecrawl\":\"preferred\",\"type\":\"deep\",\"contextMaxCharacters\":100,\"timeout\":3,\"redact_secrets\":false}"))
+        assert explicit.provider == "parallel"
+        assert explicit.num_results == 2u64
+        assert explicit.livecrawl == "preferred"
+        assert explicit.typ == "deep"
+        assert explicit.context_max_characters == .Some(100u64)
+        assert explicit.timeout == 3u64
+        assert !explicit.redact_secrets
+
+        let clamps = parse_input(json_args("{\"query\":\"q\",\"numResults\":999,\"contextMaxCharacters\":999999,\"timeout\":999,\"provider\":\"bogus\",\"livecrawl\":\"nope\",\"type\":\"bogus\"}"))
+        assert clamps.num_results == 20u64
+        assert clamps.context_max_characters == .Some(50000u64)
+        assert clamps.timeout == 120u64
+        assert clamps.provider == ""
+        assert clamps.livecrawl == "fallback"
+        assert clamps.typ == "auto"
+
+        let zeros = parse_input(json_args("{\"query\":\"q\",\"numResults\":0,\"timeout\":0,\"contextMaxCharacters\":0}"))
+        assert zeros.num_results == 8u64
+        assert zeros.timeout == 25u64
+        assert zeros.context_max_characters == .Some(10000u64)
+
+        assert parse_input(json_args("{\"query\":\"q\",\"contextMaxCharacters\":null}")).context_max_characters == .Some(10000u64)
+        assert parse_input(json_args("{\"query\":\"q\",\"timeout\":null,\"numResults\":null}")).timeout == 25u64
+
+        assert positive_int(std.json.Value.parse("\"12\"") ?? std.json.Value.Null, 8u64, 20u64) == 12u64
+        assert positive_int(std.json.Value.parse("-3") ?? std.json.Value.Null, 8u64, 20u64) == 1u64
+        assert positive_int(std.json.Value.parse("99") ?? std.json.Value.Null, 8u64, 20u64) == 20u64
+        assert positive_int(std.json.Value.Null, 8u64, 20u64) == 8u64
+    }
+}
+
+test "websearch argument bodies match JSON.stringify" {
+    provide { cave.web.WebRx.Live } {
+        let exa = parse_input(json_args("{\"query\":\"latest cave tools news\",\"numResults\":2}"))
+        assert exa_arguments_json(exa) == "{\"query\":\"latest cave tools news\",\"type\":\"auto\",\"numResults\":2,\"livecrawl\":\"fallback\"}"
+        let with_context = parse_input(json_args("{\"query\":\"q\",\"contextMaxCharacters\":250}"))
+        assert exa_arguments_json(with_context) == "{\"query\":\"q\",\"type\":\"auto\",\"numResults\":8,\"livecrawl\":\"fallback\",\"contextMaxCharacters\":250}"
+        let parallel = parse_input(json_args("{\"query\":\"abc\"}"))
+        assert parallel_arguments_json(parallel) == "{\"objective\":\"abc\",\"search_queries\":[\"abc\"],\"session_id\":\"a9993e364706816aba3e25717850c26c9cd0d89d\"}"
+    }
+}
+
+test "websearch handler validates query" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.web.WebRx.Live, cave.compression.State.Live } {
+        let result = handle(cave.runtime.CallContext {}, json_args("{}"))?
+        assert result.is_error
+        assert handle(cave.runtime.CallContext {}, json_args("{\"query\":\"   \"}"))?.is_error
+    }
+}

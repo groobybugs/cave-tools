@@ -26,6 +26,9 @@ pub struct StartJobInput {
 
 /// One bounded, UTF-8-boundary-safe byte range of a file.
 pub struct FileByteChunk {
+    /// The bytes behind `text`. Cursors count these: `text` replaces invalid
+    /// UTF-8 and can have a different length.
+    pub raw: Vec<u8> = [],
     pub text: str = "",
     pub requested_cursor: i64 = 0,
     pub start_cursor: i64 = 0,
@@ -934,6 +937,7 @@ pub fn read_file_chunk_at_size(path: str, requested_cursor: i64, max_bytes: i64,
     let start_cursor = mut_cursor + begin.to_i64()
     let next_cursor = mut_cursor + end.to_i64()
     FileByteChunk {
+        raw: data[begin..end].to_vec(),
         text: std.text.from_utf8_lossy(data[begin..end]),
         requested_cursor: requested_cursor,
         start_cursor: start_cursor,

@@ -11,7 +11,7 @@ priv fn ap_test_ctx(base: str) -> cave.runtime.CallContext {
     cave.runtime.CallContext { cwd: base.clone(), has_call: true }
 }
 
-priv fn ap_test_patch_handle(ctx: cave.runtime.CallContext, patch_text: str) -> cave.types.ToolResult needs { cave.runtime.FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+priv fn ap_test_patch_handle(ctx: cave.runtime.CallContext, patch_text: str) -> cave.types.ToolResult needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
     let obj = std.json.object()
     obj.push("patchText", std.json.Value.Str { value: patch_text.clone() })
     handle(ctx, obj.finish()) ?? cave.types.ToolResult { content: [] }
@@ -26,7 +26,7 @@ priv fn ap_test_write(base: str, name: str, content: str) -> str needs { std.sys
 }
 
 test "apply_patch add update delete move and heredoc" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("patch-basic")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -70,7 +70,7 @@ test "apply_patch add update delete move and heredoc" {
 }
 
 test "apply_patch verification, copy fails and helpers" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("patch-verify")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -120,7 +120,7 @@ test "apply_patch verification, copy fails and helpers" {
 }
 
 test "apply_patch stale hardlink and match tiers" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("patch-stale")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()

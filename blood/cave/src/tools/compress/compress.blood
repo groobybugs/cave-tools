@@ -1,0 +1,68 @@
+namespace cave.tools.compress
+
+// Port of go/internal/tools/compress: the cave__compress tool.
+
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__compress",
+        annotations: r#"{"readOnlyHint":true}"#,
+        description: "Compress text to fewer tokens (ANSI strip, line budget, JSON/XML extraction). action='expand' + archive_id retrieves archived output.",
+        input_schema: r#"{"type":"object","properties":{"text":{"type":"string"},"command_hint":{"type":"string","description":"Command that produced the text"},"structured":{"type":"boolean","description":"JSON/XML extraction","default":true},"tool_name":{"type":"string","description":"Budget to apply (bash, read, grep)","default":"bash"},"action":{"type":"string","enum":["compress","expand"],"default":"compress"},"archive_id":{"type":"string","description":"For action='expand'"}},"required":["text"]}"#,
+    }
+}
+
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Fs, std.sys.FsSys, std.sys.Env }
+    fails { cave.runtime.RuntimeError } {
+    let action = cp_or_string(args, "action", "compress")
+
+    if action == "expand" {
+        let archive_id = cp_or_string(args, "archive_id", "")
+        if archive_id.is_empty() {
+            return error_result("Error: archive_id required")
+        }
+        match cave.compression.expand_archive(archive_id) {
+            .Some(expanded) => return text_result(expanded),
+            .None => return error_result("Archive not found: ${archive_id}"),
+        }
+    }
+
+    let text = cave.tools.find.js_arg_string(args, "text")
+    let command_hint = match cave.tools.find.arg(args, "command_hint") {
+        .Some(hint) => if cave.tools.find.js_truthy(hint) { cave.tools.find.js_string(hint) } else { "" },
+        .None => "",
+    }
+    let structured = match cave.tools.find.arg(args, "structured") {
+        .Some(value) => !cave.tools.find.is_false(value),
+        .None => true,
+    }
+    let tool_name = cp_or_string(args, "tool_name", "bash")
+
+    let result = text
+    if structured {
+        result = cave.compression.extract_structured_data(result, command_hint)
+    }
+    result = cave.compression.apply_budget(ctx, result, tool_name)
+    text_result(result)
+}
+
+// cp_or_string mirrors String(args[key] || fallback): only truthy values map
+// through String(); absent, null, false, 0 and "" take the fallback.
+priv fn cp_or_string(args: std.json.Value, key: str, fallback: str) -> str {
+    match cave.tools.find.arg(args, key) {
+        .Some(value) => if cave.tools.find.js_truthy(value) { cave.tools.find.js_string(value) } else { fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn text_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content }
+}
+
+priv fn error_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content, is_error: true }
+}

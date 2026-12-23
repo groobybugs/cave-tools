@@ -1,0 +1,145 @@
+namespace cave.tools.bashstart
+
+// Port of go/internal/tools/bashstart/bash_start.go.
+
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__bash_start",
+        description: "Start a long command (builds, tests, installs) detached when parallelizing or surviving restarts and its final output should be compressed; returns a jobId and log path immediately. Use cave__bash (timeout<=600s) when waiting sequentially without parallel work, or native background shell for servers/watchers. Continue other work when notifications are enabled; otherwise poll cave__bash_status with jobId and wait<=300 (returns on exit). Stop with cave__bash_stop; never sleep-poll.",
+        input_schema: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run detached"},"description":{"type":"string","description":"5-10 word summary"},"workdir":{"type":"string","description":"Use instead of cd"}},"required":["command","description"]}"#,
+    }
+}
+
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
+    fails { cave.runtime.RuntimeError }
+{
+    if !bs_start_object_has(args, "command") {
+        if bs_start_object_has(args, "cmd") {
+            return error_result("Missing required key \"command\". Use \"command\", not \"cmd\"; aliases are not accepted.")
+        }
+    }
+    let command = bs_start_js_arg_string(args, "command")
+    let description = ""
+    match bs_start_get(args, "description") {
+        .Some(raw) => {
+            if !(raw is .Null) {
+                description = bs_start_js_string(raw)
+            }
+        },
+        .None => (),
+    }
+    let session_id = "default"
+    match bs_start_get(args, "__sessionId") {
+        .Some(raw) => {
+            if !(raw is .Null) {
+                session_id = bs_start_js_string(raw)
+            }
+        },
+        .None => (),
+    }
+
+    let workdir: Option<str> = .None
+    match bs_start_get(args, "workdir") {
+        .Some(raw) => {
+            if bs_start_js_truthy(raw) {
+                let raw_text = bs_start_js_string(raw)
+                let resolved = try {
+                    std.Result<str, cave.runtime.RuntimeError>.Ok(cave.runtime.resolve_existing_directory(ctx, raw_text)?)
+                } catch {
+                    cave.runtime.RuntimeError { .. } => std.Result<str, cave.runtime.RuntimeError>.Err(cave.runtime.RuntimeError { message: "" }),
+                }
+                match resolved {
+                    .Ok(cwd) => workdir = .Some(cwd),
+                    .Err(_) => {
+                        return error_result("Path not found or not a directory: ${raw_text}. Check that workdir exists and is a directory.")
+                    },
+                }
+            }
+        },
+        .None => (),
+    }
+
+    // Go's StartJob first runs os.MkdirAll(storage.JobsDir(), 0700); use the
+    // Go-exact MkdirAll port so creation failures carry Go's PathError text
+    // (blocking file path, permission denied, dangling symlink).
+    let preflight_path = cave.storage.filepath_join(cave.storage.jobs_dir().clone(), ".cave-start-preflight")
+    let preflight = try {
+        std.Result<(), cave.runtime.RuntimeError>.Ok(cave.runtime.ensure_parent_directory(preflight_path)?)
+    } catch {
+        e => std.Result<(), cave.runtime.RuntimeError>.Err(e),
+    }
+    match preflight {
+        .Ok(_) => (),
+        .Err(e) => {
+            let message = cave.compression.redact_secrets("Failed to start background job: ${e.message}")
+            return error_result(message)
+        },
+    }
+
+    let started = try {
+        std.Result<cave.storage.JobRecord, str>.Ok(cave.runtime.start_job(ctx, cave.runtime.StartJobInput {
+            command: command.clone(),
+            session_id: session_id.clone(),
+            workdir: workdir,
+        })?)
+    } catch {
+        bsqlite.Error.Io => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.Io)),
+        bsqlite.Error.Truncated => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.Truncated)),
+        bsqlite.Error.Corrupt => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.Corrupt)),
+        bsqlite.Error.InvalidHeader => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.InvalidHeader)),
+        bsqlite.Error.Unsupported => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.Unsupported)),
+        bsqlite.Error.Sql { at } => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.Sql { at })),
+        bsqlite.Error.NotFound => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.NotFound)),
+        bsqlite.Error.Usage => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.Usage)),
+        bsqlite.Error.Ambiguous => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.Ambiguous)),
+        bsqlite.Error.IntegerOverflow => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.IntegerOverflow)),
+        bsqlite.Error.ResourceLimit => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.ResourceLimit)),
+        bsqlite.Error.Full => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.Full)),
+        bsqlite.Error.BrokenPipe => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.BrokenPipe)),
+        bsqlite.Error.Busy => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.Busy)),
+        bsqlite.Error.Constraint => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.Constraint)),
+        bsqlite.Error.Mismatch => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.Mismatch)),
+        bsqlite.Error.Transaction => std.Result<cave.storage.JobRecord, str>.Err(bsqlite.error_text(bsqlite.Error.Transaction)),
+        std.sys.IoError { kind, path } => std.Result<cave.storage.JobRecord, str>.Err(io_error_text(path, kind)),
+        std.os.Errno { code } => std.Result<cave.storage.JobRecord, str>.Err("random: errno ${code}"),
+    }
+    let job = match started {
+        .Ok(j) => j,
+        .Err(message) => {
+            let redacted = cave.compression.redact_secrets("Failed to start background job: ${message}")
+            return error_result(redacted)
+        },
+    }
+
+    let command_text = cave.compression.redact_secrets(command)
+    let title = description
+    if title == "" {
+        title = command_text
+    }
+    let text = "Background job started: ${title}\njobId: ${job.job_id}\npid: ${job.pid}\nlogPath: ${job.log_path}\n\nWith notifications enabled, continue other work. Blocked or no notifications? Poll with cave__bash_status { \"jobId\": \"${job.job_id}\", \"wait\": 300 } \u{2014} wait returns on exit. Use tail_lines=0 for status only, or reuse next_cursor for new output only. Stop with cave__bash_stop."
+    text_result(text)
+}
+
+priv fn io_error_text(path: str, kind: std.sys.IoKind) -> str needs { std.sys.Env } {
+    let detail = cave.runtime.go_io_text(kind)
+    if path == cave.storage.jobs_dir() {
+        "mkdir ${path}: ${detail}"
+    } else {
+        "open ${path}: ${detail}"
+    }
+}
+
+priv fn text_result(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+        is_error: false,
+    }
+}
+
+priv fn error_result(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+        is_error: true,
+    }
+}

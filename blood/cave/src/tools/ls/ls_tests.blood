@@ -1,7 +1,7 @@
 namespace cave.tools.ls
 
 test "sort_entries locale order and directories first" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
         let names = ["Zebra", "apple", "a1", "A1", "b", "B", "_x", "-y", ".hidden", "10", "2", "file-a.txt", "dir/", "Dir2", "zz", "ZZ"]
         let entries = Vec.new<Entry>()
         for i in 0..names.len() {
@@ -17,7 +17,7 @@ test "sort_entries locale order and directories first" {
 }
 
 test "handle listing sorts dirs first" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
         let dir = std.r#test.TempDir.with_prefix("ls-list")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -33,7 +33,7 @@ test "handle listing sorts dirs first" {
 }
 
 test "handle pagination and truncation notice" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
         let dir = std.r#test.TempDir.with_prefix("ls-page")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -48,7 +48,7 @@ test "handle pagination and truncation notice" {
 }
 
 test "handle offset coercion and beyond" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
         let dir = std.r#test.TempDir.with_prefix("ls-offset")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -63,7 +63,7 @@ test "handle offset coercion and beyond" {
 }
 
 test "handle empty directory" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
         let dir = std.r#test.TempDir.with_prefix("ls-empty")?
         defer std.r#test.TempDir.close(move dir)?
         let ctx = cave.runtime.CallContext { cwd: dir.path(), has_call: true }
@@ -73,7 +73,7 @@ test "handle empty directory" {
 }
 
 test "handle missing and non-directory paths" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
         let dir = std.r#test.TempDir.with_prefix("ls-missing")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -89,7 +89,7 @@ test "handle missing and non-directory paths" {
 }
 
 test "handle symlink escape is filtered" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
         let dir = std.r#test.TempDir.with_prefix("ls-link")?
         defer std.r#test.TempDir.close(move dir)?
         let outside = std.r#test.TempDir.with_prefix("ls-outside")?

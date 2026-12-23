@@ -1,0 +1,41 @@
+namespace cave.tools.bashstatus
+
+// Compiled regexes for bashstatus, cached once in the package's shareable
+// service as the port contract requires.
+
+priv struct StatusRegexCache {
+    decimal_ready: bool = false,
+    decimal: Option<cave.jsre.Regexp> = .None,
+    ws_ready: bool = false,
+    ws: Option<cave.jsre.Regexp> = .None,
+}
+
+pub shareable service Regexes {
+    fn is_decimal_literal(s: str) -> bool
+    fn collapse_whitespace(s: str) -> str
+}
+
+pub layer Regexes.Live(): Regexes {
+    let cell: std.sync.Shared<std.sync.Mutex<StatusRegexCache>> =
+        std.sync.Shared.new_mutex<StatusRegexCache>(StatusRegexCache {});
+    fn is_decimal_literal(s: str) -> bool {
+        std.sync.Shared.with_mutex<StatusRegexCache, bool>(cell, |mut cache: StatusRegexCache| -> bool {
+            if !cache.decimal_ready {
+                cache.decimal = .Some(cave.jsre.must_compile(r#"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$"#, ""))
+                cache.decimal_ready = true
+            }
+            let .Some(re) = cache.decimal else { return false }
+            re.is_match(s)
+        })
+    }
+    fn collapse_whitespace(s: str) -> str {
+        std.sync.Shared.with_mutex<StatusRegexCache, str>(cell, |mut cache: StatusRegexCache| -> str {
+            if !cache.ws_ready {
+                cache.ws = .Some(cave.jsre.must_compile(r#"\s+"#, "g"))
+                cache.ws_ready = true
+            }
+            let .Some(re) = cache.ws else { return s.clone() }
+            re.replace_all(s, " ")
+        })
+    }
+}

@@ -1,0 +1,209 @@
+namespace cave.tools.status
+
+// Port of go/internal/tools/status: the cave__status tool.
+
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__status",
+        annotations: r#"{"readOnlyHint":true}"#,
+        description: "Session stats: cache hit rate, tokens saved, budgets, RTK availability.",
+        input_schema: r#"{"type":"object","properties":{}}"#,
+    }
+}
+
+priv struct BounceRow {
+    ext: str = ""
+    bounces: i64 = 0
+    total_reads: i64 = 0
+    wasted_chars: i64 = 0
+}
+
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.compression.StatsState, cave.compression.State, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { cave.runtime.RuntimeError } {
+    let _ = args
+    let stats = cave.compression.get_cache_stats(ctx)
+    let savings = cave.compression.get_savings_stats(ctx)
+    let rtk = cave.compression.get_rtk_stats(ctx)
+    let bounces = cave.compression.get_bounce_stats_view(ctx)
+    let range_edits = cave.compression.get_range_edit_stats(ctx)
+    let archives = cave.compression.get_archive_stats()
+    let budgets = cave.compression.get_all_budget_entries()
+    let rtk_available = cave.compression.is_rtk_available()
+    let compression_pct = cave.compression.reduction_percent(savings.raw_chars, savings.compression_saved_chars)
+
+    let rows = Vec.new<BounceRow>()
+    for ext in bounces.order {
+        match bounces.summary.by_extension.get_view(ext) {
+            .Some(entry) => {
+                if entry.bounces > 0 {
+                    rows.push(BounceRow {
+                        ext: ext.clone(),
+                        bounces: entry.bounces,
+                        total_reads: entry.total_reads,
+                        wasted_chars: entry.wasted_chars,
+                    })
+                }
+            },
+            .None => (),
+        }
+    }
+    // Stable sort descending by bounce count: ties keep Map insertion order.
+    rows.sort_by { (a: BounceRow, b: BounceRow) -> std.Ordering =>
+        if a.bounces > b.bounces { .Less } else if a.bounces < b.bounces { .Greater } else { .Equal }
+    }
+
+    let lines = Vec.new<str>()
+    lines.push("=== Cave Tools Status ===")
+    lines.push("")
+    lines.push("RTK Available: ${st_yes_no(rtk_available)}")
+    lines.push("")
+    lines.push("Cache Stats:")
+    lines.push("  Files tracked: ${stats.files_tracked}")
+    lines.push("  Cache hits:    ${stats.hits}")
+    lines.push("  Cache misses:  ${stats.misses}")
+    lines.push("  Hit rate:      ${st_js_to_fixed(stats.hit_rate * 100.0, 1)}%")
+    lines.push("")
+    lines.push("RTK Rewrites:")
+    lines.push("  Rewritten:       ${rtk.rewrites}")
+    lines.push("  Already wrapped: ${rtk.already_wrapped}")
+    lines.push("  Passthrough:     ${rtk.passthrough}")
+    lines.push("")
+    lines.push("Output trimming:")
+    lines.push("  Calls:            ${savings.total_calls}")
+    lines.push("  Raw chars:        ${savings.raw_chars}")
+    lines.push("  Trimmed chars:    ${savings.compressed_chars}")
+    lines.push("  Saved chars:      ${savings.compression_saved_chars}")
+    lines.push("  Reduction:        ${st_js_to_fixed(compression_pct, 1)}%")
+    lines.push("  Meter: ${cave.compression.efficiency_meter(compression_pct)} ${st_js_to_fixed(compression_pct, 1)}%")
+    lines.push("")
+    lines.push("Dedup (avoided re-reads):")
+    lines.push("  Cache hits:    ${stats.hits}")
+    lines.push("  Chars avoided: ${savings.dedup_saved_chars} (budget-capped)")
+    lines.push("")
+    lines.push("Range/move edits (no old_string echo):")
+    lines.push("  Edits:              ${range_edits.edits}")
+    lines.push("  Echo chars saved:   ${range_edits.echo_saved_chars}")
+    lines.push("  Est. tokens saved:  ${range_edits.estimated_tokens_saved}")
+    lines.push("")
+    lines.push("Bounces (trimmed read → full re-read):")
+    lines.push("  Total bounces:      ${bounces.summary.total_bounces}")
+    lines.push("  Wasted chars:       ${bounces.summary.total_wasted_chars}")
+
+    let shown = std.num.min<i64>(rows.len().to_i64(), 5i64)
+    for i in 0..shown.to_u64() {
+        let row = rows[i]
+        let percent = if row.total_reads > 0 {
+            st_js_to_fixed((row.bounces.to_f64() / row.total_reads.to_f64()) * 100.0, 0)
+        } else {
+            "0"
+        }
+        lines.push("  ${row.ext}: ${row.bounces}/${row.total_reads} reads bounced (${percent}%), ${row.wasted_chars} chars wasted")
+    }
+
+    lines.push("")
+    lines.push("Archives (large outputs on disk):")
+    lines.push("  Count:       ${archives.count}")
+    lines.push("  Total chars: ${archives.total_chars}")
+    lines.push("")
+    lines.push("Codebook (cross-file boilerplate dedup):")
+    lines.push("  Entries: ${cave.compression.get_codebook_size()}")
+    lines.push("")
+    lines.push("Total est. tokens saved: ${savings.estimated_tokens_saved}")
+    lines.push("")
+    lines.push("Budget Configuration:")
+    for entry in budgets {
+        let budget = entry.budget
+        let line = "  ${entry.name}: max=${cave.runtime.js_number_string(budget.max_lines)}, head=${cave.runtime.js_number_string(budget.head_lines)}, tail=${cave.runtime.js_number_string(budget.tail_lines)}"
+        match budget.max_chars {
+            .Some(limit) => {
+                if limit != 0.0 && !std.f64.is_nan(limit) {
+                    line.push(", chars=${cave.runtime.js_number_string(limit)}")
+                }
+            },
+            .None => (),
+        }
+        lines.push(line)
+    }
+
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(std.text.join(lines, "\n"))))
+    cave.types.ToolResult { content }
+}
+
+priv fn st_yes_no(value: bool) -> str {
+    if value { "Yes" } else { "No" }
+}
+
+// st_js_to_fixed mirrors Number.prototype.toFixed and Go's jsToFixed: round
+// half away from zero over the exact binary value, not half-to-even.
+priv fn st_js_to_fixed(x: f64, digits: i64) -> str {
+    if std.f64.is_nan(x) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(x) {
+        return if x > 0.0 { "Infinity" } else { "-Infinity" }
+    }
+    let abs = std.f64.abs(x)
+    if abs >= 1e21 {
+        return cave.runtime.js_number_string(x)
+    }
+    let neg = x < 0.0
+    let scale_digits: i64 = if digits > 0i64 { digits } else { 0i64 }
+    let bits = std.f64.to_bits(abs)
+    let exp_bits = ((bits >> 52u64) & 2047u64).to_i64()
+    let fraction = bits & 4503599627370495u64
+    let mantissa: u64 = if exp_bits == 0 {
+        fraction
+    } else {
+        fraction | 4503599627370496u64
+    }
+    let exp2: i64 = if exp_bits == 0 {
+        -1074i64
+    } else {
+        exp_bits - 1075i64
+    }
+
+    let numerator = std.bigint.BigInt.from_u64(mantissa)
+    let denominator = std.bigint.BigInt.one()
+    if exp2 >= 0i64 {
+        numerator = std.bigint.BigInt.shl(numerator, exp2.to_u64())
+    } else {
+        denominator = std.bigint.BigInt.shl(denominator, (-exp2).to_u64())
+    }
+    let ten = std.bigint.BigInt.from_u64(10u64)
+    let scale = std.bigint.BigInt.pow(ten, scale_digits.to_u32())
+    numerator = std.bigint.BigInt.mul(numerator, scale)
+
+    let pair = std.bigint.BigInt.div_rem(numerator, denominator) ?? (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+    let q = pair.0
+    let rem = pair.1
+    let doubled = std.bigint.BigInt.shl(rem, 1u64)
+    let rounded = if doubled >= denominator {
+        std.bigint.BigInt.add(q, std.bigint.BigInt.one())
+    } else {
+        q
+    }
+    let out = std.bigint.BigInt.to_str(rounded)
+    if scale_digits > 0i64 {
+        let cut = scale_digits.to_u64()
+        let padded = out
+        while padded.len() <= cut {
+            let next = "0"
+            next.push(padded)
+            padded = move next
+        }
+        let split = padded.len() - cut
+        let head: view str = padded[0..split]
+        let tail: view str = padded[split..padded.len()]
+        let joined = "${head}.${tail}"
+        if neg {
+            return "-${joined}"
+        }
+        return joined
+    }
+    if neg {
+        return "-${out}"
+    }
+    out
+}
