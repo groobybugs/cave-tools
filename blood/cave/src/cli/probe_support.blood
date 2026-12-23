@@ -1,0 +1,376 @@
+namespace cave.cli
+
+// Probe and test support for the CLI lane: the CliHost.Probe layer (the
+// deterministic stubs for every seam) and the JSON-lines probe dispatch.
+// Code under src/ holds the logic; probes/cliui.blood only holds main.
+
+// ── fixture state ──────────────────────────────────────────────────
+
+pub struct FixtureState {
+    pub tools: Vec<cave.types.ToolDefinition> = [],
+    pub call_result: Option<cave.types.ToolResult> = .None,
+    pub call_error: str = "",
+    pub daemon_enabled: bool = false,
+    pub daemon_outcome: Option<DaemonCallOutcome> = .None,
+    pub daemon_error: str = "",
+    pub daemon_control: Option<DaemonControl> = .None,
+    pub daemon_control_error: str = "",
+    pub start_daemon_error: str = "",
+    pub start_server_error: str = "",
+}
+
+pub shareable service CliFixtures {
+    fn reset()
+    fn set_tools(tools: Vec<cave.types.ToolDefinition>)
+    fn tools() -> Vec<cave.types.ToolDefinition>
+    fn set(key: str, value: std.json.Value)
+    fn call_result() -> Option<cave.types.ToolResult>
+    fn call_error() -> str
+    fn daemon_enabled() -> bool
+    fn daemon_outcome() -> Option<DaemonCallOutcome>
+    fn daemon_error() -> str
+    fn daemon_control() -> Option<DaemonControl>
+    fn daemon_control_error() -> str
+    fn start_daemon_error() -> str
+    fn start_server_error() -> str
+}
+
+pub layer CliFixtures.Live: CliFixtures {
+    let cell: std.sync.Shared<std.sync.Mutex<FixtureState>> = std.sync.Shared.new_mutex<FixtureState>(FixtureState {})
+    fn reset() {
+        std.sync.Shared.with_mutex<FixtureState, ()>(cell, |mut s: FixtureState| {
+            s.tools.clear()
+            s.call_result = .None
+            s.call_error = ""
+            s.daemon_enabled = false
+            s.daemon_outcome = .None
+            s.daemon_error = ""
+            s.daemon_control = .None
+            s.daemon_control_error = ""
+            s.start_daemon_error = ""
+            s.start_server_error = ""
+        })
+    }
+    fn set_tools(tools: Vec<cave.types.ToolDefinition>) {
+        std.sync.Shared.with_mutex<FixtureState, ()>(cell, |mut s: FixtureState| {
+            s.tools = tools.clone()
+        })
+    }
+    fn tools() -> Vec<cave.types.ToolDefinition> {
+        std.sync.Shared.with_mutex<FixtureState, Vec<cave.types.ToolDefinition>>(cell, |mut s: FixtureState| {
+            s.tools.clone()
+        })
+    }
+    fn set(key: str, value: std.json.Value) {
+        std.sync.Shared.with_mutex<FixtureState, ()>(cell, |mut s: FixtureState| {
+            if key == "call_error" {
+                s.call_error = value.as_str() ?? ""
+            } else if key == "call_result" {
+                s.call_result = .Some(tool_result_from_json(value))
+            } else if key == "daemon_enabled" {
+                s.daemon_enabled = value.as_bool() ?? false
+            } else if key == "daemon_outcome" {
+                s.daemon_outcome = .Some(DaemonCallOutcome {
+                    sent: bool_field(value, "sent", false),
+                    result: tool_result_from_json(field_or(value, "result", std.json.Value.Null)),
+                })
+            } else if key == "daemon_error" {
+                s.daemon_error = value.as_str() ?? ""
+            } else if key == "daemon_control" {
+                s.daemon_control = .Some(DaemonControl {
+                    code: i64_field(value, "code", 0),
+                    text: str_field(value, "text", ""),
+                })
+            } else if key == "daemon_control_error" {
+                s.daemon_control_error = value.as_str() ?? ""
+            } else if key == "start_daemon_error" {
+                s.start_daemon_error = value.as_str() ?? ""
+            } else if key == "start_server_error" {
+                s.start_server_error = value.as_str() ?? ""
+            }
+        })
+    }
+    fn call_result() -> Option<cave.types.ToolResult> {
+        std.sync.Shared.with_mutex<FixtureState, Option<cave.types.ToolResult>>(cell, |mut s: FixtureState| s.call_result.clone())
+    }
+    fn call_error() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.call_error.clone())
+    }
+    fn daemon_enabled() -> bool {
+        std.sync.Shared.with_mutex<FixtureState, bool>(cell, |mut s: FixtureState| s.daemon_enabled)
+    }
+    fn daemon_outcome() -> Option<DaemonCallOutcome> {
+        std.sync.Shared.with_mutex<FixtureState, Option<DaemonCallOutcome>>(cell, |mut s: FixtureState| s.daemon_outcome.clone())
+    }
+    fn daemon_error() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.daemon_error.clone())
+    }
+    fn daemon_control() -> Option<DaemonControl> {
+        std.sync.Shared.with_mutex<FixtureState, Option<DaemonControl>>(cell, |mut s: FixtureState| s.daemon_control.clone())
+    }
+    fn daemon_control_error() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.daemon_control_error.clone())
+    }
+    fn start_daemon_error() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.start_daemon_error.clone())
+    }
+    fn start_server_error() -> str {
+        std.sync.Shared.with_mutex<FixtureState, str>(cell, |mut s: FixtureState| s.start_server_error.clone())
+    }
+}
+
+// ── the probe layer ────────────────────────────────────────────────
+
+pub fn fixture_tool_names() -> Vec<str> needs { CliFixtures } {
+    let tools = CliFixtures.tools()
+    let names: Vec<str> = []
+    for i in 0..tools.len() {
+        names.push(tools[i].name.clone())
+    }
+    names
+}
+
+pub fn fixture_is_tool_name(name: str) -> bool needs { CliFixtures } {
+    let tools = CliFixtures.tools()
+    for i in 0..tools.len() {
+        if tools[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn fixture_load_tool(name: str) -> cave.types.ToolDefinition needs { CliFixtures } fails { CliError } {
+    let tools = CliFixtures.tools()
+    for i in 0..tools.len() {
+        if tools[i].name == name {
+            return tools[i].clone()
+        }
+    }
+    fail CliError.Failed { message: "unknown tool" }
+}
+
+pub fn fixture_call_tool() -> cave.types.ToolResult needs { CliFixtures } fails { CliError } {
+    let message = CliFixtures.call_error()
+    if message.len() > 0u64 {
+        fail CliError.Failed { message }
+    }
+    match CliFixtures.call_result() {
+        .Some(r) => r,
+        .None => cave.types.ToolResult { content: [] },
+    }
+}
+
+pub fn fixture_daemon_call() -> DaemonCallOutcome needs { CliFixtures } fails { CliError } {
+    let message = CliFixtures.daemon_error()
+    if message.len() > 0u64 {
+        fail CliError.Failed { message }
+    }
+    match CliFixtures.daemon_outcome() {
+        .Some(o) => o,
+        .None => DaemonCallOutcome { sent: false, result: cave.types.ToolResult { content: [] } },
+    }
+}
+
+pub fn fixture_start_daemon() needs { CliFixtures } fails { CliError } {
+    let message = CliFixtures.start_daemon_error()
+    if message.len() > 0u64 {
+        fail CliError.Failed { message }
+    }
+}
+
+pub fn fixture_start_server() needs { CliFixtures } fails { CliError } {
+    let message = CliFixtures.start_server_error()
+    if message.len() > 0u64 {
+        fail CliError.Failed { message }
+    }
+}
+
+pub layer CliHost.Probe: CliHost needs { CliFixtures, std.sys.Stdio } {
+    fn tool_names() -> Vec<str> {
+        fixture_tool_names()
+    }
+    fn is_tool_name(name: str) -> bool {
+        fixture_is_tool_name(name)
+    }
+    fn load_tool(name: str) -> cave.types.ToolDefinition fails { CliError } {
+        fixture_load_tool(name)?
+    }
+    fn call_tool(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext) -> cave.types.ToolResult fails { CliError } {
+        fixture_call_tool()?
+    }
+    fn daemon_enabled() -> bool {
+        CliFixtures.daemon_enabled()
+    }
+    fn daemon_call(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext, explicit_session: bool) -> DaemonCallOutcome fails { CliError } {
+        fixture_daemon_call()?
+    }
+    fn start_daemon() fails { CliError } {
+        fixture_start_daemon()?
+    }
+    fn daemon_stop() -> DaemonControl fails { CliError } {
+        daemon_control_or_fail()?
+    }
+    fn daemon_status() -> DaemonControl fails { CliError } {
+        daemon_control_or_fail()?
+    }
+    fn start_server(version: str) fails { CliError } {
+        fixture_start_server()?
+    }
+}
+
+priv fn daemon_control_or_fail() -> DaemonControl needs { CliFixtures } fails { CliError } {
+    let message = CliFixtures.daemon_control_error()
+    if message.len() > 0u64 {
+        fail CliError.Failed { message }
+    }
+    match CliFixtures.daemon_control() {
+        .Some(c) => c,
+        .None => DaemonControl { code: 0, text: "" },
+    }
+}
+
+// ── JS number helpers (faithful probe stubs) ─────────────────────
+
+// ── JSON helpers ──────────────────────────────────────────────────
+
+pub fn str_field(v: view std.json.Value, key: str, fallback: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+pub fn i64_field(v: view std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(f) => {
+            if f.is_number() {
+                cave.storage.go_f64_to_i64(f.as_f64() ?? 0.0)
+            } else {
+                fallback
+            }
+        },
+        .None => fallback,
+    }
+}
+
+pub fn bool_field(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn field_or(v: view std.json.Value, key: str, fallback: std.json.Value) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(f) => f.to_owned(),
+        .None => fallback,
+    }
+}
+
+pub fn json_i64(v: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    cave.runtime.push_i64(mut out, v)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn result_ok(raw: str) -> str {
+    "{\"ok\":true,\"result\":${raw}}"
+}
+
+pub fn result_err(message: str) -> str {
+    "{\"ok\":false,\"error\":${json_quote(message)}}"
+}
+
+// tool_from_json builds a ToolDefinition from the bridge's encoding.
+pub fn tool_from_json(v: view std.json.Value) -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: str_field(v, "name", ""),
+        input_schema: str_field(v, "inputSchema", ""),
+        description: str_field(v, "description", ""),
+        annotations: str_field(v, "annotations", ""),
+    }
+}
+
+// tool_result_from_json builds a ToolResult from
+// {"blocks":[{"kind":"text","text":..}|{"kind":"image","data":..,"mimeType":..}|
+// {"kind":"resource","uri":..,"mimeType":..,"blob":..}],"isError":bool,"meta":..}
+pub fn tool_result_from_json(v: view std.json.Value) -> cave.types.ToolResult {
+    let result = cave.types.ToolResult { content: [], is_error: bool_field(v, "isError", false) }
+    match v.get_view("meta") {
+        .Some(meta) => result.meta = meta.to_owned(),
+        .None => (),
+    }
+    match v.get_view("blocks") {
+        .Some(blocks) => match blocks {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let block = items[i]
+                    let kind = str_field(block, "kind", "text")
+                    if kind == "text" {
+                        result.content.push(cave.types.Content.Text(cave.types.text(str_field(block, "text", ""))))
+                    } else if kind == "image" {
+                        result.content.push(cave.types.Content.Image(cave.types.image(str_field(block, "data", ""), str_field(block, "mimeType", ""))))
+                    } else if kind == "resource" {
+                        result.content.push(cave.types.Content.Resource(cave.types.resource_block(
+                            str_field(block, "uri", ""),
+                            str_field(block, "mimeType", ""),
+                            str_field(block, "blob", ""),
+                        )))
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    result
+}
+
+pub fn f64_field(v: view std.json.Value, key: str) -> f64 {
+    match v.get_view(key) {
+        .Some(f) => {
+            if f.is_number() {
+                f.as_f64() ?? 0.0
+            } else {
+                0.0
+            }
+        },
+        .None => 0.0,
+    }
+}
+
+pub fn str_vec_field(v: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match v.get_view(key) {
+        .Some(list) => match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    match items[i] {
+                        .Str { value } => out.push(value.clone()),
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+pub fn opt_str_field(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(f) => {
+            if f.is_null() {
+                .None
+            } else {
+                match f.as_str() {
+                    .Some(s) => .Some(s.clone()),
+                    .None => .None,
+                }
+            }
+        },
+        .None => .None,
+    }
+}

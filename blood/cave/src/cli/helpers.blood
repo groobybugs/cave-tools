@@ -1,0 +1,27 @@
+namespace cave.cli
+
+// Small shared helpers that Go keeps in the cli package.
+
+// contains_string reports whether values contains wanted (Go slices.Contains).
+pub fn contains_string(values: [str], wanted: str) -> bool {
+    for i in 0..values.len() {
+        if values[i] == wanted {
+            return true
+        }
+    }
+    false
+}
+
+// derive_local_context is rt.RunWithContext without the generic closure: it
+// builds the in-process call context for a session and keeps the outer
+// context's cancellation/progress state.
+pub fn derive_local_context(ctx: cave.runtime.CallContext, session_id: str) -> cave.runtime.CallContext needs { std.sys.FsSys, std.sys.Env } {
+    let call = cave.runtime.local_context(session_id)
+    call.kill_on_cancel = ctx.kill_on_cancel
+    call.cancelled = ctx.cancelled
+    call.cancel_after_ms = ctx.cancel_after_ms
+    call.cancel_key = ctx.cancel_key.clone()
+    call.progress_enabled = ctx.progress_enabled
+    call.disable_bin_download = ctx.disable_bin_download
+    call
+}

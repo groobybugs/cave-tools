@@ -1,0 +1,160 @@
+namespace cave.server
+
+priv fn digits_json_bytes(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(r#"{"n":"#)
+    for _ in 0u64..n {
+        b.push_byte(55u8)
+    }
+    b.push_byte(125u8)
+    b
+}
+
+test "call_args session_id_from_meta precedence and JS coercion" {
+    assert session_id_from_meta(std.json.Value.Null) == "default"
+    let m1 = std.json.Value.parse(r#"{"ai.opencode/sessionID":"ns","sessionID":"legacy"}"#)?
+    assert session_id_from_meta(m1) == "ns"
+    let m2 = std.json.Value.parse(r#"{"ai.opencode/sessionID":null,"sessionID":"legacy"}"#)?
+    assert session_id_from_meta(m2) == "legacy"
+    let m3 = std.json.Value.parse(r#"{"sessionID":["a",null,2,true,{"x":1}]}"#)?
+    assert session_id_from_meta(m3) == "a,,2,true,[object Object]"
+    let m4 = std.json.Value.parse(r#"{"sessionID":123.5}"#)?
+    assert session_id_from_meta(m4) == "123.5"
+    let m5 = std.json.Value.parse(r#"{"sessionID":"é😀\r\n"}"#)?
+    assert session_id_from_meta(m5) == "é😀\r\n"
+    assert session_id_from_meta(std.json.Value.parse("{}")?) == "default"
+}
+
+test "call_args progress_token and uses_modern_protocol boundaries" {
+    let p1 = std.json.Value.parse(r#"{"_meta":{"progressToken":42}}"#)?
+    let (ok1, tok1) = progress_token_from_call_params(p1)
+    assert ok1
+    assert (tok1.as_f64() ?? 0.0) == 42.0
+
+    let (okNull, _) = progress_token_from_call_params(std.json.Value.parse(r#"{"_meta":{"progressToken":null}}"#)?)
+    assert !okNull
+    let (okMissingMeta, _) = progress_token_from_call_params(std.json.Value.parse(r#"{"name":"x"}"#)?)
+    assert !okMissingMeta
+    let (okNilParams, _) = progress_token_from_call_params(std.json.Value.Null)
+    assert !okNilParams
+
+    assert uses_modern_protocol(std.json.Value.parse(r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}"#)?)
+    assert uses_modern_protocol(std.json.Value.parse(r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":"2027-01-01"}}"#)?)
+    assert !uses_modern_protocol(std.json.Value.parse(r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-27"}}"#)?)
+    assert !uses_modern_protocol(std.json.Value.parse(r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":20260728}}"#)?)
+    assert !uses_modern_protocol(std.json.Value.Null)
+    assert !uses_modern_protocol(std.json.Value.parse(r#"{"_meta":null}"#)?)
+}
+
+test "call_args raw_json_clean_for_daemon strings numbers and digit boundaries" {
+    assert raw_json_clean_for_daemon(r#"{"a":"-0 1e5","b":12.5}"#) == true
+    assert raw_json_clean_for_daemon(r#"{"n":-0}"#) == false
+    assert raw_json_clean_for_daemon(r#"{"n":-0.5}"#) == false
+    assert raw_json_clean_for_daemon(r#"{"n":1e5}"#) == false
+    assert raw_json_clean_for_daemon(r#"{"n":1E2}"#) == false
+    assert raw_json_clean_for_daemon(r#"{"n":1.25}"#) == true
+    assert raw_json_clean_for_daemon(r#"{"s":"escaped \" -0 \\"}"#) == true
+    assert raw_json_clean_for_daemon(digits_json_bytes(300).view_of()) == true
+    assert raw_json_clean_for_daemon(digits_json_bytes(301).view_of()) == false
+}
+
+test "call_args zod_arguments_error exact pretty JSON and escaping" {
+    let ze = zod_arguments_error("null")
+    assert ze.code == -32603i64
+    let want = "[\n  {\n    \"expected\": \"record\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"arguments\"\n    ],\n    \"message\": \"Invalid input: expected record, received null\"\n  }\n]"
+    assert ze.message == want
+    assert ze.message == cave.mcp.zod_arguments_message("null")
+
+    let zq = zod_arguments_error("a\"<>&")
+    assert zq.message.contains("a\\\"\\u003c\\u003e\\u0026")
+}
+
+test "call_args decode_call_arguments_detailed states clean and error branches" {
+    let (a0, s0, c0) = decode_call_arguments_detailed([])?
+    assert s0 == ArgsState.Undefined && a0.is_null() && c0.is_none()
+    let (a0w, s0w, c0w) = decode_call_arguments_detailed("\u{00a0}\u{0085} \r\n")?
+    assert s0w == ArgsState.Undefined && a0w.is_null() && c0w.is_none()
+
+    let bom_ok = try {
+        let _ = decode_call_arguments_detailed("\u{FEFF}{\"a\":1}")?
+        false
+    } catch {
+        e => e.code == -32603i64 && e.message.contains("received number"),
+    }
+    assert bom_ok
+
+    let (a_nel, s_nel, c_nel) = decode_call_arguments_detailed("\u{0085}{\"a\":1}")?
+    assert s_nel == ArgsState.Present && c_nel.is_some()
+    assert (a_nel.get("a")?.as_f64() ?? 0.0) == 1.0
+
+    let (_an, _sn, cn) = decode_call_arguments_detailed(r#"{"x":-0}"#)?
+    assert cn.is_none()
+    let (ao, _so, co) = decode_call_arguments_detailed(r#"{"x":1.50}"#)?
+    assert co.is_some()
+    assert (ao.get("x")?.as_f64() ?? 0.0) == 1.5
+
+    // Invalid '{' JSON -> {} Present and clean is None (regression: must not compute raw clean).
+    let (ab, sb, cb) = decode_call_arguments_detailed(r#"{"a":"x"} trailing"#)?
+    assert sb == ArgsState.Present
+    assert ab.is_object()
+    let keys_n = match ab {
+        .Object { keys, .. } => keys.len(),
+        _ => 99u64,
+    }
+    assert keys_n == 0u64
+    assert cb.is_none()
+
+    for pair in [
+        (r#"null"#, "null"), (r#"[1]"#, "array"), (r#""s""#, "string"),
+        ("true", "boolean"), ("false", "boolean"), ("123", "number"), ("-0", "number"),
+    ] {
+        let got = try {
+            let _ = decode_call_arguments_detailed(pair.0)?
+            false
+        } catch {
+            e => e.code == -32603i64 && e.message.contains("received ${pair.1}"),
+        }
+        assert got
+    }
+
+    // Overflow number 1e400 -> float64 +Inf in args and clean None (has e).
+    let (ai, si, ci) = decode_call_arguments_detailed(r#"{"limit":1e400}"#)?
+    assert si == ArgsState.Present && ci.is_none()
+    let lim = ai.get("limit")?
+    let lf = cave.jsjson.value_as_f64(lim) ?? 0.0
+    assert !std.f64.is_finite(lf) && lf > 0.0
+}
+
+test "call_args invalid utf8 bytes inside JSON string map per-byte like Go" {
+    // {"s":"<0xe2><0x82>"} -> Go encoding/json yields two U+FFFD chars, not one.
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x7Bu8, 0x22u8, 0x73u8, 0x22u8, 0x3Au8, 0x22u8, 0xE2u8, 0x82u8, 0x22u8, 0x7Du8])
+    let (args, st, cl) = decode_call_arguments_detailed(b.view_of())?
+    assert st == ArgsState.Present && cl.is_some()
+    assert (args.get("s")?.as_str() ?? "") == "\u{FFFD}\u{FFFD}"
+
+    // Invalid UTF-8 at trim start stops trim -> zod number.
+    let b2 = std.bytes.Bytes.new()
+    b2.push_bytes([0xE2u8, 0x80u8, 0x7Bu8, 0x7Du8])
+    let ok_trim = try {
+        let _ = decode_call_arguments_detailed(b2.view_of())?
+        false
+    } catch {
+        e => e.message.contains("received number"),
+    }
+    assert ok_trim
+}
+
+test "tool_call_result and wire_json exact field order no HTML escape" {
+    let blocks = Vec.new<cave.types.Content>()
+    blocks.push(cave.types.Content.Text(cave.types.text("a <tag> & b\u{2028}")))
+    let r = cave.types.ToolResult { content: blocks, is_error: true, meta: std.json.Value.parse(r#"{"m":"x&y"}"#)? }
+    let mcr = tool_call_result(move r)
+    assert mcr.result_type == ""
+    let w = mcr.wire_json() ?? ""
+    assert w == "{\"content\":[{\"type\":\"text\",\"text\":\"a <tag> & b\\u2028\"}],\"isError\":true,\"_meta\":{\"m\":\"x&y\"}}"
+
+    let empty_r = cave.types.ToolResult { content: Vec.new<cave.types.Content>() }
+    let ew = tool_call_result_json(empty_r, "complete") ?? ""
+    assert ew == "{\"resultType\":\"complete\",\"content\":[]}"
+}

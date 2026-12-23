@@ -208,6 +208,68 @@ pub fn which_user_fd(ctx: CallContext) -> str needs { std.sys.Fs, std.sys.Env } 
     rt_which_on_path_impl(ctx, ["fd", "fdfind"])
 }
 
+// rt_godebug_setting reads one GODEBUG setting: comma-separated key=value
+// entries, the last one for a key winning, with a trailing "#counter" dropped.
+priv fn rt_godebug_setting(name: str) -> Option<str> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("GODEBUG") ?? ""
+    let entries = raw.split(",")
+    let found: Option<str> = .None
+    for i in 0..entries.len() {
+        let pair = entries[i].split("=")
+        if pair.len() >= 2u64 && pair[0] == name {
+            let value_parts = pair[1].split("#")
+            found = .Some(value_parts[0].clone())
+        }
+    }
+    found
+}
+
+// look_path ports os/exec.LookPath on Unix: a name with a slash is used as
+// given, otherwise PATH is searched in order, "" meaning ".". An executable
+// reached through a relative PATH entry is refused (Go's ErrDot) unless
+// GODEBUG=execerrdot=0; on that refusal, and when nothing is found, the answer
+// is None. Existence and the execute permission come from stat, the portable
+// stand-in for access(2) here.
+pub fn look_path(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let allow_dot = match rt_godebug_setting("execerrdot") {
+        .Some(value) => value == "0",
+        .None => false,
+    }
+    if std.text.contains(name, "/") {
+        if rt_bins_is_executable_stat(name) {
+            return .Some(name.clone())
+        }
+        return .None
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let parts = path_env.split(":")
+    for i in 0..parts.len() {
+        let dir = if parts[i].is_empty() { "." } else { parts[i].clone() }
+        let candidate = rt_path_join2(dir, name)
+        if rt_bins_is_executable_stat(candidate) {
+            if !std.text.starts_with(candidate, "/") && !allow_dot {
+                return .None
+            }
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+// rt_bins_is_executable_stat answers whether path is an existing non-directory
+// with an execute bit (the permission-bits fallback of Go's findExecutable).
+priv fn rt_bins_is_executable_stat(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if st.kind == std.sys.FileKind.Dir {
+        return false
+    }
+    st.mode == 0u16 || (st.mode & 0o111u16) != 0u16
+}
+
 priv fn rt_hex_lo(n: u8) -> u8 {
     if n < 10u8 { 48u8 + n } else { 87u8 + n }
 }

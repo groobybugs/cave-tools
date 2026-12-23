@@ -1,0 +1,89 @@
+namespace cave.server
+
+// Port of go/internal/server/tool_list.go (AllTools, ToolNames, ListedTools).
+// Reuses profile.blood's filter_tools_by_profile (FilterByProfile) and each
+// merged tool package's definition(). Exact loader insertion order is load-bearing.
+
+pub const TOOL_NAMES: [str; 17] = [
+    "cave__read",
+    "cave__bash",
+    "cave__bash_start",
+    "cave__bash_status",
+    "cave__bash_stop",
+    "cave__grep",
+    "cave__find",
+    "cave__ls",
+    "cave__write",
+    "cave__invalidate",
+    "cave__edit",
+    "cave__apply_patch",
+    "cave__websearch",
+    "cave__webfetch",
+    "cave__compress",
+    "cave__status",
+    "cave__configure",
+]
+
+// tool_names returns ToolNames as an owned Vec (never nil, like Go's slice of 17 names).
+pub fn tool_names() -> Vec<str> {
+    let out = Vec.with_capacity<str>(17u64)
+    for i in 0u64..17u64 {
+        out.push(TOOL_NAMES[i].clone())
+    }
+    out
+}
+
+// all_tools is Go's AllTools slice in exact tools/list publication order.
+pub fn all_tools() -> Vec<cave.types.ToolDefinition> needs { std.sys.Clock } {
+    let out = Vec.with_capacity<cave.types.ToolDefinition>(17u64)
+    out.push(cave.tools.read.definition())
+    out.push(cave.tools.bash.definition())
+    out.push(cave.tools.bashstart.definition())
+    out.push(cave.tools.bashstatus.definition())
+    out.push(cave.tools.bashstop.definition())
+    out.push(cave.tools.grep.definition())
+    out.push(cave.tools.find.definition())
+    out.push(cave.tools.ls.definition())
+    out.push(cave.tools.write.definition())
+    out.push(cave.tools.invalidate.definition())
+    out.push(cave.tools.edit.definition())
+    out.push(cave.tools.applypatch.definition())
+    out.push(cave.tools.websearch.definition())
+    out.push(cave.tools.webfetch.definition())
+    out.push(cave.tools.compress.definition())
+    out.push(cave.tools.status.definition())
+    out.push(cave.tools.configure.definition())
+    out
+}
+
+// listed_tools is Go's ListedTools(profile ...string): FilterByProfile over AllTools
+// with nameOf = tool.name. profile is Go's variadic slice (empty -> CAVE_TOOLS_PROFILE).
+pub fn listed_tools(profile: [str]) -> Vec<cave.types.ToolDefinition> needs { std.sys.Env, std.sys.Clock } {
+    let all = all_tools()
+    filter_tools_by_profile(all.view_of(), profile)
+}
+
+// tool_definition_for resolves one of the 17 registered tool names to its definition.
+// Returns .None for any unregistered name (including "toString" and "__proto__").
+pub fn tool_definition_for(name: str) -> Option<cave.types.ToolDefinition> needs { std.sys.Clock } {
+    match name {
+        "cave__read" => std.Option.Some(cave.tools.read.definition()),
+        "cave__bash" => std.Option.Some(cave.tools.bash.definition()),
+        "cave__bash_start" => std.Option.Some(cave.tools.bashstart.definition()),
+        "cave__bash_status" => std.Option.Some(cave.tools.bashstatus.definition()),
+        "cave__bash_stop" => std.Option.Some(cave.tools.bashstop.definition()),
+        "cave__grep" => std.Option.Some(cave.tools.grep.definition()),
+        "cave__find" => std.Option.Some(cave.tools.find.definition()),
+        "cave__ls" => std.Option.Some(cave.tools.ls.definition()),
+        "cave__write" => std.Option.Some(cave.tools.write.definition()),
+        "cave__invalidate" => std.Option.Some(cave.tools.invalidate.definition()),
+        "cave__edit" => std.Option.Some(cave.tools.edit.definition()),
+        "cave__apply_patch" => std.Option.Some(cave.tools.applypatch.definition()),
+        "cave__websearch" => std.Option.Some(cave.tools.websearch.definition()),
+        "cave__webfetch" => std.Option.Some(cave.tools.webfetch.definition()),
+        "cave__compress" => std.Option.Some(cave.tools.compress.definition()),
+        "cave__status" => std.Option.Some(cave.tools.status.definition()),
+        "cave__configure" => std.Option.Some(cave.tools.configure.definition()),
+        _ => std.Option.None,
+    }
+}

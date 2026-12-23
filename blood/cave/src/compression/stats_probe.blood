@@ -1035,7 +1035,7 @@ priv fn stprobe_handle_bool_simple(args: std.json.DocNode, op: str) -> str needs
     stprobe_ok_value(if v { "true" } else { "false" })
 }
 
-priv fn stprobe_handle_rtk_available(args: std.json.DocNode) -> str needs { StatsState, std.sys.Process } {
+priv fn stprobe_handle_rtk_available(args: std.json.DocNode) -> str needs { StatsState, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let v = is_rtk_available()
     stprobe_ok_value(if v { "true" } else { "false" })
 }

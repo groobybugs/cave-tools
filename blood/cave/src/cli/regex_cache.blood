@@ -1,0 +1,69 @@
+namespace cave.cli
+
+// Cached compiled regexes for the CLI lane. Go keeps these in package-level
+// vars; Blood has no mutable globals, so they live in a shareable service and
+// are compiled on first use.
+
+pub const RX_ANSI: str = "ansi"
+pub const RX_WS: str = "ws"
+pub const RX_SHELL_SAFE: str = "shell_safe"
+pub const RX_DECIMAL_LITERAL: str = "decimal_literal"
+
+pub struct RegexState {
+    pub cache: Map<str, cave.jsre.Regexp> = Map.new<str, cave.jsre.Regexp>(),
+}
+
+pub shareable service CliRx default CliRx.Live {
+    fn rx(key: str) -> cave.jsre.Regexp
+}
+
+priv fn cli_rx_compile(key: str) -> cave.jsre.Regexp {
+    if key == RX_ANSI {
+        return cave.jsre.must_compile("\\x1b\\[[0-9;]*m", "g")
+    }
+    if key == RX_WS {
+        return cave.jsre.must_compile("\\s+", "g")
+    }
+    if key == RX_SHELL_SAFE {
+        return cave.jsre.must_compile("^[A-Za-z0-9_@%+=:,./-]+$", "")
+    }
+    if key == RX_DECIMAL_LITERAL {
+        return cave.jsre.must_compile("^[+-]?(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$", "")
+    }
+    cave.jsre.must_compile("(?:)", "")
+}
+
+priv fn cli_rx(cell: view std.sync.Shared<std.sync.Mutex<RegexState>>, key: str) -> cave.jsre.Regexp {
+    std.sync.Shared.with_mutex<RegexState, cave.jsre.Regexp>(cell, |mut state: RegexState| {
+        match state.cache.lookup(key.clone()) {
+            .Some(re) => re,
+            .None => {
+                let re = cli_rx_compile(key)
+                state.cache.insert(key.clone(), re.clone())
+                re
+            },
+        }
+    })
+}
+
+pub layer CliRx.Live: CliRx {
+    let cell: std.sync.Shared<std.sync.Mutex<RegexState>> = std.sync.Shared.new_mutex<RegexState>(RegexState {})
+    fn rx(key: str) -> cave.jsre.Regexp {
+        cli_rx(cell, key)
+    }
+}
+
+test "cli regex cache compiles once and matches" {
+    provide { CliRx.Live } {
+        let ansi = CliRx.rx(RX_ANSI)
+        assert ansi.replace_all("\x1b[1mhi\x1b[0m", "") == "hi"
+        let ws = CliRx.rx(RX_WS)
+        assert ws.replace_all("a  \n b", " ") == "a b"
+        let safe = CliRx.rx(RX_SHELL_SAFE)
+        assert safe.is_match("git")
+        assert !safe.is_match("a b")
+        let decimal = CliRx.rx(RX_DECIMAL_LITERAL)
+        assert decimal.is_match("1.5e3")
+        assert !decimal.is_match("0x10")
+    }
+}

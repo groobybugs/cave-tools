@@ -225,7 +225,7 @@ func TestProcessRunCommandSeededRandom(t *testing.T) {
 	}, 0, 160)
 	for i := 0; i < 160; i++ {
 		tmpl := templates[r.Intn(len(templates))]
-		cmd := fmt.Sprintf(tmpl, 1+r.Intn(10))
+		cmd := tmpl
 		if strings.Contains(tmpl, "%d") {
 			if strings.Contains(tmpl, "head") {
 				cmd = fmt.Sprintf(tmpl, r.Intn(5000))
@@ -234,7 +234,11 @@ func TestProcessRunCommandSeededRandom(t *testing.T) {
 			}
 		}
 		maxB := int64(0)
-		if r.Intn(3) == 0 {
+		// The capture drops whole chunks over a byte budget, so with several
+		// writes Go's own result depends on how the pipe splits them. Limit
+		// bytes only for commands that write once.
+		oneWrite := !strings.Contains(tmpl, "for ") && !strings.Contains(tmpl, ">&2") && !strings.Contains(tmpl, "head")
+		if r.Intn(3) == 0 && oneWrite {
 			maxB = int64(r.Intn(120))
 		}
 		maxL := int64(0)
