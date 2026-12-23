@@ -155,6 +155,8 @@ priv struct StatsData {
     persist_busy: bool = false,
     dirty_buckets: Vec<StatsBucketKey> = Vec.new<StatsBucketKey>(),
     pending_read_paths: Map<str, str> = Map.new<str, str>(),
+    local_version: u64 = 0,
+    local_persisted_version: Option<u64> = .None,
 }
 
 // st_default_budgets mirrors Go's package-level budgets map literal.
@@ -257,6 +259,9 @@ priv fn st_take_read_paths_locked(mut st: StatsData) -> Vec<(str, str)> {
 priv fn st_persist_mark_locked(mut st: StatsData, ctx: cave.runtime.CallContext) needs { std.sys.Process, std.sys.Clock } {
     let key = st_bucket_key(ctx)
     st_ensure_bucket_locked(mut st, key)
+    if key.local {
+        st.local_version += 1u64
+    }
     if !st_dirty_contains(st.dirty_buckets, key) {
         st.dirty_buckets.push(key)
     }
@@ -534,6 +539,9 @@ pub shareable service StatsState {
     fn try_begin_save() -> bool
     fn end_save()
     fn take_pending() -> (Vec<cave.storage.PersistedStats>, Vec<(str, str)>)
+    fn take_pending_with_local() -> (Vec<cave.storage.PersistedStats>, Vec<(str, str)>, Option<u64>)
+    fn begin_local_flush() -> (cave.storage.PersistedStats, u64, bool)
+    fn mark_local_persisted(version: u64)
     fn take_dirty_stats() -> Vec<cave.storage.PersistedStats>
     fn take_pending_read_paths() -> Vec<(str, str)>
     fn cache_lookup(session_id: str, file_path: str) -> Option<(str, f64)>
@@ -666,6 +674,42 @@ pub layer StatsState.Live(): StatsState needs { std.sys.Process, std.sys.Clock }
             let pending = st_take_dirty_locked(mut st)
             let paths = st_take_read_paths_locked(mut st)
             (pending, paths)
+        })
+    }
+
+    fn take_pending_with_local() -> (Vec<cave.storage.PersistedStats>, Vec<(str, str)>, Option<u64>) {
+        std.sync.Shared.with_mutex<StatsData, (Vec<cave.storage.PersistedStats>, Vec<(str, str)>, Option<u64>)>(
+            cell,
+            |mut st: StatsData| {
+                let local_key = StatsBucketKey { local: true, pid: 0 }
+                let local_dirty = st_dirty_contains(st.dirty_buckets, local_key) && st.buckets.contains(local_key)
+                let local_version: Option<u64> = if local_dirty { .Some(st.local_version) } else { .None }
+                let pending = st_take_dirty_locked(mut st)
+                let paths = st_take_read_paths_locked(mut st)
+                (pending, paths, local_version)
+            },
+        )
+    }
+
+    fn begin_local_flush() -> (cave.storage.PersistedStats, u64, bool) {
+        std.sync.Shared.with_mutex<StatsData, (cave.storage.PersistedStats, u64, bool)>(
+            cell,
+            |mut st: StatsData| {
+                let bucket = st_get_bucket_locked(mut st, cave.runtime.background_context())
+                let version = st.local_version
+                let already = match st.local_persisted_version {
+                    .Some(saved) => saved == version,
+                    .None => false,
+                }
+                let stats = st_build_stats_locked(st, bucket)
+                (stats, version, already)
+            },
+        )
+    }
+
+    fn mark_local_persisted(version: u64) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            st.local_persisted_version = .Some(version)
         })
     }
 

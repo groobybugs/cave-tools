@@ -1,0 +1,134 @@
+namespace cave.compression
+
+// Probe driver for the clicpu shortcut parity test in go/parityblood/perf.
+// Built via probes/clicpu.blood. Input: one JSON object per line; output: one
+// {"ok":true,"value":...} reply per line.
+
+@derive(std.Json)
+priv struct ClicpuReq {
+    f: str,
+    s1: str = "",
+    s2: str = "",
+}
+
+priv fn clicpu_ok_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 32u64)
+    out.push_str("{\"ok\":true,\"value\":")
+    std.json.push_str(mut out, s)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn clicpu_ok_bool(b: bool) -> str {
+    if b {
+        "{\"ok\":true,\"value\":true}"
+    } else {
+        "{\"ok\":true,\"value\":false}"
+    }
+}
+
+priv fn clicpu_ok_i64(v: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("{\"ok\":true,\"value\":")
+    out.push_i64(v)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn clicpu_dispatch(req: ClicpuReq) -> str needs { State, StatsRegex, cave.runtime.Posix, cave.tools.bashstatus.Regexes } {
+    let f = req.f
+    if f == "redact_secrets" {
+        return clicpu_ok_str(redact_secrets(req.s1))
+    }
+    if f == "classify_command" {
+        return clicpu_ok_str(classify_command(req.s1))
+    }
+    if f == "strip_ansi" {
+        return clicpu_ok_str(strip_ansi(req.s1))
+    }
+    if f == "collapse_repeated_lines" {
+        return clicpu_ok_str(collapse_repeated_lines(req.s1))
+    }
+    if f == "extract_structured_data" {
+        return clicpu_ok_str(extract_structured_data(req.s1, req.s2))
+    }
+    if f == "is_repetition_marker" {
+        return clicpu_ok_bool(is_repetition_marker(req.s1))
+    }
+    if f == "collapse_repetition" {
+        let options = CollapseRepetitionOptions { mask_digits: req.s2 == "mask" }
+        return clicpu_ok_str(collapse_repetition(req.s1, options))
+    }
+    if f == "statsregex_mask_digit_runs" {
+        return clicpu_ok_str(StatsRegex.mask_digit_runs(req.s1))
+    }
+    if f == "statsregex_has_letter" {
+        return clicpu_ok_bool(StatsRegex.has_letter(req.s1))
+    }
+    if f == "statsregex_is_run_marker" {
+        return clicpu_ok_bool(StatsRegex.is_run_marker(req.s1))
+    }
+    if f == "statsregex_is_task_id_style" {
+        return clicpu_ok_bool(StatsRegex.is_task_id_style(req.s1))
+    }
+    if f == "statsregex_is_unknown_subagent_candidate" {
+        return clicpu_ok_bool(StatsRegex.is_unknown_subagent_candidate(req.s1))
+    }
+    if f == "statsregex_env_assign_prefix_end" {
+        match StatsRegex.env_assign_prefix_end(req.s1) {
+            .Some(end) => return clicpu_ok_i64(end.to_i64()),
+            .None => return clicpu_ok_i64(-1i64),
+        }
+    }
+    if f == "statsregex_is_drive_path" {
+        return clicpu_ok_bool(StatsRegex.is_drive_path(req.s1))
+    }
+    if f == "statsregex_is_env_name_eq" {
+        return clicpu_ok_bool(StatsRegex.is_env_name_eq(req.s1))
+    }
+    if f == "statsregex_replace_between_tags" {
+        return clicpu_ok_str(StatsRegex.replace_between_tags(req.s1))
+    }
+    if f == "statsregex_replace_space_runs" {
+        return clicpu_ok_str(StatsRegex.replace_space_runs(req.s1))
+    }
+    if f == "orca_valid_handle" {
+        return clicpu_ok_bool(cave.runtime.valid_orca_terminal_handle(req.s1))
+    }
+    if f == "orca_redact_secrets" {
+        return clicpu_ok_str(cave.runtime.orca_redact_secrets(req.s1))
+    }
+    if f == "bashstatus_is_decimal_literal" {
+        return clicpu_ok_bool(cave.tools.bashstatus.Regexes.is_decimal_literal(req.s1))
+    }
+    if f == "bashstatus_collapse_whitespace" {
+        return clicpu_ok_str(cave.tools.bashstatus.Regexes.collapse_whitespace(req.s1))
+    }
+    "{\"ok\":false,\"error\":\"unknown fn\"}"
+}
+
+pub fn clicpu_probe_main() -> u8 needs { std.sys.Stdio, State, StatsRegex, cave.runtime.Posix, cave.tools.bashstatus.Regexes } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? return 1u8
+    let d: [u8] = input.view_of()
+    let n: u64 = d.len()
+    let start: u64 = 0
+    while start < n {
+        let pos: u64 = start
+        while pos < n && d[pos] != 10u8 {
+            pos += 1u64
+        }
+        if pos > start {
+            let line = std.text.from_utf8_lossy(d[start..pos])
+            let resp = clicpu_dispatch(std.json.decode<ClicpuReq>(line) ?? ClicpuReq { f: "" })
+            let rb = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
+            rb.push_str(resp)
+            rb.push_byte(10u8)
+            std.sys.Stdio.write_out(rb.view_of()) ?? return 1u8
+        }
+        if pos >= n {
+            break
+        }
+        start = pos + 1u64
+    }
+    0u8
+}

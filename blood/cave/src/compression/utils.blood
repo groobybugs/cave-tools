@@ -2,36 +2,101 @@ namespace cave.compression
 
 // Port of go/internal/compression/utils.go text transforms and regex state.
 
-// StatsRegex owns every compiled regex used by utils.go, compiled once when
-// the service layer is provided and shared by all calls.
-priv struct StatsRegexCaptures {
-    task_id_style: cave.jsre.Regexp,
-    unknown_subagent_candidate: cave.jsre.Regexp,
-    digits_run: cave.jsre.Regexp,
-    has_letter: cave.jsre.Regexp,
-    run_marker: cave.jsre.Regexp,
-    ansi: cave.jsre.Regexp,
-    env_assign_prefix: cave.jsre.Regexp,
-    drive_path: cave.jsre.Regexp,
-    env_name_eq: cave.jsre.Regexp,
-    between_tags: cave.jsre.Regexp,
-    space_run: cave.jsre.Regexp,
+// StatsRegex compiles each regex lazily on first use and caches it for the
+// life of the process. Cheap byte checks reject inputs that cannot match, and
+// ASCII patterns with exact byte semantics use direct matchers instead.
+priv struct StatsRegexCache {
+    digits_run: Option<cave.jsre.Regexp> = .None,
+    ansi: Option<cave.jsre.Regexp> = .None,
+    env_assign_prefix: Option<cave.jsre.Regexp> = .None,
+    between_tags: Option<cave.jsre.Regexp> = .None,
+    space_run: Option<cave.jsre.Regexp> = .None,
 }
 
-priv fn st_make_regexes() -> StatsRegexCaptures {
-    StatsRegexCaptures {
-        task_id_style: cave.jsre.must_compile(r#"(?:^|_)TASK_ID$"#, ""),
-        unknown_subagent_candidate: cave.jsre.must_compile(r#"(?:SUBAGENT|^CLAUDE_CODE_)"#, ""),
-        digits_run: cave.jsre.must_compile(r#"\d+"#, "g"),
-        has_letter: cave.jsre.must_compile(r#"[a-zA-Z]"#, ""),
-        run_marker: cave.jsre.must_compile(r#"^\[\.\.\. \d+ similar lines omitted"#, ""),
-        ansi: cave.jsre.must_compile(r#"[\u001b\u009b](?:[@-Z\\-_]|\[[0-9;]*[ -/]*[@-~]|[@-_][0-9;]*[@-~]?|[@-_]|[0-9;]*m)"#, "g"),
-        env_assign_prefix: cave.jsre.must_compile(r#"^(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:'[^']*'|"[^"]*"|\S*)\s+)"#, ""),
-        drive_path: cave.jsre.must_compile(r#"^[A-Za-z]:[\\/]"#, ""),
-        env_name_eq: cave.jsre.must_compile(r#"^[A-Za-z_][A-Za-z0-9_]*="#, ""),
-        between_tags: cave.jsre.must_compile(r#">\s+<"#, "g"),
-        space_run: cave.jsre.must_compile(r#"\s{2,}"#, "g"),
+priv fn st_is_ascii_letter(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn st_is_ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn st_is_js_ascii_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8
+}
+
+priv fn st_starts_with_at(s: str, at: u64, prefix: str) -> bool {
+    if at > s.len() || prefix.len() > s.len() - at {
+        return false
     }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if s.byte(at + i) != prefix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn st_is_task_id_style_scan(key: str) -> bool {
+    let n = key.len()
+    if n == 7u64 {
+        return st_starts_with_at(key, 0u64, "TASK_ID")
+    }
+    if n >= 8u64 && key.ends_with("TASK_ID") {
+        return key.byte(n - 8u64) == 95u8
+    }
+    false
+}
+
+priv fn st_is_run_marker_scan(line: str) -> bool {
+    if !line.starts_with("[... ") {
+        return false
+    }
+    let i: u64 = 5u64
+    let digits: u64 = 0
+    while i < line.len() && st_is_ascii_digit(line.byte(i)) {
+        i += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 {
+        return false
+    }
+    st_starts_with_at(line, i, " similar lines omitted")
+}
+
+priv fn st_env_name_eq_scan(tok: str) -> bool {
+    let bytes: [u8] = tok
+    if bytes.len() < 2u64 {
+        return false
+    }
+    let c0 = bytes[0]
+    if !(st_is_ascii_letter(c0) || c0 == 95u8) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == 61u8 {
+            return true
+        }
+        if !(st_is_ascii_letter(c) || st_is_ascii_digit(c) || c == 95u8) {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn st_drive_path_scan(tok: str) -> bool {
+    if tok.len() < 3u64 {
+        return false
+    }
+    let b0 = tok.byte(0u64)
+    let b1 = tok.byte(1u64)
+    let b2 = tok.byte(2u64)
+    st_is_ascii_letter(b0) && b1 == 58u8 && (b2 == 47u8 || b2 == 92u8)
 }
 
 pub shareable service StatsRegex {
@@ -49,59 +114,181 @@ pub shareable service StatsRegex {
 }
 
 pub layer StatsRegex.Live(): StatsRegex {
-    let caps: StatsRegexCaptures = st_make_regexes()
+    let cell: std.sync.Shared<std.sync.Mutex<StatsRegexCache>> =
+        std.sync.Shared.new_mutex<StatsRegexCache>(StatsRegexCache {})
 
     fn strip_ansi(text: str) -> str {
-        cave.jsre.replace_all(caps.ansi, text, "")
+        let maybe = false
+        let bytes: [u8] = text
+        for i in 0..bytes.len() {
+            let c = bytes[i]
+            if c == 27u8 || c >= 128u8 {
+                maybe = true
+                break
+            }
+        }
+        if !maybe {
+            return text.clone()
+        }
+        std.sync.Shared.with_mutex<StatsRegexCache, str>(cell, |mut cache: StatsRegexCache| -> str {
+            if cache.ansi is .None {
+                cache.ansi = .Some(cave.jsre.must_compile(r#"[\u001b\u009b](?:[@-Z\\-_]|\[[0-9;]*[ -/]*[@-~]|[@-_][0-9;]*[@-~]?|[@-_]|[0-9;]*m)"#, "g"))
+            }
+            let .Some(re) = cache.ansi else { return text.clone() }
+            re.replace_all(text, "")
+        })
     }
 
     fn mask_digit_runs(line: str) -> str {
-        cave.jsre.replace_all(caps.digits_run, line, "#")
+        let bytes: [u8] = line
+        let ascii = true
+        let has_digit = false
+        for i in 0..bytes.len() {
+            let c = bytes[i]
+            if c >= 128u8 {
+                ascii = false
+                break
+            }
+            if c >= 48u8 && c <= 57u8 {
+                has_digit = true
+            }
+        }
+        if ascii {
+            if !has_digit {
+                return line.clone()
+            }
+            let out = std.bytes.Bytes.with_capacity(line.len())
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                let c = bytes[i]
+                if c >= 48u8 && c <= 57u8 {
+                    out.push_byte(35u8)
+                    while i < bytes.len() && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+                        i += 1u64
+                    }
+                    continue
+                }
+                out.push_byte(c)
+                i += 1u64
+            }
+            return out.to_str() ?? ""
+        }
+        std.sync.Shared.with_mutex<StatsRegexCache, str>(cell, |mut cache: StatsRegexCache| -> str {
+            if cache.digits_run is .None {
+                cache.digits_run = .Some(cave.jsre.must_compile(r#"\d+"#, "g"))
+            }
+            let .Some(re) = cache.digits_run else { return line.clone() }
+            re.replace_all(line, "#")
+        })
     }
 
     fn has_letter(line: str) -> bool {
-        cave.jsre.is_match(caps.has_letter, line)
+        let bytes: [u8] = line
+        for i in 0..bytes.len() {
+            if st_is_ascii_letter(bytes[i]) {
+                return true
+            }
+        }
+        false
     }
 
     fn is_run_marker(line: str) -> bool {
-        cave.jsre.is_match(caps.run_marker, line)
+        st_is_run_marker_scan(line)
     }
 
     fn is_task_id_style(key: str) -> bool {
-        cave.jsre.is_match(caps.task_id_style, key)
+        st_is_task_id_style_scan(key)
     }
 
     fn is_unknown_subagent_candidate(key: str) -> bool {
-        cave.jsre.is_match(caps.unknown_subagent_candidate, key)
+        key.contains("SUBAGENT") || key.starts_with("CLAUDE_CODE_")
     }
 
     fn env_assign_prefix_end(s: str) -> Option<u64> {
-        match cave.jsre.find_index(caps.env_assign_prefix, s) {
-            .Some(index) => {
-                if index.len() >= 2u64 && index[0] == 0 {
-                    .Some(index[1].to_u64())
-                } else {
-                    .None
-                }
-            },
-            .None => .None,
+        if s.len() == 0u64 {
+            return .None
         }
+        let b0 = s.byte(0u64)
+        if !(st_is_ascii_letter(b0) || b0 == 95u8) || !s.contains("=") {
+            return .None
+        }
+        std.sync.Shared.with_mutex<StatsRegexCache, Option<u64>>(cell, |mut cache: StatsRegexCache| -> Option<u64> {
+            if cache.env_assign_prefix is .None {
+                cache.env_assign_prefix = .Some(cave.jsre.must_compile(r#"^(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:'[^']*'|"[^"]*"|\S*)\s+)"#, ""))
+            }
+            let .Some(re) = cache.env_assign_prefix else { return .None }
+            match cave.jsre.find_index(re, s) {
+                .Some(index) => {
+                    if index.len() >= 2u64 && index[0] == 0 {
+                        .Some(index[1].to_u64())
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        })
     }
 
     fn is_drive_path(tok: str) -> bool {
-        cave.jsre.is_match(caps.drive_path, tok)
+        st_drive_path_scan(tok)
     }
 
     fn is_env_name_eq(tok: str) -> bool {
-        cave.jsre.is_match(caps.env_name_eq, tok)
+        st_env_name_eq_scan(tok)
     }
 
     fn replace_between_tags(text: str) -> str {
-        cave.jsre.replace_all(caps.between_tags, text, "><")
+        let bytes: [u8] = text
+        let ascii = true
+        let has_gt = false
+        let has_lt = false
+        for i in 0..bytes.len() {
+            let c = bytes[i]
+            if c >= 128u8 {
+                ascii = false
+                break
+            }
+            if c == 62u8 { has_gt = true }
+            if c == 60u8 { has_lt = true }
+        }
+        if ascii && (!has_gt || !has_lt) {
+            return text.clone()
+        }
+        std.sync.Shared.with_mutex<StatsRegexCache, str>(cell, |mut cache: StatsRegexCache| -> str {
+            if cache.between_tags is .None {
+                cache.between_tags = .Some(cave.jsre.must_compile(r#">\s+<"#, "g"))
+            }
+            let .Some(re) = cache.between_tags else { return text.clone() }
+            re.replace_all(text, "><")
+        })
     }
 
     fn replace_space_runs(text: str) -> str {
-        cave.jsre.replace_all(caps.space_run, text, " ")
+        let bytes: [u8] = text
+        let ascii = true
+        let has_run = false
+        for i in 0..bytes.len() {
+            let c = bytes[i]
+            if c >= 128u8 {
+                ascii = false
+                break
+            }
+            if i + 1u64 < bytes.len() && st_is_js_ascii_space(c) && st_is_js_ascii_space(bytes[i + 1u64]) {
+                has_run = true
+                break
+            }
+        }
+        if ascii && !has_run {
+            return text.clone()
+        }
+        std.sync.Shared.with_mutex<StatsRegexCache, str>(cell, |mut cache: StatsRegexCache| -> str {
+            if cache.space_run is .None {
+                cache.space_run = .Some(cave.jsre.must_compile(r#"\s{2,}"#, "g"))
+            }
+            let .Some(re) = cache.space_run else { return text.clone() }
+            re.replace_all(text, " ")
+        })
     }
 }
 

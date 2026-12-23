@@ -14,13 +14,73 @@ pub fn save_pending_stats() needs { StatsState, std.sys.Fs, std.sys.Env, std.sys
         std.time.sleep(std.time.millis(1))
     }
     defer StatsState.end_save()
-    let (snapshots, read_paths) = StatsState.take_pending()
-    for snapshot in snapshots {
-        let _ = cave.storage.upsert_session_stats(snapshot) ?? ()
+    let (snapshots, read_paths, local_version) = StatsState.take_pending_with_local()
+    if snapshots.len() == 0u64 && read_paths.len() == 0u64 {
+        return
     }
-    for pending in read_paths {
-        cave.storage.register_read_path(pending.0, .Some(pending.1.clone()))
+    let ok = st_persist_batch(snapshots, read_paths)
+    if ok {
+        match local_version {
+            .Some(version) => StatsState.mark_local_persisted(version),
+            .None => (),
+        }
     }
+}
+
+// st_persist_batch writes every pending snapshot and read-registry entry
+// through one database connection, matching Go's cached openDB() per command.
+priv fn st_persist_batch(
+    snapshots: Vec<cave.storage.PersistedStats>,
+    read_paths: Vec<(str, str)>,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try {
+        cave.storage.open_db()?
+    }
+    let db = match opened {
+        .Ok(opened_db) => opened_db,
+        .Err(_) => return false,
+    }
+    defer bsqlite.Database.close(move db)
+    let ok = true
+    let i: u64 = 0u64
+    while i < snapshots.len() {
+        let timer = std.time.Timer.start()
+        loop {
+            let attempt: Result<bool, bsqlite.Error> = try {
+                let _ = db.transaction(|mut tx: bsqlite.Database| -> bool {
+                    cave.storage.upsert_session_with_db(mut tx, snapshots[i], .None)?
+                    true
+                })?
+                true
+            }
+            match attempt {
+                .Ok(_) => break,
+                .Err(e) => {
+                    if e == bsqlite.Error.Busy && timer.elapsed_ns() < 5000000000u64 {
+                        std.time.sleep(std.time.nanos(200000u64))
+                        continue
+                    }
+                    ok = false
+                    break
+                },
+            }
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < read_paths.len() {
+        let at_ms = std.time.wall_ns() / 1000000
+        let registered: Result<bool, bsqlite.Error> = try {
+            cave.storage.register_read_path_at(mut db, read_paths[j].0, .Some(read_paths[j].1.clone()), at_ms)?
+            true
+        }
+        match registered {
+            .Ok(_) => (),
+            .Err(_) => ok = false,
+        }
+        j += 1u64
+    }
+    ok
 }
 
 priv fn st_count_lines(text: str) -> i64 {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -416,13 +417,51 @@ func zodArgumentsError(received string) error {
 	return &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: string(message)}
 }
 
+// ShutdownSaveLimit bounds the final stats save and badge refresh so a locked
+// database cannot hang process exit.
+const ShutdownSaveLimit = 1500 * time.Millisecond
+
+// FinalizeShutdown flushes the final stats snapshot and rewrites the statusline
+// badge from that saved state, waiting at most ShutdownSaveLimit.
+func FinalizeShutdown() {
+	finalizeShutdownWithin(ShutdownSaveLimit)
+}
+
+func finalizeShutdownWithin(timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		compression.FlushAllStats()
+		statusline.FlushFinal()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
+func waitHousekeeping(done <-chan struct{}, timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
 // StartServer runs the MCP stdio server until the transport closes or ctx is
 // canceled. stderr receives the same one-line boot message as TS; nothing is
 // written to stdout except JSON-RPC frames.
 // port of src/index.ts:startServer
 func StartServer(ctx context.Context, version string, stdin io.Reader, stdout, stderr io.Writer) error {
-	// A pending badge write must land when the transport closes.
-	defer statusline.Flush()
 	server := newMCPServer(version)
 	transport := &mcp.IOTransport{
 		Reader: io.NopCloser(stdin),
@@ -448,11 +487,15 @@ func StartServer(ctx context.Context, version string, stdin io.Reader, stdout, s
 		}()
 	}
 	runErr := server.Run(ctx, transport)
+	shutdownStart := time.Now()
 	// Wait for housekeeping on exit so tests and callers can remove their data
-	// directory without racing a late DB/directory scan.
+	// directory without racing a late DB/directory scan, but share the bounded
+	// shutdown budget so a locked database cannot hang exit.
 	if housekeepingDone != nil {
-		<-housekeepingDone
+		waitHousekeeping(housekeepingDone, ShutdownSaveLimit-time.Since(shutdownStart))
 	}
+	// Persist every answered call before the badge reads the final DB state.
+	finalizeShutdownWithin(ShutdownSaveLimit - time.Since(shutdownStart))
 	if runErr != nil {
 		if ctx != nil && ctx.Err() != nil {
 			return nil

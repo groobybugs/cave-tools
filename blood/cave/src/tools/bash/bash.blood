@@ -22,6 +22,11 @@ pub shareable service BashRegex {
 pub layer BashRegex.Live(): BashRegex {
     let cell: std.sync.Shared<std.sync.Mutex<Option<cave.jsre.Regexp>>> = std.sync.Shared.new_mutex<Option<cave.jsre.Regexp>>(.None)
     fn cli_shell_matches(shell: str) -> bool {
+        // The pattern ends in /(bash|zsh); without that literal /name it
+        // cannot match, so skip compiling and matching.
+        if !shell.contains("/bash") && !shell.contains("/zsh") {
+            return false
+        }
         let re = std.sync.Shared.with_mutex<Option<cave.jsre.Regexp>, cave.jsre.Regexp>(cell, |mut slot: Option<cave.jsre.Regexp>| {
             match slot {
                 .Some(compiled) => compiled.clone(),

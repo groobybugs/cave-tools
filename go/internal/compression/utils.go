@@ -133,6 +133,14 @@ var (
 	dirtyBuckets          []*StatsBucket
 	persistWG             sync.WaitGroup
 
+	// statsNextGen/bucketLastGen (guarded by utilsMu) order snapshots, and
+	// statsWriteMu/statsAppliedGen keep an older background snapshot from
+	// overwriting a newer one (e.g. the final save at shutdown).
+	statsNextGen  uint64
+	bucketLastGen = map[*StatsBucket]uint64{}
+	statsWriteMu  sync.Mutex
+	statsApplied  = map[*StatsBucket]uint64{}
+
 	utilsMu sync.Mutex
 )
 
@@ -539,6 +547,8 @@ func persistStatsLocked(ctx context.Context) {
 	if !found {
 		dirtyBuckets = append(dirtyBuckets, bucket)
 	}
+	statsNextGen++
+	bucketLastGen[bucket] = statsNextGen
 	if statsPersistScheduled {
 		return
 	}
@@ -546,31 +556,98 @@ func persistStatsLocked(ctx context.Context) {
 	persistWG.Add(1)
 	go func() {
 		defer persistWG.Done()
+		type pendingWrite struct {
+			bucket *StatsBucket
+			gen    uint64
+			stats  storage.PersistedStats
+		}
 		utilsMu.Lock()
 		buckets := dirtyBuckets
 		dirtyBuckets = nil
 		statsPersistScheduled = false
-		utilsMu.Unlock()
+		writes := make([]pendingWrite, 0, len(buckets))
 		for _, pending := range buckets {
-			_ = storage.UpsertSessionStats(buildStatsAt(ctx, pending))
+			writes = append(writes, pendingWrite{
+				bucket: pending,
+				gen:    bucketLastGen[pending],
+				stats:  buildStatsLocked(ctx, pending),
+			})
+		}
+		utilsMu.Unlock()
+		for _, write := range writes {
+			writeStatsSnapshot(write.bucket, write.gen, write.stats)
 		}
 	}()
 }
 
-// buildStatsAt renders a specific bucket without taking utilsMu.
-func buildStatsAt(ctx context.Context, b *StatsBucket) storage.PersistedStats {
-	utilsMu.Lock()
-	defer utilsMu.Unlock()
-	return buildStatsLocked(ctx, b)
+// writeStatsSnapshot serializes stats upserts and drops stale snapshots so a
+// slower background write can never overwrite a newer final save.
+func writeStatsSnapshot(bucket *StatsBucket, gen uint64, stats storage.PersistedStats) {
+	statsWriteMu.Lock()
+	defer statsWriteMu.Unlock()
+	if gen <= statsApplied[bucket] {
+		return
+	}
+	if err := storage.UpsertSessionStats(stats); err != nil {
+		return
+	}
+	statsApplied[bucket] = gen
 }
 
 // FlushStats writes the local bucket's stats snapshot synchronously.
 // port of src/compression/utils.ts:flushStats
 func FlushStats() {
 	utilsMu.Lock()
+	statsNextGen++
+	gen := statsNextGen
+	bucketLastGen[localBucket] = gen
 	stats := buildStatsLocked(context.Background(), localBucket)
 	utilsMu.Unlock()
-	_ = storage.UpsertSessionStats(stats)
+	writeStatsSnapshot(localBucket, gen, stats)
+}
+
+// FlushAllStats writes the latest snapshot of every bucket that has recorded
+// activity, superseding any background write still in flight. Used by the
+// MCP server shutdown path so answered calls are not lost on exit.
+func FlushAllStats() {
+	type pendingWrite struct {
+		bucket *StatsBucket
+		gen    uint64
+		stats  storage.PersistedStats
+	}
+	utilsMu.Lock()
+	writes := make([]pendingWrite, 0, len(dirtyBuckets)+len(clientBuckets)+1)
+	seen := map[*StatsBucket]bool{}
+	add := func(bucket *StatsBucket) {
+		if bucket == nil || seen[bucket] {
+			return
+		}
+		if _, touched := bucketLastGen[bucket]; !touched {
+			return
+		}
+		seen[bucket] = true
+		statsNextGen++
+		gen := statsNextGen
+		bucketLastGen[bucket] = gen
+		writes = append(writes, pendingWrite{
+			bucket: bucket,
+			gen:    gen,
+			stats:  buildStatsLocked(context.Background(), bucket),
+		})
+	}
+	for _, bucket := range dirtyBuckets {
+		add(bucket)
+	}
+	add(localBucket)
+	for _, bucket := range clientBuckets {
+		add(bucket)
+	}
+	dirtyBuckets = nil
+	statsPersistScheduled = false
+	utilsMu.Unlock()
+	for _, write := range writes {
+		writeStatsSnapshot(write.bucket, write.gen, write.stats)
+	}
 }
 
 // waitPendingPersists blocks until scheduled stats writes finish (tests).

@@ -13,15 +13,22 @@ priv struct AnchoredPattern {
     num_subexp: u64
 }
 
-// redactRule couples the public pattern with its replacement template.
+// redactRule carries the pattern source and replacement template; its regex
+// and anchored matcher are compiled only when a prefilter hit needs them.
 // port of go/internal/compression/redact.go:redactRule
 priv struct RedactRule {
-    pattern: RedactPattern
+    label: str = ""
+    source: str = ""
+    flags: str = ""
     replacement: str = ""
-    anchored: AnchoredPattern
     required: Vec<str> = []
     fold: bool = false
     separator: bool = false
+}
+
+priv struct RedactCompiled {
+    regex: Option<cave.jsre.Regexp> = .None,
+    anchored: Option<AnchoredPattern> = .None,
 }
 
 // redactNeedle is one prefilter entry: a required literal prefix for a rule.
@@ -43,11 +50,6 @@ priv struct RedactRegexes {
 
 priv const REDACT_MAX_RULES: u64 = 16
 
-priv struct ClassifyRegexes {
-    passthrough: Vec<cave.jsre.Regexp> = []
-    verbatim: Vec<cave.jsre.Regexp> = []
-}
-
 priv struct RepetitionRegexes {
     marker: cave.jsre.Regexp
     digits: cave.jsre.Regexp
@@ -56,10 +58,12 @@ priv struct RepetitionRegexes {
 priv struct StateData {
     redaction_count: i64 = 0
     codebook: Codebook = Codebook {}
-    classify_regexes: Option<ClassifyRegexes> = .None
+    classify_passthrough: Vec<Option<cave.jsre.Regexp>> = Vec.new<Option<cave.jsre.Regexp>>()
+    classify_verbatim: Vec<Option<cave.jsre.Regexp>> = Vec.new<Option<cave.jsre.Regexp>>()
     repetition_regexes: Option<RepetitionRegexes> = .None
     signature_regexes: Option<SignatureRegexes> = .None
     redact_regexes: Option<RedactRegexes> = .None
+    redact_compiled: Vec<RedactCompiled> = Vec.new<RedactCompiled>()
 }
 
 pub shareable service State default State.Live {
@@ -87,6 +91,9 @@ pub layer State.Live(): State {
         })
     }
     fn is_repetition_marker(line: str) -> bool {
+        if line.len() == 0u64 {
+            return false
+        }
         std.sync.Shared.with_mutex<StateData, bool>(cell, |mut st: StateData| {
             if st.repetition_regexes is .None {
                 st.repetition_regexes = .Some(repetition_regexes())
@@ -96,6 +103,9 @@ pub layer State.Live(): State {
         })
     }
     fn collapse_repetition(text: str, min_run: i64, mask_digits: bool) -> str {
+        if text.len() == 0u64 {
+            return text.clone()
+        }
         std.sync.Shared.with_mutex<StateData, str>(cell, |mut st: StateData| {
             if st.repetition_regexes is .None {
                 st.repetition_regexes = .Some(repetition_regexes())
@@ -166,12 +176,22 @@ pub layer State.Live(): State {
         })
     }
     fn redact_secrets(input: str) -> str {
+        if input.len() == 0u64 {
+            return input.clone()
+        }
         std.sync.Shared.with_mutex<StateData, str>(cell, |mut st: StateData| {
             if st.redact_regexes is .None {
                 st.redact_regexes = .Some(redact_regexes())
             }
+            if st.redact_compiled.len() == 0u64 {
+                let ri: u64 = 0u64
+                while ri < REDACT_MAX_RULES {
+                    st.redact_compiled.push(RedactCompiled {})
+                    ri += 1u64
+                }
+            }
             let .Some(rs) = st.redact_regexes else { return input.clone() }
-            let (out, delta) = redact_secrets_with_regexes(input, rs)
+            let (out, delta) = redact_secrets_with_regexes(input, rs, mut st.redact_compiled)
             st.redaction_count += delta
             out
         })
@@ -230,12 +250,10 @@ priv fn make_redact_rule(
     separator: bool,
 ) -> RedactRule {
     RedactRule {
-        pattern: RedactPattern {
-            label: label.clone(),
-            regex: cave.jsre.must_compile(source, flags),
-        },
+        label: label.clone(),
+        source: source.clone(),
+        flags: flags.clone(),
         replacement: replacement.clone(),
-        anchored: compile_anchored(source, flags),
         required: required.clone(),
         fold: fold,
         separator: separator,
@@ -679,8 +697,8 @@ priv fn expand_redact_template(tpl: str, src: str, cap: [i64]) -> str {
 }
 
 // apply_redact_rule_full finds all matches by running the rule's own regex.
-priv fn apply_redact_rule_full(result: str, rule: RedactRule) -> (Option<str>, bool, i64) {
-    let matches = cave.jsre.find_all_submatch_index(rule.pattern.regex, result)
+priv fn apply_redact_rule_full(result: str, rule: RedactRule, re: cave.jsre.Regexp) -> (Option<str>, bool, i64) {
+    let matches = cave.jsre.find_all_submatch_index(re, result)
     if matches.len() == 0 {
         return (.None, false, 0i64)
     }
@@ -710,22 +728,23 @@ priv fn apply_redact_rule_full(result: str, rule: RedactRule) -> (Option<str>, b
 priv fn apply_redact_rule_candidates(
     result: str,
     rule: RedactRule,
+    anchored: AnchoredPattern,
     candidates: [u64],
 ) -> (Option<str>, bool, i64) {
     let src: [u8] = result
-    let work = regex.Pike.work(rule.anchored.pike)
+    let work = regex.Pike.work(anchored.pike)
     let matches: Vec<Vec<i64>> = Vec.new<Vec<i64>>()
     let last_end: i64 = 0
     for pos in candidates {
         if pos.to_i64() < last_end {
             continue
         }
-        match regex.captures_bytes(rule.anchored.pike, mut work, src[pos..], 0u64) {
+        match regex.captures_bytes(anchored.pike, mut work, src[pos..], 0u64) {
             .Some(cap) => {
                 match cap.group(0) {
                     .Some((lo, _)) => {
                         if lo == 0u64 {
-                            let indices = capture_indices_offset(cap, rule.anchored.num_subexp, pos)
+                            let indices = capture_indices_offset(cap, anchored.num_subexp, pos)
                             matches.push(indices)
                             last_end = pos.to_i64() + cap.group(0).unwrap_or((0u64, 0u64)).1.to_i64()
                         }
@@ -759,7 +778,11 @@ priv fn apply_redact_rule_candidates(
     (.Some(text), changed, count)
 }
 
-priv fn redact_secrets_with_regexes(input: str, rs: RedactRegexes) -> (str, i64) {
+priv fn redact_secrets_with_regexes(
+    input: str,
+    rs: RedactRegexes,
+    mut compiled: Vec<RedactCompiled>,
+) -> (str, i64) {
     let result = input.clone()
     let earliest: Vec<i64> = Vec.with_capacity<i64>(REDACT_MAX_RULES)
     let candidates: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(REDACT_MAX_RULES)
@@ -793,9 +816,21 @@ priv fn redact_secrets_with_regexes(input: str, rs: RedactRegexes) -> (str, i64)
 
         let use_candidates = rule.required.len() > 0 && !(rule.fold && non_ascii)
         let outcome: (Option<str>, bool, i64) = if use_candidates {
-            apply_redact_rule_candidates(result, rule, candidates[rule_index].view_of())
+            if compiled[rule_index].anchored is .None {
+                compiled[rule_index].anchored = .Some(compile_anchored(rule.source, rule.flags))
+            }
+            match compiled[rule_index].anchored {
+                .Some(anchored) => apply_redact_rule_candidates(result, rule, anchored, candidates[rule_index].view_of()),
+                .None => (.None, false, 0i64),
+            }
         } else {
-            apply_redact_rule_full(result, rule)
+            if compiled[rule_index].regex is .None {
+                compiled[rule_index].regex = .Some(cave.jsre.must_compile(rule.source, rule.flags))
+            }
+            match compiled[rule_index].regex {
+                .Some(re) => apply_redact_rule_full(result, rule, re),
+                .None => (.None, false, 0i64),
+            }
         }
         let (new_text, changed, delta) = outcome
         total_count += delta
