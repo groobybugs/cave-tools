@@ -368,9 +368,8 @@ func TestDeterministicParity(t *testing.T) {
 	}
 }
 
-// Known difference: when a chunk replaces the last blank line and the next one
-// only adds lines, Go applies the second one first and then overwrites part of
-// it, so an added line is lost without an error. Blood keeps every line.
+// When a chunk replaces the last blank line and the next one only adds lines,
+// both start at overlapping positions; every added line must survive.
 func TestAppendAfterLastBlankLineKeepsEveryLine(t *testing.T) {
 	probe := startProbe(t)
 	goDir, bloodDir := t.TempDir(), t.TempDir()
@@ -391,7 +390,7 @@ func TestAppendAfterLastBlankLineKeepsEveryLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []struct{ dir, content string }{
-		{goDir, "a\nB\nC\ntail2\n"},
+		{goDir, "a\nB\nC\ntail1\ntail2\n"},
 		{bloodDir, "a\nB\nC\ntail1\ntail2\n"},
 	} {
 		got, err := os.ReadFile(filepath.Join(want.dir, "ov.txt"))
