@@ -401,7 +401,7 @@ fn dp_call_outcome_json(
     partial: cave.runtime.CallContext,
     env_omitted: bool,
     variant: str,
-) -> str needs {
+) -> str needs { cave.runtime.ProgressState, cave.runtime.Posix,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
     cave.compression.StatsState,
@@ -470,7 +470,7 @@ fn dp_call_outcome_json(
     dp_finish_obj(move ob)
 }
 
-fn dp_call_tool_op(a: std.json.Value) -> str needs {
+fn dp_call_tool_op(a: std.json.Value) -> str needs { cave.runtime.ProgressState, cave.runtime.Posix,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
     cave.compression.StatsState,
@@ -794,7 +794,7 @@ fn dp_seed_jobs_op(a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env, st
     }
 }
 
-fn dp_parallel_one(w: std.json.Value, wid: u64) -> std.json.Value needs {
+fn dp_parallel_one(w: std.json.Value, wid: u64) -> std.json.Value needs { cave.runtime.ProgressState, cave.runtime.Posix,
     std.tasks.Tasks,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
@@ -834,7 +834,7 @@ fn dp_parallel_one(w: std.json.Value, wid: u64) -> std.json.Value needs {
 }
 
 // dp_parallel_16 runs 16 scoped fork workers with root Env.Snapshot in scope.
-fn dp_parallel_16(a: std.json.Value) -> str needs {
+fn dp_parallel_16(a: std.json.Value) -> str needs { cave.runtime.ProgressState, cave.runtime.Posix,
     std.tasks.Tasks,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
@@ -902,7 +902,7 @@ fn dp_parallel_16(a: std.json.Value) -> str needs {
 }
 
 // dp_bench times pure and public entry points in-process (no IPC/JSON encode in timed loop).
-fn dp_bench_one(kind: str, text: str, size: u64, iters: u64, partial: cave.runtime.CallContext, name: str, obj_args: std.json.Value) -> (u64, u64) needs {
+fn dp_bench_one(kind: str, text: str, size: u64, iters: u64, partial: cave.runtime.CallContext, name: str, obj_args: std.json.Value) -> (u64, u64) needs { cave.runtime.ProgressState, cave.runtime.Posix,
     std.sys.Clock,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
@@ -1060,7 +1060,7 @@ fn dp_bench_one(kind: str, text: str, size: u64, iters: u64, partial: cave.runti
     (dt, acc)
 }
 
-fn dp_bench_op(a: std.json.Value) -> str needs {
+fn dp_bench_op(a: std.json.Value) -> str needs { cave.runtime.ProgressState, cave.runtime.Posix,
     std.sys.Clock,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
@@ -1131,7 +1131,7 @@ fn dp_resolve_ctx_payload(p: cave.runtime.CallContext, env_omitted: bool) -> str
     dp_finish_obj(move ob)
 }
 
-fn dp_handle_inner(fn_name: str, a: std.json.Value) -> str needs {
+fn dp_handle_inner(fn_name: str, a: std.json.Value) -> str needs { cave.runtime.ProgressState, cave.runtime.Posix,
     std.tasks.Tasks,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
@@ -1316,7 +1316,7 @@ fn dp_handle_inner(fn_name: str, a: std.json.Value) -> str needs {
     dp_err_envelope("unknown probe fn: ${fn_name}")
 }
 
-pub fn dispatch_probe_main() -> u8 needs {
+pub fn dispatch_probe_main() -> u8 needs { cave.runtime.ProgressState, cave.runtime.Posix,
     std.tasks.Tasks,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
@@ -1394,7 +1394,7 @@ pub fn dispatch_probe_main() -> u8 needs {
     0u8
 }
 
-fn dp_dispatch_line(line: str) -> str needs {
+fn dp_dispatch_line(line: str) -> str needs { cave.runtime.ProgressState, cave.runtime.Posix,
     std.tasks.Tasks,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,

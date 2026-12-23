@@ -1,7 +1,7 @@
 namespace dispatch_probe
 
 pub fn main() -> u8
-    needs {
+    needs { cave.runtime.ProgressState, cave.runtime.Posix,
         std.tasks.Tasks,
         cave.tools.bash.BashRegex,
         cave.tools.bashstatus.Regexes,

@@ -334,7 +334,7 @@ fn run_tool_handle(
     name: str,
     ctx: cave.runtime.CallContext,
     args: std.json.Value,
-) -> cave.types.ToolResult needs {
+) -> cave.types.ToolResult needs { cave.runtime.Posix, cave.runtime.ProgressState,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
     cave.compression.StatsState,
@@ -467,7 +467,7 @@ pub fn call_tool(
     args: std.json.Value,
     state: ArgsState,
     partial: cave.runtime.CallContext,
-) -> cave.types.ToolResult needs {
+) -> cave.types.ToolResult needs { cave.runtime.ProgressState, cave.runtime.Posix,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
     cave.compression.StatsState,
@@ -503,7 +503,7 @@ pub fn call_tool_with_env_state(
     state: ArgsState,
     partial: cave.runtime.CallContext,
     env_omitted: bool,
-) -> cave.types.ToolResult needs {
+) -> cave.types.ToolResult needs { cave.runtime.ProgressState, cave.runtime.Posix,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
     cave.compression.StatsState,
@@ -537,7 +537,7 @@ pub fn call_tool_go(
     args: std.json.Value,
     partial: cave.runtime.CallContext,
     state: ArgsState,
-) -> cave.types.ToolResult needs {
+) -> cave.types.ToolResult needs { cave.runtime.ProgressState, cave.runtime.Posix,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
     cave.compression.StatsState,
@@ -571,7 +571,7 @@ pub fn call_tool_default(
     name: str,
     args: std.json.Value,
     partial: cave.runtime.CallContext,
-) -> cave.types.ToolResult needs {
+) -> cave.types.ToolResult needs { cave.runtime.ProgressState, cave.runtime.Posix,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
     cave.compression.StatsState,
@@ -606,7 +606,7 @@ fn call_tool_inner(
     partial: cave.runtime.CallContext,
     state: ArgsState,
     env_omitted: bool,
-) -> cave.types.ToolResult needs {
+) -> cave.types.ToolResult needs { cave.runtime.ProgressState, cave.runtime.Posix,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
     cave.compression.StatsState,

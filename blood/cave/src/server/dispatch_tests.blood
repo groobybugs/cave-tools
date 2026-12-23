@@ -81,7 +81,7 @@ test "dispatch schema_property_names declaration order and js_string" {
 }
 
 test "dispatch call_tool session namespacing errors and save_pending_stats" {
-    provide {
+    provide { cave.runtime.ProgressState.Live, cave.runtime.Posix,
         std.sys.SystemFs,
         std.sys.FsSys,
         std.sys.Clock.Live,
@@ -218,7 +218,7 @@ priv fn disp_test_partial(cwd: str, session_id: str, env: Map<str, str>) -> cave
     }
 }
 
-fn disp_parallel_worker(w: view std.json.Value, wid: u64) -> (u64, str) needs {
+fn disp_parallel_worker(w: view std.json.Value, wid: u64) -> (u64, str) needs { cave.runtime.ProgressState, cave.runtime.Posix,
     std.tasks.Tasks,
     cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes,
@@ -287,7 +287,7 @@ fn disp_parallel_worker(w: view std.json.Value, wid: u64) -> (u64, str) needs {
 // Workers call only non-stats-dirtying paths with CAVE_TOOLS_ERROR_LOG=0 in partial.env,
 // so save_pending_stats flushes zero dirty buckets and never touches real disk data.
 test "dispatch call_tool inside scope fork 16 workers with Env.Snapshot" {
-    provide {
+    provide { cave.runtime.ProgressState.Live, cave.runtime.Posix,
         std.sys.SystemFs,
         std.sys.FsSys,
         std.sys.Clock.Live,
