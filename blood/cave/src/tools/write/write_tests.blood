@@ -1,0 +1,92 @@
+namespace cave.tools.write
+
+priv fn wr_test_text(r: cave.types.ToolResult) -> str {
+    match r.content[0] {
+        cave.types.Content.Text(t) => t.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn wr_test_args(path: str, content: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("file_path", std.json.Value.Str { value: path.clone() })
+    obj.push("content", std.json.Value.Str { value: content.clone() })
+    obj.finish()
+}
+
+test "write definition and basic file writes" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+        let dir = std.r#test.TempDir.with_prefix("write-test")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = cave.runtime.CallContext { cwd: base.clone(), has_call: true }
+        assert definition().name == "cave__write"
+
+        let path = "${base}/out.txt"
+        let r1 = handle(ctx, wr_test_args(path, "hello world"))?
+        assert !r1.is_error
+        assert wr_test_text(r1).contains("Wrote 11 chars")
+        assert wr_test_text(r1).contains("created new file")
+        assert std.sys.Fs.read_text(path)? == "hello world"
+
+        let r2 = handle(ctx, wr_test_args(path, "replaced"))?
+        assert wr_test_text(r2).contains("overwrote existing file")
+        assert std.sys.Fs.read_text(path)? == "replaced"
+
+        let missing = handle(ctx, std.json.Value.Null)?
+        assert missing.is_error
+        assert wr_test_text(missing).contains("file_path` is required")
+
+        let no_content = std.json.object()
+        no_content.push("file_path", std.json.Value.Str { value: path })
+        let r3 = handle(ctx, no_content.finish())?
+        assert r3.is_error
+        assert wr_test_text(r3).contains("cave__invalidate")
+
+        let r4 = handle(ctx, wr_test_args("${base}/emoji.txt", "😀"))?
+        assert wr_test_text(r4).contains("Wrote 2 chars")
+
+        let nested = "${base}/nested/deep.txt"
+        let r5 = handle(ctx, wr_test_args(nested, "nested"))?
+        assert !r5.is_error
+        assert std.sys.Fs.read_text(nested)? == "nested"
+    }
+}
+
+test "write truncate, bom, symlink and mode preservation" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+        let dir = std.r#test.TempDir.with_prefix("write-edge")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = cave.runtime.CallContext { cwd: base.clone(), has_call: true }
+        let trunc = "${base}/trunc.txt"
+        std.sys.Fs.write(trunc, std.bytes.of_str("emptied"))?
+        let obj = std.json.object()
+        obj.push("file_path", std.json.Value.Str { value: trunc.clone() })
+        obj.push("truncate", std.json.Value.Bool { value: true })
+        let r = handle(ctx, obj.finish())?
+        assert !r.is_error
+        assert wr_test_text(r).contains("Truncated")
+        assert std.sys.Fs.read_text(trunc)? == ""
+
+        let bom = "${base}/bom.txt"
+        std.sys.Fs.write(bom, std.bytes.of_str("\u{feff}before"))?
+        let _ = handle(ctx, wr_test_args(bom, "after"))?
+        assert std.sys.Fs.read_text(bom)? == "\u{feff}after"
+
+        let target = "${base}/target.txt"
+        let link = "${base}/link.txt"
+        std.sys.Fs.write(target, std.bytes.of_str("old"))?
+        std.sys.Fs.symlink("target.txt", link)?
+        let _ = handle(ctx, wr_test_args(link, "new"))?
+        assert std.sys.Fs.read_text(target)? == "new"
+        let info = std.sys.Fs.lstat(link)?
+        assert info.kind is std.sys.FileKind.Symlink
+
+        let dir_target = "${base}/blocked"
+        std.sys.Fs.create_dir(dir_target)?
+        let blocked = handle(ctx, wr_test_args(dir_target, "x"))?
+        assert blocked.is_error
+        assert wr_test_text(blocked).starts_with("Error: cannot write ")
+    }
+}

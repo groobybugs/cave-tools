@@ -1,0 +1,145 @@
+namespace cave.tools.applypatch
+
+priv fn ap_test_text(r: cave.types.ToolResult) -> str {
+    match r.content[0] {
+        cave.types.Content.Text(t) => t.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn ap_test_ctx(base: str) -> cave.runtime.CallContext {
+    cave.runtime.CallContext { cwd: base.clone(), has_call: true }
+}
+
+priv fn ap_test_patch_handle(ctx: cave.runtime.CallContext, patch_text: str) -> cave.types.ToolResult needs { cave.runtime.FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    let obj = std.json.object()
+    obj.push("patchText", std.json.Value.Str { value: patch_text.clone() })
+    handle(ctx, obj.finish()) ?? cave.types.ToolResult { content: [] }
+}
+
+priv fn ap_test_write(base: str, name: str, content: str) -> str needs { std.sys.Fs } {
+    let path = "${base}/${name}"
+    let parent = std.path.relative(base, path)
+    let _ = parent
+    std.sys.Fs.write(path, std.bytes.of_str(content)) ?? ()
+    path
+}
+
+test "apply_patch add update delete move and heredoc" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+        let dir = std.r#test.TempDir.with_prefix("patch-basic")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = ap_test_ctx(base)
+        assert definition().name == "cave__apply_patch"
+
+        let add = "${base}/added.txt"
+        let r1 = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Add File: ${add}\n+one\n+two\n*** End Patch")
+        assert !r1.is_error
+        assert ap_test_text(r1).contains("A ")
+        assert std.sys.Fs.read_text(add)? == "one\ntwo\n"
+
+        let r2 = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Update File: ${add}\n@@\n-one\n+ONE\n two\n*** End Patch")
+        assert !r2.is_error
+        assert std.sys.Fs.read_text(add)? == "ONE\ntwo\n"
+
+        let move_src = ap_test_write(base, "movable.txt", "\u{feff}old\n")
+        let move_dst = "${base}/moved/dst.txt"
+        let r3 = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Update File: ${move_src}\n*** Move to: ${move_dst}\n@@\n-old\n+new\n*** End Patch")
+        assert !r3.is_error
+        assert ap_test_text(r3).contains("M ")
+        assert std.sys.Fs.read_text(move_dst)? == "\u{feff}new\n"
+        let src_read: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(move_src)?) } catch { e => .Err(e) }
+        assert src_read is .Err
+
+        let r4 = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Delete File: ${add}\n*** End Patch")
+        assert !r4.is_error
+        let add_read: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(add)?) } catch { e => .Err(e) }
+        assert add_read is .Err
+
+        let hf = "${base}/heredoc.txt"
+        let r5 = ap_test_patch_handle(ctx, "cat <<'EOF'\n*** Begin Patch\n*** Add File: ${hf}\n+heredoc\n*** End Patch\nEOF")
+        assert !r5.is_error
+        assert std.sys.Fs.read_text(hf)? == "heredoc\n"
+
+        let unicode_file = ap_test_write(base, "unicode.txt", "He said “hello”\nsome—dash\nend\n")
+        let r6 = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Update File: ${unicode_file}\n@@\n-He said \"hello\"\n+He said \"hi\"\n*** End Patch")
+        assert !r6.is_error
+        assert std.sys.Fs.read_text(unicode_file)? == "He said \"hi\"\nsome—dash\nend\n"
+    }
+}
+
+test "apply_patch verification, copy fails and helpers" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+        let dir = std.r#test.TempDir.with_prefix("patch-verify")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = ap_test_ctx(base)
+        let missing = "${base}/missing.txt"
+        let r1 = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Update File: ${missing}\n@@\n-a\n+b\n*** End Patch")
+        assert r1.is_error
+        assert ap_test_text(r1).contains("apply_patch verification failed: Failed to read file to update")
+
+        let r2 = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Delete File: ${missing}\n*** End Patch")
+        assert r2.is_error
+        assert ap_test_text(r2).contains("Failed to read file for deletion")
+
+        let r3 = ap_test_patch_handle(ctx, "*** Begin Patch\n*** End Patch")
+        assert r3.is_error
+        assert ap_test_text(r3) == "Error: patch rejected: empty patch"
+
+        let r4 = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Frobnicate File: foo\n*** End Patch")
+        assert r4.is_error
+        assert ap_test_text(r4).contains("apply_patch verification failed")
+
+        let target = ap_test_write(base, "atomic.txt", "line1\nline2\n")
+        let add = "${base}/created.txt"
+        let r5 = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Add File: ${add}\n+hello\n*** Update File: ${missing}\n@@\n-old\n+new\n*** End Patch")
+        assert r5.is_error
+        assert std.sys.Fs.read_text(target)? == "line1\nline2\n"
+        let created_read: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(add)?) } catch { e => .Err(e) }
+        assert created_read is .Err
+
+        let self_file = ap_test_write(base, "self.txt", "stay\n")
+        let r6 = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Update File: ${self_file}\n*** Move to: ${self_file}\n@@\n-stay\n+changed\n*** End Patch")
+        assert r6.is_error
+        assert ap_test_text(r6).contains("Move source and destination resolve to same path")
+        assert std.sys.Fs.read_text(self_file)? == "stay\n"
+
+        assert ap_normalize_unicode("‘’‚‛“”„‟‐‑‒–—―…\u{a0}") == "''''\"\"\"\"------... "
+        assert ap_strip_heredoc("cat <<'EOF'\nbody\nEOF") == "body"
+        assert ap_strip_heredoc("<<EOF\nline1\nline2\nEOF  \n") == "line1\nline2"
+        assert ap_strip_heredoc("<<EOF body\nEOF") == "<<EOF body\nEOF"
+        let lines = ["alpha   ", "beta\t", "gamma"]
+        assert ap_seek_sequence(lines, ["alpha", "beta"], 0, false) == 0
+        assert ap_seek_sequence(lines, ["beta", "gamma"], 0, false) == 1
+        assert ap_seek_sequence(lines, ["gamma"], 0, true) == 2
+        assert ap_seek_sequence(lines, ["nope"], 0, false) == -1
+        assert ap_seek_sequence(lines, [], 0, false) == -1
+    }
+}
+
+test "apply_patch stale hardlink and match tiers" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+        let dir = std.r#test.TempDir.with_prefix("patch-stale")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = ap_test_ctx(base)
+        let a = ap_test_write(base, "hard-a.txt", "old\n")
+        let b = "${base}/hard-b.txt"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(a), std.path.OsPath.from_str(b))?
+        let r = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Update File: ${a}\n@@\n-old\n+NEW\n*** Update File: ${b}\n@@\n-old\n+OTHER\n*** End Patch")
+        assert r.is_error
+        assert ap_test_text(r).contains("File changed after it was read")
+
+        let eof = ap_test_write(base, "tail.txt", "alpha\nlast\n")
+        let re = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Update File: ${eof}\n@@\n-last\n+end\n*** End of File\n*** End Patch")
+        assert !re.is_error
+        assert std.sys.Fs.read_text(eof)? == "alpha\nend\n"
+
+        let ctxfile = ap_test_write(base, "ctx.txt", "fn a\nx=10\ny=2\nfn b\nx=10\ny=20\n")
+        let rc = ap_test_patch_handle(ctx, "*** Begin Patch\n*** Update File: ${ctxfile}\n@@ fn b\n-x=10\n+x=11\n*** End Patch")
+        assert !rc.is_error
+        assert std.sys.Fs.read_text(ctxfile)? == "fn a\nx=10\ny=2\nfn b\nx=11\ny=20\n"
+    }
+}

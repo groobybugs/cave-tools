@@ -1,0 +1,15 @@
+namespace cave.probes.mutate
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, cave.runtime.FileMutation } {
+    provide {
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.tasks.PoolTasks,
+        cave.runtime.FileMutation.Live,
+    } {
+        return cave.tools.mutate_probe.mutate_probe_main()
+    }
+}
