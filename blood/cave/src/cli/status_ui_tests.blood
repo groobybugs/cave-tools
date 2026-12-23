@@ -25,13 +25,13 @@ fn status_sample() -> StatusRenderInput {
         last_update: 0,
         has_data: true,
         budgets: [
-            BudgetEntry { name: "bash", value: Budget { max_lines: 200.0, head_lines: 80.0, tail_lines: 40.0 } },
-            BudgetEntry { name: "read", value: Budget { max_lines: 200.0, head_lines: 80.0, tail_lines: 40.0 } },
+            cave.statusline.BudgetEntry { name: "bash", value: cave.statusline.Budget { max_lines: 200.0, head_lines: 80.0, tail_lines: 40.0 } },
+            cave.statusline.BudgetEntry { name: "read", value: cave.statusline.Budget { max_lines: 200.0, head_lines: 80.0, tail_lines: 40.0 } },
         ],
         by_tool: [
-            ToolBreakdown { name: "bash", calls: 40, raw_chars: 1000000, saved_chars: 620000 },
-            ToolBreakdown { name: "read", calls: 55, raw_chars: 800000, saved_chars: 300000 },
-            ToolBreakdown { name: "longtoolname", calls: 3, raw_chars: 100, saved_chars: 50 },
+            cave.statusline.ToolBreakdown { name: "bash", calls: 40, raw_chars: 1000000, saved_chars: 620000 },
+            cave.statusline.ToolBreakdown { name: "read", calls: 55, raw_chars: 800000, saved_chars: 300000 },
+            cave.statusline.ToolBreakdown { name: "longtoolname", calls: 3, raw_chars: 100, saved_chars: 50 },
         ],
         rtk_gain: .Some(RtkGainSummary {
             total_commands: 10362,
@@ -50,7 +50,7 @@ fn empty_status_sample() -> StatusRenderInput {
         rtk_available: false,
         last_update: 0,
         has_data: false,
-        budgets: [BudgetEntry { name: "bash", value: Budget { max_lines: 200.0, head_lines: 80.0, tail_lines: 40.0 } }],
+        budgets: [cave.statusline.BudgetEntry { name: "bash", value: cave.statusline.Budget { max_lines: 200.0, head_lines: 80.0, tail_lines: 40.0 } }],
     }
 }
 

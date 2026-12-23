@@ -1,0 +1,38 @@
+namespace cave.cli
+
+// Proof that the remaining CliHost seam can hold a real implementation:
+// CliHost.RealTools (src/cli/real_tools.blood) runs the merged read and bash
+// tools through the CLI.
+
+test "CliHost holds the real read and bash tools" {
+    provide {
+        std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix,
+        CliRx.Live, CliHost.RealTools,
+        cave.compression.StatsState.Live, cave.compression.StatsRegex.Live,
+        cave.compression.State.Live, cave.compression.StructuredState.Live,
+        cave.compression.Snapshots.Live, cave.runtime.ReadRegistry.Live,
+        cave.runtime.CancelState.Live, cave.tools.bash.BashRegex.Live,
+        cave.tools.bashstatus.Regexes.Live, cave.web.WebRx.Live, cave.runtime.FileMutation.Live, cave.runtime.JobPids.Live, cave.storage.StorageState.Live,
+        cave.runtime.ToolErrorsState.Live,
+    } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let dir = std.r#test.TempDir.with_prefix("cli-seam")?
+            defer std.r#test.TempDir.close(move dir)?
+            let base = dir.path()
+            std.sys.Env.Test.set("HOME", base.clone())
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", std.path.join(base.clone(), "data"))
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", std.path.join(base.clone(), "claude"))
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            let file = std.path.join(base.clone(), "note.txt")
+            std.sys.write_text(file.clone(), "alpha\nbeta\n")?
+            let ctx = cave.runtime.background_context()
+            let code = run_tool_command(ctx, .Some("read"), [file.clone()])
+            assert code == 0i64
+            assert std.text.contains(std.sys.Stdio.Capture.stdout_text() ?? "", "alpha")
+            std.sys.Stdio.Capture.clear_stdout()
+            let bash_code = run_tool_command(ctx, .Some("bash"), ["echo seam-ok"])
+            assert bash_code == 0i64
+            assert std.text.contains(std.sys.Stdio.Capture.stdout_text() ?? "", "seam-ok")
+        }
+    }
+}

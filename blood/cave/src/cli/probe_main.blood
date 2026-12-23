@@ -60,12 +60,11 @@ priv fn run_output_json(code: i64, out: str, err: str) -> str {
     "{\"code\":${json_i64(code)},\"stdout\":${json_quote(out)},\"stderr\":${json_quote(err)}}"
 }
 
-priv fn capture_output_json(stdin: str, fixture: view std.json.Value, argv: Vec<str>, version: str) -> str needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+priv fn capture_output_json(stdin: str, fixture: view std.json.Value, argv: Vec<str>, version: str) -> str needs { cave.compression.StructuredState, cave.compression.StatsRegex, cave.tools.bash.BashRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
     let code: i64 = 0
     let out = ""
     let err = ""
     provide { std.sys.Stdio.Capture } {
-        apply_env(fixture)
         CliFixtures.reset()
         apply_fixture(fixture)
         std.sys.Stdio.Capture.feed_text(stdin)
@@ -74,28 +73,6 @@ priv fn capture_output_json(stdin: str, fixture: view std.json.Value, argv: Vec<
         err = std.sys.Stdio.Capture.stderr_text() ?? ""
     }
     run_output_json(code, out, err)
-}
-
-priv fn apply_env(fixture: view std.json.Value) needs { std.sys.Env.TestControl } {
-    match fixture.get_view("env") {
-        .Some(env) => apply_env_object(env),
-        .None => (),
-    }
-}
-
-priv fn apply_env_object(env: view std.json.Value) needs { std.sys.Env.TestControl } {
-    match env {
-        .Object { keys, values } => {
-            for i in 0..keys.len() {
-                match values[i] {
-                    .Str { value } => std.sys.Env.Test.set(keys[i], value),
-                    .Null => std.sys.Env.Test.unset(keys[i]),
-                    _ => (),
-                }
-            }
-        },
-        _ => (),
-    }
 }
 
 priv fn apply_fixture(fixture: view std.json.Value) needs { CliFixtures } {
@@ -126,7 +103,7 @@ priv fn apply_fixture(fixture: view std.json.Value) needs { CliFixtures } {
 }
 
 // run_probe_op runs one probe request. Ok(raw JSON) or Err(message).
-pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, str> needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, str> needs { std.sys.Env.TestControl, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
     match args.get_view("env") {
         .Some(env) => apply_env_object(env),
         .None => (),
@@ -263,13 +240,10 @@ pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, 
         return .Ok(json_quote(render_status_cli(input)))
     }
     if fn_name == "js_to_fixed" {
-        return .Ok(json_quote(CliHost.js_to_fixed(arg_f64(args, "x"), arg_i64(args, "digits", 0))))
+        return .Ok(json_quote(cave.statusline.js_to_fixed(arg_f64(args, "x"), arg_i64(args, "digits", 0))))
     }
     if fn_name == "js_math_round" {
-        return .Ok(json_i64(CliHost.js_math_round(arg_f64(args, "value"))))
-    }
-    if fn_name == "probe_js_to_fixed" {
-        return .Ok(json_quote(probe_js_to_fixed(arg_f64(args, "x"), arg_i64(args, "digits", 0))))
+        return .Ok(json_i64(cave.statusline.js_math_round(arg_f64(args, "value"))))
     }
     if fn_name == "go_format_g" {
         return .Ok(json_quote(go_format_g(arg_f64(args, "x"))))
@@ -365,7 +339,8 @@ pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, 
         let out = ""
         let err = ""
         provide { std.sys.Stdio.Capture } {
-            apply_env(field_or(args, "fixture", std.json.Value.Null))
+            apply_fixture_env(field_or(args, "fixture", std.json.Value.Null))
+
             code = run_bins_command(cave.runtime.background_context())
             out = std.sys.Stdio.Capture.stdout_text() ?? ""
             err = std.sys.Stdio.Capture.stderr_text() ?? ""
@@ -378,7 +353,6 @@ pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, 
         let out = ""
         let err = ""
         provide { std.sys.Stdio.Capture } {
-            apply_env(args)
             apply_fixture(args)
             try {
                 seed_jobs(args)?
@@ -399,8 +373,8 @@ pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, 
         let out = ""
         let err = ""
         provide { std.sys.Stdio.Capture } {
-            apply_env(fixture)
-            CliFixtures.reset()
+            apply_fixture_env(fixture)
+                CliFixtures.reset()
             apply_fixture(fixture)
             std.sys.Stdio.Capture.feed_text(stdin)
             code = run_filter_command(cave.runtime.background_context(), argv)
@@ -416,8 +390,8 @@ pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, 
         let out = ""
         let err = ""
         provide { std.sys.Stdio.Capture } {
-            apply_env(fixture)
-            CliFixtures.reset()
+            apply_fixture_env(fixture)
+                CliFixtures.reset()
             apply_fixture(fixture)
             code = run_daemon_command(cave.runtime.background_context(), argv)
             out = std.sys.Stdio.Capture.stdout_text() ?? ""
@@ -432,8 +406,8 @@ pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, 
         let out = ""
         let err = ""
         provide { std.sys.Stdio.Capture } {
-            apply_env(fixture)
-            CliFixtures.reset()
+            apply_fixture_env(fixture)
+                CliFixtures.reset()
             apply_fixture(fixture)
             code = run_status_command(argv)
             out = std.sys.Stdio.Capture.stdout_text() ?? ""
@@ -450,8 +424,8 @@ pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, 
         let out = ""
         let err = ""
         provide { std.sys.Stdio.Capture } {
-            apply_env(fixture)
-            CliFixtures.reset()
+            apply_fixture_env(fixture)
+                CliFixtures.reset()
             apply_fixture(fixture)
             std.sys.Stdio.Capture.feed_text(stdin)
             code = run_tool_command(cave.runtime.background_context(), short, argv)
@@ -467,8 +441,8 @@ pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, 
         let out = ""
         let err = ""
         provide { std.sys.Stdio.Capture } {
-            apply_env(fixture)
-            CliFixtures.reset()
+            apply_fixture_env(fixture)
+                CliFixtures.reset()
             apply_fixture(fixture)
             code = run_help_command(short)
             out = std.sys.Stdio.Capture.stdout_text() ?? ""
@@ -483,8 +457,8 @@ pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, 
         let out = ""
         let err = ""
         provide { std.sys.Stdio.Capture } {
-            apply_env(fixture)
-            CliFixtures.reset()
+            apply_fixture_env(fixture)
+                CliFixtures.reset()
             apply_fixture(fixture)
             code = run_raw_command(cave.runtime.background_context(), argv)
             out = std.sys.Stdio.Capture.stdout_text() ?? ""
@@ -582,9 +556,9 @@ pub fn status_render_from_json(v: view std.json.Value) -> StatusRenderInput {
             .List { items } => {
                 for i in 0..items.len() {
                     let entry = items[i]
-                    input.budgets.push(BudgetEntry {
+                    input.budgets.push(cave.statusline.BudgetEntry {
                         name: str_field(entry, "name", ""),
-                        value: Budget {
+                        value: cave.statusline.Budget {
                             max_lines: f64_field(entry, "maxLines"),
                             head_lines: f64_field(entry, "headLines"),
                             tail_lines: f64_field(entry, "tailLines"),
@@ -601,7 +575,7 @@ pub fn status_render_from_json(v: view std.json.Value) -> StatusRenderInput {
             .List { items } => {
                 for i in 0..items.len() {
                     let tool = items[i]
-                    input.by_tool.push(ToolBreakdown {
+                    input.by_tool.push(cave.statusline.ToolBreakdown {
                         name: str_field(tool, "name", ""),
                         calls: i64_field(tool, "calls", 0),
                         raw_chars: i64_field(tool, "rawChars", 0),
@@ -645,7 +619,7 @@ priv fn find_newline(bytes: [u8], start: u64) -> (bool, u64) {
     (false, bytes.len())
 }
 
-priv fn handle_request(line: str) -> str needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+priv fn handle_request(line: str) -> str needs { std.sys.Env.TestControl, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
     let req = std.json.Value.parse(line) ?? std.json.Value.Null
     if !req.is_object() {
         return result_err("invalid JSON request")
@@ -658,7 +632,7 @@ priv fn handle_request(line: str) -> str needs { cave.runtime.Posix, std.sys.Std
     }
 }
 
-pub fn cli_probe_main() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+pub fn cli_probe_main() -> u8 needs { std.sys.Env.TestControl, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
     let inbuf = std.bytes.Bytes.new()
     let pos: u64 = 0
     let scanned: u64 = 0
@@ -712,11 +686,33 @@ pub fn cli_probe_main() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys
     0u8
 }
 
+priv fn apply_fixture_env(fixture: view std.json.Value) needs { std.sys.Env.TestControl } {
+    match fixture.get_view("env") {
+        .Some(env) => apply_env_object(env),
+        .None => (),
+    }
+}
+
+priv fn apply_env_object(env: view std.json.Value) needs { std.sys.Env.TestControl } {
+    match env {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                match values[i] {
+                    .Str { value } => std.sys.Env.Test.set(keys[i], value),
+                    .Null => std.sys.Env.Test.unset(keys[i]),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
 // ── benchmarks ───────────────────────────────────────────────────
 
 // bench_once runs one benchmark case and returns a checksum so the call is
 // not dead code.
-pub fn bench_once(case_name: str, text: str, n: i64, digits: i64) -> u64 needs { CliRx, CliHost } {
+pub fn bench_once(case_name: str, text: str, n: i64, digits: i64) -> u64 needs { CliRx } {
     if case_name == "parse_tool_schema" {
         return parse_tool_schema(text).props.len()
     }
@@ -750,13 +746,13 @@ pub fn bench_once(case_name: str, text: str, n: i64, digits: i64) -> u64 needs {
         return format_compact(n, digits).len()
     }
     if case_name == "js_to_fixed" {
-        return CliHost.js_to_fixed(n.to_f64() / 7.0, digits).len()
+        return cave.statusline.js_to_fixed(n.to_f64() / 7.0, digits).len()
     }
     if case_name == "go_format_g" {
         return go_format_g(n.to_f64() / 7.0).len()
     }
     if case_name == "js_math_round" {
-        return CliHost.js_math_round(n.to_f64() / 7.0).to_u64()
+        return cave.statusline.js_math_round(n.to_f64() / 7.0).to_u64()
     }
     if case_name == "js_number_to_string" {
         return js_number_to_string(n.to_f64() / 7.0).len()
@@ -782,7 +778,7 @@ pub fn bench_once(case_name: str, text: str, n: i64, digits: i64) -> u64 needs {
 }
 
 // bench_run times iterations of one case and returns elapsed nanoseconds.
-pub fn bench_run(case_name: str, text: str, n: i64, digits: i64, iterations: i64) -> i64 needs { CliRx, CliHost, std.sys.Env, std.sys.Clock } {
+pub fn bench_run(case_name: str, text: str, n: i64, digits: i64, iterations: i64) -> i64 needs { CliRx, std.sys.Clock } {
     let checksum: u64 = 0u64
     let start = std.sys.Clock.now()
     for _ in 0..iterations {

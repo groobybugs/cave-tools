@@ -1220,7 +1220,7 @@ pub fn js_int_value(value: std.json.Value) -> i64 {
 // ── commands ────────────────────────────────────────────────────────
 
 // run_tool_command runs one MCP tool in-process (or through the daemon).
-pub fn run_tool_command(ctx: cave.runtime.CallContext, short: Option<str>, argv: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.FsSys, cave.runtime.ToolErrorsState, cave.compression.StatsState, CliHost, CliRx } {
+pub fn run_tool_command(ctx: cave.runtime.CallContext, short: Option<str>, argv: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.FsSys, cave.runtime.ToolErrorsState, cave.compression.StatsState, cave.tools.bash.BashRegex, CliHost, CliRx } {
     cave.compression.suppress_subagent_env_log()
     let short_name = match short {
         .Some(s) => s.clone(),
@@ -1392,7 +1392,7 @@ pub fn run_help_command(short: Option<str>) -> i64 needs { std.sys.Stdio, std.sy
 
 // run_raw_command ports `cave-tools raw [--] <command...>`: one arg runs
 // verbatim as shell, several are quoted individually.
-pub fn run_raw_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.FsSys, std.sys.Clock, std.sys.Fs, cave.runtime.ToolErrorsState, CliHost, CliRx } {
+pub fn run_raw_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.FsSys, std.sys.Clock, std.sys.Fs, cave.runtime.ToolErrorsState, cave.tools.bash.BashRegex, CliHost, CliRx } {
     let rest: Vec<str> = []
     let start: u64 = if argv.len() > 0u64 && argv[0] == "--" { 1u64 } else { 0u64 }
     for i in start..argv.len() {
@@ -1417,7 +1417,7 @@ pub fn run_raw_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 nee
 // run_filter_command ports `cave-tools filter --json [--session <id>]`: reads
 // {command, stdout, stderr, exitCode?} on stdin, runs the cave__bash post-run
 // pipeline (nothing is executed), writes {stdout, stderr} JSON.
-pub fn run_filter_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Random, cave.compression.StatsState, cave.runtime.ToolErrorsState, CliHost } {
+pub fn run_filter_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 needs { cave.compression.StructuredState, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Random, cave.compression.StatsState, cave.compression.State, cave.compression.StatsRegex, cave.runtime.ToolErrorsState, CliHost } {
     cave.compression.suppress_subagent_env_log()
     let json_output = false
     let session_id = new_cli_session_id()
@@ -1506,15 +1506,14 @@ pub fn run_filter_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 
     if command.is_none() || stdout_text.is_none() {
         return finish_err("cave-tools filter: stdin must be JSON {command, stdout, stderr?, exitCode?}", 1)
     }
-    let shell_output = ShellOutput {
+    let shell_output = cave.tools.bash.ShellOutput {
         command: command ?? "",
         stdout: stdout_text ?? "",
         stderr: stderr_text,
         exit_code,
     }
-    let output = cave.runtime.run_with_context(ctx, cave.runtime.local_context(session_id), { call =>
-        CliHost.filter_shell_output(call, shell_output)
-    })
+    let call = derive_local_context(ctx, session_id)
+    let output = cave.tools.bash.filter_shell_output(call, shell_output)
     cave.compression.flush_stats()
     let encoded = std.bytes.Bytes.new()
     encoded.push_str("{\"stdout\":")
@@ -1525,36 +1524,9 @@ pub fn run_filter_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 
     finish_out(std.text.from_utf8_lossy(encoded.view_of()), 0)
 }
 
-// js_stringify_str is JSON.stringify for one string: quote, backslash, the
-// short control escapes, \u00xx for other controls; everything else verbatim
-// (no HTML escaping, U+2028/U+2029 stay raw).
+// js_stringify_str is the CLI's JSON string encoder: Go's encoder with
+// SetEscapeHTML(false), which also escapes U+2028/U+2029.
 pub fn js_stringify_str(mut out: std.bytes.Bytes, s: str) {
-    out.push_str("\"")
-    for cp in s.chars() {
-        if cp == 34u32 {
-            out.push_str("\\\"")
-        } else if cp == 92u32 {
-            out.push_str("\\\\")
-        } else if cp == 8u32 {
-            out.push_str("\\b")
-        } else if cp == 9u32 {
-            out.push_str("\\t")
-        } else if cp == 10u32 {
-            out.push_str("\\n")
-        } else if cp == 12u32 {
-            out.push_str("\\f")
-        } else if cp == 13u32 {
-            out.push_str("\\r")
-        } else if cp < 0x20u32 {
-            let hex = "0123456789abcdef"
-            out.push_str("\\u00")
-            out.push_byte(hex.byte((cp >> 4u32).to_u64()))
-            out.push_byte(hex.byte((cp & 15u32).to_u64()))
-        } else {
-            let encoded = ""
-            std.text.push_scalar(mut encoded, cp)
-            out.push_str(encoded)
-        }
-    }
-    out.push_str("\"")
+    cave.types.push_json_str_opts(mut out, s, false)
 }
+

@@ -226,6 +226,7 @@ func TestRunFilter(t *testing.T) {
 		{"exit-negative", []string{"--json"}, `{"command":"x","stdout":"y","exitCode":-3}`},
 		{"exit-huge", []string{"--json"}, `{"command":"x","stdout":"y","exitCode":1e30}`},
 		{"nul-in-string", []string{"--json"}, "{\"command\":\"x\",\"stdout\":\"a\\u0000b\"}"},
+		{"u2028", []string{"--json"}, "{\"command\":\"x\",\"stdout\":\"a\u2028b\u2029c\"}"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

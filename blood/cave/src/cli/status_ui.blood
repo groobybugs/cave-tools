@@ -37,8 +37,8 @@ pub struct StatusRenderInput {
     pub ended_sessions: i64 = 0,
     pub last_update: i64 = 0,
     pub has_data: bool = false,
-    pub budgets: Vec<BudgetEntry> = [],
-    pub by_tool: Vec<ToolBreakdown> = [],
+    pub budgets: Vec<cave.statusline.BudgetEntry> = [],
+    pub by_tool: Vec<cave.statusline.ToolBreakdown> = [],
     pub rtk_gain: Option<RtkGainSummary> = .None,
     pub rtk_gain_skipped: bool = false,
     pub verbose: bool = false,
@@ -110,7 +110,7 @@ pub fn multi(enabled: bool, styles: [str], text: str) -> str {
 // ── formatters ─────────────────────────────────────────────────────
 
 // format_compact renders a compact number: 87525037 -> 87.5M, 1200 -> 1.2k.
-pub fn format_compact(n: i64, digits: i64 = 1) -> str needs { CliHost } {
+pub fn format_compact(n: i64, digits: i64 = 1) -> str {
     if n == -9223372036854775808i64 {
         // Go's abs overflows on MinInt64 and the sign is prepended twice.
         return "--9223372036854775808"
@@ -124,16 +124,16 @@ pub fn format_compact(n: i64, digits: i64 = 1) -> str needs { CliHost } {
     }
     let value = abs.to_f64()
     if abs >= 1000000000u64 {
-        return "${sign}${trim_zero_fraction(CliHost.js_to_fixed(value / 1000000000.0, digits))}B"
+        return "${sign}${trim_zero_fraction(cave.statusline.js_to_fixed(value / 1000000000.0, digits))}B"
     }
     if abs >= 1000000u64 {
-        return "${sign}${trim_zero_fraction(CliHost.js_to_fixed(value / 1000000.0, digits))}M"
+        return "${sign}${trim_zero_fraction(cave.statusline.js_to_fixed(value / 1000000.0, digits))}M"
     }
     if abs >= 10000u64 {
-        return "${sign}${CliHost.js_to_fixed(value / 1000.0, 0)}k"
+        return "${sign}${cave.statusline.js_to_fixed(value / 1000.0, 0)}k"
     }
     if abs >= 1000u64 {
-        return "${sign}${trim_zero_fraction(CliHost.js_to_fixed(value / 1000.0, digits))}k"
+        return "${sign}${trim_zero_fraction(cave.statusline.js_to_fixed(value / 1000.0, digits))}k"
     }
     "${sign}${std.text.show(abs)}"
 }
@@ -147,7 +147,7 @@ pub fn trim_zero_fraction(value: str) -> str {
 }
 
 // format_tokens renders a token count like format_compact.
-pub fn format_tokens(n: i64) -> str needs { CliHost } {
+pub fn format_tokens(n: i64) -> str {
     format_compact(n, 1)
 }
 
@@ -368,7 +368,7 @@ pub fn rule(width: i64, color: bool) -> str needs { std.sys.Env } {
 // ── main renderer ──────────────────────────────────────────────────
 
 // render_status_cli renders the whole `cave-tools status` screen.
-pub fn render_status_cli(input: StatusRenderInput) -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, CliRx, CliHost } {
+pub fn render_status_cli(input: StatusRenderInput) -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, CliRx } {
     let color = supports_color()
     let w: i64 = 57
     let icon = "⛏"
@@ -409,9 +409,9 @@ pub fn render_status_cli(input: StatusRenderInput) -> str needs { std.sys.Env, s
 
     // Hero KPIs: tokens · compress% · calls · cache hit
     let tok_val = format_tokens(input.tokens_saved)
-    let pct_val = "${CliHost.js_to_fixed(input.reduction_pct, 0)}%"
+    let pct_val = "${cave.statusline.js_to_fixed(input.reduction_pct, 0)}%"
     let calls_val = format_compact(input.total_calls, 0)
-    let hit_val = "${CliHost.js_to_fixed(input.hit_rate_pct, 0)}%"
+    let hit_val = "${cave.statusline.js_to_fixed(input.hit_rate_pct, 0)}%"
 
     let col: i64 = 12
     let v1 = pad(multi(color, [STYLE_BOLD, STYLE_BRIGHT_GREEN], tok_val), col)
@@ -439,7 +439,7 @@ pub fn render_status_cli(input: StatusRenderInput) -> str needs { std.sys.Env, s
 
     // Meter
     let meter = colored_meter(input.reduction_pct, 22, color)
-    let meter_pct = multi(color, [STYLE_BOLD, STYLE_AMBER], "${CliHost.js_to_fixed(input.reduction_pct, 1)}%")
+    let meter_pct = multi(color, [STYLE_BOLD, STYLE_AMBER], "${cave.statusline.js_to_fixed(input.reduction_pct, 1)}%")
     lines.push(box_line("  ${meter}  ${meter_pct}", w, color))
     lines.push(box_line("", w, color))
 
@@ -475,15 +475,15 @@ pub fn rtk_status_pill(available: bool, color: bool) -> str {
 }
 
 // append_by_tool renders the by-tool table.
-pub fn append_by_tool(mut lines: Vec<str>, input: StatusRenderInput, color: bool) needs { CliRx, CliHost, std.sys.Env } {
-    let tools: Vec<ToolBreakdown> = []
+pub fn append_by_tool(mut lines: Vec<str>, input: StatusRenderInput, color: bool) needs { CliRx, std.sys.Env } {
+    let tools: Vec<cave.statusline.ToolBreakdown> = []
     for i in 0..input.by_tool.len() {
         let tool = input.by_tool[i]
         if tool.calls > 0 || tool.saved_chars > 0 {
             tools.push(tool.clone())
         }
     }
-    tools.sort_by({ (a: ToolBreakdown, b: ToolBreakdown) -> Ordering =>
+    tools.sort_by({ (a: cave.statusline.ToolBreakdown, b: cave.statusline.ToolBreakdown) -> Ordering =>
         if a.saved_chars > b.saved_chars {
             Ordering.Less
         } else if a.saved_chars < b.saved_chars {
@@ -515,7 +515,7 @@ pub fn append_by_tool(mut lines: Vec<str>, input: StatusRenderInput, color: bool
         let tok = round_i64(tool.saved_chars.to_f64() / 4.0)
         let avg = "0"
         if tool.raw_chars > 0 {
-            avg = CliHost.js_to_fixed(tool.saved_chars.to_f64() / tool.raw_chars.to_f64() * 100.0, 0)
+            avg = cave.statusline.js_to_fixed(tool.saved_chars.to_f64() / tool.raw_chars.to_f64() * 100.0, 0)
         }
         let impact_w: i64 = 10
         let filled = round_i64(tool.saved_chars.to_f64() / max_saved.to_f64() * impact_w.to_f64())
@@ -535,7 +535,7 @@ pub fn append_by_tool(mut lines: Vec<str>, input: StatusRenderInput, color: bool
 }
 
 // append_rtk_gain renders the rtk gain section.
-pub fn append_rtk_gain(mut lines: Vec<str>, input: StatusRenderInput, color: bool) needs { CliHost, std.sys.Env } {
+pub fn append_rtk_gain(mut lines: Vec<str>, input: StatusRenderInput, color: bool) needs { std.sys.Env } {
     lines.push("  ${multi(color, [STYLE_BOLD, STYLE_AMBER], "rtk gain")}${paint(color, STYLE_DIM, "  · shell compression (separate layer)")}")
     lines.push("  ${rule(52, color)}")
 
@@ -561,7 +561,7 @@ pub fn append_rtk_gain(mut lines: Vec<str>, input: StatusRenderInput, color: boo
     }
 
     let tok = format_tokens(gain.total_saved)
-    let pct = "${CliHost.js_to_fixed(gain.avg_savings_pct, 1)}%"
+    let pct = "${cave.statusline.js_to_fixed(gain.avg_savings_pct, 1)}%"
     let cmds = format_compact(gain.total_commands, 0)
     lines.push(
         "  ${multi(color, [STYLE_BOLD, STYLE_BRIGHT_GREEN], tok)} ${paint(color, STYLE_DIM, "tok saved")}  ${multi(color, [STYLE_BOLD, STYLE_AMBER], pct)}  ${paint(color, STYLE_CYAN, cmds)} ${paint(color, STYLE_DIM, "cmds")}")
@@ -575,7 +575,7 @@ pub fn append_rtk_gain(mut lines: Vec<str>, input: StatusRenderInput, color: boo
 }
 
 // append_health renders the health section.
-pub fn append_health(mut lines: Vec<str>, input: StatusRenderInput, color: bool) needs { CliHost } {
+pub fn append_health(mut lines: Vec<str>, input: StatusRenderInput, color: bool) {
     lines.push("  ${multi(color, [STYLE_BOLD, STYLE_AMBER], "health")}")
     lines.push(
         "  ${paint(color, STYLE_DIM, "rewrites")} ${std.text.show(input.rtk_rewrites)}  ${paint(color, STYLE_DIM, "·")}  ${paint(color, STYLE_DIM, "wrapped")} ${std.text.show(input.rtk_already_wrapped)}  ${paint(color, STYLE_DIM, "·")}  ${paint(color, STYLE_DIM, "pass")} ${std.text.show(input.rtk_passthrough)}")
@@ -620,7 +620,7 @@ pub fn append_budgets(mut lines: Vec<str>, input: StatusRenderInput, color: bool
 }
 
 // append_verbose renders the detail section.
-pub fn append_verbose(mut lines: Vec<str>, input: StatusRenderInput, color: bool) needs { CliHost } {
+pub fn append_verbose(mut lines: Vec<str>, input: StatusRenderInput, color: bool) {
     lines.push("  ${multi(color, [STYLE_BOLD, STYLE_AMBER], "detail")}")
     lines.push("  ${paint(color, STYLE_DIM, "raw chars")}      ${format_compact(input.raw_chars)}")
     lines.push("  ${paint(color, STYLE_DIM, "trimmed chars")}  ${format_compact(input.compressed_chars)}")

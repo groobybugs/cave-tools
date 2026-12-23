@@ -1,0 +1,196 @@
+namespace cave.runtime
+
+// Port of go/internal/runtime/tool_errors_cli.go: the read-only `cave-tools
+// errors` command over the persistent tool-error log.
+
+// ERRORS_USAGE is the command usage line.
+pub const ERRORS_USAGE: str = "Usage: cave-tools errors [--limit N]"
+
+// MAX_SAFE_LIMIT is JS's Number.MAX_SAFE_INTEGER, the largest accepted limit.
+pub const MAX_SAFE_LIMIT: u64 = 9007199254740991u64
+
+// MAX_ERRORS_PRINTED is the largest limit the command prints.
+pub const MAX_ERRORS_PRINTED: u64 = 500u64
+
+// usage prints the command usage and reports the usage exit code.
+pub fn usage() -> i64 needs { std.sys.Stdio } {
+    let written = try {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("${ERRORS_USAGE}\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = written
+    2i64
+}
+
+// is_decimal_only is the TS /^\d+$/ integer check.
+pub fn is_decimal_only(value: str) -> bool {
+    if value.len() == 0u64 {
+        return false
+    }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+// parse_limit parses [--limit N] or [--limit=N]; any other shape is a usage
+// error. Integer only: fractional, negative, empty or non-numeric values fail.
+// Returns (limit, exit code, ok).
+pub fn parse_limit(argv: Vec<str>) -> (i64, i64, bool) needs { std.sys.Stdio } {
+    if argv.len() == 0u64 {
+        return (20i64, 0i64, true)
+    }
+    let value = ""
+    let have_value = false
+    if argv.len() == 2u64 && argv[0] == "--limit" {
+        value = argv[1].clone()
+        have_value = true
+    } else if argv.len() == 1u64 && argv[0].starts_with("--limit=") {
+        value = argv[0][8..].clone()
+        have_value = true
+    } else {
+        return (0i64, usage(), false)
+    }
+    if !have_value || !is_decimal_only(value) {
+        return (0i64, usage(), false)
+    }
+    let n = try {
+        std.Result<u64, std.Malformed>.Ok(std.num.parse_u64(value)?)
+    } catch {
+        _ => std.Result<u64, std.Malformed>.Err(std.Malformed { at: 0u64 }),
+    }
+    let parsed = match n {
+        .Ok(v) => v,
+        .Err(_) => return (0i64, usage(), false),
+    }
+    if parsed > MAX_SAFE_LIMIT || parsed < 1u64 {
+        return (0i64, usage(), false)
+    }
+    let clamped = if parsed > MAX_ERRORS_PRINTED { MAX_ERRORS_PRINTED } else { parsed }
+    (clamped.to_i64(), 0i64, true)
+}
+
+// CountEntry is one key/count pair from the aggregates.
+pub struct CountEntry {
+    pub key: str = "",
+    pub count: i64 = 0,
+}
+
+// sorted_counts orders count entries like TS's stable sort by count desc.
+pub fn sorted_counts(values: Map<str, i64>, order: Vec<str>) -> Vec<CountEntry> {
+    let entries: Vec<CountEntry> = []
+    for i in 0..order.len() {
+        let key = order[i].clone()
+        let count = values.lookup(key.clone()) ?? 0i64
+        entries.push(CountEntry { key, count })
+    }
+    // Stable insertion sort: equal counts keep the aggregate order.
+    let i = 1u64
+    while i < entries.len() {
+        let j = i
+        while j > 0u64 && entries[j - 1u64].count < entries[j].count {
+            let tmp = entries[j].clone()
+            entries[j] = entries[j - 1u64].clone()
+            entries[j - 1u64] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    entries
+}
+
+// format_counts renders `k=v k=v`.
+pub fn format_counts(entries: Vec<CountEntry>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..entries.len() {
+        parts.push("${entries[i].key}=${entries[i].count}")
+    }
+    std.text.join(parts, " ")
+}
+
+// iso_millis renders a JS Date.toISOString() value for a millisecond stamp.
+pub fn iso_millis(ms: i64) -> str {
+    format_iso_millis(std.time.Timestamp { ns: ms * 1000000i64 })
+}
+
+// run_errors_command prints the log summary and recent records and returns
+// the process exit code (0, or 2 for usage errors).
+pub fn run_errors_command(argv: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let (limit, code, ok) = parse_limit(argv)
+    if !ok {
+        return code
+    }
+    let counts = count_tool_errors()
+    let out = std.bytes.Bytes.new()
+    out.push_str("error log: ${tool_errors_db_path()}\n")
+    out.push_str("total: ${counts.total}\n")
+    if counts.total == 0i64 {
+        out.push_str("No tool errors recorded.\n")
+        write_errors_output(out.view_of())
+        return 0i64
+    }
+    out.push_str("by code: ${format_counts(sorted_counts(counts.by_code.clone(), counts.by_code_order.clone()))}\n")
+    out.push_str("by tool: ${format_counts(sorted_counts(counts.by_tool.clone(), counts.by_tool_order.clone()))}\n")
+    out.push_str("recent (last ${limit}):\n")
+    let records = list_tool_errors(limit)
+    for i in 0..records.len() {
+        let record = records[i].clone()
+        let op = ""
+        match record.operation {
+            .Some(value) => {
+                if value.len() > 0u64 {
+                    op = " op=${value}"
+                }
+            },
+            .None => (),
+        }
+        let batch = ""
+        match record.batch_index {
+            .Some(value) => batch = " batch=${value}",
+            .None => (),
+        }
+        let file = ""
+        match record.file_hash {
+            .Some(value) => {
+                if value.len() > 0u64 {
+                    file = " file=${value}"
+                }
+            },
+            .None => (),
+        }
+        let kind = ""
+        match record.error_kind {
+            .Some(value) => {
+                if value.len() > 0u64 {
+                    kind = " kind=${value}"
+                }
+            },
+            .None => (),
+        }
+        let args = ""
+        if record.arg_keys.len() > 0u64 || record.unknown_arg_count > 0i64 {
+            args = " args=[${std.text.join(record.arg_keys.clone(), ",")}]"
+            if record.unknown_arg_count > 0i64 {
+                args.push(" +${record.unknown_arg_count} unknown")
+            }
+        }
+        out.push_str("${iso_millis(record.created_at)} id=${record.id} tool=${record.tool} outcome=${record.outcome} code=${record.reason_code} elapsed=${record.elapsed_ms}ms mode=${record.mode} agent=${record.agent}${op}${batch} session=${record.session_hash}${file}${kind}${args}\n")
+    }
+    write_errors_output(out.view_of())
+    0i64
+}
+
+priv fn write_errors_output(bytes: [u8]) needs { std.sys.Stdio } {
+    let written = try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = written
+}

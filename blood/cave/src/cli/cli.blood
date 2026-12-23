@@ -56,7 +56,7 @@ pub fn contains_arg(argv: Vec<str>, token: str) -> bool {
 }
 
 // run executes one CLI invocation and returns its process exit code.
-pub fn run(ctx: cave.runtime.CallContext, args: Vec<str>, version: str) -> i64 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, cave.runtime.ToolErrorsState, cave.compression.StatsState, cave.compression.State, cave.runtime.JobPids, cave.storage.StorageState, CliHost, CliRx } {
+pub fn run(ctx: cave.runtime.CallContext, args: Vec<str>, version: str) -> i64 needs { cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, cave.runtime.ToolErrorsState, cave.compression.StatsState, cave.compression.State, cave.runtime.JobPids, cave.storage.StorageState, cave.tools.bash.BashRegex, CliHost, CliRx } {
     if args.len() == 1u64 && args[0] == "--version" {
         write_stdout("cave-tools-go ${version}\n")
         return 0i64
@@ -87,7 +87,7 @@ pub fn run(ctx: cave.runtime.CallContext, args: Vec<str>, version: str) -> i64 n
         return run_daemon_command(ctx, rest)
     }
     if command == "errors" {
-        return CliHost.run_errors_command(rest)
+        return cave.runtime.run_errors_command(rest)
     }
     if command == "help" || command == "--help" || command == "-h" {
         return run_help_command(optional_arg(args, 1u64))
@@ -123,7 +123,7 @@ pub fn run_mcp_command(ctx: cave.runtime.CallContext, version: str) -> i64 needs
 }
 
 // run_status_command implements `status [--emit-statusline|--verbose|-v]`.
-pub fn run_status_command(args: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, CliHost, CliRx } {
+pub fn run_status_command(args: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, cave.compression.StatsState, cave.runtime.Posix, CliRx } {
     if contains_arg(args, "--emit-statusline") {
         // Only the aggregates the badge needs: no rtk probe, no by-tool table.
         write_statusline_suffix(build_statusline_suffix())
@@ -332,7 +332,7 @@ pub fn run_jobs_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 ne
                 .Some(ended) => end = ended,
                 .None => (),
             }
-            let secs = CliHost.js_math_round((end - job.started_at).to_f64() / 1000.0)
+            let secs = cave.statusline.js_math_round((end - job.started_at).to_f64() / 1000.0)
             let command = cave.compression.redact_secrets(job.command)
             command = CliRx.rx(RX_WS).replace_all(command, " ")
             command = cave.jsre.trim(command)

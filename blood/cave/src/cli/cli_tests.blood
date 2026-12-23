@@ -38,7 +38,7 @@ fn sandbox_env(prefix: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Env.
 }
 
 test "run dispatch basics" {
-    provide { cave.runtime.Posix, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+    provide { cave.compression.StructuredState.Live, cave.compression.StatsRegex.Live, cave.tools.bash.BashRegex.Live, cave.runtime.Posix, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             let _ = sandbox_env("cli-dispatch")?
             let ctx = cave.runtime.background_context()
@@ -61,7 +61,7 @@ test "run dispatch basics" {
 }
 
 test "run help lists fixture tools" {
-    provide { cave.runtime.Posix, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+    provide { cave.compression.StructuredState.Live, cave.compression.StatsRegex.Live, cave.tools.bash.BashRegex.Live, cave.runtime.Posix, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             let _ = sandbox_env("cli-help")?
             CliFixtures.set_tools([demo_tool()])
@@ -78,7 +78,7 @@ test "run help lists fixture tools" {
 }
 
 test "run tool command local and shapes" {
-    provide { cave.runtime.Posix, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+    provide { cave.compression.StructuredState.Live, cave.compression.StatsRegex.Live, cave.tools.bash.BashRegex.Live, cave.runtime.Posix, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             let _ = sandbox_env("cli-tool")?
             CliFixtures.set_tools([demo_tool()])
@@ -105,7 +105,7 @@ test "run tool command local and shapes" {
 }
 
 test "run tool command daemon outcome and fallback" {
-    provide { cave.runtime.Posix, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+    provide { cave.compression.StructuredState.Live, cave.compression.StatsRegex.Live, cave.tools.bash.BashRegex.Live, cave.runtime.Posix, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             let _ = sandbox_env("cli-daemon-call")?
             CliFixtures.set_tools([demo_tool()])
@@ -193,10 +193,10 @@ test "jobs list formatting" {
 }
 
 test "raw usage and silent commands" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.runtime.ToolErrorsState.Live } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.runtime.ToolErrorsState.Live, cave.tools.bash.BashRegex.Live } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             let _ = sandbox_env("cli-raw")?
-            CliFixtures.set("shell", std.json.Value.parse("\"/bin/sh\"") ?? std.json.Value.Null)
+            std.sys.Env.Test.set("SHELL", "/bin/sh")
             let ctx = cave.runtime.background_context()
             assert run_raw_command(ctx, []) == 2i64
             assert stderr_text() == "usage: cave-tools raw [--] <command...>\n"
@@ -206,7 +206,7 @@ test "raw usage and silent commands" {
             let dollar = "$"
             assert run_raw_command(ctx, ["kill -TERM ${dollar}${dollar}"]) == 143i64
             clear_capture()
-            CliFixtures.set("shell", std.json.Value.parse("\"/nonexistent/bash\"") ?? std.json.Value.Null)
+            std.sys.Env.Test.set("SHELL", "/nonexistent/bash")
             assert run_raw_command(ctx, ["true"]) == 127i64
             assert stderr_text() == "cave-tools raw: spawn /nonexistent/bash ENOENT\n"
         }
@@ -214,7 +214,7 @@ test "raw usage and silent commands" {
 }
 
 test "filter failure paths" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.runtime.ToolErrorsState.Live } {
+    provide { cave.compression.StructuredState.Live, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.compression.StatsRegex.Live, cave.runtime.ToolErrorsState.Live } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             let _ = sandbox_env("cli-filter")?
             let ctx = cave.runtime.background_context()
@@ -278,13 +278,13 @@ test "mcp start error is fatal" {
 }
 
 test "status emit-statusline writes the badge" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, cave.compression.StatsState.Live, cave.compression.State.Live, cave.storage.StorageState.Live, cave.runtime.Posix } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
-            let _ = sandbox_env("cli-status")?
-            CliFixtures.set("built_suffix", std.json.Value.parse("\"↓38% • 1.1M tok\"") ?? std.json.Value.Null)
+            let base = sandbox_env("cli-status")?
             assert run_status_command(["--emit-statusline"]) == 0i64
             assert stdout_text() == ""
-            assert CliFixtures.written_suffix() == "↓38% • 1.1M tok"
+            let badge = std.path.join(std.path.join(base, "claude"), ".cave-tools-statusline-suffix")
+            assert std.sys.Fs.exists(badge)?
         }
     }
 }

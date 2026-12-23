@@ -1,66 +1,10 @@
 namespace cave.cli
 
-// Integration points for go/internal/cli that belong to other lanes:
-//   - tool registry, bash tool          (tools lane)
-//   - daemon client and server         (daemon lane)
-//   - MCP server start                 (mcp lane)
-//   - statusline summary/Format/       (statusline lane)
-//     JsToFixed/JsMathRound
-// Each one lives in exactly one function of the CliHost service so the rest of
-// the CLI can be built and tested against the stub the probe provides.
-
-// ── statusline mirrors (go/internal/statusline types) ──────────────────
-
-// Budget is the rendered part of one tool's line budget.
-@derive(Copy)
-pub struct Budget {
-    pub max_lines: f64 = 0.0,
-    pub head_lines: f64 = 0.0,
-    pub tail_lines: f64 = 0.0,
-}
-
-// BudgetEntry keeps the insertion order Object.entries(budgets) renders.
-pub struct BudgetEntry {
-    pub name: str = "",
-    pub value: Budget = Budget {},
-}
-
-// ToolBreakdown is one row of the by-tool table.
-pub struct ToolBreakdown {
-    pub name: str = "",
-    pub calls: i64 = 0,
-    pub raw_chars: i64 = 0,
-    pub saved_chars: i64 = 0,
-}
-
-// StatusSummary is the aggregated view `status` renders (statusline.Summary).
-pub struct StatusSummary {
-    pub rtk_available: bool = false,
-    pub reduction_pct: f64 = 0.0,
-    pub hit_rate_pct: f64 = 0.0,
-    pub cache_hits: i64 = 0,
-    pub cache_misses: i64 = 0,
-    pub files_tracked: i64 = 0,
-    pub rtk_rewrites: i64 = 0,
-    pub rtk_already_wrapped: i64 = 0,
-    pub rtk_passthrough: i64 = 0,
-    pub total_calls: i64 = 0,
-    pub raw_chars: i64 = 0,
-    pub compressed_chars: i64 = 0,
-    pub compression_saved_chars: i64 = 0,
-    pub dedup_saved_chars: i64 = 0,
-    pub saved_chars: i64 = 0,
-    pub tokens_saved: i64 = 0,
-    pub live_sessions: i64 = 0,
-    pub ended_sessions: i64 = 0,
-    pub visible_sessions: i64 = 0,
-    pub last_update: i64 = 0,
-    pub has_data: bool = false,
-    pub budgets: Vec<BudgetEntry> = [],
-    pub by_tool: Vec<ToolBreakdown> = [],
-}
-
-// ── daemon mirrors ────────────────────────────────────────────────────
+// Integration points for go/internal/cli that belong to lanes still running:
+// the server tool registry (tools/dispatch lane) and the daemon client/server
+// (daemon lane, including the MCP server start they share). Every one lives in
+// one function of the CliHost service so the CLI can be built and tested
+// against the stub the probe provides.
 
 // DaemonCallOutcome mirrors daemon.CallOutcome without importing the package.
 pub struct DaemonCallOutcome {
@@ -74,24 +18,6 @@ pub struct DaemonControl {
     pub text: str = "",
 }
 
-// ── bash tool mirrors ─────────────────────────────────────────────────
-
-// ShellOutput is the filter pipeline's input (bash.ShellOutput).
-pub struct ShellOutput {
-    pub command: str = "",
-    pub stdout: str = "",
-    pub stderr: str = "",
-    pub exit_code: Option<i64> = .None,
-}
-
-// FilteredShellOutput is the filter pipeline's result (bash.FilteredShellOutput).
-pub struct FilteredShellOutput {
-    pub stdout: str = "",
-    pub stderr: str = "",
-}
-
-// ── errors ───────────────────────────────────────────────────────────
-
 // CliError carries the message Go's error interface would print.
 pub enum CliError {
     Failed { message: str },
@@ -103,44 +29,24 @@ pub fn cli_error_message(e: CliError) -> str {
     }
 }
 
-// ── the seam ─────────────────────────────────────────────────────────
-
-pub shareable service CliHost {
-    // server tool registry (bindings_server.go, tools lane)
+pub service CliHost {
+    // server tool registry (bindings_server.go, tools/dispatch lane)
     fn tool_names() -> Vec<str>
     fn is_tool_name(name: str) -> bool
     fn load_tool(name: str) -> cave.types.ToolDefinition fails { CliError }
     fn call_tool(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext) -> cave.types.ToolResult fails { CliError }
 
-    // daemon client (bindings_daemon.go, daemon lane)
+    // daemon client and stdio server (bindings_daemon.go/bindings_server.go, daemon lane)
     fn daemon_enabled() -> bool
     fn daemon_call(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext, explicit_session: bool) -> DaemonCallOutcome fails { CliError }
     fn start_daemon() fails { CliError }
     fn daemon_stop() -> DaemonControl fails { CliError }
     fn daemon_status() -> DaemonControl fails { CliError }
-
-    // MCP server start (mcp lane)
     fn start_server(version: str) fails { CliError }
-
-    // `errors` command body (runtime lane: go/internal/runtime/tool_errors_cli.go)
-    fn run_errors_command(argv: Vec<str>) -> i64
-
-    // bash tool (tools lane)
-    fn cli_shell(ctx: cave.runtime.CallContext) -> str
-    fn filter_shell_output(ctx: cave.runtime.CallContext, output: ShellOutput) -> FilteredShellOutput
-
-    // statusline module (statusline lane)
-    fn status_summary() -> StatusSummary
-    fn format_statusline_suffix(summary: StatusSummary) -> str
-    fn build_statusline_suffix() -> str
-    fn write_statusline_suffix(suffix: str)
-    fn budget_entries(budgets: Vec<BudgetEntry>) -> Vec<BudgetEntry>
-    fn js_to_fixed(x: f64, digits: i64) -> str
-    fn js_math_round(value: f64) -> i64
 }
 
 // None is the neutral layer: every seam reports the unlinked state. The probe
-// and the tests provide CliHost.Probe instead.
+// and the tests provide CliHost.Probe or a real-tools layer instead.
 pub layer CliHost.None: CliHost {
     fn tool_names() -> Vec<str> { [] }
     fn is_tool_name(name: str) -> bool { false }
@@ -166,18 +72,4 @@ pub layer CliHost.None: CliHost {
     fn start_server(version: str) fails { CliError } {
         fail CliError.Failed { message: "server runtime not linked" }
     }
-    fn run_errors_command(argv: Vec<str>) -> i64 { 1i64 }
-    fn cli_shell(ctx: cave.runtime.CallContext) -> str {
-        "/bin/sh"
-    }
-    fn filter_shell_output(ctx: cave.runtime.CallContext, output: ShellOutput) -> FilteredShellOutput {
-        FilteredShellOutput { stdout: output.stdout.clone(), stderr: output.stderr.clone() }
-    }
-    fn status_summary() -> StatusSummary { StatusSummary {} }
-    fn format_statusline_suffix(summary: StatusSummary) -> str { "" }
-    fn build_statusline_suffix() -> str { "" }
-    fn write_statusline_suffix(suffix: str) {}
-    fn budget_entries(budgets: Vec<BudgetEntry>) -> Vec<BudgetEntry> { budgets.clone() }
-    fn js_to_fixed(x: f64, digits: i64) -> str { "" }
-    fn js_math_round(value: f64) -> i64 { 0 }
 }

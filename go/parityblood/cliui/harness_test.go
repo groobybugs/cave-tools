@@ -24,6 +24,7 @@ import (
 var (
 	bloodProbeBin string
 	goBridgeBin   string
+	goCLIBin      string
 	goBridgeDir   string
 	sharedBlood   *procClient
 	sharedGo      *procClient
@@ -177,6 +178,23 @@ func runTestMain(m *testing.M) int {
 		out, err := runCmdTimeout(cmd, 6*time.Minute)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "blood build probe failed: %v\n%s\n", err, out)
+			return 1
+		}
+	}
+
+	// The real Go CLI binary, version pinned to what the Blood process entry uses.
+	goCLIBin = filepath.Join(binDir, "cave-tools-go")
+	{
+		goTool, err := exec.LookPath("go")
+		if err != nil {
+			goTool = filepath.Join(os.Getenv("GOROOT"), "bin", "go")
+		}
+		cmd := exec.Command(goTool, "build", "-ldflags", "-X main.version=test", "-o", goCLIBin, "./cmd/cave-tools-go")
+		cmd.Dir = filepath.Join(repoRoot, "go")
+		cmd.Env = cleanBuildEnv()
+		out, err := runCmdTimeout(cmd, 8*time.Minute)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "go build CLI failed: %v\n%s\n", err, out)
 			return 1
 		}
 	}

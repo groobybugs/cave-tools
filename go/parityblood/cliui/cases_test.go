@@ -347,7 +347,7 @@ func TestTrimZeroFraction(t *testing.T) {
 }
 
 func TestJsStringifyStr(t *testing.T) {
-	for _, value := range []string{"plain", "quote\"here", "back\\slash", "tab\there", "newline\nhere", "control\x01x", "héllo", "😀", "<>&"} {
+	for _, value := range []string{"plain", "quote\"here", "back\\slash", "tab\there", "newline\nhere", "control\x01x", "héllo", "😀", "<>&", "u2028\u2028u2029\u2029", "\u0001\u001f"} {
 		compare(t, "js_stringify_str", map[string]any{"value": value}, nil)
 	}
 }
