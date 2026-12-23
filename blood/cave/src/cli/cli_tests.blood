@@ -288,3 +288,26 @@ test "status emit-statusline writes the badge" {
         }
     }
 }
+
+test "write_if_missing creates 0666-masked files and keeps existing ones" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cli-write-missing")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        // Calibrate the process umask with a 0777 probe.
+        let probe = std.path.join(base.clone(), "probe")
+        let pfd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe.clone()), std.sys.OpenHow.Truncate, 0o777u32)?
+        std.sys.Fs.close_quiet(move pfd)
+        let umask: u16 = 0o777u16 ^ (std.sys.Fs.stat(probe)?.mode & 0o777u16)
+
+        let target = std.path.join(base.clone(), "CLAUDE.md")
+        assert write_if_missing(target.clone(), "hello")? == "created"
+        assert std.sys.Fs.read_text(target.clone())? == "hello"
+        let created_mode = std.sys.Fs.stat(target.clone())?.mode & 0o777u16
+        assert created_mode == (0o666u16 ^ (0o666u16 & umask))
+
+        assert write_if_missing(target.clone(), "other")? == "exists"
+        assert std.sys.Fs.read_text(target.clone())? == "hello"
+        assert (std.sys.Fs.stat(target)?.mode & 0o777u16) == created_mode
+    }
+}

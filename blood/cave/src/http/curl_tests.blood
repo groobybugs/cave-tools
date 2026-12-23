@@ -12,14 +12,16 @@ test "curl seconds formatting" {
 }
 
 test "curl child env drops tls key log and proxy variables" {
-    provide { std.sys.Host } {
-        let env = Map.new<str, str>()
-        env.insert("SSLKEYLOGFILE", "/tmp/keys.log")
-        env.insert("HTTPS_PROXY", "http://proxy:1")
-        env.insert("https_proxy", "http://proxy:1")
-        env.insert("NO_PROXY", "example.com")
-        env.insert("CAVE_KEEP", "yes")
-        let child = curl_child_env(cave.runtime.CallContext { env, has_call: true })
+    provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from([
+            ("SSLKEYLOGFILE", "/tmp/keys.log"),
+            ("HTTPS_PROXY", "http://proxy:1"),
+            ("https_proxy", "http://proxy:1"),
+            ("NO_PROXY", "example.com"),
+            ("CAVE_KEEP", "yes"),
+        ]) ?? std.sys.EnvMap.empty()),
+    } {
+        let child = curl_child_env()
         assert child.get_cloned_str("SSLKEYLOGFILE").is_none()
         assert child.get_cloned_str("HTTPS_PROXY").is_none()
         assert child.get_cloned_str("https_proxy").is_none()

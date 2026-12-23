@@ -239,11 +239,15 @@ pub const RTK_GAIN_MAX_BYTES: u64 = 2097152u64
 
 // fetch_rtk_gain_summary shells out to `rtk gain -f json`; every failure
 // (missing binary, timeout, >2 MiB output, bad JSON) yields None.
-pub fn fetch_rtk_gain_summary() -> Option<RtkGainSummary> needs { std.sys.Process, std.sys.Env } {
+pub fn fetch_rtk_gain_summary() -> Option<RtkGainSummary> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     if (std.sys.Env.var("CAVE_TOOLS_STATUS_RTK") ?? "") == "0" {
         return .None
     }
-    let cmd = std.sys.command("rtk")
+    let program = match cave.runtime.look_path("rtk") {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, "gain")
     std.sys.arg(mut cmd, "-f")
     std.sys.arg(mut cmd, "json")

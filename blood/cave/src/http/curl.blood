@@ -31,10 +31,16 @@ priv fn curl_sleep_ns(ns: u64) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.nanos(ns))
 }
 
-/// The environment curl runs with: the call's environment minus the variables
-/// that would change curl's TLS or proxy behavior behind our back.
-pub fn curl_child_env(ctx: cave.runtime.CallContext) -> Map<str, str> needs { std.sys.Env } {
-    let env = cave.runtime.get_env(ctx)
+/// The environment curl runs with: this process's environment minus the
+/// variables that would change curl's TLS or proxy behavior behind our back.
+/// Go's net/http reads proxy and CA settings from the process environment (not
+/// from the call context), so this mirrors that even inside a daemon call.
+pub fn curl_child_env() -> Map<str, str> needs { std.sys.Env } {
+    let env = Map.new<str, str>()
+    let vars = std.sys.Env.vars()
+    for i in 0..vars.len() {
+        env.insert(vars[i].0.clone(), vars[i].1.clone())
+    }
     // curl writes TLS session keys to this file; Go never does.
     let _ = env.remove("SSLKEYLOGFILE")
     // The proxy is decided by cave.http and passed explicitly; curl's own
@@ -88,7 +94,7 @@ pub fn run_curl_with(
         std.sys.arg(mut cmd, "--max-time")
         std.sys.arg(mut cmd, format_seconds(max_time_ms))
     }
-    cmd.env = .Some(cave.runtime.env_slice(curl_child_env(ctx)))
+    cmd.env = .Some(cave.runtime.env_slice(curl_child_env()))
 
     let spawn_opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
