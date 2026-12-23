@@ -16,6 +16,8 @@ pub struct CallContext {
     pub kill_on_cancel: bool = false,
     pub cancelled: bool = false,
     pub cancel_after_ms: i64 = -1,
+    // Token for the live cancellation state in CancelState ("" = none).
+    pub cancel_key: str = "",
     pub progress_enabled: bool = false,
     // Replaces Go's package-level installTool test seam (Blood has no mutable globals).
     pub disable_bin_download: bool = false,
@@ -40,6 +42,7 @@ priv fn rt_run_with_context_impl<T>(ctx: CallContext, call: CallContext, body: (
         kill_on_cancel: ctx.kill_on_cancel,
         cancelled: ctx.cancelled,
         cancel_after_ms: ctx.cancel_after_ms,
+        cancel_key: if ctx.cancel_key != "" { ctx.cancel_key.clone() } else { call.cancel_key.clone() },
         progress_enabled: ctx.progress_enabled,
         disable_bin_download: ctx.disable_bin_download,
     }
@@ -192,21 +195,30 @@ pub fn cached_env_from_environ(environ: [str]) -> Map<str, str> {
     rt_cached_env_from_environ_impl(environ)
 }
 
-priv fn rt_cancel_context_impl(ctx: CallContext) -> CallContext {
+priv fn rt_cancel_context_impl(ctx: CallContext) -> CallContext needs { CancelState } {
     let out = ctx.clone()
     out.cancelled = true
+    if ctx.cancel_key != "" {
+        let _ = CancelState.cancel(ctx.cancel_key)
+    }
     out
 }
 
-priv fn rt_is_cancelled_impl(ctx: CallContext) -> bool {
-    ctx.cancelled
+priv fn rt_is_cancelled_impl(ctx: CallContext) -> bool needs { CancelState } {
+    if ctx.cancelled {
+        return true
+    }
+    if ctx.cancel_key != "" {
+        return CancelState.is_cancelled(ctx.cancel_key)
+    }
+    false
 }
 
-pub fn cancel_context(ctx: CallContext) -> CallContext {
+pub fn cancel_context(ctx: CallContext) -> CallContext needs { CancelState } {
     rt_cancel_context_impl(ctx)
 }
 
-pub fn is_cancelled(ctx: CallContext) -> bool {
+pub fn is_cancelled(ctx: CallContext) -> bool needs { CancelState } {
     rt_is_cancelled_impl(ctx)
 }
 
