@@ -1,0 +1,485 @@
+// Content-Encoding parsing and stacked decoding, ported from Go
+// go/internal/httpdecode. Node fetch (undici) caps stacked codings at five and
+// skips decoding entirely for identity, empty or unknown tokens. Decoders are
+// tolerant of truncated streams in the same places: gzip/deflate yield the
+// decompressed prefix without an error, Brotli yields its prefix and ignores
+// bytes after the stream, while checksum/header/corruption errors fail as
+// "terminated".
+namespace cave.httpdecode
+
+pub const MAX_CONTENT_ENCODINGS: u64 = 5u64
+pub const ERR_FETCH_FAILED: str = "fetch failed"
+pub const ERR_TERMINATED: str = "terminated"
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    FetchFailed,
+    Terminated,
+}
+
+/// The Go error text for this failure.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.FetchFailed => ERR_FETCH_FAILED,
+        Error.Terminated => ERR_TERMINATED,
+    }
+}
+
+priv fn trim_space(s: str) -> str {
+    let start: u64 = 0u64
+    while start < s.len() {
+        let dec = std.text.decode_char(s, start)
+        if std.text.is_whitespace(dec.c) {
+            start += dec.len
+        } else {
+            break
+        }
+    }
+    let end: u64 = s.len()
+    while end > start {
+        let at: u64 = std.text.char_start_before(s, end)
+        let dec = std.text.decode_char(s, at)
+        if std.text.is_whitespace(dec.c) {
+            end = at
+        } else {
+            break
+        }
+    }
+    let out: str = s[start..end].clone()
+    out
+}
+
+priv fn join_header_values(values: [str]) -> str {
+    let builder = std.text.Builder.with_capacity(64u64)
+    for i in 0..values.len() {
+        if i > 0u64 {
+            builder.push_str(",")
+        }
+        builder.push_str(values[i])
+    }
+    builder.to_str()
+}
+
+/// Parses the Content-Encoding header values into codings in the order they
+/// were applied. `None` means the body must pass through unchanged.
+pub fn content_encodings(values: [str]) -> Option<Vec<str>> fails { Error } {
+    let joined: str = join_header_values(values)
+    let value: str = trim_space(joined)
+    if value.is_empty() {
+        return .None
+    }
+    let tokens: Vec<str> = value.split(",")
+    if tokens.len() > MAX_CONTENT_ENCODINGS {
+        fail Error.FetchFailed
+    }
+    let codings: Vec<str> = Vec.with_capacity(tokens.len())
+    for token in tokens {
+        let coding: str = std.text.ascii_lower_str(trim_space(token))
+        if coding == "gzip" || coding == "x-gzip" || coding == "deflate" || coding == "br" || coding == "zstd" {
+            codings.push(coding)
+        } else {
+            return .None
+        }
+    }
+    .Some(codings)
+}
+
+// ---------------------------------------------------------------------------
+// Gzip (tolerant of truncation, strict about headers/checksums/trailing data)
+// ---------------------------------------------------------------------------
+
+priv struct GzipRun {
+    data: Vec<u8>,
+    status: u8, // 0 = ok, 1 = truncated, 2 = error
+}
+
+priv fn gzip_decode_raw(raw: [u8]) -> GzipRun {
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+    let out: Vec<u8> = Vec.new<u8>()
+    let pushed: Result<(u64, u64), std.compress.gzip.Error> = try { .Ok(decoder.push_bounded(raw, 0u64, mut out)?) } catch { e => .Err(e) }
+    match pushed {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e is std.compress.gzip.Error.Truncated {
+                return GzipRun { data: out, status: 1u8 }
+            }
+            return GzipRun { data: out, status: 2u8 }
+        },
+    }
+    let finished: Result<u64, std.compress.gzip.Error> = try { .Ok(decoder.finish(mut out)?) } catch { e => .Err(e) }
+    match finished {
+        .Ok(_) => GzipRun { data: out, status: 0u8 },
+        .Err(e) => {
+            if e is std.compress.gzip.Error.Truncated {
+                return GzipRun { data: out, status: 1u8 }
+            }
+            GzipRun { data: out, status: 2u8 }
+        },
+    }
+}
+
+priv fn has_zero_run(raw: [u8], count: u64) -> bool {
+    let run: u64 = 0u64
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            run += 1u64
+            if run >= count {
+                return true
+            }
+        } else {
+            run = 0u64
+        }
+    }
+    false
+}
+
+priv fn gzip_header_end(input: [u8], start: u64) -> Option<u64> {
+    if input.len() < start + 10u64 {
+        return .None
+    }
+    if input[start] != 0x1Fu8 || input[start + 1u64] != 0x8Bu8 || input[start + 2u64] != 0x08u8 {
+        return .None
+    }
+    let flags: u8 = input[start + 3u64]
+    let pos: u64 = start + 10u64
+    if (flags & 4u8) != 0u8 {
+        if input.len() < pos + 2u64 {
+            return .None
+        }
+        let xlen: u64 = std.bytes.load_u16_le(input, pos).to_u64()
+        pos += 2u64 + xlen
+        if pos > input.len() {
+            return .None
+        }
+    }
+    if (flags & 8u8) != 0u8 {
+        while pos < input.len() && input[pos] != 0u8 {
+            pos += 1u64
+        }
+        if pos >= input.len() {
+            return .None
+        }
+        pos += 1u64
+    }
+    if (flags & 16u8) != 0u8 {
+        while pos < input.len() && input[pos] != 0u8 {
+            pos += 1u64
+        }
+        if pos >= input.len() {
+            return .None
+        }
+        pos += 1u64
+    }
+    if (flags & 2u8) != 0u8 {
+        if input.len() < pos + 2u64 {
+            return .None
+        }
+        pos += 2u64
+    }
+    .Some(pos)
+}
+
+priv fn gzip_deflate_consumed(input: [u8], start: u64) -> Option<u64> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let opts = deflate_options()
+    let value: std.compress.deflate.InflatePrefix = try {
+        std.compress.deflate.inflate_prefix_into(input[start..input.len()], opts, std.compress.deflate.WINDOW, mut out)?
+    } catch {
+        std.compress.deflate.Error.Malformed
+        | std.compress.deflate.Error.Truncated
+        | std.compress.deflate.Error.OutputTooLarge
+        | std.compress.deflate.Error.ChecksumMismatch
+        | std.compress.deflate.Error.BlockLimit
+        | std.compress.deflate.Error.UnsupportedDictionary => return .None,
+    }
+    match value {
+        .Complete { written: _, consumed } => .Some(consumed),
+        .PrefixReached { written: _, consumed: _ } => .None,
+        .NeedInput { written: _, consumed: _ } => .None,
+    }
+}
+
+priv fn gzip_complete_end(input: [u8]) -> Option<u64> {
+    let pos: u64 = 0u64
+    while pos < input.len() {
+        let header_end = gzip_header_end(input, pos)
+        if header_end is .None {
+            return .Some(pos)
+        }
+        let body_start: u64 = match header_end {
+            .Some(value) => value,
+            .None => return .Some(pos),
+        }
+        let consumed = gzip_deflate_consumed(input, body_start)
+        if consumed is .None {
+            return .Some(pos)
+        }
+        let consumed_len: u64 = match consumed {
+            .Some(value) => value,
+            .None => return .Some(pos),
+        }
+        pos = body_start + consumed_len + 8u64
+        if pos > input.len() {
+            return .Some(input.len())
+        }
+    }
+    .Some(pos)
+}
+
+// Go's gzip reader ignores FTEXT and reserved flag bits; std.compress.gzip
+// refuses them. Clear only those ignored bits (and refresh FHCRC when valid).
+priv fn gzip_normalize_flags(input: [u8]) -> Option<Vec<u8>> {
+    let copy: Vec<u8> = input.to_vec()
+    let pos: u64 = 0u64
+    let changed: bool = false
+    while pos < input.len() {
+        let header_end_opt = gzip_header_end(input, pos)
+        if header_end_opt is .None {
+            break
+        }
+        let header_end: u64 = match header_end_opt {
+            .Some(value) => value,
+            .None => break,
+        }
+        let flags: u8 = input[pos + 3u64]
+        if (flags & 0xE1u8) != 0u8 {
+            let allowed: bool = true
+            if (flags & 2u8) != 0u8 {
+                let crc_pos: u64 = header_end - 2u64
+                let stored: u16 = std.bytes.load_u16_le(input, crc_pos)
+                let computed: u32 = std.hash.crc32(input[pos..crc_pos])
+                if (computed & 0xFFFFu32) != stored.to_u32() {
+                    allowed = false
+                }
+            }
+            if allowed {
+                copy[pos + 3u64] = flags & 0x1Eu8
+                if (flags & 2u8) != 0u8 {
+                    let crc_pos: u64 = header_end - 2u64
+                    let computed: u32 = std.hash.crc32(copy.view_of()[pos..crc_pos])
+                    copy[crc_pos] = (computed & 0xFFu32).to_u8()
+                    copy[crc_pos + 1u64] = ((computed >> 8u32) & 0xFFu32).to_u8()
+                }
+                changed = true
+            }
+        }
+        let consumed = gzip_deflate_consumed(input, header_end)
+        if consumed is .None {
+            break
+        }
+        let consumed_len: u64 = match consumed {
+            .Some(value) => value,
+            .None => break,
+        }
+        pos = header_end + consumed_len + 8u64
+        if pos > input.len() {
+            break
+        }
+    }
+    if changed {
+        .Some(copy)
+    } else {
+        .None
+    }
+}
+priv fn gzip_go_prefix_len(input: [u8]) -> u64 {
+    let pos: u64 = 0u64
+    let total: u64 = 0u64
+    while pos < input.len() {
+        let header_end_opt = gzip_header_end(input, pos)
+        if header_end_opt is .None {
+            return total
+        }
+        let body_start: u64 = match header_end_opt {
+            .Some(value) => value,
+            .None => return total,
+        }
+        let scan: DeflateScan = scan_deflate_prefix(input[body_start..input.len()])
+        if !scan.valid {
+            return total
+        }
+        total += scan.length
+        if !scan.complete {
+            return total
+        }
+        let trailer_at: u64 = body_start + scan.end_bytes
+        if trailer_at + 8u64 > input.len() {
+            return total
+        }
+        pos = trailer_at + 8u64
+    }
+    total
+}
+
+priv fn gzip_finish_decision(source: [u8], move run: GzipRun) -> Vec<u8> fails { Error } {
+    if run.status == 0u8 {
+        if has_zero_run(source, 10u64) {
+            match gzip_complete_end(source) {
+                .Some(end) => {
+                    if source.len() - end >= 10u64 {
+                        fail Error.Terminated
+                    }
+                },
+                .None => {},
+            }
+        }
+        return run.data
+    }
+    if run.status == 1u8 {
+        let data = run.data
+        let total: u64 = gzip_go_prefix_len(source)
+        if data.len() > total {
+            data.truncate(total)
+        }
+        return data
+    }
+    let max_trim: u64 = std.num.min<u64>(9u64, source.len() - 1u64)
+    for trim in 1..=max_trim {
+        let sub: [u8] = source[0..source.len() - trim]
+        if sub.len() < 10u64 {
+            break
+        }
+        let subrun = gzip_decode_raw(sub)
+        if subrun.status == 0u8 {
+            return subrun.data
+        }
+    }
+    fail Error.Terminated
+}
+
+priv fn decode_gzip(raw: [u8]) -> Vec<u8> fails { Error } {
+    if raw.len() < 2u64 {
+        return Vec.new<u8>()
+    }
+    if raw[0] != 0x1Fu8 || raw[1] != 0x8Bu8 {
+        fail Error.Terminated
+    }
+    if raw.len() < 10u64 {
+        return Vec.new<u8>()
+    }
+    let first = gzip_decode_raw(raw)
+    if first.status == 2u8 {
+        let normalized = gzip_normalize_flags(raw)
+        if normalized is .Some(fixed) {
+            let run = gzip_decode_raw(fixed.view_of())
+            return gzip_finish_decision(fixed.view_of(), move run)?
+        }
+    }
+    gzip_finish_decision(raw, move first)?
+}
+
+// ---------------------------------------------------------------------------
+// Deflate (zlib wrapper or raw RFC 1951)
+// ---------------------------------------------------------------------------
+
+priv fn is_zlib_header(header: [u8]) -> bool {
+    if header.len() < 2u64 {
+        return false
+    }
+    let cmf: u64 = header[0].to_u64()
+    let flg: u64 = header[1].to_u64()
+    (cmf & 0x0Fu64) == 8u64 && ((cmf << 8u64) | flg) % 31u64 == 0u64
+}
+
+priv fn deflate_options() -> std.compress.deflate.Options {
+    std.compress.deflate.Options { max_out: std.u64.MAX, max_blocks: std.u64.MAX, size_hint: 0u64 }
+}
+
+priv fn decode_deflate(raw: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new<u8>()
+    let opts = deflate_options()
+    if is_zlib_header(raw) {
+        let value: std.compress.deflate.InflatePrefix = try {
+            std.compress.deflate.inflate_zlib_prefix_into(raw, opts, mut out)?
+        } catch {
+            _ => fail Error.Terminated,
+        }
+        match value {
+            .Complete { written: _, consumed: _ } => return out,
+            .PrefixReached { written: _, consumed: _ } => return out,
+            .NeedInput { written: _, consumed: _ } => {
+                let scan: DeflateScan = scan_deflate_prefix(raw[2u64..raw.len()])
+                if scan.valid && out.len() > scan.length {
+                    out.truncate(scan.length)
+                }
+                return out
+            },
+        }
+    }
+    let value: std.compress.deflate.InflatePrefix = try {
+        std.compress.deflate.inflate_prefix_into(raw, opts, std.compress.deflate.WINDOW, mut out)?
+    } catch {
+        _ => fail Error.Terminated,
+    }
+    match value {
+        .Complete { written: _, consumed: _ } => out,
+        .PrefixReached { written: _, consumed: _ } => out,
+        .NeedInput { written: _, consumed: _ } => {
+            let scan: DeflateScan = scan_deflate_prefix(raw)
+            if scan.valid && out.len() > scan.length {
+                out.truncate(scan.length)
+            }
+            out
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Brotli and zstd
+// ---------------------------------------------------------------------------
+
+priv fn decode_brotli(raw: [u8]) -> Vec<u8> fails { Error } {
+    let result: Result<Vec<u8>, brotli.Error> = try {
+        .Ok(brotli.decompress(raw, std.u64.MAX)?)
+    } catch {
+        e => .Err(e),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(e) => {
+            if e is brotli.Error.Truncated || e is brotli.Error.TrailingGarbage {
+                let recovered: Vec<u8> = try {
+                    cave.httpdecode.bt.decompress_tolerant(raw, std.u64.MAX)?
+                } catch {
+                    _ => fail Error.Terminated,
+                }
+                return recovered
+            }
+            fail Error.Terminated
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stacked decoding
+// ---------------------------------------------------------------------------
+
+priv fn decode_layer(body: [u8], encoding: str) -> Vec<u8> fails { Error } {
+    if encoding == "gzip" || encoding == "x-gzip" {
+        return decode_gzip(body)?
+    }
+    if encoding == "deflate" {
+        return decode_deflate(body)?
+    }
+    if encoding == "br" {
+        return decode_brotli(body)?
+    }
+    if encoding == "zstd" {
+        if body.len() == 0u64 {
+            return Vec.new<u8>()
+        }
+        fail Error.Terminated
+    }
+    body.to_vec()
+}
+
+/// Decodes a body through the Content-Encoding codings, applying them in
+/// reverse order because the last coding was applied last.
+pub fn decoded_body(body: [u8], codings: [str]) -> Vec<u8> fails { Error } {
+    let current: Vec<u8> = body.to_vec()
+    for step in 0..codings.len() {
+        let index: u64 = codings.len() - 1u64 - step
+        current = decode_layer(current.view_of(), codings[index])?
+    }
+    current
+}

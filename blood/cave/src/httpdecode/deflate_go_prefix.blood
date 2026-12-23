@@ -1,0 +1,346 @@
+// Go-compatible truncated-prefix length for raw RFC 1951 streams.
+//
+// Go's compress/flate (Go 1.26) raises the literal/length Huffman decoder's
+// minimum lookahead to the code length of end-of-block (so it never reads
+// past a complete DEFLATE stream). When a stream is cut short, Go therefore
+// refuses a symbol when fewer than that many bits remain, even if the symbol's
+// own code would fit. std.compress.deflate's resumable prefix decoder instead
+// decodes every symbol whose bits are present. This scanner walks the block
+// structure only to measure the output length Go would have emitted, so the
+// caller can trim the larger Blood prefix to the exact Go prefix.
+namespace cave.httpdecode
+
+@derive(Copy)
+priv struct DeflateScan {
+    length: u64,
+    complete: bool,
+    valid: bool,
+    end_bytes: u64,
+}
+
+priv struct HuffTable {
+    table: Vec<u32>,
+    max_len: u64,
+    min_len: u64,
+}
+
+priv struct BlockTables {
+    lit: HuffTable,
+    dist: HuffTable,
+    lit_min: u64,
+    dist_min: u64,
+    next: u64,
+}
+
+priv fn incomplete_scan(length: u64) -> DeflateScan {
+    DeflateScan { length: length, complete: false, valid: true, end_bytes: 0u64 }
+}
+
+priv fn invalid_scan(length: u64) -> DeflateScan {
+    DeflateScan { length: length, complete: false, valid: false, end_bytes: 0u64 }
+}
+
+priv fn bits_peek(input: [u8], pos: u64, n: u64) -> u64 {
+    let value: u64 = 0u64
+    let total: u64 = input.len() * 8u64
+    for i in 0..n {
+        let at: u64 = pos + i
+        if at < total {
+            let byte: u64 = input[at / 8u64].to_u64()
+            let bit: u64 = (byte >> ((at % 8u64).to_u8())) & 1u64
+            value |= bit << i
+        }
+    }
+    value
+}
+
+priv fn bits_take(input: [u8], pos: u64, n: u64) -> Option<(u64, u64)> {
+    let total: u64 = input.len() * 8u64
+    if pos > total || n > total - pos {
+        return .None
+    }
+    .Some((bits_peek(input, pos, n), pos + n))
+}
+
+priv fn reverse_low_bits(code: u64, n: u64) -> u64 {
+    let out: u64 = 0u64
+    let c: u64 = code
+    for _i in 0..n {
+        out = (out << 1u64) | (c & 1u64)
+        c >>= 1u64
+    }
+    out
+}
+
+priv fn build_huff_table(lengths: [u8]) -> HuffTable {
+    let max_len: u64 = 0u64
+    let min_len: u64 = 0u64
+    for i in 0..lengths.len() {
+        let l: u64 = lengths[i].to_u64()
+        if l > 0u64 {
+            if min_len == 0u64 || l < min_len {
+                min_len = l
+            }
+            if l > max_len {
+                max_len = l
+            }
+        }
+    }
+    if max_len == 0u64 {
+        return HuffTable { table: Vec.new<u32>(), max_len: 0u64, min_len: 0u64 }
+    }
+    let count: [u32; 16] = [0u32; 16]
+    for i in 0..lengths.len() {
+        let l: u64 = lengths[i].to_u64()
+        if l > 0u64 {
+            count[l] = count[l] + 1u32
+        }
+    }
+    let next_code: [u32; 16] = [0u32; 16]
+    let code: u32 = 0u32
+    for bits in 1..=15u64 {
+        code = (code + count[bits - 1u64]) << 1u32
+        next_code[bits] = code
+    }
+    let table: Vec<u32> = Vec.filled<u32>(1u64 << max_len, 0u32)
+    let size: u64 = table.len()
+    for sym in 0..lengths.len() {
+        let l: u64 = lengths[sym].to_u64()
+        if l == 0u64 {
+            continue
+        }
+        let c: u64 = next_code[l].to_u64()
+        next_code[l] = next_code[l] + 1u32
+        let rev: u64 = reverse_low_bits(c, l)
+        let step: u64 = 1u64 << l
+        let entry: u32 = (l.to_u32() << 16u32) | sym.to_u32()
+        let idx: u64 = rev
+        while idx < size {
+            table[idx] = entry
+            idx += step
+        }
+    }
+    HuffTable { table: table, max_len: max_len, min_len: min_len }
+}
+
+priv fn decode_huff_symbol(input: [u8], pos: u64, table: HuffTable) -> Option<(u64, u64)> {
+    let total: u64 = input.len() * 8u64
+    if pos > total {
+        return .None
+    }
+    let remaining: u64 = total - pos
+    if table.max_len == 0u64 || remaining < table.min_len {
+        return .None
+    }
+    let peek: u64 = bits_peek(input, pos, table.max_len)
+    let entry: u32 = table.table[peek]
+    if entry == 0u32 {
+        return .None
+    }
+    let length: u64 = (entry >> 16u32).to_u64()
+    if length == 0u64 || length > remaining {
+        return .None
+    }
+    let sym: u64 = (entry & 0xFFFFu32).to_u64()
+    .Some((sym, pos + length))
+}
+
+priv fn fixed_lit_table() -> HuffTable {
+    let lengths: Vec<u8> = Vec.filled<u8>(288u64, 8u8)
+    for i in 144u64..256u64 {
+        lengths[i] = 9u8
+    }
+    for i in 256u64..280u64 {
+        lengths[i] = 7u8
+    }
+    for i in 280u64..288u64 {
+        lengths[i] = 8u8
+    }
+    build_huff_table(lengths.view_of())
+}
+
+priv fn fixed_dist_table() -> HuffTable {
+    let lengths: Vec<u8> = Vec.filled<u8>(32u64, 5u8)
+    build_huff_table(lengths.view_of())
+}
+
+priv fn read_dynamic_tables(input: [u8], start_pos: u64) -> Option<BlockTables> {
+    let pos: u64 = start_pos
+    let hlit_got = bits_take(input, pos, 5u64)?
+    let hlit: u64 = hlit_got.0 + 257u64
+    pos = hlit_got.1
+    let hdist_got = bits_take(input, pos, 5u64)?
+    let hdist: u64 = hdist_got.0 + 1u64
+    pos = hdist_got.1
+    let hclen_got = bits_take(input, pos, 4u64)?
+    let hclen: u64 = hclen_got.0 + 4u64
+    pos = hclen_got.1
+    let order: [u8; 19] = [16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8, 10u8, 5u8, 11u8, 4u8, 12u8, 3u8, 13u8, 2u8, 14u8, 1u8, 15u8]
+    let cl_lengths: Vec<u8> = Vec.filled<u8>(19u64, 0u8)
+    for i in 0..hclen {
+        let got = bits_take(input, pos, 3u64)?
+        pos = got.1
+        cl_lengths[order[i]] = got.0.to_u8()
+    }
+    let cl_table: HuffTable = build_huff_table(cl_lengths.view_of())
+    let total_lengths: u64 = hlit + hdist
+    let lengths: Vec<u8> = Vec.with_capacity<u8>(total_lengths)
+    while lengths.len() < total_lengths {
+        let decoded = decode_huff_symbol(input, pos, cl_table)?
+        let sym: u64 = decoded.0
+        pos = decoded.1
+        if sym < 16u64 {
+            lengths.push(sym.to_u8())
+        } else if sym == 16u64 {
+            if lengths.len() == 0u64 {
+                return .None
+            }
+            let got = bits_take(input, pos, 2u64)?
+            pos = got.1
+            let repeat: u64 = got.0 + 3u64
+            let previous: u8 = lengths[lengths.len() - 1u64]
+            for _i in 0..repeat {
+                lengths.push(previous)
+            }
+        } else if sym == 17u64 {
+            let got = bits_take(input, pos, 3u64)?
+            pos = got.1
+            for _i in 0..(got.0 + 3u64) {
+                lengths.push(0u8)
+            }
+        } else if sym == 18u64 {
+            let got = bits_take(input, pos, 7u64)?
+            pos = got.1
+            for _i in 0..(got.0 + 11u64) {
+                lengths.push(0u8)
+            }
+        } else {
+            return .None
+        }
+        if lengths.len() > total_lengths {
+            return .None
+        }
+    }
+    let lit_lengths: [u8] = lengths.view_of()[0..hlit]
+    let lit_table: HuffTable = build_huff_table(lit_lengths)
+    let dist_table: HuffTable = build_huff_table(lengths.view_of()[hlit..total_lengths])
+    let lit_min: u64 = std.num.max<u64>(lit_table.min_len, lit_lengths[256].to_u64())
+    let dist_min: u64 = dist_table.min_len
+    .Some(BlockTables {
+        lit: lit_table,
+        dist: dist_table,
+        lit_min: lit_min,
+        dist_min: dist_min,
+        next: pos,
+    })
+}
+
+priv fn scan_deflate_prefix(input: [u8]) -> DeflateScan {
+    let total: u64 = input.len() * 8u64
+    let pos: u64 = 0u64
+    let out_len: u64 = 0u64
+    while true {
+        let header = match bits_take(input, pos, 3u64) {
+            .Some(value) => value,
+            .None => return incomplete_scan(out_len),
+        }
+        let header_bits: u64 = header.0
+        pos = header.1
+        let bfinal: u64 = header_bits & 1u64
+        let btype: u64 = (header_bits >> 1u64) & 3u64
+        if btype == 0u64 {
+            pos = ((pos + 7u64) / 8u64) * 8u64
+            if pos > total || total - pos < 32u64 {
+                return incomplete_scan(out_len)
+            }
+            let len: u64 = bits_peek(input, pos, 16u64)
+            let nlen: u64 = bits_peek(input, pos + 16u64, 16u64)
+            pos += 32u64
+            if (len ^ 0xFFFFu64) != nlen {
+                return invalid_scan(out_len)
+            }
+            let avail: u64 = (total - pos) / 8u64
+            let take: u64 = std.num.min<u64>(len, avail)
+            out_len += take
+            pos += take * 8u64
+            if take < len {
+                return incomplete_scan(out_len)
+            }
+            if bfinal == 1u64 {
+                return DeflateScan { length: out_len, complete: true, valid: true, end_bytes: pos / 8u64 }
+            }
+            continue
+        }
+        if btype == 3u64 {
+            return invalid_scan(out_len)
+        }
+        let tables: BlockTables = if btype == 1u64 {
+            let lit: HuffTable = fixed_lit_table()
+            let dist: HuffTable = fixed_dist_table()
+            BlockTables { lit: lit, dist: dist, lit_min: 7u64, dist_min: 5u64, next: pos }
+        } else {
+            match read_dynamic_tables(input, pos) {
+                .Some(value) => value,
+                .None => return incomplete_scan(out_len),
+            }
+        }
+        pos = tables.next
+        while true {
+            let remaining: u64 = total - pos
+            if remaining < tables.lit_min {
+                return incomplete_scan(out_len)
+            }
+            let decoded = match decode_huff_symbol(input, pos, tables.lit) {
+                .Some(value) => value,
+                .None => return incomplete_scan(out_len),
+            }
+            let sym: u64 = decoded.0
+            pos = decoded.1
+            if sym < 256u64 {
+                out_len += 1u64
+                continue
+            }
+            if sym == 256u64 {
+                break
+            }
+            if sym > 285u64 {
+                return invalid_scan(out_len)
+            }
+            let li: u64 = sym - 257u64
+            let lex: u64 = std.compress.deflate.LENGTH_EXTRA[li].to_u64()
+            let length_got = match bits_take(input, pos, lex) {
+                .Some(value) => value,
+                .None => return incomplete_scan(out_len),
+            }
+            let length: u64 = std.compress.deflate.LENGTH_BASE[li].to_u64() + length_got.0
+            pos = length_got.1
+            if total - pos < tables.dist_min {
+                return incomplete_scan(out_len)
+            }
+            let dist_decoded = match decode_huff_symbol(input, pos, tables.dist) {
+                .Some(value) => value,
+                .None => return incomplete_scan(out_len),
+            }
+            let dist_sym: u64 = dist_decoded.0
+            pos = dist_decoded.1
+            if dist_sym > 29u64 {
+                return invalid_scan(out_len)
+            }
+            let dex: u64 = std.compress.deflate.DIST_EXTRA[dist_sym].to_u64()
+            let dist_got = match bits_take(input, pos, dex) {
+                .Some(value) => value,
+                .None => return incomplete_scan(out_len),
+            }
+            pos = dist_got.1
+            let distance: u64 = std.compress.deflate.DIST_BASE[dist_sym].to_u64() + dist_got.0
+            if distance == 0u64 || distance > out_len {
+                return invalid_scan(out_len)
+            }
+            out_len += length
+        }
+        if bfinal == 1u64 {
+            return DeflateScan { length: out_len, complete: true, valid: true, end_bytes: (pos + 7u64) / 8u64 }
+        }
+    }
+    return incomplete_scan(out_len)
+}
