@@ -2,14 +2,14 @@ namespace cave.cli
 
 // Whole-process entry shared by cave.main: the real merged layers, the real
 // tool registry, and cave.cli.run. The root provides cave.runtime.Posix.
-pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
+pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Signals } {
     provide {
         std.sys.SystemFs,
         std.sys.FsSys,
         std.sys.Clock.Live,
         std.sys.SystemProcess,
         std.sys.ProcSys,
-        std.sys.SystemEnv,
+        std.sys.Env.Snapshot,
         std.sys.SystemStdio,
         std.sys.Random.Live,
         cave.cli.CliRx.Live,
@@ -29,6 +29,10 @@ pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys
         cave.runtime.JobPids.Live,
         cave.storage.StorageState.Live,
         cave.web.WebRx.Live,
+        cave.daemon.DaemonClients.Live,
+        cave.daemon.DaemonState.Live,
+        cave.daemon.DaemonLauncher.Live,
+        std.os.Libc,
     } {
         // Go's internal/server registers these in an init function.
         cave.runtime.set_known_tool_names(cave.server.tool_names())

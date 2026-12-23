@@ -92,3 +92,29 @@ test "mkdir_all_mode accepts a symlink to a directory" {
         assert std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(link))?.kind == std.sys.FileKind.Dir
     }
 }
+
+test "chmod_path changes file and directory modes and reports ENOENT" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("rt-chmod-path")?
+        defer dir.close_quiet()
+        let file = std.path.join(dir.path(), "f")
+        std.sys.write_text(file, "x")?
+        chmod_path(file, 0o600u32)?
+        assert (std.sys.Fs.stat(file)?.mode & 0o777u16) == 0o600u16
+        chmod_path(file, 0o640u32)?
+        assert (std.sys.Fs.stat(file)?.mode & 0o777u16) == 0o640u16
+        chmod_path(file, 0o755u32)?
+        assert (std.sys.Fs.stat(file)?.mode & 0o777u16) == 0o755u16
+
+        let sub = std.path.join(dir.path(), "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        chmod_path(sub, 0o700u32)?
+        assert (std.sys.Fs.stat(sub)?.mode & 0o777u16) == 0o700u16
+
+        let missing = std.path.join(dir.path(), "missing")
+        let enoent = try { chmod_path(missing, 0o600u32)?; false } catch { e => e.code == std.os.ENOENT }
+        assert enoent
+        let nul_err = try { chmod_path("a\u{0}b", 0o600u32)?; -1i32 } catch { e => e.code }
+        assert nul_err == std.os.EINVAL
+    }
+}

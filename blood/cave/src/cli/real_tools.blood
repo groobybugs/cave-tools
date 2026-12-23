@@ -33,6 +33,7 @@ pub layer CliHost.RealTools: CliHost needs {
     cave.runtime.CancelState, cave.runtime.ProgressState, cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes, cave.runtime.FileMutation,
     cave.runtime.JobPids, cave.storage.StorageState, cave.web.WebRx,
+    cave.daemon.DaemonClients, cave.daemon.DaemonLauncher, std.os.Libc,
 } {
     fn tool_names() -> Vec<str> {
         cave.server.tool_names()
@@ -50,18 +51,49 @@ pub layer CliHost.RealTools: CliHost needs {
     fn call_tool(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext) -> cave.types.ToolResult fails { CliError } {
         real_call_tool(name, args, call)?
     }
-    fn daemon_enabled() -> bool { false }
-    fn daemon_call(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext, explicit_session: bool) -> DaemonCallOutcome fails { CliError } {
-        DaemonCallOutcome { sent: false, result: cave.types.ToolResult { content: [] } }
+    // daemonEnabledRuntime: the daemon is used only when CAVE_TOOLS_DAEMON opts in.
+    fn daemon_enabled() -> bool {
+        cave.daemon.daemon_enabled()
     }
+    // daemonCallRuntime: the CLI's shared client (cli namespace when --session is explicit),
+    // never closed here; a transport failure becomes the CLI error.
+    fn daemon_call(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext, explicit_session: bool) -> DaemonCallOutcome fails { CliError } {
+        let hello = cave.daemon.HelloOptions { kind: "cli", explicit_session }
+        let client = cave.daemon.get_daemon_client(hello)
+        let outcome = try {
+            std.Result<cave.daemon.CallOutcome, cave.daemon.DaemonError>.Ok(client.call(ctx, name, args, call)?)
+        } catch {
+            e => std.Result<cave.daemon.CallOutcome, cave.daemon.DaemonError>.Err(e),
+        }
+        match outcome {
+            .Ok(o) => DaemonCallOutcome { sent: o.sent, result: o.result },
+            .Err(e) => fail CliError.Failed { message: e.message },
+        }
+    }
+    // startDaemonRuntime: Go runs daemon.StartDaemon(ctx, server.AllTools, server.CallTool)
+    // in this process; the production entry wires DaemonLauncher.Live.
     fn start_daemon() fails { CliError } {
-        fail CliError.Failed { message: "daemon not linked" }
+        try {
+            cave.daemon.DaemonLauncher.start(cave.runtime.background_context())?
+        } catch {
+            e => fail CliError.Failed { message: e.message },
+        }
     }
     fn daemon_stop() -> DaemonControl fails { CliError } {
-        DaemonControl { code: 0, text: "" }
+        try {
+            let pair = cave.daemon.daemon_stop()?
+            DaemonControl { code: pair.0, text: pair.1 }
+        } catch {
+            e => fail CliError.Failed { message: e.message },
+        }
     }
     fn daemon_status() -> DaemonControl fails { CliError } {
-        DaemonControl { code: 1, text: "not running\n" }
+        try {
+            let pair = cave.daemon.daemon_status()?
+            DaemonControl { code: pair.0, text: pair.1 }
+        } catch {
+            e => fail CliError.Failed { message: e.message },
+        }
     }
     fn start_server(version: str) fails { CliError } {
         fail CliError.Failed { message: "server runtime not linked" }

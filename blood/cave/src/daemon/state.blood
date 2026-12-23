@@ -1,0 +1,597 @@
+namespace cave.daemon
+
+// Shared state services for the daemon (Blood has no mutable globals).
+// Contract: pub shareable service + Live layer owning Shared<Mutex<T>>.
+
+struct CallTaskPayload {
+    // conn_id is the unique connection identity, never the raw descriptor: the kernel
+    // reuses descriptor numbers after a close, so a call that outlives its connection
+    // must not reach whichever client later gets the same number.
+    pub conn_id: u64 = 0,
+    pub tool: str = "",
+    pub args: std.json.Value = .Null,
+    pub call_ctx: cave.runtime.CallContext = cave.runtime.CallContext {},
+    pub req_id_raw: str = "",
+    pub map_key: str = "",
+    pub cancel_key: str = "",
+}
+
+// ConnShared is one accepted connection, keyed by its unique id. raw is valid only
+// while open and writers holds the number of write-lock holders (0 or 1). A closer
+// clears open first, then waits for writers to reach 0 before the descriptor is closed,
+// so a descriptor number is never closed under a writer and never written after close.
+struct ConnShared {
+    pub id: u64 = 0,
+    pub raw: i32 = -1,
+    pub open: bool = true,
+    pub write_held: bool = false,
+}
+
+struct ServerShared {
+    pub build: str = "",
+    pub path: str = "",
+    pub log_path: str = "",
+    pub idle_ns: i64 = 600000000000,
+    pub tools: Vec<cave.types.ToolDefinition> = Vec.new<cave.types.ToolDefinition>(),
+    pub closing: bool = false,
+    pub done: bool = false,
+    pub connections: i64 = 0,
+    pub in_flight: i64 = 0,
+    pub idle_armed: bool = false,
+    pub idle_at_ns: u64 = 0,
+    pub pid_connections: Map<i64, i64> = Map.new<i64, i64>(),
+    pub conns: Map<u64, ConnShared> = Map.new<u64, ConnShared>(),
+    pub next_conn_id: u64 = 1,
+    pub wake_fd: i32 = -1,
+    pub in_flight_cancels: Map<str, str> = Map.new<str, str>(),
+    pub pending_slots: Vec<i64> = Vec.new<i64>(),
+    pub has_accept_err: bool = false,
+    pub accept_err_msg: str = "",
+}
+
+struct ServerStatusView {
+    pub build: str = "",
+    pub in_flight: i64 = 0,
+    pub closing: bool = false,
+    pub done: bool = false,
+    pub has_accept_err: bool = false,
+    pub err_msg: str = "",
+    pub idle_armed: bool = false,
+    pub idle_at_ns: u64 = 0,
+}
+
+struct ShutdownAction {
+    pub first: bool = false,
+    pub reason: str = "",
+    pub path: str = "",
+    pub log_path: str = "",
+    pub conn_raws: Vec<i32> = Vec.new<i32>(),
+}
+
+struct DaemonStateData {
+    pub next_server_id: u64 = 1,
+    pub servers: Map<u64, ServerShared> = Map.new<u64, ServerShared>(),
+    pub next_slot: i64 = 1,
+    pub done_slots: Map<i64, bool> = Map.new<i64, bool>(),
+    pub call_payloads: Map<i64, CallTaskPayload> = Map.new<i64, CallTaskPayload>(),
+}
+
+fn idle_add_ns(now: u64, idle_ns: i64) -> u64 {
+    if idle_ns <= 0i64 {
+        return now
+    }
+    let add = idle_ns.to_u64()
+    if now > 18446744073709551615u64 - add {
+        return 18446744073709551615u64
+    }
+    now + add
+}
+
+fn ss_touch_idle(mut s: ServerShared) -> () {
+    if s.connections == 0i64 && s.in_flight == 0i64 {
+        s.idle_armed = true
+        s.idle_at_ns = idle_add_ns(std.perf.now_ns(), s.idle_ns)
+    } else {
+        s.idle_armed = false
+    }
+}
+
+pub shareable service DaemonState {
+    fn create_server(build: str, path: str, log_path: str, idle_ns: i64, wake_fd: i32, move tools: Vec<cave.types.ToolDefinition>) -> u64
+    fn remove_server(id: u64) -> i32
+    fn add_conn(id: u64, raw: i32) -> u64
+    fn conn_raw(id: u64, conn_id: u64) -> Option<i32>
+    fn add_client_pid(id: u64, pid: i64)
+    fn remove_conn(id: u64, conn_id: u64, pid: Option<i64>) -> Option<i64>
+    fn conn_open(id: u64, conn_id: u64) -> bool
+    fn try_lock_write(id: u64, conn_id: u64) -> Option<i32>
+    fn unlock_write(id: u64, conn_id: u64)
+    fn close_step(id: u64, conn_id: u64) -> (bool, i32)
+    fn wake_fd(id: u64) -> i32
+    fn enqueue_call(id: u64, slot: i64, move payload: CallTaskPayload)
+    fn take_pending_slots(id: u64, max_n: u64) -> Vec<i64>
+    fn pending_len(id: u64) -> u64
+    fn end_call(id: u64, map_key: str)
+    fn lookup_cancel(id: u64, map_key: str) -> Option<str>
+    fn status(id: u64) -> ServerStatusView
+    fn set_accept_err(id: u64, msg: str)
+    fn trigger_close(id: u64, reason: str, require_idle: bool) -> ShutdownAction
+    fn new_slot_id() -> i64
+    fn list_tools(id: u64) -> Vec<cave.types.ToolDefinition>
+    fn take_payload(slot: i64) -> Option<CallTaskPayload>
+    fn mark_slot_done(slot: i64)
+    fn take_slot_done(slot: i64) -> bool
+    fn clear_slot_done(slot: i64)
+}
+
+pub layer DaemonState.Live(): DaemonState {
+    let cell: std.sync.Shared<std.sync.Mutex<DaemonStateData>> = std.sync.Shared.new_mutex<DaemonStateData>(DaemonStateData {})
+
+    fn create_server(build: str, path: str, log_path: str, idle_ns: i64, wake_fd: i32, move tools: Vec<cave.types.ToolDefinition>) -> u64 {
+        cell.with_mutex(|mut d: DaemonStateData| -> u64 {
+            let id = d.next_server_id
+            d.next_server_id += 1u64
+            let s = ServerShared {
+                build: build.clone(),
+                path: path.clone(),
+                log_path: log_path.clone(),
+                idle_ns,
+                wake_fd,
+                tools: move tools,
+            }
+            ss_touch_idle(mut s)
+            d.servers.insert(id, s)
+            id
+        })
+    }
+    fn remove_server(id: u64) -> i32 {
+        cell.with_mutex(|mut d: DaemonStateData| -> i32 {
+            match d.servers.remove(id) {
+                .Some(s) => s.wake_fd,
+                .None => -1i32,
+            }
+        })
+    }
+    fn add_conn(id: u64, raw: i32) -> u64 {
+        cell.with_mutex(|mut d: DaemonStateData| -> u64 {
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    let cid = s.next_conn_id
+                    s.next_conn_id += 1u64
+                    s.connections += 1i64
+                    s.conns.insert(cid, ConnShared { id: cid, raw, open: true, write_held: false })
+                    ss_touch_idle(mut s)
+                    d.servers.insert(id, s)
+                    cid
+                },
+                .None => 0u64,
+            }
+        })
+    }
+    fn conn_raw(id: u64, conn_id: u64) -> Option<i32> {
+        cell.with_mutex(|mut d: DaemonStateData| -> Option<i32> {
+            match d.servers.get_view(id) {
+                .Some(s) => match s.conns.get_view(conn_id) {
+                    .Some(c) => {
+                        if c.open {
+                            .Some(c.raw)
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        })
+    }
+    fn add_client_pid(id: u64, pid: i64) {
+        cell.with_mutex(|mut d: DaemonStateData| -> () {
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    let cur = s.pid_connections.get_cloned(pid) ?? 0i64
+                    s.pid_connections.insert(pid, cur + 1i64)
+                    d.servers.insert(id, s)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn remove_conn(id: u64, conn_id: u64, pid: Option<i64>) -> Option<i64> {
+        cell.with_mutex(|mut d: DaemonStateData| -> Option<i64> {
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    s.connections -= 1i64
+                    if s.connections < 0i64 {
+                        s.connections = 0i64
+                    }
+                    // Keep the entry until the descriptor is really closed: a writer may
+                    // still hold it. open=false stops any new writer from taking it.
+                    match s.conns.remove(conn_id) {
+                        .Some(c) => {
+                            let _ = s.conns.insert(conn_id, ConnShared { open: false, ..c })
+                        },
+                        .None => (),
+                    }
+                    ss_touch_idle(mut s)
+                    let out: Option<i64> = .None
+                    if pid is .Some(p) {
+                        if s.pid_connections.contains(p) {
+                            let left = (s.pid_connections.get_cloned(p) ?? 1i64) - 1i64
+                            if left <= 0i64 {
+                                let _ = s.pid_connections.remove(p)
+                                out = .Some(p)
+                            } else {
+                                s.pid_connections.insert(p, left)
+                            }
+                        }
+                    }
+                    d.servers.insert(id, s)
+                    out
+                },
+                .None => .None,
+            }
+        })
+    }
+    fn conn_open(id: u64, conn_id: u64) -> bool {
+        cell.with_mutex(|mut d: DaemonStateData| -> bool {
+            match d.servers.get_view(id) {
+                .Some(s) => match s.conns.get_view(conn_id) {
+                    .Some(c) => c.open,
+                    .None => false,
+                },
+                .None => false,
+            }
+        })
+    }
+    fn try_lock_write(id: u64, conn_id: u64) -> Option<i32> {
+        cell.with_mutex(|mut d: DaemonStateData| -> Option<i32> {
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    let out: Option<i32> = .None
+                    match s.conns.remove(conn_id) {
+                        .Some(c) => {
+                            if c.open && !c.write_held {
+                                out = .Some(c.raw)
+                                s.conns.insert(conn_id, ConnShared { write_held: true, ..c })
+                            } else {
+                                s.conns.insert(conn_id, c)
+                            }
+                        },
+                        .None => (),
+                    }
+                    d.servers.insert(id, s)
+                    out
+                },
+                .None => .None,
+            }
+        })
+    }
+    fn unlock_write(id: u64, conn_id: u64) {
+        cell.with_mutex(|mut d: DaemonStateData| -> () {
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    match s.conns.remove(conn_id) {
+                        .Some(c) => {
+                            let _ = s.conns.insert(conn_id, ConnShared { write_held: false, ..c })
+                        },
+                        .None => (),
+                    }
+                    d.servers.insert(id, s)
+                },
+                .None => (),
+            }
+        })
+    }
+    // close_step reports whether the connection entry may be dropped. While a writer holds
+    // it, the entry stays with open=false and the caller retries later. When done, the raw
+    // descriptor is returned exactly once and the entry is gone, so a reused descriptor
+    // number can never be reached through the old connection id.
+    fn close_step(id: u64, conn_id: u64) -> (bool, i32) {
+        cell.with_mutex(|mut d: DaemonStateData| -> (bool, i32) {
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    let out: (bool, i32) = (true, -1i32)
+                    match s.conns.remove(conn_id) {
+                        .Some(c) => {
+                            if c.write_held {
+                                s.conns.insert(conn_id, ConnShared { open: false, ..c })
+                                out = (false, -1i32)
+                            } else {
+                                out = (true, c.raw)
+                            }
+                        },
+                        .None => (),
+                    }
+                    d.servers.insert(id, s)
+                    out
+                },
+                .None => (true, -1i32),
+            }
+        })
+    }
+    fn wake_fd(id: u64) -> i32 {
+        cell.with_mutex(|mut d: DaemonStateData| -> i32 {
+            match d.servers.get_view(id) {
+                .Some(s) => s.wake_fd,
+                .None => -1i32,
+            }
+        })
+    }
+    fn enqueue_call(id: u64, slot: i64, move payload: CallTaskPayload) {
+        cell.with_mutex(|mut d: DaemonStateData| -> () {
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    s.in_flight += 1i64
+                    s.idle_armed = false
+                    if payload.map_key != "" {
+                        s.in_flight_cancels.insert(payload.map_key.clone(), payload.cancel_key.clone())
+                    }
+                    s.pending_slots.push(slot)
+                    d.call_payloads.insert(slot, payload)
+                    d.servers.insert(id, s)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn take_pending_slots(id: u64, max_n: u64) -> Vec<i64> {
+        cell.with_mutex(|mut d: DaemonStateData| -> Vec<i64> {
+            let out: Vec<i64> = Vec.new()
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    let lim = if max_n > 256u64 { 256u64 } else { max_n }
+                    // Arrival order: callers enqueue with push and must start oldest first
+                    // (pop would start the newest call first).
+                    while out.len() < lim && !s.pending_slots.is_empty() {
+                        match std.Vec.try_remove(mut s.pending_slots, 0u64) {
+                            .Some(sl) => {
+                                if sl >= 0i64 {
+                                    out.push(sl)
+                                }
+                            },
+                            .None => break,
+                        }
+                    }
+                    d.servers.insert(id, s)
+                },
+                .None => (),
+            }
+            out
+        })
+    }
+    fn pending_len(id: u64) -> u64 {
+        cell.with_mutex(|mut d: DaemonStateData| -> u64 {
+            match d.servers.get_view(id) {
+                .Some(s) => s.pending_slots.len(),
+                .None => 0u64,
+            }
+        })
+    }
+    fn end_call(id: u64, map_key: str) {
+        cell.with_mutex(|mut d: DaemonStateData| -> () {
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    let _ = s.in_flight_cancels.remove(map_key)
+                    s.in_flight -= 1i64
+                    ss_touch_idle(mut s)
+                    d.servers.insert(id, s)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn lookup_cancel(id: u64, map_key: str) -> Option<str> {
+        if map_key == "" {
+            return .None
+        }
+        cell.with_mutex(|mut d: DaemonStateData| -> Option<str> {
+            match d.servers.get_view(id) {
+                .Some(s) => s.in_flight_cancels.get_cloned_str(map_key),
+                .None => .None,
+            }
+        })
+    }
+    fn status(id: u64) -> ServerStatusView {
+        cell.with_mutex(|mut d: DaemonStateData| -> ServerStatusView {
+            match d.servers.get_view(id) {
+                .Some(s) => ServerStatusView {
+                    build: s.build.clone(),
+                    in_flight: s.in_flight,
+                    closing: s.closing,
+                    done: s.done,
+                    has_accept_err: s.has_accept_err,
+                    err_msg: s.accept_err_msg.clone(),
+                    idle_armed: s.idle_armed,
+                    idle_at_ns: s.idle_at_ns,
+                },
+                .None => ServerStatusView { closing: true, done: true },
+            }
+        })
+    }
+    fn set_accept_err(id: u64, msg: str) {
+        cell.with_mutex(|mut d: DaemonStateData| -> () {
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    if !s.has_accept_err {
+                        s.has_accept_err = true
+                        s.accept_err_msg = msg.clone()
+                    }
+                    d.servers.insert(id, s)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn trigger_close(id: u64, reason: str, require_idle: bool) -> ShutdownAction {
+        cell.with_mutex(|mut d: DaemonStateData| -> ShutdownAction {
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    let reject = s.closing || (require_idle && !(s.connections == 0i64 && s.in_flight == 0i64))
+                    if reject {
+                        d.servers.insert(id, s)
+                        ShutdownAction { first: false }
+                    } else {
+                        s.closing = true
+                        s.done = true
+                        s.idle_armed = false
+                        let raws: Vec<i32> = Vec.new()
+                        let ks = s.conns.keys()
+                        for i in 0..ks.len() {
+                            match s.conns.get_view(ks[i]) {
+                                .Some(c) => raws.push(c.raw),
+                                .None => (),
+                            }
+                        }
+                        let path_copy = s.path.clone()
+                        let log_copy = s.log_path.clone()
+                        d.servers.insert(id, s)
+                        ShutdownAction {
+                            first: true,
+                            reason: reason.clone(),
+                            path: path_copy,
+                            log_path: log_copy,
+                            conn_raws: raws,
+                        }
+                    }
+                },
+                .None => ShutdownAction { first: false },
+            }
+        })
+    }
+    fn new_slot_id() -> i64 {
+        cell.with_mutex(|mut d: DaemonStateData| -> i64 {
+            let slot = d.next_slot
+            d.next_slot += 1i64
+            slot
+        })
+    }
+    fn take_payload(slot: i64) -> Option<CallTaskPayload> {
+        cell.with_mutex(|mut d: DaemonStateData| -> Option<CallTaskPayload> {
+            d.call_payloads.remove(slot)
+        })
+    }
+    fn mark_slot_done(slot: i64) {
+        cell.with_mutex(|mut d: DaemonStateData| -> () {
+            d.done_slots.insert(slot, true)
+        })
+    }
+    fn take_slot_done(slot: i64) -> bool {
+        cell.with_mutex(|mut d: DaemonStateData| -> bool {
+            let present = d.done_slots.contains(slot)
+            if present {
+                let _ = d.done_slots.remove(slot)
+            }
+            present
+        })
+    }
+    fn clear_slot_done(slot: i64) {
+        cell.with_mutex(|mut d: DaemonStateData| -> () {
+            let _ = d.done_slots.remove(slot)
+        })
+    }
+    fn list_tools(id: u64) -> Vec<cave.types.ToolDefinition> {
+        cell.with_mutex(|mut d: DaemonStateData| -> Vec<cave.types.ToolDefinition> {
+            match d.servers.get_view(id) {
+                .Some(s) => s.tools.clone(),
+                .None => Vec.new<cave.types.ToolDefinition>(),
+            }
+        })
+    }
+}
+
+fn log_line_at(path: str, message: str) needs { std.os.Libc, std.sys.Clock } {
+    let dir = posix_dir(path)
+    std.os.mkdir_all(dir) ?? ()
+    match (try std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND, 0o666u32)) {
+        .Ok(fd) => {
+            defer std.os.close_quiet(move fd)
+            let stamp = format_log_timestamp(std.sys.Clock.wall())
+            let pid = std.os.current_pid()
+            let line = "${stamp} [${pid}] ${message}\n"
+            let lb: [u8] = line
+            std.os.write_all(fd, lb) ?? ()
+        },
+        .Err(_) => (),
+    }
+}
+
+// log_line writes one best-effort daemon log line like server.go logLine.
+fn log_line(message: str) needs { std.os.Libc, std.sys.Clock, std.sys.Env } {
+    let path = daemon_log_path()
+    let dir = posix_dir(path)
+    std.os.mkdir_all(dir) ?? ()
+    let r = try std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND, 0o666u32)
+    match r {
+        .Ok(fd) => {
+            defer std.os.close_quiet(move fd)
+            let stamp = format_log_timestamp(std.sys.Clock.wall())
+            let pid = std.os.current_pid()
+            let line = "${stamp} [${pid}] ${message}\n"
+            let lb: [u8] = line
+            std.os.write_all(fd, lb) ?? ()
+        },
+        .Err(_) => (),
+    }
+}
+
+// format_log_timestamp renders time.Now().UTC().Format("2006-01-02T15:04:05.000Z").
+fn format_log_timestamp(ts: std.time.Timestamp) -> str {
+    let rfc = std.time.format_rfc3339(ts)
+    let n = rfc.len()
+    if n == 0u64 { return rfc }
+    let dot = rfc.find(".") ?? n
+    let base = rfc[0..dot]
+    let out = std.text.with_capacity(base.len() + 6u64)
+    out.push(base)
+    out.push_byte(46u8)
+    if dot < n && rfc.byte(dot) == 46u8 {
+        let have = 0u64
+        let mut_k = dot + 1u64
+        while mut_k < n && have < 3u64 {
+            let c = rfc.byte(mut_k)
+            if c < 48u8 || c > 57u8 { break }
+            out.push_byte(c)
+            have += 1u64
+            mut_k += 1u64
+        }
+        while have < 3u64 {
+            out.push_byte(48u8)
+            have += 1u64
+        }
+    } else {
+        out.push("000")
+    }
+    out.push_byte(90u8)
+    out
+}
+
+// idle_duration_ns mirrors idleMs() in server.go (time.Duration in ns).
+fn idle_duration_ns() -> i64 needs { std.sys.Env } {
+    let default_ns: i64 = 600000000000i64
+    let raw = cave.jsre.trim(std.sys.Env.var("CAVE_TOOLS_DAEMON_IDLE_MS") ?? "")
+    let x = parse_go_float_str(raw) ?? (0.0 / 0.0)
+    if x != x || !std.f64.is_finite(x) || !(x > 0.0) {
+        return default_ns
+    }
+    let ns_f = x * 1000000.0
+    if ns_f >= 9223372036854775808.0 || ns_f < -9223372036854775808.0 {
+        return -9223372036854775807i64 - 1i64
+    }
+    ns_f.to_i64()
+}
+
+// daemon_compression_integration wires the Go server maintenance and stats-release calls
+// into merged compression/runtime/storage packages:
+//   op == 0: startup maintenance (server.go: go compression.PruneDeadSessions(), runtime.PruneJobs(), go compression.CleanupArchives())
+//            invoked from a background fork after listener is bound, so listening never waits on it.
+//   op == 1: connection close release (server.go: compression.ReleaseClientStats(context.Background(), releasePid)).
+fn daemon_compression_integration(op: i64, pid: i64) needs { cave.compression.StatsState, cave.storage.StorageState, cave.runtime.JobPids, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+    if op == 0i64 {
+        let _ = cave.compression.prune_dead_sessions()
+        let _ = cave.runtime.prune_jobs(.None) ?? 0i64
+        let _ = cave.compression.cleanup_archives(.None)
+    } else {
+        cave.compression.release_client_stats(cave.runtime.background_context(), pid)
+    }
+}
