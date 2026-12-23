@@ -181,7 +181,7 @@ func TestCancelContextFlow(t *testing.T) {
 		if err := json.Unmarshal(mustResultJSON(t, pr), &got); err != nil {
 			t.Fatalf("unmarshal cancel_flow: %v", err)
 		}
-		if !got.Before || got.TimedOutWait || !got.Woke || !got.During || !got.Closed || got.LateCancel || got.AfterReleaseCancelled || got.CloseAgain || got.StateAfter != 0 {
+		if !got.Before || got.TimedOutWait || !got.Woke || !got.During || !got.Closed || got.LateCancel || !got.AfterReleaseCancelled || got.CloseAgain || got.StateAfter != 0 {
 			t.Fatalf("cancel_flow core mismatch: %+v", got)
 		}
 		if !got.Registered || got.DuplicateRegister || got.CustomBefore || !got.CustomCancel || !got.CustomAfter || !got.CustomRelease || got.CustomReleaseAgain || got.CustomAfterRelease || got.StateAfterCustom != 0 {

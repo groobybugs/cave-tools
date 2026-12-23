@@ -1,7 +1,7 @@
 namespace webprobe
 
-pub fn main() -> u8 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.FsSys } {
-    provide { std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.FsSys, cave.web.WebRx.Live, cave.compression.State.Live } {
+pub fn main() -> u8 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.runtime.CancelState, std.tasks.Tasks } {
+    provide { std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.SystemFs, std.sys.FsSys, cave.web.WebRx.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.CancelState.Live, std.tasks.PoolTasks } {
         cave.webprobe.run_probe()
     }
 }

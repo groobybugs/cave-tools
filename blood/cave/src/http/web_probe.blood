@@ -31,6 +31,13 @@ fn arg_bool(root: std.json.Value, key: str, fallback: bool) -> bool {
     }
 }
 
+fn arg_f64(root: std.json.Value, key: str, fallback: f64) -> f64 {
+    match std.json.Value.get_view(root, key) {
+        .Some(v) => std.json.Value.as_f64(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
 fn arg_strings(root: std.json.Value, key: str) -> Vec<str> {
     let out = Vec.new<str>()
     match std.json.Value.get_view(root, key) {
@@ -214,7 +221,7 @@ fn parse_input_websearch_json(input: cave.tools.websearch.WebSearchInput) -> str
     out.to_str() ?? ""
 }
 
-fn handle_http_fetch(root: std.json.Value) -> str needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } {
+fn handle_http_fetch(root: std.json.Value) -> str needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } {
     let ctx = context_for(root)
     let policy_name = arg_str(root, "policy")
     let policy = if policy_name == "websearch" { cave.http.RedirectPolicy.WebSearch } else { cave.http.RedirectPolicy.Fetch }
@@ -276,9 +283,32 @@ fn handle_http_fetch(root: std.json.Value) -> str needs { std.sys.Process, std.s
     out.to_str() ?? ""
 }
 
-fn handle_webfetch_handler(root: std.json.Value) -> str needs { cave.web.WebRx, cave.compression.State, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+fn handle_webfetch_handler(root: std.json.Value) -> str needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys, std.tasks.Tasks } {
     let args = arg_field(root, "args")
     let ctx = context_for(root)
+    let live_cancel_ms = arg_u64(root, "live_cancel_ms", 0u64)
+    if live_cancel_ms > 0u64 {
+        let h = cave.runtime.new_cancel()
+        ctx.cancel_key = h.key.clone()
+        let outcome: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = scope {
+            let watcher = fork {
+                std.sys.Clock.sleep(std.time.nanos(live_cancel_ms * 1000000u64))
+                let _ = h.cancel()
+            }
+            let r: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+                std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.webfetch.handle(ctx, args)?)
+            } catch {
+                e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+            }
+            let _ = std.tasks.Task.join_ok(move watcher)
+            r
+        }
+        let _ = h.close()
+        return match outcome {
+            .Ok(result) => ok_result(result),
+            .Err(e) => "{\"ok\":false,\"error\":${quote_json(e.message)}}",
+        }
+    }
     let result: cave.types.ToolResult = try {
         cave.tools.webfetch.handle(ctx, args)?
     } catch {
@@ -287,7 +317,7 @@ fn handle_webfetch_handler(root: std.json.Value) -> str needs { cave.web.WebRx, 
     ok_result(result)
 }
 
-fn handle_websearch_handler(root: std.json.Value) -> str needs { cave.web.WebRx, cave.compression.State, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+fn handle_websearch_handler(root: std.json.Value) -> str needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys } {
     let args = arg_field(root, "args")
     let ctx = context_for(root)
     let result: cave.types.ToolResult = try {
@@ -371,7 +401,7 @@ fn handle_bench(root: std.json.Value) -> str needs { cave.web.WebRx, std.sys.Clo
     "{\"ok\":true,\"value\":{\"ns\":${elapsed},\"iters\":${iters},\"checksum\":${acc}}}"
 }
 
-fn dispatch(line: [u8]) -> str needs { cave.web.WebRx, cave.compression.State, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+fn dispatch(line: [u8]) -> str needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys, std.tasks.Tasks } {
     let parsed: std.json.Value = try {
         std.json.Value.parse_bytes(line)?
     } catch {
@@ -524,10 +554,26 @@ fn dispatch(line: [u8]) -> str needs { cave.web.WebRx, cave.compression.State, s
     if fn_name == "websearch_handler" {
         return handle_websearch_handler(args)
     }
+    if fn_name == "set_budget" {
+        let ctx = context_for(args)
+        let max_chars = match std.json.Value.get_view(args, "max_chars") {
+            .Some(v) => std.Option<f64>.Some(std.json.Value.as_f64(v) ?? 0.0),
+            .None => std.Option<f64>.None,
+        }
+        cave.compression.set_budget(
+            ctx,
+            arg_str(args, "tool"),
+            arg_f64(args, "max_lines", 100.0),
+            arg_f64(args, "head_lines", 50.0),
+            arg_f64(args, "tail_lines", 50.0),
+            max_chars,
+        )
+        return ok_bool(true)
+    }
     "{\"ok\":false,\"error\":\"unknown fn\"}"
 }
 
-pub fn run_probe() -> u8 needs { std.sys.Stdio, cave.web.WebRx, cave.compression.State, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+pub fn run_probe() -> u8 needs { std.sys.Stdio, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys, std.tasks.Tasks } {
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? return 1u8
     let data: [u8] = input.view_of()
     let n = data.len()

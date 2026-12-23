@@ -270,6 +270,7 @@ fn ws_map_http_error(move e: cave.http.HttpError) -> SearchError {
         cave.http.HttpError.Credentials => SearchError { message: "fetch failed" },
         cave.http.HttpError.Redirect { .. } => SearchError { message: "fetch failed" },
         cave.http.HttpError.Aborted => SearchError { message: "fetch failed" },
+        cave.http.HttpError.Canceled => SearchError { message: "context canceled" },
         cave.http.HttpError.FetchFailed => SearchError { message: "fetch failed" },
         cave.http.HttpError.TooLarge => ws_too_large(),
         cave.http.HttpError.Body { message } => SearchError { message },
@@ -329,7 +330,7 @@ pub fn call_mcp(
     arguments_json: str,
     headers: Vec<(str, str)>,
     timeout_seconds: u64,
-) -> (str, bool) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } fails { SearchError } {
+) -> (str, bool) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } fails { SearchError } {
     let body = marshal_request(tool, arguments_json)
     let request_headers = Vec.new<(str, str)>()
     request_headers.push(("Accept", "application/json, text/event-stream"))
@@ -500,17 +501,6 @@ pub fn parse_input(args: std.json.Value) -> WebSearchInput needs { cave.web.WebR
     input
 }
 
-// --- Integration point ------------------------------------------------------
-// ApplyBudget is owned by lane "stats" and is not merged yet; this is the only
-// compression call still isolated.
-
-fn ws_apply_budget(ctx: cave.runtime.CallContext, text: str, tool_name: str) -> str {
-    // Integration point: cave.compression.apply_budget(ctx, text, tool_name).
-    let _ = ctx
-    let _ = tool_name
-    text.clone()
-}
-
 pub fn error_result(text: str) -> cave.types.ToolResult {
     let content = Vec.new<cave.types.Content>()
     content.push(cave.types.Content.Text(cave.types.text(text)))
@@ -529,7 +519,7 @@ fn run_search(
     selected: str,
     exa_endpoint: str,
     parallel_endpoint: str,
-) -> (str, bool) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } fails { SearchError } {
+) -> (str, bool) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } fails { SearchError } {
     if selected == PROVIDER_EXA {
         return call_mcp(
             ctx,
@@ -552,7 +542,7 @@ fn run_search(
 pub fn handle(
     ctx: cave.runtime.CallContext,
     args: std.json.Value,
-) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { cave.runtime.RuntimeError } {
+) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys } fails { cave.runtime.RuntimeError } {
     handle_with_urls(ctx, args, EXA_URL, PARALLEL_URL)?
 }
 
@@ -563,7 +553,7 @@ priv fn handle_with_urls(
     args: std.json.Value,
     exa_endpoint: str,
     parallel_endpoint: str,
-) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { cave.runtime.RuntimeError } {
+) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys } fails { cave.runtime.RuntimeError } {
     let input = parse_input(args)
     if input.query.is_empty() {
         return error_result("Error: query is required")
@@ -582,7 +572,7 @@ priv fn handle_with_urls(
     }
     let redacted = if input.redact_secrets { cave.compression.redact_secrets(output) } else { output }
     let full = redacted.clone()
-    let shown = ws_apply_budget(ctx, redacted, "web")
+    let shown = cave.compression.apply_budget(ctx, redacted, "web")
     let archive = cave.compression.archive_handle(full, shown, "websearch:${selected}:${input.query}")
     text_result("${shown}${archive}")
 }
