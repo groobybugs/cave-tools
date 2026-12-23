@@ -52,7 +52,7 @@ fn Formatter.push_line(mut f: Formatter, relative: str, line: str) {
 }
 
 // format_matches renders matches with context windows and the per-file cap.
-pub fn format_matches(matches: [cave.runtime.GrepMatch], cwd: str, search_path: str, context_value: f64, truncated: bool, effective_limit: f64) -> (str, str) needs { std.sys.Fs } {
+pub fn format_matches(matches: [cave.runtime.GrepMatch], cwd: str, search_path: str, context_value: f64, truncated: bool, effective_limit: f64) -> (str, str) needs { std.sys.Fs, cave.compression.State } {
     if matches.len() == 0 {
         return ("", "")
     }
@@ -114,7 +114,7 @@ pub fn format_matches(matches: [cave.runtime.GrepMatch], cwd: str, search_path: 
     }
     f.flush_overflow()
 
-    let output = collapse_repetition(std.text.join(f.output_lines, "\n"))
+    let output = cave.compression.collapse_repetition(std.text.join(f.output_lines, "\n"))
     let full = std.text.join(f.all_lines, "\n")
     let notices = Vec.new<str>()
     if truncated {
@@ -170,7 +170,7 @@ pub fn relative_path(from: str, to: str) -> str {
 }
 
 // handle is the cave__grep handler.
-pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { cave.runtime.RuntimeError } {
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State } fails { cave.runtime.RuntimeError } {
     let raw_pattern = match arg(args, "pattern") {
         .Some(value) => value,
         .None => return error_result("Error: pattern must be a non-empty string"),
@@ -277,8 +277,8 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         return text_result("No matches found")
     }
 
-    let compressed = apply_budget(ctx, output, "grep")
-    let handle_text = archive_handle(full, compressed, "grep:${pattern}")
+    let compressed = cave.compression.apply_budget(ctx, output, "grep")
+    let handle_text = cave.compression.archive_handle(full, compressed, "grep:${pattern}")
     text_result(std.text.concat(compressed, handle_text))
 }
 

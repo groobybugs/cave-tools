@@ -25,6 +25,7 @@ func TestSearchUnusualBytes(t *testing.T) {
 	writeFixture(t, dir, "names/dir\xfe/in.txt", "x\n")
 	writeFixture(t, dir, "names/🙂 世界.txt", "ALPHA emoji\n")
 	p := startProbe(t)
+	resetStates(t, p, dir, processEnv())
 	for _, c := range []struct{ name, tool, args string }{
 		{"accents", "grep", `{"pattern":"ALPHA","path":"accents.txt"}`},
 		{"accents-pattern", "grep", `{"pattern":"世 ALPHA","path":"accents.txt"}`},

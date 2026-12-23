@@ -22,6 +22,7 @@ import (
 	"github.com/groobybugs/cave-tools/go/internal/compression"
 	"github.com/groobybugs/cave-tools/go/internal/jsjson"
 	"github.com/groobybugs/cave-tools/go/internal/runtime"
+	"github.com/groobybugs/cave-tools/go/internal/storage"
 	"github.com/groobybugs/cave-tools/go/internal/tools/applypatch"
 	"github.com/groobybugs/cave-tools/go/internal/tools/edit"
 	"github.com/groobybugs/cave-tools/go/internal/tools/invalidate"
@@ -30,9 +31,15 @@ import (
 )
 
 var (
-	probeBin    string
-	bloodPkgDir string
-	probeEnv    []string
+	probeBin       string
+	bloodPkgDir    string
+	probeEnv       []string
+	goDataDir      string
+	bloodDataDir   string
+	goHomeDir      string
+	bloodHomeDir   string
+	goConfigDir    string
+	bloodConfigDir string
 )
 
 func TestMain(m *testing.M) {
@@ -82,24 +89,27 @@ func runMain(m *testing.M) int {
 		return 1
 	}
 
-	safeHome := filepath.Join(tmp, "home")
-	safeData := filepath.Join(tmp, "data")
-	safeClaude := filepath.Join(tmp, "claude")
-	for _, dir := range []string{safeHome, safeData, safeClaude} {
+	goHomeDir = filepath.Join(tmp, "go-home")
+	bloodHomeDir = filepath.Join(tmp, "blood-home")
+	goDataDir = filepath.Join(tmp, "go-data")
+	bloodDataDir = filepath.Join(tmp, "blood-data")
+	goConfigDir = filepath.Join(tmp, "go-claude")
+	bloodConfigDir = filepath.Join(tmp, "blood-claude")
+	for _, dir := range []string{goHomeDir, bloodHomeDir, goDataDir, bloodDataDir, goConfigDir, bloodConfigDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			fmt.Fprintln(os.Stderr, "mutate parity setup: mkdir:", err)
 			return 1
 		}
 	}
-	os.Setenv("HOME", safeHome)
-	os.Setenv("CAVE_TOOLS_DATA_DIR", safeData)
-	os.Setenv("CLAUDE_CONFIG_DIR", safeClaude)
+	os.Setenv("HOME", goHomeDir)
+	os.Setenv("CAVE_TOOLS_DATA_DIR", goDataDir)
+	os.Setenv("CLAUDE_CONFIG_DIR", goConfigDir)
 	os.Setenv("CAVE_TOOLS_DAEMON", "0")
 	probeEnv = []string{
 		"PATH=/usr/bin:/bin",
-		"HOME=" + safeHome,
-		"CAVE_TOOLS_DATA_DIR=" + safeData,
-		"CLAUDE_CONFIG_DIR=" + safeClaude,
+		"HOME=" + bloodHomeDir,
+		"CAVE_TOOLS_DATA_DIR=" + bloodDataDir,
+		"CLAUDE_CONFIG_DIR=" + bloodConfigDir,
 		"CAVE_TOOLS_DAEMON=0",
 	}
 	return m.Run()
@@ -369,11 +379,130 @@ func runGo(t *testing.T, dir string, spec caseSpec) (types.ToolResult, error) {
 		Env:       env,
 		ClientID:  "local",
 	}, func(ctx context.Context) context.Context { return ctx })
-	// Put Go in the neutral state of the Blood wrappers: no stats or cache carry-over.
-	compression.ResetCache(ctx)
-	compression.ResetStats(ctx)
 	args := decodeArgs(spec.Args)
 	return goTool(spec.Tool).Handler(ctx, args)
+}
+
+func mutateToolSavingsMap(in map[string]storage.ToolSavings) map[string]any {
+	out := map[string]any{}
+	for name, item := range in {
+		out[name] = map[string]any{
+			"calls":           item.Calls,
+			"rawChars":        item.RawChars,
+			"compressedChars": item.CompressedChars,
+			"savedChars":      item.SavedChars,
+		}
+	}
+	return out
+}
+
+func mutateBounceStatsMap(in map[string]storage.BounceStats) map[string]any {
+	out := map[string]any{}
+	for name, item := range in {
+		out[name] = map[string]any{
+			"totalReads":  item.TotalReads,
+			"bounces":     item.Bounces,
+			"wastedChars": item.WastedChars,
+		}
+	}
+	return out
+}
+
+func mutateGoStateSnapshot(ctx context.Context) map[string]any {
+	cs := compression.GetCacheStats(ctx)
+	sv := compression.GetSavingsStats(ctx)
+	re := compression.GetRangeEditStats(ctx)
+	rtk := compression.GetRtkStats(ctx)
+	bo := compression.GetBounceStats(ctx)
+	dd := compression.GetDedupDiagnostics(ctx)
+	files, bytes := compression.GetSnapshotStats()
+	return map[string]any{
+		"cache": map[string]any{
+			"hits": cs.Hits, "misses": cs.Misses, "total": cs.Total,
+			"hitRate": cs.HitRate, "filesTracked": cs.FilesTracked,
+		},
+		"savings": map[string]any{
+			"totalCalls": sv.TotalCalls, "rawChars": sv.RawChars,
+			"compressedChars":       sv.CompressedChars,
+			"compressionSavedChars": sv.CompressionSavedChars,
+			"dedupSavedChars":       sv.DedupSavedChars,
+			"savedChars":            sv.SavedChars,
+			"estimatedTokensSaved":  sv.EstimatedTokensSaved,
+			"byTool":                mutateToolSavingsMap(sv.ByTool),
+		},
+		"rangeEdit": map[string]any{
+			"edits":                re.Edits,
+			"echoSavedChars":       re.EchoSavedChars,
+			"estimatedTokensSaved": re.EstimatedTokensSaved,
+		},
+		"rtk": map[string]any{
+			"rewrites":       rtk.Rewrites,
+			"alreadyWrapped": rtk.AlreadyWrapped,
+			"passthrough":    rtk.Passthrough,
+		},
+		"bounces": map[string]any{
+			"totalBounces":     bo.TotalBounces,
+			"totalWastedChars": bo.TotalWastedChars,
+			"byExtension":      mutateBounceStatsMap(bo.ByExtension),
+		},
+		"dedup": map[string]any{
+			"coldFirst":      dd.ColdFirst,
+			"forcedBypassed": dd.ForcedBypassed,
+			"repeatedMiss":   dd.RepeatedMiss,
+			"hit":            dd.Hit,
+		},
+		"snapshots": map[string]any{"files": files, "bytes": bytes},
+	}
+}
+
+func mutateBloodState(t *testing.T, p *probeSession, argsNode map[string]any) any {
+	t.Helper()
+	raw, err := p.call(t, "state", argsNode)
+	if err != nil {
+		t.Fatalf("probe state: %v", err)
+	}
+	return decodeJSONAny(t, raw)
+}
+
+func resetMutateStates(t *testing.T, p *probeSession, goDir, bloodDir string, env map[string]string) {
+	t.Helper()
+	compression.ResetCache(context.Background())
+	compression.ResetStats(context.Background())
+	_, err := p.call(t, "reset_state", map[string]any{
+		"ctx": map[string]any{
+			"cwd":        bloodDir,
+			"env":        env,
+			"session_id": "mutate-parity",
+			"client_id":  "local",
+			"has_call":   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("probe reset_state: %v", err)
+	}
+}
+
+func checkMutateStateParity(t *testing.T, p *probeSession, goDir, bloodDir string, env map[string]string) {
+	t.Helper()
+	goState := mutateGoStateSnapshot(context.Background())
+	goJSON, err := json.Marshal(goState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goValue := decodeJSONAny(t, goJSON)
+	bloodValue := mutateBloodState(t, p, map[string]any{
+		"ctx": map[string]any{
+			"cwd":        bloodDir,
+			"env":        env,
+			"session_id": "mutate-parity",
+			"client_id":  "local",
+			"has_call":   true,
+		},
+	})
+	if !reflect.DeepEqual(goValue, bloodValue) {
+		bloodJSON, _ := json.Marshal(bloodValue)
+		t.Fatalf("stats state differs\ngo:    %s\nblood: %s", goJSON, bloodJSON)
+	}
 }
 
 func normalizeValue(v any, dirs ...string) any {
@@ -455,6 +584,7 @@ func runCase(t *testing.T, probe *probeSession, spec caseSpec) {
 	if err != nil {
 		t.Fatalf("%s: marshal args: %v", spec.Name, err)
 	}
+	resetMutateStates(t, probe, goDir, bloodDir, env)
 	probeReqArgs := map[string]any{
 		"tool": spec.Tool,
 		"ctx": map[string]any{
@@ -490,6 +620,7 @@ func runCase(t *testing.T, probe *probeSession, spec caseSpec) {
 	if !reflect.DeepEqual(goTree, bloodTree) {
 		t.Fatalf("%s: disk tree mismatch\n go:    %s\n blood: %s", spec.Name, jsonString(goTree), jsonString(bloodTree))
 	}
+	checkMutateStateParity(t, probe, goDir, bloodDir, env)
 }
 
 func absoluteArgs(value any, dir string) any {

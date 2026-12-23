@@ -82,7 +82,7 @@ priv fn ad_definition(args: std.json.DocNode) -> str {
 }
 
 priv fn ad_dispatch(fn_name: str, args: std.json.DocNode) -> str
-    needs {
+    needs { cave.runtime.ReadRegistry,
         cave.compression.StatsState,
         cave.compression.StatsRegex,
         cave.compression.State,
@@ -371,7 +371,7 @@ priv fn ad_bench_definition(which: str) -> i64 {
 }
 
 pub fn admin_probe_main() -> u8
-    needs {
+    needs { cave.runtime.ReadRegistry,
         cave.compression.StatsState,
         cave.compression.StatsRegex,
         cave.compression.State,

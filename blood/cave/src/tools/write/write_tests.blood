@@ -15,7 +15,7 @@ priv fn wr_test_args(path: str, content: str) -> std.json.Value {
 }
 
 test "write definition and basic file writes" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("write-test")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -54,7 +54,7 @@ test "write definition and basic file writes" {
 }
 
 test "write truncate, bom, symlink and mode preservation" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("write-edge")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
