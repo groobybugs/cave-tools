@@ -1,0 +1,26 @@
+namespace statusline_probe
+
+pub fn main() -> u8 needs {
+    cave.compression.StatsState,
+    cave.statusline.EmitterState,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    provide {
+        cave.compression.StatsState.Live,
+        cave.statusline.EmitterState.Live,
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+    } {
+        return cave.statusline.statusline_probe_main()
+    }
+}

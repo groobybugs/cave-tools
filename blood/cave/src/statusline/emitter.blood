@@ -1,0 +1,152 @@
+namespace cave.statusline
+
+// Port of go/internal/statusline/emitter.go: coalescing badge refreshes.
+//
+// Go's Emitter stores build/write/disabled closures and a time.Timer. Blood
+// closures are second-class (they cannot live in a struct) and std has no
+// timer callback, so the debounce is a state machine: the process-wide
+// EmitterState service owns one Emitter, Schedule arms a deadline, and tick
+// (or Flush) performs the single write. See REPORT.md for this difference.
+
+// EMIT_DEBOUNCE_NS is the trailing-edge window that collapses a burst of MCP
+// tool calls into one badge write.
+pub const EMIT_DEBOUNCE_NS: u64 = 300_000_000u64
+
+// EmitDisabled reports the same opt-out the statusline script honours: when
+// savings are hidden, there is no point refreshing the badge file.
+pub fn emit_disabled() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("CAVE_TOOLS_STATUSLINE_SAVINGS") ?? "") == "0"
+}
+
+// Emitter is the debounce state: a pending refresh and the instant it is due.
+@derive(Copy)
+pub struct Emitter {
+    pub delay_ns: u64 = 0,
+    pub dirty: bool = false,
+    pub deadline_ns: u64 = 0,
+}
+
+// NewEmitter returns an emitter with the debounce window (a zero delay takes
+// the default, as Go's newEmitter does).
+pub fn new_emitter(delay_ns: u64) -> Emitter {
+    Emitter {
+        delay_ns: if delay_ns == 0u64 { EMIT_DEBOUNCE_NS } else { delay_ns },
+        dirty: false,
+        deadline_ns: 0u64,
+    }
+}
+
+// Emitter.schedule marks the badge stale and (re)arms the trailing-edge
+// deadline, which is Go's timer reset.
+pub fn Emitter.schedule(mut e: Emitter, now_ns: u64) {
+    e.dirty = true
+    e.deadline_ns = now_ns + e.delay_ns
+}
+
+// Emitter.take_due reports whether a refresh is pending and due, clearing it.
+pub fn Emitter.take_due(mut e: Emitter, now_ns: u64) -> bool {
+    if e.dirty && now_ns >= e.deadline_ns {
+        e.dirty = false
+        return true
+    }
+    false
+}
+
+// Emitter.take_pending reports whether a refresh is pending, clearing it.
+pub fn Emitter.take_pending(mut e: Emitter) -> bool {
+    if e.dirty {
+        e.dirty = false
+        return true
+    }
+    false
+}
+
+// Emitter.pending reports whether a refresh is armed.
+pub fn Emitter.pending(e: Emitter) -> bool {
+    e.dirty
+}
+
+// Emitter.set_delay changes the debounce window (a zero delay takes the
+// default).
+pub fn Emitter.set_delay(mut e: Emitter, delay_ns: u64) {
+    e.delay_ns = if delay_ns == 0u64 { EMIT_DEBOUNCE_NS } else { delay_ns }
+}
+
+// EmitterState is the process-wide default emitter (Go's defaultEmitter).
+pub shareable service EmitterState {
+    fn schedule()
+    fn take_due(now_ns: u64) -> bool
+    fn take_pending() -> bool
+    fn set_delay(delay_ns: u64)
+    fn delay() -> u64
+    fn pending() -> bool
+}
+
+pub layer EmitterState.Live(): EmitterState needs { std.sys.Clock } {
+    let cell: std.sync.Shared<std.sync.Mutex<Emitter>> = std.sync.Shared.new_mutex<Emitter>(new_emitter(EMIT_DEBOUNCE_NS))
+    fn schedule() {
+        std.sync.Shared.with_mutex<Emitter, ()>(cell, |mut e: Emitter| {
+            Emitter.schedule(mut e, std.sys.Clock.now())
+        })
+    }
+    fn take_due(now_ns: u64) -> bool {
+        std.sync.Shared.with_mutex<Emitter, bool>(cell, |mut e: Emitter| {
+            Emitter.take_due(mut e, now_ns)
+        })
+    }
+    fn take_pending() -> bool {
+        std.sync.Shared.with_mutex<Emitter, bool>(cell, |mut e: Emitter| {
+            Emitter.take_pending(mut e)
+        })
+    }
+    fn set_delay(delay_ns: u64) {
+        std.sync.Shared.with_mutex<Emitter, ()>(cell, |mut e: Emitter| {
+            Emitter.set_delay(mut e, delay_ns)
+        })
+    }
+    fn delay() -> u64 {
+        std.sync.Shared.with_mutex<Emitter, u64>(cell, |mut e: Emitter| e.delay_ns)
+    }
+    fn pending() -> bool {
+        std.sync.Shared.with_mutex<Emitter, bool>(cell, |mut e: Emitter| Emitter.pending(e))
+    }
+}
+
+// Schedule arms the process-wide badge refresh (called after a tool call).
+pub fn schedule() needs { EmitterState, std.sys.Env } {
+    if emit_disabled() {
+        return
+    }
+    EmitterState.schedule()
+}
+
+// Flush writes the process-wide pending badge now (server shutdown).
+pub fn flush() needs {
+    EmitterState,
+    cave.compression.StatsState,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.Process,
+} {
+    if EmitterState.take_pending() {
+        write(build_suffix())
+    }
+}
+
+// Tick performs the debounced write once its deadline has passed; a host
+// event loop calls it where Go's timer goroutine would have fired.
+pub fn tick() needs {
+    EmitterState,
+    cave.compression.StatsState,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.Process,
+} {
+    if EmitterState.take_due(std.sys.Clock.now()) {
+        write(build_suffix())
+    }
+}
