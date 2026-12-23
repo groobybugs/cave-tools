@@ -1,0 +1,287 @@
+namespace cave.runtime
+
+test "tool error classification sanitizers and hashes" {
+    provide { ToolErrorsState.Live, std.sys.Env.Test } {
+        std.sys.Env.Test.set("CAVE_TOOLS_ERROR_LOG", "")
+        assert is_tool_error_logging_enabled(Map.new<str, str>())
+        std.sys.Env.Test.set("CAVE_TOOLS_ERROR_LOG", " Off ")
+        assert !is_tool_error_logging_enabled(Map.new<str, str>())
+        std.sys.Env.Test.set("CAVE_TOOLS_ERROR_LOG", "0")
+        let caller_on = Map.new<str, str>()
+        caller_on.insert("CAVE_TOOLS_ERROR_LOG", "1")
+        assert is_tool_error_logging_enabled(caller_on)
+
+        assert classify_soft_reason_code("cave__ls", "Path not found or not a directory: /x") == REASON_NOT_FOUND
+        assert classify_soft_reason_code("cave__websearch", "Error: query is required") == REASON_INVALID_ARGS
+        assert classify_soft_reason_code("cave__read", "Offset 5 is out of range") == REASON_INVALID_ARGS
+        assert classify_soft_reason_code("cave__bash", "out\n\n[exit: 1]") == REASON_EXEC_FAILED
+        assert classify_soft_reason_code("cave__webfetch", "Error: Request failed with status 500") == REASON_UPSTREAM
+        assert classify_soft_reason_code("cave__read", "Error: File is not valid UTF-8: f") == REASON_UNREADABLE
+        assert classify_soft_reason_code("cave__edit", "Error: expected_hash mismatch — file changed since read.") == REASON_STALE_HASH
+        assert classify_soft_reason_code("cave__edit", "Error: expected_range_checksum mismatch for lines 3-5.") == REASON_STALE_RANGE
+        assert classify_soft_reason_code("cave__edit", "Error: edits[2]: checksum failed") == REASON_STALE_RANGE
+        assert classify_soft_reason_code("cave__edit", "Error: edits[0]: hash failed") == REASON_STALE_HASH
+        assert classify_soft_reason_code("cave__edit", "Error: old_string is not unique (2+ matches).") == REASON_NOT_UNIQUE
+        assert classify_soft_reason_code("cave__edit", "Error: edits overlap. Merge them.") == REASON_OVERLAP
+        assert classify_soft_reason_code("cave__edit", "Error: cannot mix move and range edits.") == REASON_OVERLAP
+        assert classify_soft_reason_code("cave__edit", "Error: old_string not found in file.") == REASON_NOT_FOUND
+        assert classify_soft_reason_code("cave__edit", "Error: edits array is empty") == REASON_INVALID_ARGS
+        assert classify_soft_reason_code("cave__edit", "Error: expected_hash mismatch.\nnote: file not found fallback") == REASON_STALE_HASH
+        assert classify_soft_reason_code("cave__ls", "") == REASON_UNKNOWN
+        assert classify_soft_reason_code("cave__ls", "Error: something totally novel") == REASON_UNKNOWN
+        assert classify_soft_reason_code("cave__ls", "Error: something already exists") == REASON_CONFLICT
+        assert classify_soft_reason_code("cave__edit", "ERROR: EDITS[2]: strict: bad proof") == REASON_INVALID_ARGS
+
+        assert classify_thrown_reason_code("cave__edit", "TypeError", "Cannot read properties of undefined (reading 'edits')") == REASON_INVALID_ARGS
+        assert classify_thrown_reason_code("cave__edit", "Error", "Unknown tool: cave__x") == REASON_INTERNAL
+        assert classify_thrown_reason_code("cave__edit", "CloudflareChallengeError", "challenge") == REASON_UPSTREAM
+        assert classify_thrown_reason_code("cave__edit", "Error", "File changed after it was read: f") == REASON_STALE_WRITE
+        assert classify_thrown_reason_code("cave__edit", "Error", "weird boom") == REASON_INTERNAL
+
+        assert normalize_thrown_kind(std.json.Value.Str { value: "TypeError" }) == "TypeError"
+        assert normalize_thrown_kind(std.json.Value.Str { value: "WeirdCustom" }) == "Error"
+        assert normalize_thrown_kind(std.json.Value.Null) == "Error"
+
+        set_known_tool_names(["cave__ls", "cave__read"])
+        assert sanitize_tool_name(std.json.Value.Str { value: "cave__ls" }) == "cave__ls"
+        assert sanitize_tool_name(std.json.Value.Str { value: "cave__evil" }) == "unknown_tool"
+        assert sanitize_tool_name(std.json.Value.Number { value: std.json.Number { text: "123" } }) == "unknown_tool"
+        assert sanitize_mode(std.json.Value.Str { value: "enforce" }) == "enforce"
+        assert sanitize_mode(std.json.Value.Str { value: "weird" }) == "default"
+        assert sanitize_mode(std.json.Value.Null) == "default"
+
+        assert parse_batch_index("Error: edits[12]: checksum failed") == .Some(12i64)
+        assert parse_batch_index("edits[0]: hash failed") == .Some(0i64)
+        assert parse_batch_index("note: see edits[3] later") == .None
+        assert parse_batch_index("") == .None
+        assert parse_batch_index("edits[9007199254740991]: x") == .Some(9007199254740991i64)
+        assert parse_batch_index("edits[9007199254740992]: x") == .None
+        assert parse_batch_index("edits[18446744073709551615]: x") == .None
+
+        let args = std.json.Value.parse(r#"{"file_path":"f","limit":3,"bogus":1,"__sessionId":"s"}"#) ?? std.json.Value.Null
+        let summary = summarize_args(args, ["file_path", "limit"])
+        assert summary.keys.len() == 2u64
+        assert summary.keys[0] == "file_path" && summary.keys[1] == "limit"
+        assert summary.count == 3i64 && summary.unknown_count == 1i64
+        assert (summary.types.get_cloned_str("file_path") ?? "") == "string"
+        assert (summary.types.get_cloned_str("limit") ?? "") == "number"
+
+        let edit_args = std.json.Value.parse(r#"{"file_path":"f","edits":[],"delete":false}"#) ?? std.json.Value.Null
+        assert derive_operation("cave__edit", edit_args) == .Some("batch")
+        let delete_args = std.json.Value.parse(r#"{"delete":true}"#) ?? std.json.Value.Null
+        assert derive_operation("cave__edit", delete_args) == .Some("delete")
+        let move_args = std.json.Value.parse(r#"{"insert_before":3}"#) ?? std.json.Value.Null
+        assert derive_operation("cave__edit", move_args) == .Some("move")
+        let range_args = std.json.Value.parse(r#"{"start_line":1}"#) ?? std.json.Value.Null
+        assert derive_operation("cave__edit", range_args) == .Some("range")
+        let string_args = std.json.Value.parse(r#"{"old_string":"x"}"#) ?? std.json.Value.Null
+        assert derive_operation("cave__edit", string_args) == .Some("string")
+        let read_args = std.json.Value.parse(r#"{"offset":2}"#) ?? std.json.Value.Null
+        assert derive_operation("cave__read", read_args) == .Some("paged")
+        assert derive_operation("cave__read", std.json.Value.parse(r#"{}"#) ?? std.json.Value.Null) == .Some("full")
+        assert derive_operation("cave__ls", std.json.Value.parse(r#"{"path":"x"}"#) ?? std.json.Value.Null) is .None
+
+        assert session_hash_for("test-session") == "4943e43bc034c8bf"
+        assert session_hash_for("") == "e3b0c44298fc1c14"
+        let file_args = std.json.Value.parse(r#"{"file_path":"/nope/secret/f.txt"}"#) ?? std.json.Value.Null
+        assert file_hash_for(file_args) == .Some("e579e7532ee19be7")
+        let paths_args = std.json.Value.parse(r#"{"file_path":"b","path":"a","file_paths":["c","a"],"edits":[{"file_path":"b"}]}"#) ?? std.json.Value.Null
+        assert file_hash_for(paths_args) == .Some(session_hash_for("a\na\nb\nb\nc"))
+        assert file_hash_for(std.json.Value.parse(r#"{"path":""}"#) ?? std.json.Value.Null) is .None
+    }
+}
+
+test "tool error log observes, flushes, counts and prunes" {
+    provide { std.sys.Host, ToolErrorsState.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("te-log")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let home = rt_path_join2(base, "home")
+        let data = rt_path_join2(base, "data")
+        let claude = rt_path_join2(base, "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Env.Test.set("CAVE_TOOLS_ERROR_LOG", "")
+            std.sys.Env.Test.set("CAVE_TOOLS_MODE", "")
+            set_auto_flush_disabled_for_tests(true)
+            reset_tool_error_state_for_tests()
+            set_known_tool_names(["cave__ls", "cave__read", "cave__edit"])
+            assert tool_errors_db_path() == rt_path_join2(data, "cave-tools.db")
+
+            let now = std.time.wall_ns() / 1000000i64
+            let result = std.json.Value.parse(r#"{"content":[{"type":"text","text":"Path not found"}],"isError":true}"#) ?? std.json.Value.Null
+            let args = std.json.Value.parse(r#"{"path":"/x"}"#) ?? std.json.Value.Null
+            observe_tool_call(CallContext {}, ObserveToolCallOptions {
+                tool: "cave__ls",
+                args: args.clone(),
+                schema_props: ["path"],
+                session_id: "test-session",
+                started_at: now - 5i64,
+                result: result.clone(),
+            })
+            assert tool_error_queue_depth_for_tests() == 1i64
+            assert count_tool_errors().total == 0i64
+            flush_tool_error_queue()
+            assert tool_error_queue_depth_for_tests() == 0i64
+            let counts = count_tool_errors()
+            assert counts.total == 1i64
+            let rows = list_tool_errors(10)
+            assert rows.len() == 1u64
+            assert rows[0].tool == "cave__ls"
+            assert rows[0].outcome == TOOL_ERROR_SOFT
+            assert rows[0].reason_code == REASON_NOT_FOUND
+            assert rows[0].arg_keys.len() == 1u64 && rows[0].arg_keys[0] == "path"
+            assert (rows[0].arg_types.get_cloned_str("path") ?? "") == "string"
+            assert rows[0].unknown_arg_count == 0i64
+            assert rows[0].session_hash == "4943e43bc034c8bf"
+            assert rows[0].agent == "unknown"
+            assert rows[0].mode == "default"
+            assert rows[0].operation is .None
+            let db_info = std.sys.Fs.lstat(rt_path_join2(data, "cave-tools.db"))?
+            assert (db_info.mode & 0o777u16) == 0o600u16
+            let dir_info = std.sys.Fs.lstat(data)?
+            assert (dir_info.mode & 0o777u16) == 0o700u16
+
+            // Caller env disables this call.
+            let disabled_env = Map.new<str, str>()
+            disabled_env.insert("CAVE_TOOLS_ERROR_LOG", "0")
+            observe_tool_call(CallContext {}, ObserveToolCallOptions {
+                tool: "cave__ls",
+                args: args.clone(),
+                schema_props: ["path"],
+                session_id: "test-session",
+                started_at: now,
+                env: disabled_env,
+                result: result.clone(),
+            })
+            assert tool_error_queue_depth_for_tests() == 0i64
+
+            // Process disable at flush time wins over caller enable.
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", rt_path_join2(base, "data-disable"))
+            reset_tool_error_state_for_tests()
+            std.sys.Env.Test.set("CAVE_TOOLS_ERROR_LOG", "0")
+            let enabled_env = Map.new<str, str>()
+            enabled_env.insert("CAVE_TOOLS_ERROR_LOG", "1")
+            observe_tool_call(CallContext {}, ObserveToolCallOptions {
+                tool: "cave__ls",
+                args: args.clone(),
+                schema_props: ["path"],
+                session_id: "test-session",
+                started_at: now,
+                env: enabled_env,
+                result: result.clone(),
+            })
+            assert tool_error_queue_depth_for_tests() == 1i64
+            flush_tool_error_queue()
+            assert tool_error_queue_depth_for_tests() == 0i64
+            assert count_tool_errors().total == 0i64
+            std.sys.Env.Test.set("CAVE_TOOLS_ERROR_LOG", "")
+
+            // Thrown with empty name records the default Error kind.
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", rt_path_join2(base, "data-thrown"))
+            reset_tool_error_state_for_tests()
+            observe_tool_call(CallContext {}, ObserveToolCallOptions {
+                tool: "cave__ls",
+                session_id: "s",
+                started_at: now,
+                thrown: .Some(ThrownError { name: "", message: "null" }),
+            })
+            flush_tool_error_queue()
+            let thrown_rows = list_tool_errors(10)
+            assert thrown_rows.len() == 1u64
+            assert thrown_rows[0].outcome == TOOL_ERROR_THROWN
+            assert thrown_rows[0].error_kind == .Some("Error")
+            assert thrown_rows[0].reason_code == REASON_INTERNAL
+
+            // Subagent attribution.
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", rt_path_join2(base, "data-subagent"))
+            reset_tool_error_state_for_tests()
+            set_subagent_detector(true)
+            observe_tool_call(CallContext {}, ObserveToolCallOptions {
+                tool: "cave__ls",
+                args: args.clone(),
+                schema_props: ["path"],
+                session_id: "s",
+                started_at: now,
+                result: result.clone(),
+            })
+            flush_tool_error_queue()
+            let sub_rows = list_tool_errors(10)
+            assert sub_rows.len() == 1u64 && sub_rows[0].agent == "subagent"
+            set_subagent_detector(false)
+
+            // Queue cap.
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", rt_path_join2(base, "data-queue"))
+            reset_tool_error_state_for_tests()
+            for i in 0..300u64 {
+                let path_args = std.json.Value.parse("{\"path\":\"/q${i}\"}") ?? std.json.Value.Null
+                observe_tool_call(CallContext {}, ObserveToolCallOptions {
+                    tool: "cave__ls",
+                    args: path_args,
+                    schema_props: ["path"],
+                    session_id: "s-${i}",
+                    started_at: now,
+                    result: result.clone(),
+                })
+            }
+            assert tool_error_queue_depth_for_tests() == TOOL_ERROR_QUEUE_CAP
+            flush_tool_error_queue()
+            assert count_tool_errors().total == TOOL_ERROR_QUEUE_CAP
+
+            // Direct public prune with a future cutoff empties the log.
+            let db = bsqlite.Database.open_rw(tool_errors_db_path())?
+            let future = now + (TOOL_ERROR_RETENTION_DAYS + 1i64) * 24i64 * 60i64 * 60i64 * 1000i64
+            let prune_res: std.Result<bool, bsqlite.Error> = try {
+                prune_tool_errors(mut db, .Some(future))?
+                std.Result<bool, bsqlite.Error>.Ok(true)
+            } catch {
+                e => std.Result<bool, bsqlite.Error>.Err(e),
+            }
+            bsqlite.Database.close(move db)
+            assert prune_res is .Ok(_)
+            assert count_tool_errors().total == 0i64
+        }
+    }
+}
+
+test "tool error log refuses a symlinked database" {
+    provide { std.sys.Host, ToolErrorsState.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("te-sym")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let home = rt_path_join2(base, "home")
+        let data = rt_path_join2(base, "data")
+        let claude = rt_path_join2(base, "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Env.Test.set("CAVE_TOOLS_ERROR_LOG", "")
+            set_auto_flush_disabled_for_tests(true)
+            reset_tool_error_state_for_tests()
+            set_known_tool_names(["cave__ls"])
+            let target = rt_path_join2(data, "real-target.db")
+            std.sys.Fs.write(target, std.bytes.of_str("x"))?
+            std.sys.Fs.symlink(target, rt_path_join2(data, "cave-tools.db"))?
+            let result = std.json.Value.parse(r#"{"content":[{"type":"text","text":"Path not found"}],"isError":true}"#) ?? std.json.Value.Null
+            observe_tool_call(CallContext {}, ObserveToolCallOptions {
+                tool: "cave__ls",
+                session_id: "s",
+                started_at: std.time.wall_ns() / 1000000i64,
+                result: result.clone(),
+            })
+            flush_tool_error_queue()
+            assert count_tool_errors().total == 0i64
+            assert std.sys.Fs.read_text(target)? == "x"
+        }
+    }
+}

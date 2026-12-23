@@ -1,0 +1,38 @@
+namespace cave.http
+
+test "curl seconds formatting" {
+    assert format_seconds(0u64) == "0"
+    assert format_seconds(1u64) == "0.001"
+    assert format_seconds(9u64) == "0.009"
+    assert format_seconds(10u64) == "0.01"
+    assert format_seconds(99u64) == "0.099"
+    assert format_seconds(100u64) == "0.1"
+    assert format_seconds(999u64) == "0.999"
+    assert format_seconds(1001u64) == "1.001"
+}
+
+test "curl child env drops tls key log and proxy variables" {
+    provide { std.sys.Host } {
+        let env = Map.new<str, str>()
+        env.insert("SSLKEYLOGFILE", "/tmp/keys.log")
+        env.insert("HTTPS_PROXY", "http://proxy:1")
+        env.insert("https_proxy", "http://proxy:1")
+        env.insert("NO_PROXY", "example.com")
+        env.insert("CAVE_KEEP", "yes")
+        let child = curl_child_env(cave.runtime.CallContext { env, has_call: true })
+        assert child.get_cloned_str("SSLKEYLOGFILE").is_none()
+        assert child.get_cloned_str("HTTPS_PROXY").is_none()
+        assert child.get_cloned_str("https_proxy").is_none()
+        assert child.get_cloned_str("NO_PROXY").is_none()
+        assert child.get_cloned_str("CAVE_KEEP") is .Some("yes")
+    }
+}
+
+test "missing curl executable is reported as such" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let ctx = cave.runtime.CallContext { has_call: true }
+        let run = run_curl_with(ctx, "definitely-not-curl-xyz", "url = \"http://127.0.0.1:1/\"\n", 1000u64, 1024u64)
+        assert run.spawn_not_found
+        assert cave.http.HttpError.message(cave.http.HttpError.CurlNotFound) == "fetch failed (curl executable not found)"
+    }
+}

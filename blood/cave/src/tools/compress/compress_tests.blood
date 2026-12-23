@@ -1,0 +1,130 @@
+namespace cave.tools.compress
+
+priv fn cp_test_env_setup(tmp_path: str) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let home = cave.storage.filepath_join(tmp_path, "home")
+    let data = cave.storage.filepath_join(tmp_path, "data")
+    let claude = cave.storage.filepath_join(tmp_path, "claude")
+    let emptybin = cave.storage.filepath_join(tmp_path, "bin")
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.make_dir_all(data)?
+    std.sys.Fs.make_dir_all(claude)?
+    std.sys.Fs.make_dir_all(emptybin)?
+    std.sys.Env.Test.set("HOME", home)
+    std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+    std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+    std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+    std.sys.Env.Test.set("PATH", emptybin)
+}
+
+priv fn cp_test_text(r: cave.types.ToolResult) -> str {
+    match r.content[0] {
+        cave.types.Content.Text(t) => t.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn cp_test_args_text(text: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("text", std.json.Value.Str { value: text.clone() })
+    obj.finish()
+}
+
+test "compress definition metadata" {
+    let def = definition()
+    assert def.name == "cave__compress"
+    assert def.annotations == r#"{"readOnlyHint":true}"#
+    assert def.description == "Compress text to fewer tokens (ANSI strip, line budget, JSON/XML extraction). action='expand' + archive_id retrieves archived output."
+    assert def.input_schema == r#"{"type":"object","properties":{"text":{"type":"string"},"command_hint":{"type":"string","description":"Command that produced the text"},"structured":{"type":"boolean","description":"JSON/XML extraction","default":true},"tool_name":{"type":"string","description":"Budget to apply (bash, read, grep)","default":"bash"},"action":{"type":"string","enum":["compress","expand"],"default":"compress"},"archive_id":{"type":"string","description":"For action='expand'"}},"required":["text"]}"#
+}
+
+test "compress structured, budgets and coercions" {
+    provide {
+        std.sys.Host,
+        std.sys.FsSys,
+        cave.compression.State.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.StructuredState.Live,
+        cave.compression.Snapshots.Live,
+        cave.storage.StorageState.Live,
+        cave.runtime.ReadRegistry.Live,
+        cave.runtime.FileMutation.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("compress-tool")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Test } {
+            cp_test_env_setup(tmp.path())?
+            let ctx = cave.runtime.background_context()
+
+            let r = handle(ctx, cp_test_args_text("{\n  \"a\": 1,\n  \"b\": [2, 3]\n}"))?
+            assert !r.is_error
+            assert cp_test_text(r) == "{\"a\":1,\"b\":[2,3]}"
+
+            let blank = handle(ctx, cp_test_args_text("Line 1\n\n\n\nLine 2\n\n\nLine 3"))?
+            assert cp_test_text(blank) == "Line 1\n\n\n\nLine 2\n\n\nLine 3"
+
+            let obj = std.json.object()
+            obj.push("text", std.json.Value.Str { value: "{\n  \"a\": 1\n}" })
+            obj.push("structured", std.json.Value.Bool { value: false })
+            let off = handle(ctx, obj.finish())?
+            assert cp_test_text(off) == "{\n  \"a\": 1\n}"
+
+            let null_obj = std.json.object()
+            null_obj.push("text", std.json.Value.Null)
+            let null_text = handle(ctx, null_obj.finish())?
+            assert cp_test_text(null_text) == "null"
+
+            let missing = handle(ctx, std.json.Value.Null)?
+            assert cp_test_text(missing) == "undefined"
+
+            let empty_obj = std.json.object()
+            empty_obj.push("action", std.json.Value.Str { value: "" })
+            empty_obj.push("text", std.json.Value.Str { value: "hello" })
+            let fallback = handle(ctx, empty_obj.finish())?
+            assert cp_test_text(fallback) == "hello"
+
+            let unicode = "h\u{e9}llo \u{1f600}\r\nline\u{301}"
+            let unicode_result = handle(ctx, cp_test_args_text(unicode))?
+            assert cp_test_text(unicode_result) == unicode
+
+            let bom = "\u{feff}before\r\nafter"
+            let bom_result = handle(ctx, cp_test_args_text(bom))?
+            assert cp_test_text(bom_result) == bom
+
+            let missing_id_obj = std.json.object()
+            missing_id_obj.push("action", std.json.Value.Str { value: "expand" })
+            let missing_id = handle(ctx, missing_id_obj.finish())?
+            assert missing_id.is_error
+            assert cp_test_text(missing_id) == "Error: archive_id required"
+
+            let unknown_obj = std.json.object()
+            unknown_obj.push("action", std.json.Value.Str { value: "expand" })
+            unknown_obj.push("archive_id", std.json.Value.Str { value: "nope" })
+            let unknown = handle(ctx, unknown_obj.finish())?
+            assert unknown.is_error
+            assert cp_test_text(unknown) == "Archive not found: nope"
+
+            let archived = "archived line one\narchived line two\n"
+            let stored = cave.compression.store_archive(archived, "test") ?? ("", "")
+            let id = stored.0
+            let expand_obj = std.json.object()
+            expand_obj.push("action", std.json.Value.Str { value: "expand" })
+            expand_obj.push("archive_id", std.json.Value.Str { value: id })
+            let expanded = handle(ctx, expand_obj.finish())?
+            assert !expanded.is_error
+            assert cp_test_text(expanded) == archived
+
+            cave.compression.set_budget(ctx, "small", 3.0, 1.0, 1.0, .None)
+            let long_text = ""
+            for i in 0..20u64 {
+                long_text.push("line ${i}\n")
+            }
+            let budget_obj = std.json.object()
+            budget_obj.push("text", std.json.Value.Str { value: long_text })
+            budget_obj.push("tool_name", std.json.Value.Str { value: "small" })
+            let trimmed = handle(ctx, budget_obj.finish())?
+            let trimmed_text = cp_test_text(trimmed)
+            assert trimmed_text.contains("lines truncated")
+        }
+    }
+}

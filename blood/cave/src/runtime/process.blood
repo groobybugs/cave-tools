@@ -460,11 +460,12 @@ priv fn rt_proc_min_deadline(current: u64, candidate: Option<u64>) -> u64 {
     }
 }
 
-priv fn rt_run_command_impl(
+priv fn rt_run_command_with_env_impl(
     ctx: CallContext,
     command: str,
     options: RunCommandOptions,
-) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } fails { RuntimeError } {
+    env_map: Map<str, str>,
+) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, CancelState } fails { RuntimeError } {
     if command == "" {
         fail RuntimeError { message: ERR_EMPTY_COMMAND }
     }
@@ -479,7 +480,6 @@ priv fn rt_run_command_impl(
     if options.cwd != "" {
         std.sys.in_dir(mut cmd, options.cwd)
     }
-    let env_map = rt_proc_effective_env(ctx)
     cmd.env = .Some(env_slice(env_map))
 
     let spawn_opts = std.sys.SpawnOptions {
@@ -523,7 +523,7 @@ priv fn rt_run_command_impl(
     } else {
         .None
     }
-    let cancel_immediate = ctx.kill_on_cancel && ctx.cancelled
+    let cancel_immediate = ctx.kill_on_cancel && rt_is_cancelled_impl(ctx)
 
     let timed_out = false
     let term_sent = false
@@ -546,7 +546,7 @@ priv fn rt_run_command_impl(
                 }
             }
             if !term_sent && ctx.kill_on_cancel {
-                if cancel_immediate || (cancel_deadline is .Some(deadline) && now >= deadline) {
+                if cancel_immediate || rt_is_cancelled_impl(ctx) || (cancel_deadline is .Some(deadline) && now >= deadline) {
                     rt_proc_send_group_signal(pid, 15i32)
                     term_sent = true
                     term_deadline = .Some(rt_proc_deadline_after(now, grace_ms))
@@ -610,6 +610,9 @@ priv fn rt_run_command_impl(
                     .None => .None,
                 })
                 if !term_sent && ctx.kill_on_cancel {
+                    if CANCEL_POLL_NS < mut_sleep {
+                        mut_sleep = CANCEL_POLL_NS
+                    }
                     mut_sleep = rt_proc_min_deadline(mut_sleep, match cancel_deadline {
                         .Some(d) => if d > now { .Some(d - now) } else { .Some(0u64) },
                         .None => .None,
@@ -655,11 +658,20 @@ priv fn rt_run_command_impl(
     }
 }
 
+priv fn rt_run_command_impl(
+    ctx: CallContext,
+    command: str,
+    options: RunCommandOptions,
+) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, CancelState } fails { RuntimeError } {
+    let env_map = rt_proc_effective_env(ctx)
+    rt_run_command_with_env_impl(ctx, command, options, env_map)?
+}
+
 pub fn run_command(
     ctx: CallContext,
     command: str,
     options: RunCommandOptions,
-) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } fails { RuntimeError } {
+) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, CancelState } fails { RuntimeError } {
     rt_run_command_impl(ctx, command, options)?
 }
 
