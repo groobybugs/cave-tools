@@ -1,0 +1,445 @@
+namespace cave.tools.webfetch
+
+// Lightweight HTML tokenizer and text/markdown extraction, ported from
+// go/internal/tools/webfetch (which mirrors src/tools/webfetch.ts).
+
+pub struct TagToken {
+    pub tag: str = "",
+    pub attrs: Map<str, str> = Map.new<str, str>(),
+    pub closing: bool = false,
+    pub self_closing: bool = false,
+}
+
+pub struct HtmlToken {
+    pub is_text: bool = false,
+    pub text: str = "",
+    pub tag: TagToken = TagToken {},
+}
+
+@derive(Copy)
+priv struct ListFrame {
+    ordered: bool = false,
+    index: i64 = 0,
+}
+
+fn wf_find_from(haystack: str, needle: str, start: u64) -> Option<u64> {
+    if needle.is_empty() {
+        return .Some(start)
+    }
+    let i = start
+    while i + needle.len() <= haystack.len() {
+        let matched = for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn wf_repeat(text: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * count)
+    for _ in 0..count {
+        out.push_str(text)
+    }
+    out.to_str() ?? ""
+}
+
+fn is_void_tag(tag: str) -> bool {
+    tag == "meta"
+        || tag == "link"
+        || tag == "base"
+        || tag == "img"
+        || tag == "input"
+        || tag == "area"
+        || tag == "source"
+        || tag == "track"
+        || tag == "col"
+        || tag == "wbr"
+        || tag == "embed"
+}
+
+fn is_container_skip_tag(tag: str) -> bool {
+    tag == "script" || tag == "style" || tag == "noscript" || tag == "iframe" || tag == "object"
+}
+
+fn is_block_tag(tag: str) -> bool {
+    tag == "p"
+        || tag == "div"
+        || tag == "section"
+        || tag == "article"
+        || tag == "header"
+        || tag == "footer"
+        || tag == "main"
+        || tag == "aside"
+        || tag == "li"
+        || tag == "tr"
+        || tag == "blockquote"
+}
+
+fn heading_marker(tag: str) -> Option<str> {
+    if tag == "h1" {
+        return .Some("#")
+    }
+    if tag == "h2" {
+        return .Some("##")
+    }
+    if tag == "h3" {
+        return .Some("###")
+    }
+    if tag == "h4" {
+        return .Some("####")
+    }
+    if tag == "h5" {
+        return .Some("#####")
+    }
+    if tag == "h6" {
+        return .Some("######")
+    }
+    .None
+}
+
+/// s.search(/\s/): byte offset and width of the first JavaScript-whitespace
+/// code point, or -1.
+pub fn search_space(s: str) -> (i64, u64) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        if cave.jsre.is_space(dec.c) {
+            return (i.to_i64(), dec.len)
+        }
+        i += dec.len
+    }
+    (-1i64, 0u64)
+}
+
+/// Extracts the attributes of one tag body.
+pub fn parse_attrs(span: str) -> Map<str, str> needs { cave.web.WebRx } {
+    let attrs = Map.new<str, str>()
+    let re = cave.web.WebRx.rx(cave.web.RX_ATTRS)
+    let matches = re.find_all_string_submatch(span, -1)
+    for i in 0..matches.len() {
+        let m = matches[i]
+        let value = if m[2] != "" {
+            m[2].clone()
+        } else if m[3] != "" {
+            m[3].clone()
+        } else {
+            m[4].clone()
+        }
+        attrs.insert(std.text.lower(m[1]), value)
+    }
+    attrs
+}
+
+/// Splits HTML into text and tag tokens.
+pub fn tokenize_html(html: str) -> Vec<HtmlToken> needs { cave.web.WebRx } {
+    let tokens = Vec.new<HtmlToken>()
+    let i: u64 = 0u64
+    while i < html.len() {
+        let lt = match wf_find_from(html, "<", i) {
+            .Some(v) => v,
+            .None => {
+                tokens.push(HtmlToken { is_text: true, text: html[i..html.len()].clone() })
+                break
+            },
+        }
+        if lt > i {
+            tokens.push(HtmlToken { is_text: true, text: html[i..lt].clone() })
+        }
+        let gt = match wf_find_from(html, ">", lt) {
+            .Some(v) => v,
+            .None => {
+                tokens.push(HtmlToken { is_text: true, text: html[lt..html.len()].clone() })
+                break
+            },
+        }
+        let inner: str = html[lt + 1u64..gt].clone()
+        let closing = inner.starts_with("/")
+        let body: str = if closing { inner[1..inner.len()].clone() } else { inner.clone() }
+        let self_closing = body.ends_with("/")
+        let tag_body: str = if self_closing { body[0..body.len() - 1u64].clone() } else { body.clone() }
+        let (space, space_size) = search_space(tag_body)
+        let tag = ""
+        let attrs = Map.new<str, str>()
+        if space < 0 {
+            tag = std.text.lower(tag_body)
+        } else {
+            tag = std.text.lower(tag_body[0..space.to_u64()])
+            attrs = parse_attrs(tag_body[space.to_u64() + space_size..tag_body.len()])
+        }
+        tokens.push(HtmlToken {
+            is_text: false,
+            text: "",
+            tag: TagToken { tag, attrs, closing, self_closing },
+        })
+        i = gt + 1u64
+    }
+    tokens
+}
+
+fn rune_to_string(code: u64) -> str {
+    if code > 0x10FFFFu64 || (code >= 0xD800u64 && code <= 0xDFFFu64) {
+        return "\u{FFFD}"
+    }
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    let c = code.to_u32()
+    if c < 0x80u32 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800u32 {
+        out.push_byte((0xC0u32 | (c >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else if c < 0x10000u32 {
+        out.push_byte((0xE0u32 | (c >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (c >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    }
+    out.to_str() ?? ""
+}
+
+fn hex_parse_u64(text: str) -> Option<u64> {
+    let acc: u64 = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 97u8).to_u64() + 10u64
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 65u8).to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX - digit) / 16u64 {
+            return .None
+        }
+        acc = acc * 16u64 + digit
+    }
+    .Some(acc)
+}
+
+fn decimal_entity_text(digits: str) -> str {
+    let number: f64 = try {
+        std.num.parse_f64(digits)?
+    } catch {
+        std.Malformed { .. } => return "",
+    }
+    if number > 1114111.0 {
+        return ""
+    }
+    rune_to_string(number.to_u64())
+}
+
+fn hex_entity_text(digits: str) -> str {
+    let out: str = match hex_parse_u64(digits) {
+        .Some(number) => {
+            if number > 0x10FFFFu64 {
+                ""
+            } else {
+                rune_to_string(number)
+            }
+        },
+        .None => "",
+    }
+    out
+}
+
+/// Resolves the named, decimal and hex entities the converter knows.
+pub fn decode_entities(text: str) -> str needs { cave.web.WebRx } {
+    if !text.contains("&") {
+        return text.clone()
+    }
+    let out = text.clone()
+    out = cave.web.WebRx.rx(cave.web.RX_NBSP_ENTITY).replace_all(out, " ")
+    out = cave.web.WebRx.rx(cave.web.RX_AMP_ENTITY).replace_all(out, "&")
+    out = cave.web.WebRx.rx(cave.web.RX_LT_ENTITY).replace_all(out, "<")
+    out = cave.web.WebRx.rx(cave.web.RX_GT_ENTITY).replace_all(out, ">")
+    out = cave.web.WebRx.rx(cave.web.RX_QUOT_ENTITY).replace_all(out, "\"")
+    out = cave.web.WebRx.rx(cave.web.RX_APOS39_ENTITY).replace_all(out, "'")
+    out = cave.web.WebRx.rx(cave.web.RX_APOS_ENTITY).replace_all(out, "'")
+    out = cave.web.WebRx.rx(cave.web.RX_DECIMAL_ENTITY).replace_all_func(out, { (m: str) -> str => decimal_entity_text(m[2..m.len() - 1u64]) })
+    out = cave.web.WebRx.rx(cave.web.RX_HEX_ENTITY).replace_all_func(out, { (m: str) -> str => hex_entity_text(m[3..m.len() - 1u64]) })
+    out
+}
+
+/// Drops skip tags and emits the remaining text.
+pub fn extract_text_from_html(html: str) -> str needs { cave.web.WebRx } {
+    let tokens = tokenize_html(html)
+    let out = std.bytes.Bytes.new()
+    let last_byte: u8 = 0u8
+    let skip_depth: u64 = 0u64
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if !token.is_text {
+            let tag = token.tag.tag
+            if is_void_tag(tag) {
+                continue
+            }
+            if is_container_skip_tag(tag) {
+                if !token.tag.closing {
+                    skip_depth += 1u64
+                } else if skip_depth > 0u64 {
+                    skip_depth -= 1u64
+                }
+            } else if !token.tag.closing && is_block_tag(tag) && out.len() > 0u64 && last_byte != 10u8 {
+                out.push_byte(10u8)
+                last_byte = 10u8
+            }
+            continue
+        }
+        if skip_depth == 0u64 {
+            let decoded = decode_entities(token.text)
+            out.push_str(decoded)
+            if !decoded.is_empty() {
+                last_byte = decoded.byte(decoded.len() - 1u64)
+            }
+        }
+    }
+    let text = cave.web.WebRx.rx(cave.web.RX_THREE_NEWLINES).replace_all(out.to_str() ?? "", "\n\n")
+    cave.jsre.trim(text)
+}
+
+fn md_last_is_newline(out: [str]) -> bool {
+    out.len() > 0u64 && out[out.len() - 1u64] == "\n"
+}
+
+/// Renders a lightweight markdown subset: headings, links, lists, emphasis,
+/// code, blockquotes and rules.
+pub fn convert_html_to_markdown(html: str) -> str needs { cave.web.WebRx } {
+    let tokens = tokenize_html(html)
+    let out = Vec.new<str>()
+    let skip_depth: u64 = 0u64
+    let pre_depth: u64 = 0u64
+    let list_stack = Vec.new<ListFrame>()
+    let link_href_stack = Vec.new<str>()
+
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if token.is_text {
+            if skip_depth > 0u64 {
+                continue
+            }
+            let decoded = decode_entities(token.text)
+            if !decoded.is_empty() {
+                out.push(decoded)
+            }
+            continue
+        }
+        let tag = token.tag.tag
+        let attrs = token.tag.attrs
+        let closing = token.tag.closing
+        let self_closing = token.tag.self_closing
+        if is_void_tag(tag) {
+            continue
+        }
+        if is_container_skip_tag(tag) {
+            if !closing && !self_closing {
+                skip_depth += 1u64
+            } else if closing && skip_depth > 0u64 {
+                skip_depth -= 1u64
+            }
+            continue
+        }
+        if skip_depth > 0u64 {
+            continue
+        }
+
+        let heading = heading_marker(tag)
+        let href: str = match attrs.get_view("href") {
+            .Some(value) => value.to_owned(),
+            .None => "",
+        }
+        if !closing && heading is .Some(marker) {
+            out.push("\n\n${marker} ")
+        } else if tag == "br" && !closing {
+            out.push("\n")
+        } else if tag == "a" && !closing && !href.is_empty() {
+            link_href_stack.push(href)
+            out.push("[")
+        } else if tag == "a" && closing {
+            let link = ""
+            if link_href_stack.len() > 0u64 {
+                link = link_href_stack[link_href_stack.len() - 1u64].clone()
+                let _ = link_href_stack.pop() ?? ""
+            }
+            out.push("](${link})")
+        } else if (tag == "strong" || tag == "b") && !closing {
+            out.push("**")
+        } else if (tag == "strong" || tag == "b") && closing {
+            out.push("**")
+        } else if (tag == "em" || tag == "i") && !closing {
+            out.push("*")
+        } else if (tag == "em" || tag == "i") && closing {
+            out.push("*")
+        } else if (tag == "code" || tag == "kbd" || tag == "samp") && !closing {
+            if pre_depth == 0u64 {
+                out.push("`")
+            }
+        } else if (tag == "code" || tag == "kbd" || tag == "samp") && closing {
+            if pre_depth == 0u64 {
+                out.push("`")
+            }
+        } else if tag == "pre" && !closing {
+            pre_depth += 1u64
+            out.push("\n```\n")
+        } else if tag == "pre" && closing {
+            if pre_depth > 0u64 {
+                pre_depth -= 1u64
+            }
+            out.push("\n```\n")
+        } else if tag == "blockquote" && !closing {
+            out.push("\n> ")
+        } else if tag == "hr" && !closing {
+            out.push("\n\n---\n\n")
+        } else if tag == "ul" && !closing {
+            list_stack.push(ListFrame {})
+            out.push("\n")
+        } else if tag == "ul" && closing {
+            if list_stack.len() > 0u64 {
+                let _ = list_stack.pop() ?? ListFrame {}
+            }
+            out.push("\n")
+        } else if tag == "ol" && !closing {
+            list_stack.push(ListFrame { ordered: true })
+            out.push("\n")
+        } else if tag == "ol" && closing {
+            if list_stack.len() > 0u64 {
+                let _ = list_stack.pop() ?? ListFrame {}
+            }
+            out.push("\n")
+        } else if tag == "li" && !closing {
+            if list_stack.len() > 0u64 {
+                let last = list_stack.len() - 1u64
+                list_stack[last].index += 1
+                let marker = if list_stack[last].ordered { "${list_stack[last].index}. " } else { "- " }
+                out.push("\n${wf_repeat("  ", list_stack.len() - 1u64)}${marker}")
+            } else {
+                out.push("\n- ")
+            }
+        } else if is_block_tag(tag) || tag == "body" || tag == "html" {
+            if !closing && !self_closing && out.len() > 0u64 && !md_last_is_newline(out.view_of()) {
+                out.push("\n")
+            }
+            if (closing || self_closing) && out.len() > 0u64 && !md_last_is_newline(out.view_of()) {
+                out.push("\n")
+            }
+        }
+    }
+
+    let text = std.text.join(out, "")
+    let step1 = cave.web.WebRx.rx(cave.web.RX_TRAILING_SPACE_BEFORE_N).replace_all(text, "\n")
+    let step2 = cave.web.WebRx.rx(cave.web.RX_THREE_NEWLINES).replace_all(step1, "\n\n")
+    let step3 = cave.web.WebRx.rx(cave.web.RX_TWO_SPACE_RUNS).replace_all(step2, " ")
+    cave.jsre.trim(step3)
+}
