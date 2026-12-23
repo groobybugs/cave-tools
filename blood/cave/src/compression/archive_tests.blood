@@ -1,0 +1,131 @@
+namespace cave.compression
+
+test "utf16 suffix mirrors js slice" {
+    assert utf16_suffix("a€Z", 2) == "€Z"
+    assert utf16_suffix("a😀b", 2) == "\u{fffd}b"
+    assert utf16_suffix("a😀b", 1) == "b"
+    assert utf16_suffix("a😀b", 0) == ""
+    assert utf16_suffix("abc", 10) == "abc"
+    assert utf16_suffix("", 3) == ""
+    assert utf16_suffix("héllo", 3) == "llo"
+}
+
+test "archive store expand list stats cleanup" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-archive")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+
+            let _ = cleanup_archives(.Some(-1))
+            let output = "line\nline\nline\n"
+            let (id, path) = store_archive(output, "seq 3")?
+            assert expand_archive(id) is .Some(_)
+            let rows = list_archives()
+            assert rows.len() == 1u64
+            assert rows[0].id == id
+            assert rows[0].command == "seq 3"
+            assert rows[0].size_chars == cave.runtime.utf16_length(output)
+            assert rows[0].content_path == path
+            let totals = get_archive_stats()
+            assert totals.count == 1 && totals.total_chars == cave.runtime.utf16_length(output)
+
+            assert expand_archive("missing") is .None
+            let removed = cleanup_archives(.Some(-1))
+            assert removed == 1
+            assert expand_archive(id) is .None
+            assert get_archive_stats().count == 0
+        }
+    }
+}
+
+test "archive if large threshold and summaries" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-archive-large")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+
+            let _ = cleanup_archives(.Some(-1))
+            assert (archive_if_large("small", "cmd")?) is .None
+            let many = ""
+            for i in 0..10000u64 {
+                many.push("line ${i}\n")
+            }
+            let archived = archive_if_large(many, "seq")?
+            let .Some(got) = archived else { fail bsqlite.Error.Mismatch }
+            assert got.id == cave.runtime.sha256_hex(std.bytes.of_str(many))
+            assert got.summary.contains("lines archived")
+            let at = ""
+            for _ in 0..50000u64 {
+                at.push("x")
+            }
+            let .Some(huge_line) = (archive_if_large(at, "cmd")?) else { fail bsqlite.Error.Mismatch }
+            assert huge_line.summary.contains("chars archived)")
+            assert !huge_line.summary.contains("-1 lines archived")
+            let _ = cleanup_archives(.Some(-1))
+        }
+    }
+}
+
+test "archive handle threshold" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-archive-handle")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+
+            let _ = cleanup_archives(.Some(-1))
+            let full = ""
+            for _ in 0..1000u64 {
+                full.push("a")
+            }
+            let shown = ""
+            for _ in 0..10u64 {
+                shown.push("a")
+            }
+            let handle = archive_handle(full, shown, "echo big")
+            assert handle.starts_with("\n\n[cave: full output (1 lines) at ")
+            assert handle.ends_with(" \u{2014} cave__read offset/limit or cave__grep]")
+            let exact = ""
+            for _ in 0..300u64 {
+                exact.push("a")
+            }
+            let hundred = ""
+            for _ in 0..100u64 {
+                hundred.push("a")
+            }
+            assert archive_handle(exact, hundred, "cmd") == ""
+            let over = ""
+            for _ in 0..301u64 {
+                over.push("a")
+            }
+            assert archive_handle(over, hundred, "cmd") != ""
+            let _ = cleanup_archives(.Some(-1))
+        }
+    }
+}

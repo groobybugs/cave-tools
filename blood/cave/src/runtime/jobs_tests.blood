@@ -1,0 +1,379 @@
+namespace cave.runtime
+
+
+test "exit marker parsing matches the js regex" {
+    assert parse_exit_marker("no marker") is .None
+    assert parse_exit_marker("[cave-job exit=0]") is .Some(_)
+    let .Some(plain) = parse_exit_marker("worker output\n[cave-job exit=-3]") else { fail bsqlite.Error.Mismatch }
+    assert plain.exit_code == -3 && plain.signal is .None
+    let .Some(sig) = parse_exit_marker("[cave-job exit=143 signal=SIGTERM]") else { fail bsqlite.Error.Mismatch }
+    assert sig.exit_code == 143
+    let .Some(sig_name) = sig.signal else { fail bsqlite.Error.Mismatch }
+    assert sig_name == "SIGTERM"
+    // JS \s whitespace is accepted after the marker.
+    for suffix in ["", "\n", "\u{a0}", "\u{feff}", "\u{2028}", "\u{3000}", "\r\n", " \t"] {
+        assert parse_exit_marker("[cave-job exit=0]${suffix}") is .Some(_)
+    }
+    // NEL and zero-width space are not JS whitespace.
+    assert parse_exit_marker("[cave-job exit=0]\u{85}") is .None
+    assert parse_exit_marker("[cave-job exit=0]\u{200b}") is .None
+    // The marker must end the text.
+    assert parse_exit_marker("[cave-job exit=0] trailing") is .None
+    // Leftmost full match wins.
+    let .Some(first) = parse_exit_marker("[cave-job exit=1] x [cave-job exit=2]") else { fail bsqlite.Error.Mismatch }
+    assert first.exit_code == 2
+    // Malformed pieces are skipped, not fatal.
+    assert parse_exit_marker("[cave-job exit=x] [cave-job exit=5]") is .Some(_)
+    // \w only accepts word bytes for the signal.
+    assert parse_exit_marker("[cave-job exit=1 signal=a-b]") is .None
+    // Overflow fails the match like strconv.ParseInt.
+    assert parse_exit_marker("[cave-job exit=99999999999999999999]") is .None
+    // A large near-miss prefix stays linear: every candidate is skipped in one pass.
+    let big = ""
+    for _ in 0..100000u64 {
+        big.push("[cave-job exit=")
+    }
+    big.push("[cave-job exit=7]")
+    let .Some(last) = parse_exit_marker(big) else { fail bsqlite.Error.Mismatch }
+    assert last.exit_code == 7
+}
+
+test "format and timestamp helpers" {
+    provide { std.sys.Clock.Fixed } {
+        assert now_ms() == 0
+        assert format_iso_millis(std.sys.Clock.wall()) == "1970-01-01T00:00:00.000Z"
+    }
+}
+
+test "durable result json and recovery" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-jobs-result")?
+        defer tmp.close_quiet()
+        let path = cave.storage.filepath_join(tmp.path(), "j.result.json")
+        let encoded = durable_result_json(DurableJobResult {
+            version: 1,
+            job_id: "j1",
+            ended_at: 1700000000123,
+            exit_code: .Some(7),
+            signal: .None,
+        })
+        assert encoded == "{\"version\":1,\"jobId\":\"j1\",\"endedAt\":1700000000123,\"exitCode\":7,\"signal\":null}\n"
+        write_file_mode(path, std.bytes.of_str(encoded), 0o600)?
+        let .Some(parsed) = recover_from_result("j1", path) else { fail bsqlite.Error.Mismatch }
+        assert parsed.version == 1 && parsed.ended_at == 1700000000123
+        let .Some(code) = parsed.exit_code else { fail bsqlite.Error.Mismatch }
+        assert code == 7 && parsed.signal is .None
+
+        // Wrong job id, wrong version, missing fields and non-numbers are rejected.
+        write_file_mode(path, std.bytes.of_str("{\"version\":1,\"jobId\":\"j2\",\"endedAt\":1,\"exitCode\":null,\"signal\":null}\n"), 0o600)?
+        assert recover_from_result("j1", path) is .None
+        write_file_mode(path, std.bytes.of_str("{\"version\":2,\"jobId\":\"j1\",\"endedAt\":1,\"exitCode\":null,\"signal\":null}\n"), 0o600)?
+        assert recover_from_result("j1", path) is .None
+        write_file_mode(path, std.bytes.of_str("{\"version\":1,\"jobId\":\"j1\",\"endedAt\":\"1\",\"exitCode\":null,\"signal\":null}\n"), 0o600)?
+        assert recover_from_result("j1", path) is .None
+        write_file_mode(path, std.bytes.of_str("not json"), 0o600)?
+        assert recover_from_result("j1", path) is .None
+    }
+}
+
+test "job identity json round trip" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-jobs-identity")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            let record = JobIdentity { version: 1, job_id: "j1", pid: 42, start_time: "12345" }
+            assert job_identity_json(record) == "{\"version\":1,\"jobId\":\"j1\",\"pid\":42,\"startTime\":\"12345\"}\n"
+            std.sys.Fs.make_dir_all(cave.storage.jobs_dir())?
+            write_file_mode(identity_path_for("j1"), std.bytes.of_str(job_identity_json(record)), 0o600)?
+            let .Some(parsed) = read_job_identity("j1") else { fail bsqlite.Error.Mismatch }
+            assert parsed.pid == 42 && parsed.start_time == "12345"
+            assert read_job_identity("j2") is .None
+            remove_job_identity("j1")
+            assert read_job_identity("j1") is .None
+        }
+    }
+}
+
+test "bounded file chunk reads" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-jobs-chunk")?
+        defer tmp.close_quiet()
+        let path = cave.storage.filepath_join(tmp.path(), "log.txt")
+        write_file_mode(path, std.bytes.of_str("a\u{20ac}Z"), 0o600)?
+        let whole = read_file_chunk(path, 0, 100)
+        assert whole.text == "a\u{20ac}Z" && whole.next_cursor == 5 && !whole.truncated
+        // Starting inside the euro sign skips continuation bytes.
+        let inside = read_file_chunk(path, 2, 10)
+        assert inside.text == "Z" && inside.start_cursor == 4 && inside.next_cursor == 5
+        // Ending mid-sequence drops the partial lead byte.
+        let split = read_file_chunk(path, 0, 2)
+        assert split.text == "a" && split.next_cursor == 1 && split.truncated
+        let past = read_file_chunk(path, 99, 10)
+        assert past.cursor_reset && past.text == "a\u{20ac}Z"
+        let missing = read_file_chunk(cave.storage.filepath_join(tmp.path(), "missing.txt"), 5, 10)
+        assert missing.text == "" && missing.file_size == 0 && missing.cursor_reset
+        assert file_byte_size(path) == 5
+        assert tail_file_bytes(path, 2) == "Z"
+        assert tail_file_bytes(path, 100) == "a\u{20ac}Z"
+    }
+}
+
+test "job worker writes log result and exit marker" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-jobs-worker")?
+        defer tmp.close_quiet()
+        let log = cave.storage.filepath_join(tmp.path(), "w.log")
+        let result = cave.storage.filepath_join(tmp.path(), "w.result.json")
+        let code = run_job_worker(["j-worker", log.clone(), result.clone(), "/bin/sh", "echo hello; exit 7"])
+        assert code == 7
+        let text = std.sys.Fs.read_text(log)?
+        assert text.contains("hello")
+        assert text.ends_with("[cave-job exit=7]\n")
+        let sidecar = std.sys.Fs.read_text(result)?
+        assert sidecar.contains("\"jobId\":\"j-worker\"")
+        assert sidecar.contains("\"exitCode\":7")
+
+        let empty_log = cave.storage.filepath_join(tmp.path(), "empty.log")
+        let empty_result = cave.storage.filepath_join(tmp.path(), "empty.result.json")
+        assert run_job_worker(["j-empty", empty_log.clone(), empty_result.clone(), "/bin/sh", ""]) == 127
+        assert std.sys.Fs.read_text(empty_log)?.contains(ERR_EMPTY_COMMAND)
+    }
+}
+
+test "worker finish clamps and is idempotent" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-jobs-finish")?
+        defer tmp.close_quiet()
+        let worker = JobWorker { job_id: "j-clamp", log_path: cave.storage.filepath_join(tmp.path(), "c.log"), result_path: cave.storage.filepath_join(tmp.path(), "c.result.json") }
+        assert worker.finish(.Some(300), .None, .None) == 255
+        assert worker.finish(.Some(1), .None, .None) == 255
+        let worker2 = JobWorker { job_id: "j-neg", log_path: cave.storage.filepath_join(tmp.path(), "n.log"), result_path: cave.storage.filepath_join(tmp.path(), "n.result.json") }
+        assert worker2.finish(.Some(-5), .None, .None) == 0
+        let worker3 = JobWorker { job_id: "j-null", log_path: cave.storage.filepath_join(tmp.path(), "u.log"), result_path: cave.storage.filepath_join(tmp.path(), "u.result.json") }
+        assert worker3.finish(.None, .None, .None) == 1
+    }
+}
+
+test "job recovery reconciles running rows" {
+    provide { std.sys.Host, std.sys.ProcSys, JobPids.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-jobs-recover")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Fs.make_dir_all(cave.storage.jobs_dir())?
+            let db = cave.storage.open_db()?
+            defer bsqlite.Database.close(move db)
+            let marker_log = cave.storage.filepath_join(tmp.path(), "marker.log")
+            write_file_mode(marker_log, std.bytes.of_str("fake\n[cave-job exit=3]\n"), 0o600)?
+            let lost_log = cave.storage.filepath_join(tmp.path(), "lost.log")
+            write_file_mode(lost_log, std.bytes.of_str("fake\n"), 0o600)?
+            cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord { job_id: "j-marker", pid: 4194303, session_id: "s", command: "fake", started_at: 1, state: cave.storage.JobRunning, log_path: marker_log })? 
+            cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord { job_id: "j-lost", pid: 4194303, session_id: "s", command: "fake", started_at: 2, state: cave.storage.JobRunning, log_path: lost_log })?
+
+            let .Some(recovered) = get_job_info_with_db(mut db, "j-marker")? else { fail bsqlite.Error.Mismatch }
+            assert recovered.state == cave.storage.JobExited
+            let .Some(code) = recovered.exit_code else { fail bsqlite.Error.Mismatch }
+            assert code == 3
+            let .Some(lost) = get_job_info_with_db(mut db, "j-lost")? else { fail bsqlite.Error.Mismatch }
+            assert lost.state == cave.storage.JobLost && lost.ended_at is .Some(_)
+            assert (get_job_info_with_db(mut db, "j-missing")?) is .None
+
+            // An exited row is returned unchanged, and stop_job on it does nothing.
+            let stopped = stop_job_with_db(mut db, "j-marker", .Some("SIGTERM"))?
+            let .Some(stopped_row) = stopped else { fail bsqlite.Error.Mismatch }
+            assert stopped_row.state == cave.storage.JobExited
+            assert (stop_job_with_db(mut db, "j-missing", .None)?) is .None
+
+            // Prune removes old ended rows and their files.
+            let old_log = cave.storage.filepath_join(tmp.path(), "old.log")
+            write_file_mode(old_log, std.bytes.of_str("old\n"), 0o600)?
+            cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord { job_id: "j-old", pid: 1, session_id: "s", command: "old", started_at: 10, ended_at: .Some(20), state: cave.storage.JobExited, log_path: old_log.clone() })?
+            let removed = prune_jobs_with_db(mut db, .Some(-1))?
+            assert removed >= 1
+            assert !(std.sys.Fs.exists(old_log) ?? true)
+        }
+    }
+}
+
+test "reap waits only exact worker pids" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-jobs-reap")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { JobPids.Live, cave.storage.StorageState.Live } {
+                let null_fd = std.sys.Fs.open("/dev/null", .WriteOnly)?
+                let raw_fd = std.os.into_raw(move null_fd)
+                for i in 1..=20i64 {
+                    // A merged-process-runner child whose exit code someone else waits for.
+                    let handle = start_background_command(background_context(), "exit ${i}", StartBackgroundOptions { log_fd: raw_fd.to_i64() })
+                    // Let it become a zombie before reaping.
+                    sleep_ms(20)
+                    JobPids.reap()
+                    // Interleave real job start/read/stop traffic.
+                    if i <= 3 {
+                        let record = start_job(background_context(), StartJobInput { command: "sleep 1", session_id: "reap" })?
+                        let _ = get_job_info(record.job_id)?
+                        let _ = stop_job(record.job_id, .Some("SIGTERM"))?
+                    }
+                    let (code, _signal) = BackgroundHandle.wait(mut handle)
+                    assert code == .Some(i)
+                }
+                let parent_copy = std.os.from_raw(raw_fd)
+                std.sys.Fs.close_quiet(move parent_copy)
+            }
+        }
+    }
+}
+
+test "wait for job does not hold the shared mutex" {
+    if !process_identity_supported() { return }
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-jobs-wait")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { JobPids.Live, cave.storage.StorageState.Live } {
+                let own_pid = std.sys.Process.pid().to_i64()
+                let started = read_process_birth_identity(own_pid) ?? "0"
+                std.sys.Fs.make_dir_all(cave.storage.jobs_dir())?
+                write_file_mode(identity_path_for("j-wait-hold"), std.bytes.of_str(job_identity_json(JobIdentity {
+                    version: 1,
+                    job_id: "j-wait-hold",
+                    pid: own_pid,
+                    start_time: started,
+                })), 0o600)?
+                let setup = cave.storage.StorageState.with_db(cave.storage.data_dir(), |mut db: bsqlite.Database, _fresh: bool| {
+                    try {
+                        cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord { job_id: "j-wait-hold", pid: own_pid, session_id: "hold", command: "hold", started_at: 1, state: cave.storage.JobRunning, log_path: "" })?
+                        std.Result<(), bsqlite.Error>.Ok(())
+                    } catch {
+                        e => std.Result<(), bsqlite.Error>.Err(e),
+                    }
+                })
+                setup?
+
+                let waited = false
+                let read_ns: u64 = 0
+                scope {
+                    let waiter = fork {
+                        let job: Option<cave.storage.JobRecord> = wait_for_job("j-wait-hold", 2000) ?? .None
+                        let _ = job
+                        true
+                    }
+                    let reader = fork {
+                        sleep_ms(50)
+                        let timer = std.time.Timer.start()
+                        let row: Option<cave.storage.JobRecord> = get_job_info("j-wait-hold") ?? .None
+                        let _ = row
+                        timer.elapsed_ns()
+                    }
+                    read_ns = std.tasks.Task.join_ok(move reader)
+                    waited = std.tasks.Task.join_ok(move waiter)
+                }
+                assert waited
+                // Old code held the StorageState mutex for the whole 2 s wait.
+                assert read_ns < 200000000u64
+                remove_job_identity("j-wait-hold")
+            }
+        }
+    }
+}
+
+test "stop job escalates in the background" {
+    if !process_identity_supported() { return }
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-jobs-force")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { JobPids.Live, cave.storage.StorageState.Live } {
+                let null_fd = std.sys.Fs.open("/dev/null", .WriteOnly)?
+                let raw_fd = std.os.into_raw(move null_fd)
+                let handle = start_background_command(background_context(), "trap '' TERM; sleep 30", StartBackgroundOptions { log_fd: raw_fd.to_i64() })
+                let parent_copy = std.os.from_raw(raw_fd)
+                std.sys.Fs.close_quiet(move parent_copy)
+                let pid = handle.pid
+                defer {
+                    let _ = kill_process_group(pid, "SIGKILL")
+                }
+                let started = read_process_birth_identity(pid) ?? "0"
+                std.sys.Fs.make_dir_all(cave.storage.jobs_dir())?
+                write_file_mode(identity_path_for("j-force-kill"), std.bytes.of_str(job_identity_json(JobIdentity {
+                    version: 1,
+                    job_id: "j-force-kill",
+                    pid: pid,
+                    start_time: started,
+                })), 0o600) ?? ()
+                let setup = cave.storage.StorageState.with_db(cave.storage.data_dir(), |mut db: bsqlite.Database, _fresh: bool| {
+                    try {
+                        cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord { job_id: "j-force-kill", pid: pid, session_id: "force", command: "stubborn", started_at: 1, state: cave.storage.JobRunning, log_path: "" })?
+                        std.Result<(), bsqlite.Error>.Ok(())
+                    } catch {
+                        e => std.Result<(), bsqlite.Error>.Err(e),
+                    }
+                })
+                assert setup is .Ok(_)
+
+                let timer = std.time.Timer.start()
+                let stopped = stop_job("j-force-kill", .Some("SIGTERM")) ?? .None
+                let elapsed_ns = timer.elapsed_ns()
+                assert stopped is .Some(_)
+                assert elapsed_ns < 500000000u64
+                // SIGTERM is ignored, so the helper must still be sleeping.
+                assert is_process_alive(pid)
+
+                // The helper rechecks the identity and SIGKILLs the group after 3 s.
+                let deadline = std.time.wall_ns() + 5000000000i64
+                loop {
+                    if read_process_birth_identity(pid) is .None { break }
+                    if std.time.wall_ns() >= deadline { fail bsqlite.Error.Mismatch }
+                    sleep_ms(50)
+                }
+                let (_code, _signal) = BackgroundHandle.wait(mut handle)
+                remove_job_identity("j-force-kill")
+            }
+        }
+    }
+}

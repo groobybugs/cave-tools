@@ -1,0 +1,181 @@
+namespace cave.storage
+
+test "storage state keeps one connection across data dir changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-state-dir")?
+        defer tmp.close_quiet()
+        let home = filepath_join(tmp.path(), "home")
+        let data_a = filepath_join(tmp.path(), "data-a")
+        let data_b = filepath_join(tmp.path(), "data-b")
+        let claude = filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data_a)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { StorageState.Live } {
+                let inserted = StorageState.with_db(data_dir(), |mut db: bsqlite.Database, _fresh: bool| {
+                    try {
+                        insert_job_with_db(mut db, JobRecord { job_id: "state-a", session_id: "s", command: "c", started_at: 1, state: JobRunning, log_path: "" })?
+                        std.Result<(), bsqlite.Error>.Ok(())
+                    } catch {
+                        e => std.Result<(), bsqlite.Error>.Err(e),
+                    }
+                })
+                inserted?
+
+                // Same connection: a later data-dir change is ignored, like Go's
+                // package-level db.
+                std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data_b)
+                let still_there: Option<JobRecord> = .None
+                let read_a = StorageState.with_db(data_dir(), |mut db: bsqlite.Database, _fresh: bool| {
+                    try {
+                        still_there = get_job_with_db(mut db, "state-a")?
+                        std.Result<(), bsqlite.Error>.Ok(())
+                    } catch {
+                        e => std.Result<(), bsqlite.Error>.Err(e),
+                    }
+                })
+                read_a?
+                assert still_there is .Some(_)
+
+                // reset is Go's test-only resetDB: the next call opens data_b.
+                StorageState.reset()
+                let after_reset: Option<JobRecord> = .None
+                let read_b = StorageState.with_db(data_dir(), |mut db: bsqlite.Database, _fresh: bool| {
+                    try {
+                        after_reset = get_job_with_db(mut db, "state-a")?
+                        std.Result<(), bsqlite.Error>.Ok(())
+                    } catch {
+                        e => std.Result<(), bsqlite.Error>.Err(e),
+                    }
+                })
+                read_b?
+                assert after_reset is .None
+            }
+        }
+    }
+}
+
+test "storage state serializes parallel tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-state-par")?
+        defer tmp.close_quiet()
+        let home = filepath_join(tmp.path(), "home")
+        let data = filepath_join(tmp.path(), "data")
+        let claude = filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { StorageState.Live } {
+                let dir = data_dir()
+                let setup = StorageState.with_db(dir, |mut db: bsqlite.Database, _fresh: bool| {
+                    try {
+                        let _ = db.exec("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)")?
+                        let _ = db.exec_params("INSERT OR REPLACE INTO counter (id, n) VALUES (1, 0)", [])?
+                        std.Result<(), bsqlite.Error>.Ok(())
+                    } catch {
+                        e => std.Result<(), bsqlite.Error>.Err(e),
+                    }
+                })
+                setup?
+
+                scope {
+                    for worker in 0..8u64 {
+                        let task = fork {
+                            for _ in 0..50u64 {
+                                let step = StorageState.with_db(dir, |mut db: bsqlite.Database, _fresh: bool| {
+                                    try {
+                                        let _ = db.exec_params("UPDATE counter SET n = n + 1 WHERE id = 1", [])?
+                                        std.Result<(), bsqlite.Error>.Ok(())
+                                    } catch {
+                                        e => std.Result<(), bsqlite.Error>.Err(e),
+                                    }
+                                })
+                                let _ = step
+                            }
+                            worker
+                        }
+                        let _ = std.tasks.Task.join_ok(move task)
+                    }
+                }
+
+                let total: i64 = -1
+                let counted = StorageState.with_db(dir, |mut db: bsqlite.Database, _fresh: bool| {
+                    try {
+                        let rows = db.query_params("SELECT n FROM counter WHERE id = 1", [])?
+                        let .Some(cell) = rows.cell(0u64, 0u64) else { fail bsqlite.Error.Mismatch }
+                        match cell {
+                            bsqlite.OwnedVal.Int(x) => total = x,
+                            _ => fail bsqlite.Error.Mismatch,
+                        }
+                        std.Result<(), bsqlite.Error>.Ok(())
+                    } catch {
+                        e => std.Result<(), bsqlite.Error>.Err(e),
+                    }
+                })
+                counted?
+                assert total == 400
+            }
+        }
+    }
+}
+
+test "storage state 200 get job calls benchmark" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-state-bench")?
+        defer tmp.close_quiet()
+        let home = filepath_join(tmp.path(), "home")
+        let data = filepath_join(tmp.path(), "data")
+        let claude = filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { StorageState.Live } {
+                let dir = data_dir()
+                let setup = StorageState.with_db(dir, |mut db: bsqlite.Database, _fresh: bool| {
+                    try {
+                        insert_job_with_db(mut db, JobRecord { job_id: "bench-job", session_id: "b", command: "c", started_at: 1, state: JobRunning, log_path: "" })?
+                        std.Result<(), bsqlite.Error>.Ok(())
+                    } catch {
+                        e => std.Result<(), bsqlite.Error>.Err(e),
+                    }
+                })
+                setup?
+
+                // Before: every call opens the database and reruns the schema.
+                let open_timer = std.time.Timer.start()
+                for _ in 0..200u64 {
+                    let row: Option<JobRecord> = get_job("bench-job") ?? .None
+                    let _ = row
+                }
+                let open_ns = open_timer.elapsed_ns()
+
+                // After: one connection held by StorageState, serialized.
+                let shared_timer = std.time.Timer.start()
+                let shared = StorageState.with_db(dir, |mut db: bsqlite.Database, _fresh: bool| {
+                    for _ in 0..200u64 {
+                        let row: Option<JobRecord> = get_job_with_db(mut db, "bench-job") ?? .None
+                        let _ = row
+                    }
+                    std.Result<(), bsqlite.Error>.Ok(())
+                })
+                shared?
+                let shared_ns = shared_timer.elapsed_ns()
+                dbg(open_ns)
+                dbg(shared_ns)
+                assert shared_ns < open_ns
+            }
+        }
+    }
+}
