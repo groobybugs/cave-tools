@@ -89,7 +89,43 @@ pub fn handler(ctx: cave.mcp.CallContext, args: std.json.Value) -> std.Result<ca
     .Err(cave.mcp.ToolError { message: "Unknown tool: ${name}", code: -32603i64, data_json: "" })
 }
 
-pub fn serverpool_probe_run() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, cave.mcp.JobTaskHost, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
+
+pub layer cave.mcp.ToolDispatch.Probe(move env_map: std.sys.EnvMap): cave.mcp.ToolDispatch needs {
+    cave.runtime.Posix,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Clock,
+    cave.runtime.FileMutation,
+    cave.web.WebRx,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.runtime.CancelState,
+} {
+    fn call(ctx: cave.mcp.CallContext, tool_name: str, has_args: bool, args: std.json.Value) -> std.Result<cave.types.ToolResult, cave.mcp.ToolError> {
+        let _ = tool_name
+        let _ = has_args
+        provide { std.sys.Env.Fixed(env_map.clone()) } {
+            cave.serverpool_probe.handler(ctx, args)
+        }
+    }
+}
+
+pub layer cave.mcp.PingResponder.Probe: cave.mcp.PingResponder needs { cave.runtime.CancelState, cave.runtime.ProgressState } {
+    fn try_respond(params_raw: str) -> std.Option<str> {
+        if params_raw.contains("\"serverpool_stats\":true") {
+            let total = cave.runtime.cancel_state_count()
+            let keys = if total > 0u64 { total - 1u64 } else { 0u64 }
+            let progress = cave.runtime.progress_entry_count()
+            return std.Option.Some("{\"keys\":${keys},\"progress\":${progress}}")
+        }
+        std.Option.None
+    }
+}
+
+pub fn serverpool_probe_run() -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, cave.mcp.JobTaskHost, cave.mcp.ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, cave.mcp.PingResponder } {
     let opts = cave.mcp.default_options()
     let version = std.sys.Env.var("CAVE_MCP_VERSION") ?? "1.2.3"
     let code = cave.mcp.serve_real(serverpool_tools(), version, opts)

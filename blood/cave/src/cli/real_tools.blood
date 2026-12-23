@@ -33,6 +33,7 @@ pub layer CliHost.RealTools: CliHost needs {
     cave.runtime.CancelState, cave.runtime.ProgressState, cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes, cave.runtime.FileMutation,
     cave.runtime.JobPids, cave.storage.StorageState, cave.web.WebRx,
+    cave.server.ServerLauncher,
     cave.daemon.DaemonClients, cave.daemon.DaemonLauncher, std.os.Libc,
 } {
     fn tool_names() -> Vec<str> {
@@ -96,6 +97,9 @@ pub layer CliHost.RealTools: CliHost needs {
         }
     }
     fn start_server(version: str) fails { CliError } {
-        fail CliError.Failed { message: "server runtime not linked" }
+        let code = cave.server.ServerLauncher.start(version)
+        if code != 0u8 {
+            std.sys.Process.exit(code)
+        }
     }
 }

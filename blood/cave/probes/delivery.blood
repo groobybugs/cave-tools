@@ -1,17 +1,24 @@
 namespace delivery_probe
 
 pub fn main() -> u8
-needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
+needs { std.os.Libc, std.sys.Poll, cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
     cave.server.JobPiggybackTracker,
     cave.server.DeliveryEnv,
     cave.runtime.CancelState,
     cave.tools.bashstatus.Regexes,
     cave.storage.StorageState,
     cave.runtime.JobPids,
+    cave.mcp.PingResponder,
     cave.compression.State,
     cave.compression.StatsState,
     cave.compression.StatsRegex,
     cave.mcp.JobTaskHost,
+    cave.mcp.ToolDispatch,
+    std.sys.Signals,
+    cave.server.CallMetrics,
+    cave.server.StatsWriter,
+    cave.server.Housekeeper,
+    cave.statusline.EmitterState,
     std.sys.Process,
     std.sys.ProcSys,
     std.sys.Clock,
@@ -48,6 +55,14 @@ needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.run
             cave.web.WebRx.Live,
             cave.tools.bashstatus.Regexes.Live,
             cave.mcp.JobTaskHost.Live,
+            cave.mcp.ToolDispatch.Delivery,
+            std.sys.Signals.Live,
+            std.sys.Poll.Live,
+            cave.mcp.PingResponder.None,
+            cave.server.CallMetrics.Live,
+            cave.server.StatsWriter.None,
+            cave.server.Housekeeper.None,
+            cave.statusline.EmitterState.Live,
         } {
             cave.server.delivery_probe_main()
         }

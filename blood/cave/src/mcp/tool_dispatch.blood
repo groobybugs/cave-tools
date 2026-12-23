@@ -1,0 +1,31 @@
+namespace cave.mcp
+
+// Static dispatch seam for MCP tool calls. Production provides ToolDispatch.Real
+// (which calls cave.server.call_tool_server statically without capturing
+// std.sys.Env in a fork); probe servers provide their own fixture layers.
+
+pub shareable service ToolDispatch {
+    fn call(ctx: CallContext, tool_name: str, has_args: bool, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>;
+}
+
+// PingResponder lets the serverpool probe answer its statistics ping without
+// any probe-only protocol branch in production code. Production uses .None.
+pub shareable service PingResponder default PingResponder.None {
+    fn try_respond(params_raw: str) -> std.Option<str>;
+}
+
+pub layer PingResponder.None: PingResponder {
+    fn try_respond(params_raw: str) -> std.Option<str> {
+        let _ = params_raw
+        std.Option.None
+    }
+}
+
+pub layer ToolDispatch.None: ToolDispatch {
+    fn call(ctx: CallContext, tool_name: str, has_args: bool, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> {
+        let _ = ctx
+        let _ = has_args
+        let _ = args
+        .Err(ToolError { message: "tool dispatch is not linked: ${tool_name}", code: -32603i64, data_json: "" })
+    }
+}

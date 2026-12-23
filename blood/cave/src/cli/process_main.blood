@@ -1,8 +1,10 @@
 namespace cave.cli
 
 // Whole-process entry shared by cave.main: the real merged layers, the real
-// tool registry, and cave.cli.run. The root provides cave.runtime.Posix.
-pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Signals } {
+// tool registry, and cave.cli.run. The root provides cave.runtime.Posix and
+// std.tasks.PoolTasks (the process-wide worker capability).
+pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.os.Libc, std.sys.Poll, std.sys.Signals } {
+    let env_snapshot = std.sys.Env.snapshot()
     provide {
         std.sys.SystemFs,
         std.sys.FsSys,
@@ -29,6 +31,17 @@ pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys
         cave.runtime.JobPids.Live,
         cave.storage.StorageState.Live,
         cave.web.WebRx.Live,
+        cave.server.CallMetrics.Live,
+        cave.server.JobPiggybackTracker.Live,
+        cave.statusline.EmitterState.Live,
+        std.tasks.PoolTasks,
+        cave.mcp.PingResponder.None,
+        cave.server.DeliveryEnv.Fixed(env_snapshot.clone()),
+        cave.mcp.ToolDispatch.Real(env_snapshot.clone()),
+        cave.mcp.JobTaskHost.Live,
+        cave.server.StatsWriter.Live,
+        cave.server.Housekeeper.Live,
+        cave.server.ServerLauncher.Real,
         cave.daemon.DaemonClients.Live,
         cave.daemon.DaemonState.Live,
         cave.daemon.DaemonLauncher.Live,

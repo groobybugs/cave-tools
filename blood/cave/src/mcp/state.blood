@@ -163,6 +163,7 @@ pub struct Promotion {
     pub outcome_message: str,
     pub outcome_data_json: str,
     pub out_result: cave.types.ToolResult,
+    pub metric_state: Option<cave.server.CallMetricState>,
 }
 
 pub struct ServerCore {
@@ -176,6 +177,7 @@ pub struct ServerCore {
     pub exit_code: u8,
     pub version: str,
     pub server_name: str,
+    pub client_name: str,
     pub instructions: str,
     pub capabilities_json: str,
     pub jobs_dir: str,
@@ -198,6 +200,8 @@ pub struct ServerCore {
     pub mem_tasks: Map<str, MemTaskRecord>,
     pub promotions: Map<u64, Promotion>,
     pub real_dispatch: bool,
+    pub statusline_deadline_ns: u64,
+    pub completed_uids: Vec<u64>,
 }
 
 pub fn new_server_core(opts: ServerOptions, version: str, jobs_dir: str, tools_json: str, move names: Map<str, bool>, real_dispatch: bool) -> ServerCore {
@@ -212,6 +216,7 @@ pub fn new_server_core(opts: ServerOptions, version: str, jobs_dir: str, tools_j
         exit_code: 0u8,
         version: version.clone(),
         server_name: opts.server_name.clone(),
+        client_name: "",
         instructions: opts.instructions.clone(),
         capabilities_json: opts.capabilities_json.clone(),
         jobs_dir: jobs_dir.clone(),
@@ -234,6 +239,8 @@ pub fn new_server_core(opts: ServerOptions, version: str, jobs_dir: str, tools_j
         mem_tasks: Map.new<str, MemTaskRecord>(),
         promotions: Map.new<u64, Promotion>(),
         real_dispatch,
+        statusline_deadline_ns: 0u64,
+        completed_uids: Vec.new<u64>(),
     }
 }
 
@@ -343,6 +350,20 @@ pub fn core_flag_is_set(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, key: 
             false
         }
     }
+}
+
+pub fn core_push_completed(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, uid: u64) {
+    Shared.with_mutex(lock) { mut s => {
+        s.completed_uids.push(uid)
+    } }
+}
+
+pub fn core_take_completed(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>) -> Vec<u64> {
+    Shared.with_mutex(lock) { mut s => {
+        let out = s.completed_uids.clone()
+        s.completed_uids.clear()
+        out
+    } }
 }
 
 // next_task_id_mint returns deterministic counter IDs when configured, else random 16-byte hex.

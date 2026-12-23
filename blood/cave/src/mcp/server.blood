@@ -219,7 +219,7 @@ pub fn handle_one_message(
     lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
     out_snk: std.sync.Sink<cave.runtime.OutputItem>,
     base_uid: u64,
-) -> HandleOut needs { cave.runtime.CancelState } {
+) -> HandleOut needs { cave.runtime.CancelState, cave.server.CallMetrics, std.sys.Env } {
     let h = new_handle_out(base_uid)
     if msg.kind == WM_RESPONSE {
         return h
@@ -236,6 +236,7 @@ pub fn handle_one_message(
 
     let session_init = Shared.with_mutex(lock) { s => s.has_init_params }
     let tasks_enabled = Shared.with_mutex(lock) { s => s.tasks_enabled }
+    let production = Shared.with_mutex(lock) { s => s.real_dispatch }
     let g = gate_request(msg, session_init, tasks_enabled)
 
     if g.preempt_cancel && g.cancel_id_kind != ID_NONE {
@@ -278,11 +279,13 @@ pub fn handle_one_message(
         }
         let req_pv = j_string_field_raw(msg.params_raw, "protocolVersion")
         let neg = negotiated_version(req_pv)
+        let init_client_name = initialize_client_name(msg.params_raw)
         Shared.with_mutex(lock) { mut s =>
             s.has_init_params = true
             s.init_protocol_version = req_pv
             s.negotiated_protocol = neg.clone()
             s.transport_protocol = neg.clone()
+            s.client_name = init_client_name
         }
         let (sname, sver, instr, capj, ten) = Shared.with_mutex(lock) { s => (s.server_name.clone(), s.version.clone(), s.instructions.clone(), s.capabilities_json.clone(), s.tasks_enabled) }
         let body = build_initialize_result_json(neg, sname, sver, instr, capj, ten)
@@ -311,6 +314,7 @@ pub fn handle_one_message(
                 let df_key = done_flag_key_of(call_uid)
                 let session_id = session_id_from_params(msg.params_raw)
                 let rfk = request_flag_key_of(ik)
+                let metric_state: std.Option<cave.server.CallMetricState> = if production { production_metric_state(lock, msg.params_raw.clone()) } else { std.Option.None }
                 let _ = cave.runtime.register_cancel_key(tf_key)
                 let _ = cave.runtime.register_cancel_key(df_key)
                 Shared.with_mutex(lock) { mut s =>
@@ -330,6 +334,7 @@ pub fn handle_one_message(
                         has_outcome: false, outcome_is_err: false, outcome_code: 0i64,
                         outcome_message: "", outcome_data_json: "",
                         out_result: cave.types.ToolResult { content: [] },
+                        metric_state: metric_state.clone(),
                     }
                     s.promotions.insert(call_uid, p)
                 }
@@ -381,114 +386,216 @@ pub fn trailing_separator_ok(pending: [u8], end_pos: u64) -> bool {
     c == 0x0au8 || c == 0x0du8
 }
 
-pub fn serve_impl(
+pub struct StdinMsg {
+    pub kind: u8,
+    pub data: Vec<u8>,
+    pub code: i64,
+}
+
+fn stdin_reader_loop(move snk: std.sync.Sink<StdinMsg>) needs { std.sys.Stdio } {
+    defer std.sync.Sink.release(move snk)
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(65536u64)
+        match read_stdin_max(mut buf, 65536u64) {
+            .None => {
+                let _ = snk.send(StdinMsg { kind: 2u8, data: Vec.new<u8>(), code: 0i64 })
+                break
+            },
+            .Some(n) => {
+                if n == 0u64 {
+                    let _ = snk.send(StdinMsg { kind: 1u8, data: Vec.new<u8>(), code: 0i64 })
+                    break
+                }
+                let data: Vec<u8> = buf.view_of().to_vec()
+                let sent = snk.send(StdinMsg { kind: 0u8, data, code: 0i64 })
+                if sent.is_err() { break }
+            },
+        }
+    }
+}
+
+pub struct SignalTaskState {
+    pub stop: bool = false,
+    pub waiting: bool = false,
+    pub signal_num: i32 = 0i32,
+}
+
+fn drain_signal_watcher(w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    loop {
+        let drained: std.Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(w)?
+        } catch {
+            std.sys.IoError { .. } => std.Option.None,
+        }
+        match drained {
+            .Some(_) => (),
+            .None => break,
+        }
+    }
+}
+
+fn signal_reader_loop(
+    move snk: std.sync.Sink<StdinMsg>,
+    move state: std.sync.Shared<std.sync.Mutex<SignalTaskState>>,
+) needs { std.sys.Signals } {
+    defer std.sync.Sink.release(move snk)
+    defer std.sync.Shared.release_mutex(move state)
+    let wr: std.Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        std.Result<std.sys.SignalWatcher, std.sys.IoError>.Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        e => std.Result<std.sys.SignalWatcher, std.sys.IoError>.Err(e),
+    }
+    let w = match wr {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    loop {
+        let stop_before = std.sync.Shared.with_mutex<SignalTaskState, bool>(state, |mut s: SignalTaskState| {
+            if s.stop { true } else { s.waiting = true; false }
+        })
+        if stop_before { break }
+        let sig_opt: std.Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(w, std.Option.None)?
+        } catch {
+            std.sys.IoError { .. } => std.Option.None,
+        }
+        let stop_after = std.sync.Shared.with_mutex<SignalTaskState, bool>(state, |mut s: SignalTaskState| {
+            s.waiting = false
+            s.stop
+        })
+        if stop_after { break }
+        match sig_opt {
+            .Some(sig) => {
+                let sn = sig.number()
+                std.sync.Shared.with_mutex<SignalTaskState, ()>(state, |mut s: SignalTaskState| {
+                    s.signal_num = sn
+                })
+                let _ = snk.try_send(StdinMsg { kind: 3u8, data: Vec.new<u8>(), code: sn.to_i64() })
+            },
+            .None => break,
+        }
+    }
+    // Drain a shutdown wake signal (if any) so close restores default disposition cleanly.
+    drain_signal_watcher(w)
+    let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn serve_impl(
     tools: Vec<cave.types.ToolDefinition>,
     version: str,
     opts: ServerOptions,
     exit_process: bool,
     real_dispatch: bool,
-    handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>,
-) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, JobTaskHost, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
+) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
     std.sys.Stdio.eprintln(BOOT_LINE_DEFAULT)
-    let tools_arr_opt = build_tools_array_json(tools)
+    let names = Map.new<str, bool>()
+    for i in 0..tools.len() {
+        names.insert(tools[i].name.clone(), true)
+    }
+    let listed = cave.server.filter_tools_by_profile(tools.view_of(), [])
+    let tools_arr_opt = build_tools_array_json(listed)
     if tools_arr_opt.is_none() {
         std.sys.Stdio.eprintln("Fatal error: invalid tool schema JSON")
         if exit_process { std.sys.Process.exit(1u8) }
         return 1u8
     }
     let tools_arr = tools_arr_opt ?? "[]"
-    let names = Map.new<str, bool>()
-    for i in 0..tools.len() {
-        names.insert(tools[i].name.clone(), true)
-    }
     let jobs_dir = jobs_dir_from_env()
-    let lock = std.sync.Shared.new_mutex(new_server_core(opts, version, jobs_dir, tools_arr, move names, real_dispatch))
+    let lock = std.sync.Shared.new_mutex(new_server_core(opts, version.clone(), jobs_dir, tools_arr, move names, real_dispatch))
     let work_ch = std.sync.Channel.unbounded<WorkItem>()
     let out_ch = std.sync.Channel.unbounded<cave.runtime.OutputItem>()
-    let done_ch = std.sync.Channel.unbounded<u64>()
     let ready_ch = std.sync.Channel.unbounded<u64>()
+    let stdin_ch = std.sync.Channel.new<StdinMsg>(64u64)
     let work_snk = work_ch.sink()
     let out_snk = out_ch.sink()
-    let done_snk = done_ch.sink()
     let ready_snk = ready_ch.sink()
+    let stdin_snk = stdin_ch.sink()
 
     let code = std.sync.Channel.with_receiver(work_ch) { work_rx =>
         std.sync.Channel.with_receiver(out_ch) { out_rx =>
-            std.sync.Channel.with_receiver(done_ch) { done_rx =>
-                std.sync.Channel.with_receiver(ready_ch) { ready_rx =>
-                scope {
-                    let writer_task = fork { writer_worker(move out_rx.share()) }
-                    let tr = new_task_tracker()
-                    let pending = std.bytes.Bytes.with_capacity(65536)
-                    let sc = new_json_scanner()
-                                        let frame_start = 0u64
-                    let scan_cursor = 0u64
-                    let pending_msgs = Vec.new<WireMsg>()
-                    let batch_routes = Vec.new<BatchRoute>()
-                    let msg_pos = 0u64
-                    let eof = false
-                    let fatal = false
-                    let crash_now = false
-                    let eof_after_queue = false
-                    let fatal_msg = ""
-                    let max_line = opts.max_line_length
-                    let uid_base = 1000u64
-
-                    while !eof && !fatal && !crash_now {
-                        let _ = tracker_reap_nonblocking(mut tr, done_rx)
-                        if msg_pos < pending_msgs.len() {
-                            let route = batch_routes[msg_pos]
-                            let h = handle_one_message(pending_msgs[msg_pos], route, lock, out_snk, uid_base)
-                            uid_base = h.next_uid
-                            if h.crash { crash_now = true }
-                            for it in move h.items {
-                                let wuid = it.work_uid
-                                let isync = it.is_sync
-                                let _ = work_snk.try_send(move it)
-                                let t = fork { pool_worker(move work_rx.share(), lock.share(), std.sync.Sink.share(out_snk), std.sync.Sink.share(done_snk), std.sync.Sink.share(ready_snk), handler) }
-                                tracker_record(mut tr, wuid, move t, isync)
-                                wait_worker_ready(ready_rx)
+            std.sync.Channel.with_receiver(ready_ch) { ready_rx =>
+                    std.sync.Channel.with_receiver(stdin_ch) { stdin_rx =>
+                    scope {
+                        let w_res: std.Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+                            std.Result<std.sys.SignalWatcher, std.sys.IoError>.Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+                        } catch {
+                            e => std.Result<std.sys.SignalWatcher, std.sys.IoError>.Err(e),
+                        }
+                        let w = match w_res {
+                            .Ok(v) => v,
+                            .Err(_) => return 1u8,
+                        }
+                        let writer_task = fork { writer_worker(move out_rx.share()) }
+                        let stdin_task = fork { stdin_reader_loop(std.sync.Sink.share(stdin_snk)) }
+                        cave.server.StatsWriter.reset()
+                        let stats_task = fork { cave.server.stats_writer_loop() }
+                        let hk_attempt = cave.server.try_daemon_first(cave.server.DAEMON_OP_LIST, "", std.json.Value.Null, cave.runtime.background_context(), version.clone())
+                        let hk_should = !hk_attempt.enabled
+                        let hk_task = fork {
+                            if hk_should {
+                                cave.server.Housekeeper.run_once()
                             }
-                            msg_pos = msg_pos + 1u64
-                            if msg_pos >= pending_msgs.len() {
-                                pending_msgs.clear()
-                                batch_routes.clear()
-                                msg_pos = 0u64
-                                if eof_after_queue { eof = true }
+                        }
+                        let sig_state = std.sync.Shared.new_mutex<SignalTaskState>(SignalTaskState {})
+                        let signal_task = fork { signal_reader_loop(std.sync.Sink.share(stdin_snk), sig_state.share()) }
+                        let tr = new_task_tracker()
+                        let pending = std.bytes.Bytes.with_capacity(65536)
+                        let sc = new_json_scanner()
+                        let frame_start = 0u64
+                        let scan_cursor = 0u64
+                        let pending_msgs = Vec.new<WireMsg>()
+                        let batch_routes = Vec.new<BatchRoute>()
+                        let msg_pos = 0u64
+                        let eof = false
+                        let fatal = false
+                        let crash_now = false
+                        let eof_after_queue = false
+                        let fatal_msg = ""
+                        let signal_num: i32 = 0i32
+                        let max_line = opts.max_line_length
+                        let uid_base = 1000u64
+                        while !eof && !fatal && !crash_now && signal_num == 0i32 {
+                            if real_dispatch {
+                                cave.statusline.tick()
                             }
-                        } else if eof_after_queue {
-                            eof = true
-                        } else {
-                            // Scan buffered bytes for next complete JSON frame.
-                            let go_inner = true
-                            while go_inner && !fatal {
-                                if scan_cursor >= pending.len() {
-                                    go_inner = false
-                                } else {
-                                    let c = pending.byte(scan_cursor)
-                                    let r = sc.step(c)
-                                    if r == SCAN_END {
-                                        if !trailing_separator_ok(pending.view_of(), scan_cursor) {
-                                            fatal = true
-                                            fatal_msg = "invalid trailing data at the end of stream"
-                                        } else {
-                                            let acc = accept_raw_frame(pending.view_of()[frame_start..scan_cursor], lock, out_snk)
-                                            if !acc.ok {
-                                                fatal = true
-                                                fatal_msg = acc.err
-                                            } else {
-                                                pending_msgs = acc.msgs
-                                                batch_routes = acc.routes
-                                                msg_pos = 0u64
-                                                frame_start = scan_cursor
-                                                sc.reset()
-                                            }
-                                        }
+                            let pending_sig = Shared.with_mutex(sig_state) { s => s.signal_num }
+                            if pending_sig != 0i32 {
+                                signal_num = pending_sig
+                                break
+                            }
+                            let _ = drain_completed_uids(mut tr, lock)
+                            if msg_pos < pending_msgs.len() {
+                                let route = batch_routes[msg_pos]
+                                let h = handle_one_message(pending_msgs[msg_pos], route, lock, out_snk, uid_base)
+                                uid_base = h.next_uid
+                                if h.crash { crash_now = true }
+                                for it in move h.items {
+                                    let wuid = it.work_uid
+                                    let isync = it.is_sync
+                                    let _ = work_snk.try_send(move it)
+                                    let t = fork { pool_worker(work_rx.share(), lock.share(), std.sync.Sink.share(out_snk), std.sync.Sink.share(stdin_snk), std.sync.Sink.share(ready_snk)) }
+                                    tracker_record(mut tr, wuid, move t, isync)
+                                    wait_worker_ready(ready_rx)
+                                }
+                                msg_pos = msg_pos + 1u64
+                                if msg_pos >= pending_msgs.len() {
+                                    pending_msgs.clear()
+                                    batch_routes.clear()
+                                    msg_pos = 0u64
+                                    if eof_after_queue { eof = true }
+                                }
+                            } else if eof_after_queue {
+                                eof = true
+                            } else {
+                                // Scan buffered bytes for next complete JSON frame.
+                                let go_inner = true
+                                while go_inner && !fatal {
+                                    if scan_cursor >= pending.len() {
                                         go_inner = false
-                                    } else if r == SCAN_END_OBJECT || r == SCAN_END_ARRAY {
-                                        let r2 = state_end_value(mut sc, 0x20u8)
-                                        if r2 == SCAN_END {
-                                            scan_cursor = scan_cursor + 1u64
+                                    } else {
+                                        let c = pending.byte(scan_cursor)
+                                        let r = sc.step(c)
+                                        if r == SCAN_END {
                                             if !trailing_separator_ok(pending.view_of(), scan_cursor) {
                                                 fatal = true
                                                 fatal_msg = "invalid trailing data at the end of stream"
@@ -506,39 +613,94 @@ pub fn serve_impl(
                                                 }
                                             }
                                             go_inner = false
+                                        } else if r == SCAN_END_OBJECT || r == SCAN_END_ARRAY {
+                                            let r2 = state_end_value(mut sc, 0x20u8)
+                                            if r2 == SCAN_END {
+                                                scan_cursor = scan_cursor + 1u64
+                                                if !trailing_separator_ok(pending.view_of(), scan_cursor) {
+                                                    fatal = true
+                                                    fatal_msg = "invalid trailing data at the end of stream"
+                                                } else {
+                                                    let acc = accept_raw_frame(pending.view_of()[frame_start..scan_cursor], lock, out_snk)
+                                                    if !acc.ok {
+                                                        fatal = true
+                                                        fatal_msg = acc.err
+                                                    } else {
+                                                        pending_msgs = acc.msgs
+                                                        batch_routes = acc.routes
+                                                        msg_pos = 0u64
+                                                        frame_start = scan_cursor
+                                                        sc.reset()
+                                                    }
+                                                }
+                                                go_inner = false
+                                            } else {
+                                                scan_cursor = scan_cursor + 1u64
+                                            }
+                                        } else if r == SCAN_ERROR {
+                                            fatal = true
+                                            fatal_msg = sc.err_msg.clone()
+                                            go_inner = false
                                         } else {
                                             scan_cursor = scan_cursor + 1u64
                                         }
-                                    } else if r == SCAN_ERROR {
-                                        fatal = true
-                                        fatal_msg = sc.err_msg.clone()
-                                        go_inner = false
-                                    } else {
-                                        scan_cursor = scan_cursor + 1u64
                                     }
                                 }
-                            }
-                            if !fatal && pending_msgs.len() == 0u64 {
-                                // Current incomplete frame needs more input. Compact once per read.
-                                if frame_start > 0u64 {
-                                    pending.consume(frame_start)
-                                    scan_cursor = scan_cursor - frame_start
-                                    frame_start = 0u64
-                                }
-                                let plen = pending.len()
-                                if max_line > 0i64 && plen >= max_line.to_u64() {
-                                    fatal = true
-                                    fatal_msg = "inbound JSON-RPC frame exceeded the configured maximum line length"
-                                } else {
-                                    let budget: u64 = if max_line > 0i64 { max_line.to_u64() - plen } else { 262144u64 }
-                                    let chunk: u64 = if budget < 262144u64 { budget } else { 262144u64 }
-                                    match read_stdin_max(mut pending, chunk) {
-                                        .None => {
-                                            fatal = true
-                                            fatal_msg = "input/output error"
-                                        },
-                                        .Some(n) => {
-                                            if n == 0u64 {
+                                if !fatal && pending_msgs.len() == 0u64 && signal_num == 0i32 {
+                                    // Current incomplete frame needs more input. Compact once per read.
+                                    if frame_start > 0u64 {
+                                        pending.consume(frame_start)
+                                        scan_cursor = scan_cursor - frame_start
+                                        frame_start = 0u64
+                                    }
+                                    let plen = pending.len()
+                                    if max_line > 0i64 && plen >= max_line.to_u64() {
+                                        fatal = true
+                                        fatal_msg = "inbound JSON-RPC frame exceeded the configured maximum line length"
+                                    } else {
+                                        let msg_ok = false
+                                        let msg_kind: u8 = 0u8
+                                        let msg_data: Vec<u8> = Vec.new<u8>()
+                                        let ev_opt: std.Option<StdinMsg> = if real_dispatch && cave.statusline.EmitterState.pending() {
+                                            let now = std.sys.Clock.now()
+                                            let stored = Shared.with_mutex(lock) { s => s.statusline_deadline_ns }
+                                            let target = if stored > 0u64 { stored } else { now + cave.statusline.EmitterState.delay() }
+                                            let rem = if target > now { target - now } else { 0u64 }
+                                            match stdin_rx.recv_timeout(rem) {
+                                                .Ok(m) => std.Option.Some(StdinMsg { kind: m.kind, data: m.data.clone(), code: m.code }),
+                                                .Err(.Timeout) => std.Option.None,
+                                                .Err(.Closed) => std.Option.Some(StdinMsg { kind: 1u8, data: Vec.new<u8>(), code: 0i64 }),
+                                            }
+                                        } else {
+                                            try {
+                                                let m = stdin_rx.recv()?
+                                                std.Option.Some(StdinMsg { kind: m.kind, data: m.data.clone(), code: m.code })
+                                            } catch {
+                                                std.sync.ChannelClosed { .. } => std.Option.Some(StdinMsg { kind: 1u8, data: Vec.new<u8>(), code: 0i64 }),
+                                            }
+                                        }
+                                        match ev_opt {
+                                            .None => (),
+                                            .Some(ev) => {
+                                                if ev.kind == 0u8 {
+                                                    msg_ok = true
+                                                    msg_kind = 0u8
+                                                    msg_data = ev.data.clone()
+                                                } else if ev.kind == 1u8 || ev.kind == 2u8 {
+                                                    msg_ok = true
+                                                    msg_kind = ev.kind
+                                                } else if ev.kind == 3u8 {
+                                                    signal_num = ev.code.to_i32()
+                                                } else if ev.kind == 4u8 {
+                                                    let _ = drain_completed_uids(mut tr, lock)
+                                                }
+                                            },
+                                        }
+                                        if signal_num == 0i32 && msg_ok {
+                                            if msg_kind == 2u8 {
+                                                fatal = true
+                                                fatal_msg = "input/output error"
+                                            } else if msg_kind == 1u8 {
                                                 let r2 = sc.step(0x20u8)
                                                 if r2 == SCAN_END {
                                                     let acc = accept_raw_frame(pending.view_of()[frame_start..scan_cursor], lock, out_snk)
@@ -559,51 +721,108 @@ pub fn serve_impl(
                                                 } else {
                                                     eof = true
                                                 }
+                                            } else {
+                                                pending.push_bytes(msg_data.view_of())
                                             }
-                                        },
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    // Unified shutdown (matches jsonrpc2 shutdown + Server.Run return semantics).
-                    let code_v: u8 = if crash_now { 2u8 } else if fatal { 1u8 } else { 0u8 }
-                    Shared.with_mutex(lock) { mut s => s.closing = true }
-                    if !crash_now {
-                        signal_all_inflight_flags(lock)
-                        let _ = tracker_drain_sync(mut tr, done_rx)
-                        let _ = tracker_reap_nonblocking(mut tr, done_rx)
+                        // Close the event slot and signal watcher (restores dispositions/masks).
+                        let final_code: u8 = if signal_num != 0i32 {
+                            // Stop the signal task: close the event channel, wake wait if
+                            // needed, join, then close the barrier watcher last.
+                            let need_wake_sig = Shared.with_mutex(sig_state) { mut s => {
+                                s.stop = true
+                                s.waiting
+                            } }
+                            std.sync.Channel.close(stdin_ch)
+                            if need_wake_sig {
+                                let _ = try { std.sys.ProcSys.send_signal(std.sys.Process.pid().to_i32(), 15i32)?; true } catch { std.os.Errno { .. } => false }
+                            }
+                            std.tasks.Task.join_ok(move signal_task)
+                            drain_signal_watcher(w)
+                            let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+                            // Signal exit still flushes pending statistics, waits for the
+                            // startup housekeeping task, and writes a pending statusline.
+                            cave.server.StatsWriter.stop()
+                            std.sync.Channel.close(out_ch)
+                            std.tasks.Task.join_ok(move writer_task)
+                            std.tasks.Task.join_ok(move stats_task)
+                            cave.server.StatsWriter.flush()
+                            cave.server.StatsWriter.close()
+                            std.tasks.Task.join_ok(move hk_task)
+                            if real_dispatch {
+                                cave.statusline.flush()
+                            }
+                            std.tasks.Task.cancel(move stdin_task)
+                            let _ = try { std.sys.ProcSys.send_signal(std.sys.Process.pid().to_i32(), signal_num)?; true } catch { std.os.Errno { .. } => false }
+                            std.sys.Process.exit((128i64 + signal_num.to_i64()).to_u8())
+                            255u8
+                        } else {
+                            // Unified shutdown (matches jsonrpc2 shutdown + Server.Run return semantics).
+                            let code_v: u8 = if crash_now { 2u8 } else if fatal { 1u8 } else { 0u8 }
+                            Shared.with_mutex(lock) { mut s => s.closing = true }
+                            if !crash_now {
+                                signal_all_inflight_flags(lock)
+                                let _ = tracker_drain_sync(mut tr, stdin_rx, lock)
+                            }
+                            let need_wake_sig = Shared.with_mutex(sig_state) { mut s => {
+                                s.stop = true
+                                s.waiting
+                            } }
+                            std.sync.Channel.close(stdin_ch)
+                            if need_wake_sig {
+                                let _ = try { std.sys.ProcSys.send_signal(std.sys.Process.pid().to_i32(), 15i32)?; true } catch { std.os.Errno { .. } => false }
+                            }
+                            std.tasks.Task.join_ok(move signal_task)
+                            drain_signal_watcher(w)
+                            let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+                            std.sync.Channel.close(out_ch)
+                            std.tasks.Task.join_ok(move writer_task)
+                            cave.server.StatsWriter.stop()
+                            std.tasks.Task.join_ok(move stats_task)
+                            cave.server.StatsWriter.flush()
+                            cave.server.StatsWriter.close()
+                            std.tasks.Task.join_ok(move hk_task)
+                            if real_dispatch {
+                                cave.statusline.flush()
+                            }
+                            if crash_now {
+                                std.sys.Stdio.eprintln("panic: runtime error: invalid memory address or nil pointer dereference")
+                            } else if fatal {
+                                std.sys.Stdio.eprintln("Fatal error: $fatal_msg")
+                            }
+                            if code_v != 0u8 {
+                                std.sys.Process.exit(code_v)
+                            }
+                            std.tasks.Task.join_ok(move stdin_task)
+                            if exit_process {
+                                std.sys.Process.exit(code_v)
+                            }
+                            code_v
+                        }
+                        tracker_cancel_leftover(move tr)
+                        std.sync.Shared.release_mutex(move sig_state)
+                        final_code
                     }
-                    std.sync.Channel.close(out_ch)
-                    std.tasks.Task.join_ok(move writer_task)
-                    if crash_now {
-                        std.sys.Stdio.eprintln("panic: runtime error: invalid memory address or nil pointer dereference")
-                    } else if fatal {
-                        std.sys.Stdio.eprintln("Fatal error: $fatal_msg")
                     }
-                    if exit_process {
-                        std.sys.Process.exit(code_v)
-                    }
-                    tracker_cancel_leftover(move tr)
-                    code_v
-                }
                 }
             }
         }
-    }
 
     std.sync.Channel.close(work_ch)
     std.sync.Channel.release(move work_ch)
     std.sync.Channel.release(move out_ch)
-    std.sync.Channel.close(done_ch)
-    std.sync.Channel.release(move done_ch)
     std.sync.Channel.close(ready_ch)
     std.sync.Channel.release(move ready_ch)
+    std.sync.Channel.release(move stdin_ch)
     std.sync.Sink.release(move work_snk)
     std.sync.Sink.release(move out_snk)
-    std.sync.Sink.release(move done_snk)
     std.sync.Sink.release(move ready_snk)
+    std.sync.Sink.release(move stdin_snk)
     release_core_handle(move lock)
     code
 }
@@ -614,9 +833,8 @@ pub fn run_stdio(
     tools: Vec<cave.types.ToolDefinition>,
     version: str,
     opts: ServerOptions,
-    handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>,
-) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, JobTaskHost, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
-    serve_impl(tools, version, opts, true, false, handler)
+) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
+    serve_impl(tools, version, opts, true, false)
 }
 
 // serve runs one stdio session without exiting the process and returns its exit code.
@@ -625,21 +843,15 @@ pub fn serve(
     tools: Vec<cave.types.ToolDefinition>,
     version: str,
     opts: ServerOptions,
-    handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>,
-) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, JobTaskHost, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
-    serve_impl(tools, version, opts, false, false, handler)
+) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
+    serve_impl(tools, version, opts, false, false)
 }
 
-fn real_dispatch_unused_handler(ctx: CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> {
-    .Err(ToolError { message: "unused handler", code: -32603i64, data_json: "" })
-}
-
-// serve_real runs one stdio session whose workers dispatch the real merged
-// tools by name through cave.serverpool_probe.serverpool_handler.
+// serve_real runs one production stdio session (real dispatcher + middleware).
 pub fn serve_real(
     tools: Vec<cave.types.ToolDefinition>,
     version: str,
     opts: ServerOptions,
-) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, JobTaskHost, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
-    serve_impl(tools, version, opts, false, true, real_dispatch_unused_handler)
+) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
+    serve_impl(tools, version, opts, false, true)
 }

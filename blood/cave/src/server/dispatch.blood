@@ -455,12 +455,13 @@ fn disp_observe(
 // partial.has_call == false models Go partial == nil; on partial.has_call == true,
 // partial.env is used as non-nil Env (use call_tool_with_env_state for Env == nil).
 //
-// Statistics persistence: `defer cave.compression.save_pending_stats()` is the
-// first statement of call_tool_inner, so it runs on EVERY exit path of dispatch —
-// normal result, early return, unknown-tool fail, nil-args TypeError fail, handler
-// fail (RuntimeError -> CallError) and handler soft-error result. `defer` unwinds
-// before the failure leaves call_tool, so pending stats never wait on an async
-// debounce timer and never run while this function holds a lock.
+// Statistics persistence: `call_tool_with_env_state` defers
+// `cave.compression.save_pending_stats()` at its entry, so it runs on EVERY
+// exit path of dispatch — normal result, early return, unknown-tool fail,
+// nil-args TypeError fail, handler fail (RuntimeError -> CallError) and
+// handler soft-error result. `call_tool_server` (the MCP server path) omits
+// that defer so pending stats are merged and flushed by the server-owned
+// background StatsWriter instead.
 pub fn call_tool(
     ctx: cave.runtime.CallContext,
     name: str,
@@ -497,6 +498,43 @@ pub fn call_tool(
 // call_tool_with_env_state is call_tool plus explicit Go partial.Env == nil control
 // (env_omitted: true models partial.Env == nil on a non-nil partial).
 pub fn call_tool_with_env_state(
+    ctx: cave.runtime.CallContext,
+    name: str,
+    args: std.json.Value,
+    state: ArgsState,
+    partial: cave.runtime.CallContext,
+    env_omitted: bool,
+) -> cave.types.ToolResult needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+} fails { CallError } {
+    defer cave.compression.save_pending_stats()
+    call_tool_inner(ctx, name, args, partial, state, env_omitted)?
+}
+
+// call_tool_server is call_tool_with_env_state for the MCP server: it leaves
+// pending statistics for the server-owned background StatsWriter to flush.
+pub fn call_tool_server(
     ctx: cave.runtime.CallContext,
     name: str,
     args: std.json.Value,
@@ -630,8 +668,6 @@ fn call_tool_inner(
     std.sys.Stdio,
     std.sys.Random,
 } fails { CallError } {
-    defer cave.compression.save_pending_stats()
-
     let call = resolve_call_context(partial, env_omitted)
     let ns = if call.session_namespace != "" { call.session_namespace.clone() } else { call.client_id.clone() }
     let session_id = if ns != "local" {
