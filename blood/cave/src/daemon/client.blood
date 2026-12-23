@@ -1,0 +1,1457 @@
+namespace cave.daemon
+
+// Port of go/internal/daemon/client.go (DaemonClient and helpers).
+
+pub const CONNECTION_LOST_TEXT: str = "daemon connection lost; command may or may not have run"
+
+const CONNECT_TIMEOUT_MS: i64 = 300
+const HELLO_TIMEOUT_MS: i64 = 2000
+const SPAWN_WAIT_MS: i64 = 2000
+const POLL_MS: i64 = 50
+const STALE_LOCK_NS: i64 = 10000000000
+const RETRY_BACKOFF_NS: u64 = 30000000000
+
+pub struct HelloOptions {
+    pub kind: str = "",
+    pub explicit_session: bool = false,
+}
+
+pub struct CallOutcome {
+    pub sent: bool = false,
+    pub result: cave.types.ToolResult = cave.types.ToolResult { content: Vec.new<cave.types.Content>() },
+}
+
+pub struct DaemonClient {
+    pub key: str,
+}
+
+// DaemonEnabled reports whether CAVE_TOOLS_DAEMON opts into the shared daemon.
+// env .None reads process environment (Go no-arg variadic); .Some(m) reads m.
+pub fn daemon_enabled(env: Option<Map<str, str>> = .None) -> bool needs { std.sys.Env } {
+    let value = match env {
+        .Some(m) => m.get_cloned_str("CAVE_TOOLS_DAEMON") ?? "",
+        .None => std.sys.Env.var("CAVE_TOOLS_DAEMON") ?? "",
+    }
+    let v = std.text.lower(cave.jsre.trim(value))
+    v != "" && v != "0" && v != "false" && v != "off"
+}
+
+struct ClientReply {
+    pub has_result: bool = false,
+    pub result_raw: str = "",
+    pub has_err: bool = false,
+    pub err_text: str = "",
+    pub lost: bool = false,
+}
+
+struct ClientEntry {
+    pub hello_kind: str = "",
+    pub hello_explicit: bool = false,
+    pub client_id: str = "",
+    pub next_id: i64 = 0,
+    pub conn_raw: i32 = -1,
+    pub conn_gen: u64 = 0,
+    pub retry_after_ns: u64 = 0,
+    pub connect_busy: bool = false,
+    pub write_busy: bool = false,
+    pub read_busy: bool = false,
+    pub cancel_gen: u64 = 0,
+    pub pending: Map<i64, bool> = Map.new<i64, bool>(),
+    pub completed: Map<i64, ClientReply> = Map.new<i64, ClientReply>(),
+    pub read_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub spawn_exe: str = "",
+}
+
+struct ClientsData {
+    pub next_handle: u64 = 1,
+    pub items: Map<str, ClientEntry> = Map.new<str, ClientEntry>(),
+    pub shared_handle: str = "",
+}
+
+pub shareable service DaemonClients {
+    fn create(kind: str, explicit_session: bool, client_id: str) -> str
+    fn get_or_create_shared(kind: str, explicit_session: bool, candidate_id: str) -> str
+    fn client_id_of(handle: str) -> str
+    fn hello_of(handle: str) -> (str, bool)
+    fn conn_snapshot(handle: str) -> (i32, u64, u64)
+    fn set_conn(handle: str, raw: i32) -> u64
+    fn clear_read_buf(handle: str)
+    fn take_conn_raw(handle: str, expect_gen: u64) -> i32
+    fn set_retry_after(handle: str, ns: u64)
+    fn try_connect_begin(handle: str) -> bool
+    fn connect_end(handle: str)
+    fn try_read_begin(handle: str) -> bool
+    fn read_end(handle: str)
+    fn try_write_begin(handle: str) -> bool
+    fn write_end(handle: str)
+    fn next_id_and_pending(handle: str) -> i64
+    fn remove_waiter(handle: str, id: i64)
+    fn take_completed(handle: str, id: i64) -> Option<ClientReply>
+    fn deliver_reply(handle: str, id: i64, move rep: ClientReply)
+    fn handle_lost(handle: str, gen: u64) -> i32
+    fn push_and_take_lines(handle: str, chunk: [u8]) -> Vec<str>
+    fn cancel_gen_of(handle: str) -> u64
+    fn bump_cancel_gen(handle: str)
+    fn spawn_exe_of(handle: str) -> str
+    fn set_spawn_exe(handle: str, exe: str)
+    fn remove_client(handle: str)
+}
+
+pub layer DaemonClients.Live(): DaemonClients {
+    let cell: std.sync.Shared<std.sync.Mutex<ClientsData>> = std.sync.Shared.new_mutex<ClientsData>(ClientsData {})
+
+    fn create(kind: str, explicit_session: bool, client_id: str) -> str {
+        cell.with_mutex(|mut d: ClientsData| -> str {
+            let hk = "h${d.next_handle}"
+            d.next_handle += 1u64
+            d.items.insert(hk.clone(), ClientEntry {
+                hello_kind: kind.clone(),
+                hello_explicit: explicit_session,
+                client_id: client_id.clone(),
+            })
+            hk
+        })
+    }
+    fn get_or_create_shared(kind: str, explicit_session: bool, candidate_id: str) -> str {
+        cell.with_mutex(|mut d: ClientsData| -> str {
+            if d.shared_handle != "" {
+                d.shared_handle.clone()
+            } else {
+                let hk = "h${d.next_handle}"
+                d.next_handle += 1u64
+                d.items.insert(hk.clone(), ClientEntry {
+                    hello_kind: kind.clone(),
+                    hello_explicit: explicit_session,
+                    client_id: candidate_id.clone(),
+                })
+                d.shared_handle = hk.clone()
+                hk
+            }
+        })
+    }
+    fn client_id_of(handle: str) -> str {
+        cell.with_mutex(|mut d: ClientsData| -> str {
+            match d.items.get_view(handle) {
+                .Some(e) => e.client_id.clone(),
+                .None => "",
+            }
+        })
+    }
+    fn hello_of(handle: str) -> (str, bool) {
+        cell.with_mutex(|mut d: ClientsData| -> (str, bool) {
+            match d.items.get_view(handle) {
+                .Some(e) => (e.hello_kind.clone(), e.hello_explicit),
+                .None => ("", false),
+            }
+        })
+    }
+    fn conn_snapshot(handle: str) -> (i32, u64, u64) {
+        cell.with_mutex(|mut d: ClientsData| -> (i32, u64, u64) {
+            match d.items.get_view(handle) {
+                .Some(e) => (e.conn_raw, e.conn_gen, e.retry_after_ns),
+                .None => (-1i32, 0u64, 0u64),
+            }
+        })
+    }
+    fn set_conn(handle: str, raw: i32) -> u64 {
+        cell.with_mutex(|mut d: ClientsData| -> u64 {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    e.conn_raw = raw
+                    e.conn_gen += 1u64
+                    let g = e.conn_gen
+                    d.items.insert(handle.clone(), e)
+                    g
+                },
+                .None => 0u64,
+            }
+        })
+    }
+    fn clear_read_buf(handle: str) {
+        cell.with_mutex(|mut d: ClientsData| -> () {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    e.read_buf.clear()
+                    d.items.insert(handle.clone(), e)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn take_conn_raw(handle: str, expect_gen: u64) -> i32 {
+        cell.with_mutex(|mut d: ClientsData| -> i32 {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    let mut_out = -1i32
+                    if expect_gen == 0u64 || e.conn_gen == expect_gen {
+                        mut_out = e.conn_raw
+                        e.conn_raw = -1i32
+                    }
+                    d.items.insert(handle.clone(), e)
+                    mut_out
+                },
+                .None => -1i32,
+            }
+        })
+    }
+    fn set_retry_after(handle: str, ns: u64) {
+        cell.with_mutex(|mut d: ClientsData| -> () {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    e.retry_after_ns = ns
+                    d.items.insert(handle.clone(), e)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn try_connect_begin(handle: str) -> bool {
+        cell.with_mutex(|mut d: ClientsData| -> bool {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    if e.connect_busy {
+                        d.items.insert(handle.clone(), e)
+                        false
+                    } else {
+                        e.connect_busy = true
+                        d.items.insert(handle.clone(), e)
+                        true
+                    }
+                },
+                .None => false,
+            }
+        })
+    }
+    fn connect_end(handle: str) {
+        cell.with_mutex(|mut d: ClientsData| -> () {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    e.connect_busy = false
+                    d.items.insert(handle.clone(), e)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn try_read_begin(handle: str) -> bool {
+        cell.with_mutex(|mut d: ClientsData| -> bool {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    if e.read_busy {
+                        d.items.insert(handle.clone(), e)
+                        false
+                    } else {
+                        e.read_busy = true
+                        d.items.insert(handle.clone(), e)
+                        true
+                    }
+                },
+                .None => false,
+            }
+        })
+    }
+    fn read_end(handle: str) {
+        cell.with_mutex(|mut d: ClientsData| -> () {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    e.read_busy = false
+                    d.items.insert(handle.clone(), e)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn try_write_begin(handle: str) -> bool {
+        cell.with_mutex(|mut d: ClientsData| -> bool {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    if e.write_busy {
+                        d.items.insert(handle.clone(), e)
+                        false
+                    } else {
+                        e.write_busy = true
+                        d.items.insert(handle.clone(), e)
+                        true
+                    }
+                },
+                .None => false,
+            }
+        })
+    }
+    fn write_end(handle: str) {
+        cell.with_mutex(|mut d: ClientsData| -> () {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    e.write_busy = false
+                    d.items.insert(handle.clone(), e)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn next_id_and_pending(handle: str) -> i64 {
+        cell.with_mutex(|mut d: ClientsData| -> i64 {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    let id = e.next_id
+                    e.next_id += 1i64
+                    e.pending.insert(id, true)
+                    d.items.insert(handle.clone(), e)
+                    id
+                },
+                .None => 0i64,
+            }
+        })
+    }
+    fn remove_waiter(handle: str, id: i64) {
+        cell.with_mutex(|mut d: ClientsData| -> () {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    let _ = e.pending.remove(id)
+                    let _ = e.completed.remove(id)
+                    d.items.insert(handle.clone(), e)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn take_completed(handle: str, id: i64) -> Option<ClientReply> {
+        cell.with_mutex(|mut d: ClientsData| -> Option<ClientReply> {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    let out = e.completed.remove(id)
+                    d.items.insert(handle.clone(), e)
+                    out
+                },
+                .None => .None,
+            }
+        })
+    }
+    fn deliver_reply(handle: str, id: i64, move rep: ClientReply) {
+        cell.with_mutex(|mut d: ClientsData| -> () {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    if e.pending.contains(id) {
+                        let _ = e.pending.remove(id)
+                        e.completed.insert(id, move rep)
+                    }
+                    d.items.insert(handle.clone(), e)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn handle_lost(handle: str, gen: u64) -> i32 {
+        cell.with_mutex(|mut d: ClientsData| -> i32 {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    let mut_taken = -1i32
+                    if e.conn_gen == gen {
+                        if e.conn_raw >= 0 {
+                            mut_taken = e.conn_raw
+                            e.conn_raw = -1i32
+                        }
+                        e.read_buf.clear()
+                    }
+                    let ids = e.pending.keys()
+                    for i in 0..ids.len() {
+                        e.completed.insert(ids[i], ClientReply { lost: true })
+                    }
+                    e.pending.clear()
+                    d.items.insert(handle.clone(), e)
+                    mut_taken
+                },
+                .None => -1i32,
+            }
+        })
+    }
+    fn push_and_take_lines(handle: str, chunk: [u8]) -> Vec<str> {
+        cell.with_mutex(|mut d: ClientsData| -> Vec<str> {
+            let out: Vec<str> = Vec.new()
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    e.read_buf.push_bytes(chunk)
+                    let b = e.read_buf.view_of()
+                    let n = b.len()
+                    let pos: u64 = 0
+                    while pos < n {
+                        let nl = find_lf(b, pos)
+                        if nl >= n { break }
+                        if nl > pos {
+                            out.push(std.text.from_utf8_lossy(b[pos..nl]))
+                        } else {
+                            out.push("")
+                        }
+                        pos = nl + 1u64
+                    }
+                    if pos > 0u64 {
+                        e.read_buf.consume(pos)
+                    }
+                    d.items.insert(handle.clone(), e)
+                },
+                .None => (),
+            }
+            out
+        })
+    }
+    fn cancel_gen_of(handle: str) -> u64 {
+        cell.with_mutex(|mut d: ClientsData| -> u64 {
+            match d.items.get_view(handle) {
+                .Some(e) => e.cancel_gen,
+                .None => 0u64,
+            }
+        })
+    }
+    fn bump_cancel_gen(handle: str) {
+        cell.with_mutex(|mut d: ClientsData| -> () {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    e.cancel_gen += 1u64
+                    d.items.insert(handle.clone(), e)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn spawn_exe_of(handle: str) -> str {
+        cell.with_mutex(|mut d: ClientsData| -> str {
+            match d.items.get_view(handle) {
+                .Some(e) => e.spawn_exe.clone(),
+                .None => "",
+            }
+        })
+    }
+    fn set_spawn_exe(handle: str, exe: str) {
+        cell.with_mutex(|mut d: ClientsData| -> () {
+            match d.items.remove(handle) {
+                .Some(e) => {
+                    e.spawn_exe = exe.clone()
+                    d.items.insert(handle.clone(), e)
+                },
+                .None => (),
+            }
+        })
+    }
+    fn remove_client(handle: str) {
+        cell.with_mutex(|mut d: ClientsData| -> () {
+            let _ = d.items.remove(handle)
+            if d.shared_handle == handle {
+                d.shared_handle = ""
+            }
+        })
+    }
+}
+
+struct ClientMsg {
+    pub id: Option<i64> = .None,
+    pub result_raw: str = "",
+    pub has_err: bool = false,
+    pub err_text: str = "",
+}
+
+fn parse_client_msg(line: str) -> Option<ClientMsg> {
+    let doc_opt = daemon_parse_doc(line)
+    let doc = match doc_opt {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let root = doc.root()
+    if root.is_null() {
+        return .Some(ClientMsg {})
+    }
+    if !root.is_object() {
+        return .None
+    }
+    let out = ClientMsg {}
+    let it = root.fields()
+    loop {
+        match it.next(root) {
+            .None => break,
+            .Some(f) => {
+                let key = f.key_str()
+                let v = f.value
+                if key == "id" {
+                    if v.is_null() {
+                        out.id = .None
+                    } else if v.is_number() {
+                        match parse_go_json_int64(node_raw_str(v)) {
+                            .Some(n) => out.id = .Some(n),
+                            .None => return .None,
+                        }
+                    } else {
+                        return .None
+                    }
+                } else if key == "result" {
+                    out.result_raw = node_raw_str(v)
+                } else if key == "error" {
+                    if v.is_null() {
+                        out.has_err = false
+                        out.err_text = ""
+                    } else if v.is_str() {
+                        out.has_err = true
+                        out.err_text = v.as_str() ?? ""
+                    } else {
+                        return .None
+                    }
+                }
+            },
+        }
+    }
+    .Some(out)
+}
+
+fn close_raw_quiet(raw: i32) needs { std.os.Libc } {
+    if raw >= 0 {
+        std.os.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+fn try_connect_raw(path: str) -> i32 needs { std.os.Libc } {
+    match (try std.os.unix_connect(path)) {
+        .Ok(fd) => {
+            set_socket_nosigpipe_raw(raw_fd_of(fd))
+            std.os.set_nonblocking(fd) ?? ()
+            std.os.into_raw(move fd)
+        },
+        .Err(_) => -1i32,
+    }
+}
+
+fn client_write_line(h: str, raw: i32, bytes: [u8]) -> bool needs { DaemonClients, std.os.Libc } {
+    let locked = false
+    while !locked {
+        locked = DaemonClients.try_write_begin(h)
+        if !locked {
+            let _ = std.os.term_poll(-1, 0, 1i32)
+        }
+    }
+    let ok = write_full_nonblocking(raw, bytes)
+    DaemonClients.write_end(h)
+    ok
+}
+
+fn lose_client_conn(h: str, gen: u64) -> i32 needs { DaemonClients, std.os.Libc } {
+    let taken = DaemonClients.handle_lost(h, gen)
+    close_raw_quiet(taken)
+    taken
+}
+
+fn pump_client_socket(h: str, raw: i32, gen: u64, mut scratch: std.bytes.Bytes, timeout_ms: i32) -> i64 needs { DaemonClients, std.os.Libc } {
+    if !DaemonClients.try_read_begin(h) {
+        let _ = std.os.term_poll(-1, 0, 1i32)
+        return 0i64
+    }
+    let code: i64 = 0
+    let p = std.os.term_poll(raw, std.os.POLLIN, timeout_ms)
+    if p > 0 {
+        let mut_chunks: i32 = 0
+        while mut_chunks < 16 {
+            mut_chunks += 1
+            match (try std.os.Libc.read(raw, mut scratch.slice_mut(0, 65536))) {
+                .Ok(n) => {
+                    if n <= 0 {
+                        let _ = lose_client_conn(h, gen)
+                        code = -1i64
+                        break
+                    }
+                    let nu = n.to_u64()
+                    let lines = DaemonClients.push_and_take_lines(h, scratch.view_of()[0..nu])
+                    for i in 0..lines.len() {
+                        if cave.jsre.trim(lines[i]) == "" {
+                            continue
+                        }
+                        match parse_client_msg(lines[i]) {
+                            .Some(m) => {
+                                if m.id is .Some(mid) {
+                                    DaemonClients.deliver_reply(h, mid, ClientReply {
+                                        has_result: true,
+                                        result_raw: m.result_raw,
+                                        has_err: m.has_err,
+                                        err_text: m.err_text,
+                                    })
+                                }
+                            },
+                            .None => continue,
+                        }
+                    }
+                },
+                .Err(e) => {
+                    let en = e.name()
+                    if en == "EINTR" {
+                        continue
+                    }
+                    if en == "EAGAIN" || en == "EWOULDBLOCK" {
+                        break
+                    }
+                    let _ = lose_client_conn(h, gen)
+                    code = -1i64
+                    break
+                },
+            }
+        }
+    }
+    DaemonClients.read_end(h)
+    code
+}
+
+struct ClientReqResult {
+    pub code: i64 = 0,
+    pub reply: ClientReply = ClientReply {},
+    pub err_msg: str = "",
+}
+
+// client_request_on mirrors requestContext with cooperative pumping.
+fn client_request_on(
+    h: str,
+    raw: i32,
+    ctx: cave.runtime.CallContext,
+    method: str,
+    fields_json: str,
+    timeout_ms: i64,
+    payload_valid: bool,
+) -> ClientReqResult needs { DaemonClients, std.os.Libc } {
+    let id = DaemonClients.next_id_and_pending(h)
+    if !payload_valid {
+        DaemonClients.remove_waiter(h, id)
+        return ClientReqResult { code: 1i64 }
+    }
+    let out = std.bytes.Bytes.with_capacity(fields_json.len() + method.len() + 64u64)
+    out.push_str("{\"id\":")
+    out.push_i64(id)
+    out.push_str(",\"method\":")
+    cave.types.push_json_str_opts(mut out, method, true)
+    if fields_json != "" {
+        out.push_byte(44u8)
+        out.push_str(fields_json)
+    }
+    out.push_str("}\n")
+    if !client_write_line(h, raw, out.view_of()) {
+        DaemonClients.remove_waiter(h, id)
+        let g0 = DaemonClients.conn_snapshot(h).1
+        let _ = lose_client_conn(h, g0)
+        return ClientReqResult { code: 1i64 }
+    }
+
+    let start_ns = std.perf.now_ns()
+    let has_timer = timeout_ms > 0i64
+    let deadline_ns = if has_timer { start_ns + timeout_ms.to_u64() * 1000000u64 } else { 0u64 }
+    let cancel_gen0 = DaemonClients.cancel_gen_of(h)
+    let gen = DaemonClients.conn_snapshot(h).1
+    let scratch = std.bytes.Bytes.zeroed(65536u64)
+
+    loop {
+        match DaemonClients.take_completed(h, id) {
+            .Some(rep) => {
+                if rep.lost {
+                    return ClientReqResult { code: 1i64 }
+                }
+                return ClientReqResult { code: 0i64, reply: rep }
+            },
+            .None => (),
+        }
+        let now = std.perf.now_ns()
+        let cg = DaemonClients.cancel_gen_of(h)
+        let deadline_hit = ctx.cancel_after_ms >= 0i64 && (now - start_ns) >= ctx.cancel_after_ms.to_u64() * 1000000u64
+        if ctx.cancelled || deadline_hit || cg != cancel_gen0 {
+            DaemonClients.remove_waiter(h, id)
+            let cl = "{\"method\":\"cancel\",\"targetId\":${id}}\n"
+            let clb: [u8] = cl
+            let _ = client_write_line(h, raw, clb)
+            let msg = if ctx.cancelled || cg != cancel_gen0 { "context canceled" } else { "context deadline exceeded" }
+            return ClientReqResult { code: 2i64, err_msg: msg }
+        }
+        if has_timer && now >= deadline_ns {
+            DaemonClients.remove_waiter(h, id)
+            return ClientReqResult { code: 3i64, err_msg: "timeout" }
+        }
+        let mut_poll_ms = 20i32
+        if has_timer {
+            let rem_ns = deadline_ns - now
+            if rem_ns == 0u64 {
+                mut_poll_ms = 1i32
+            } else {
+                let rem_ms = (rem_ns + 999999u64) / 1000000u64
+                if rem_ms < 20u64 {
+                    mut_poll_ms = if rem_ms == 0u64 { 1i32 } else { rem_ms.to_i32() }
+                }
+            }
+        }
+        let _ = pump_client_socket(h, raw, gen, mut scratch, mut_poll_ms)
+    }
+}
+
+@overflow(wrap)
+fn ts_unix_ns(ts: std.os.Timespec) -> i64 {
+    ts.sec * 1000000000i64 + ts.nsec
+}
+
+// set_env mirrors setEnv in client.go: replaces key entries and appends at end.
+fn set_env(env: Vec<str>, key: str, value: str) -> Vec<str> {
+    let prefix = "${key}="
+    let out: Vec<str> = Vec.new()
+    for i in 0..env.len() {
+        if !env[i].starts_with(prefix) {
+            out.push(env[i].clone())
+        }
+    }
+    let entry = "${prefix}${value}"
+    out.push(entry)
+    out
+}
+
+// acquire_lock takes the O_EXCL spawn lock (client.go acquireLock).
+fn acquire_lock(key: str) -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } {
+    let file = lock_path(.Some(key.clone())) ?? return false
+    for attempt in 0..2 {
+        let opened = try std.os.open(file, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600u32)
+        match opened {
+            .Ok(fd) => {
+                let pid = std.os.current_pid()
+                let ms = std.time.wall_ns() / 1000000i64
+                let txt = "${pid} ${ms}"
+                let tb: [u8] = txt
+                std.os.write_all(fd, tb) ?? ()
+                std.os.close_quiet(move fd)
+                return true
+            },
+            .Err(e) => {
+                if e.name() != "EEXIST" {
+                    return false
+                }
+                match (try std.os.stat_bytes(file)) {
+                    .Ok(st) => {
+                        let mtime_ns = ts_unix_ns(std.sys.stat_mtime(st))
+                        let age = std.time.wall_ns() - mtime_ns
+                        if age > STALE_LOCK_NS {
+                            std.os.unlink_quiet(file)
+                            continue
+                        }
+                        return false
+                    },
+                    .Err(_) => continue,
+                }
+            },
+        }
+    }
+    false
+}
+
+// release_lock removes the lock only when this process owns it (client.go releaseLock).
+fn release_lock(key: str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs } {
+    let file = lock_path(.Some(key.clone())) ?? return
+    let buf = std.bytes.Bytes.new()
+    let ok = try {
+        std.os.read_file(file, mut buf)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok { return }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let sp = text.find(" ") ?? text.len()
+    let owner = text[0..sp]
+    let pid_s = "${std.os.current_pid()}"
+    if owner == pid_s {
+        std.os.unlink_quiet(file)
+    }
+}
+
+fn release_lock_if_owner(key: str, owner: bool) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs } {
+    if owner {
+        release_lock(key)
+    }
+}
+
+// spawn_daemon_process spawns detached `<exe> daemon start` (client.go spawnDaemon).
+fn spawn_daemon_process(h: str) needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.FsSys } {
+    let override_exe = DaemonClients.spawn_exe_of(h)
+    let exe = if override_exe != "" {
+        override_exe
+    } else {
+        std.os.self_path() ?? return
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "daemon")
+    std.sys.arg(mut cmd, "start")
+    if home != "" {
+        std.sys.in_dir(mut cmd, home)
+    }
+    let env_vec: Vec<str> = Vec.new()
+    let vars = std.sys.Env.vars()
+    for i in 0..vars.len() {
+        let pair = "${vars[i].0}=${vars[i].1}"
+        env_vec.push(pair)
+    }
+    let mut_env = env_vec
+    match (try ts_dist_dir()) {
+        .Ok(dist) => {
+            mut_env = set_env(mut_env, DIST_DIR_ENV, dist)
+        },
+        .Err(_) => (),
+    }
+    cmd.env = .Some(mut_env)
+
+    let log_path = daemon_log_path()
+    let pre = try std.os.open(log_path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND, 0o600u32)
+    let use_file = match pre {
+        .Ok(lfd) => {
+            std.os.close_quiet(move lfd)
+            true
+        },
+        .Err(_) => false,
+    }
+    let out_stream = if use_file {
+        std.sys.Stream.File { path: log_path.clone(), append: true }
+    } else {
+        std.sys.Stream.Null
+    }
+    let err_stream = if use_file {
+        std.sys.Stream.File { path: log_path.clone(), append: true }
+    } else {
+        std.sys.Stream.Null
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: out_stream,
+        stderr: err_stream,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => {
+            let d_res = c.detach()
+            match move d_res {
+                .Ok(pid_ok) => {
+                    let _ = pid_ok
+                },
+                .Err(err_wrap) => {
+                    let std.sys.IoDetachError { child: ch, .. } = move err_wrap
+                    ch.abort()
+                },
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+fn client_handshake(h: str, raw: i32) -> bool needs { DaemonClients, std.os.Libc } {
+    let hi = DaemonClients.hello_of(h)
+    let cid = DaemonClients.client_id_of(h)
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("\"clientId\":")
+    cave.types.push_json_str_opts(mut out, cid, true)
+    out.push_str(",\"clientPid\":")
+    out.push_u64(std.os.current_pid().to_u64())
+    if hi.1 {
+        out.push_str(",\"explicitSession\":true")
+    }
+    if hi.0 != "" {
+        out.push_str(",\"kind\":")
+        cave.types.push_json_str_opts(mut out, hi.0, true)
+    }
+    let fields = out.to_str() ?? ""
+    let bg = cave.runtime.background_context()
+    let res = client_request_on(h, raw, bg, "hello", fields, HELLO_TIMEOUT_MS, true)
+    if res.code != 0i64 {
+        return false
+    }
+    if res.reply.has_err {
+        return false
+    }
+    true
+}
+
+fn connect_or_spawn_client(h: str) -> i32 needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } {
+    let key = daemon_key() ?? return -1i32
+    let dir_ok = try {
+        let _ = ensure_socket_dir(.Some(key.clone()))?
+        true
+    } catch {
+        DaemonError { .. } => false,
+    }
+    if !dir_ok {
+        return -1i32
+    }
+    let path = socket_path(.Some(key.clone())) ?? return -1i32
+
+    let conn0 = try_connect_raw(path)
+    if conn0 >= 0 {
+        DaemonClients.clear_read_buf(h)
+        if client_handshake(h, conn0) {
+            return conn0
+        }
+        close_raw_quiet(conn0)
+        return -1i32
+    }
+
+    let owner = acquire_lock(key)
+    defer release_lock_if_owner(key, owner)
+    if owner {
+        spawn_daemon_process(h)
+    }
+    let deadline = std.perf.now_ns() + (SPAWN_WAIT_MS.to_u64() * 1000000u64)
+    let mut_c = -1i32
+    while mut_c < 0 && std.perf.now_ns() < deadline {
+        let _ = std.os.term_poll(-1, 0, POLL_MS.to_i32())
+        mut_c = try_connect_raw(path)
+    }
+    if mut_c < 0 {
+        return -1i32
+    }
+    DaemonClients.clear_read_buf(h)
+    if client_handshake(h, mut_c) {
+        return mut_c
+    }
+    close_raw_quiet(mut_c)
+    -1i32
+}
+
+fn release_connect_lock(h: str) needs { DaemonClients } {
+    DaemonClients.connect_end(h)
+}
+
+// ensure_conn mirrors DaemonClient.ensure: returns live conn_raw or -1 for nil.
+// cached_conn_closed mirrors Go's background reader goroutine noticing peer EOF before next ensure():
+// poll with 0 timeout reports POLLHUP/POLLERR once peer has closed/reset the socket.
+fn cached_conn_closed(raw: i32) -> bool needs { std.os.Libc } {
+    if raw < 0 {
+        return false
+    }
+    let p = std.os.term_poll(raw, std.os.POLLIN, 0i32)
+    if p <= 0 {
+        return false
+    }
+    // Non-consuming EOF check: poll says readable, FIONREAD says 0 bytes available -> EOF (peer closed).
+    // Never reads/consumes bytes so concurrent in-flight replies on a shared client connection are untouched.
+    let sv = std.os.SockValue { bytes: [0u8; 128] }
+    let io = try std.os.Libc.ioctl(raw, std.os.FIONREAD, mut sv)
+    match io {
+        .Ok(_) => {
+                let b = sv.bytes
+                (b[0] | b[1] | b[2] | b[3]) == 0u8
+            },
+        .Err(_) => false,
+    }
+}
+
+fn ensure_conn(c: DaemonClient) -> i32 needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } {
+    let h = c.key.clone()
+    let snap0 = DaemonClients.conn_snapshot(h)
+    if snap0.0 >= 0 {
+        if cached_conn_closed(snap0.0) {
+            lose_client_conn(h, snap0.1)
+        } else {
+            return snap0.0
+        }
+    }
+    if std.perf.now_ns() < snap0.2 {
+        return -1i32
+    }
+    let got_lock = false
+    while !got_lock {
+        got_lock = DaemonClients.try_connect_begin(h)
+        if !got_lock {
+            let _ = std.os.term_poll(-1, 0, 1i32)
+        }
+    }
+    defer release_connect_lock(h)
+
+    let snap = DaemonClients.conn_snapshot(h)
+    if snap.0 >= 0 {
+        if cached_conn_closed(snap.0) {
+            lose_client_conn(h, snap.1)
+        } else {
+            return snap.0
+        }
+    }
+    if std.perf.now_ns() < snap.2 {
+        return -1i32
+    }
+    let conn = connect_or_spawn_client(h)
+    if conn >= 0 {
+        let _ = DaemonClients.set_conn(h, conn)
+        return conn
+    }
+    DaemonClients.set_retry_after(h, std.perf.now_ns() + RETRY_BACKOFF_NS)
+    -1i32
+}
+
+fn ctx_precheck_err(ctx: cave.runtime.CallContext) -> Option<str> {
+    if ctx.cancelled {
+        return .Some("context canceled")
+    }
+    if ctx.cancel_after_ms == 0i64 {
+        return .Some("context deadline exceeded")
+    }
+    .None
+}
+
+fn error_result_d(text: str) -> cave.types.ToolResult {
+    let blocks: Vec<cave.types.Content> = Vec.new()
+    blocks.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content: blocks, is_error: true, meta: std.json.Value.Null }
+}
+
+fn decode_one_content_block(n: std.json.DocNode) -> Option<cave.types.Content> {
+    if !n.is_object() {
+        return .None
+    }
+    let typ = ""
+    let it = n.fields()
+    loop {
+        match it.next(n) {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("type") {
+                    let v = f.value
+                    if v.is_null() {
+                        // Go string field null is a no-op (keeps typ).
+                    } else if v.is_str() {
+                        typ = v.as_str() ?? ""
+                    } else {
+                        return .None
+                    }
+                }
+            },
+        }
+    }
+    if typ == "text" {
+        let text_v = ""
+        let it2 = n.fields()
+        loop {
+            match it2.next(n) {
+                .None => break,
+                .Some(f) => {
+                    if f.key_eq("text") {
+                        let v = f.value
+                        if !v.is_null() {
+                            if v.is_str() {
+                                text_v = v.as_str() ?? ""
+                            } else {
+                                return .None
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        return .Some(cave.types.Content.Text(cave.types.TextContent { text: text_v, r#type: typ }))
+    }
+    if typ == "image" {
+        let data = ""
+        let mime = ""
+        let it2 = n.fields()
+        loop {
+            match it2.next(n) {
+                .None => break,
+                .Some(f) => {
+                    if f.key_eq("data") {
+                        let v = f.value
+                        if !v.is_null() {
+                            if v.is_str() { data = v.as_str() ?? "" } else { return .None }
+                        }
+                    } else if f.key_eq("mimeType") {
+                        let v = f.value
+                        if !v.is_null() {
+                            if v.is_str() { mime = v.as_str() ?? "" } else { return .None }
+                        }
+                    }
+                },
+            }
+        }
+        return .Some(cave.types.Content.Image(cave.types.ImageContent { data, mime_type: mime, r#type: typ }))
+    }
+    if typ == "resource" {
+        let ru = ""
+        let rm = ""
+        let rb = ""
+        let it2 = n.fields()
+        loop {
+            match it2.next(n) {
+                .None => break,
+                .Some(f) => {
+                    if f.key_eq("resource") {
+                        let v = f.value
+                        if v.is_null() {
+                            // null into struct Resource is a no-op.
+                        } else if v.is_object() {
+                            let rit = v.fields()
+                            loop {
+                                match rit.next(v) {
+                                    .None => break,
+                                    .Some(rf) => {
+                                        if rf.key_eq("uri") {
+                                            let rv = rf.value
+                                            if !rv.is_null() {
+                                                if rv.is_str() { ru = rv.as_str() ?? "" } else { return .None }
+                                            }
+                                        } else if rf.key_eq("mimeType") {
+                                            let rv = rf.value
+                                            if !rv.is_null() {
+                                                if rv.is_str() { rm = rv.as_str() ?? "" } else { return .None }
+                                            }
+                                        } else if rf.key_eq("blob") {
+                                            let rv = rf.value
+                                            if !rv.is_null() {
+                                                if rv.is_str() { rb = rv.as_str() ?? "" } else { return .None }
+                                            }
+                                        }
+                                    },
+                                }
+                            }
+                        } else {
+                            return .None
+                        }
+                    }
+                },
+            }
+        }
+        return .Some(cave.types.Content.Resource(cave.types.ResourceContent {
+            resource: cave.types.Resource { uri: ru, mime_type: rm, blob: rb },
+            r#type: typ,
+        }))
+    }
+    .None
+}
+
+fn merge_json_objects(acc: std.json.Value, add: std.json.Value) -> std.json.Value {
+    // Value.Object keeps duplicates and get_view/push_value_go use the last entry,
+    // matching Go map merge semantics where later keys overwrite earlier ones.
+    let ob = std.json.object()
+    match acc {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                ob.push(keys[i], values[i].clone())
+            }
+        },
+        _ => (),
+    }
+    match add {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                ob.push(keys[i], values[i].clone())
+            }
+        },
+        _ => (),
+    }
+    ob.finish()
+}
+
+// decodeToolResult mirrors client.go decodeToolResult (Option.None = error return in Go).
+fn decode_tool_result(raw: str) -> Option<cave.types.ToolResult> {
+    if raw.len() == 0u64 || raw == "null" {
+        return .Some(cave.types.ToolResult { content: Vec.new<cave.types.Content>(), is_error: false, meta: std.json.Value.Null })
+    }
+    let doc_opt = daemon_parse_doc(raw)
+    let doc = match doc_opt {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let root = doc.root()
+    if root.is_null() {
+        return .Some(cave.types.ToolResult { content: Vec.new<cave.types.Content>(), is_error: false, meta: std.json.Value.Null })
+    }
+    if !root.is_object() {
+        return .None
+    }
+    let blocks: Vec<cave.types.Content> = Vec.new()
+    let is_err = false
+    let meta = std.json.Value.Null
+    let it = root.fields()
+    loop {
+        match it.next(root) {
+            .None => break,
+            .Some(f) => {
+                let v = f.value
+                if f.key_eq("content") {
+                    if v.is_null() {
+                        blocks.clear()
+                    } else if v.is_array() {
+                        blocks.clear()
+                        let cnt = v.len()
+                        for bi in 0..cnt {
+                            match v.at(bi) {
+                                .Some(bn) => {
+                                    match decode_one_content_block(bn) {
+                                        .Some(c) => blocks.push(c),
+                                        .None => return .None,
+                                    }
+                                },
+                                .None => return .None,
+                            }
+                        }
+                    } else {
+                        return .None
+                    }
+                } else if f.key_eq("isError") {
+                    if v.is_null() {
+                        // no-op on bool
+                    } else if v.is_bool() {
+                        is_err = v.as_bool() ?? false
+                    } else {
+                        return .None
+                    }
+                } else if f.key_eq("_meta") {
+                    if v.is_null() {
+                        meta = std.json.Value.Null
+                    } else if v.is_object() {
+                        meta = merge_json_objects(meta, v.to_value())
+                    } else {
+                        return .None
+                    }
+                }
+            },
+        }
+    }
+    .Some(cave.types.ToolResult { content: blocks, is_error: is_err, meta })
+}
+
+fn decode_tool_def_node(v: std.json.DocNode) -> Option<cave.types.ToolDefinition> {
+    if v.is_null() {
+        return .Some(cave.types.ToolDefinition { name: "", input_schema: "", description: "", annotations: "", meta: std.json.Value.Null })
+    }
+    if !v.is_object() {
+        return .None
+    }
+    let name = ""
+    let desc = ""
+    let schema = ""
+    let annot = ""
+    let it = v.fields()
+    loop {
+        match it.next(v) {
+            .None => break,
+            .Some(f) => {
+                let fv = f.value
+                if f.key_eq("name") {
+                    if !fv.is_null() {
+                        if fv.is_str() { name = fv.as_str() ?? "" } else { return .None }
+                    }
+                } else if f.key_eq("description") {
+                    if !fv.is_null() {
+                        if fv.is_str() { desc = fv.as_str() ?? "" } else { return .None }
+                    }
+                } else if f.key_eq("inputSchema") {
+                    schema = node_raw_str(fv)
+                } else if f.key_eq("annotations") {
+                    annot = node_raw_str(fv)
+                }
+            },
+        }
+    }
+    .Some(cave.types.ToolDefinition { name: name, input_schema: schema, description: desc, annotations: annot, meta: std.json.Value.Null })
+}
+
+fn decode_tool_list_tools(result_raw: str) -> Option<Vec<cave.types.ToolDefinition>> {
+    let doc_opt = daemon_parse_doc(result_raw)
+    let doc = match doc_opt {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let root = doc.root()
+    if root.is_null() || !root.is_object() {
+        return .None
+    }
+    let found_tools = false
+    let tools: Vec<cave.types.ToolDefinition> = Vec.new()
+    let it = root.fields()
+    loop {
+        match it.next(root) {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("tools") {
+                    let v = f.value
+                    if v.is_null() {
+                        found_tools = false
+                        tools.clear()
+                    } else if v.is_array() {
+                        tools.clear()
+                        found_tools = true
+                        let cnt = v.len()
+                        for ti in 0..cnt {
+                            match v.at(ti) {
+                                .Some(el) => {
+                                    match decode_tool_def_node(el) {
+                                        .Some(td) => tools.push(td),
+                                        .None => return .None,
+                                    }
+                                },
+                                .None => return .None,
+                            }
+                        }
+                    } else {
+                        return .None
+                    }
+                }
+            },
+        }
+    }
+    if !found_tools {
+        return .None
+    }
+    .Some(tools)
+}
+
+pub fn new_daemon_client(hello: HelloOptions = HelloOptions{}) -> DaemonClient needs { DaemonClients, std.os.Libc } {
+    let cid = "${std.os.current_pid()}-${random_hex(4u64)}"
+    let h = DaemonClients.create(hello.kind, hello.explicit_session, cid)
+    DaemonClient { key: h }
+}
+
+pub fn get_daemon_client(hello: HelloOptions = HelloOptions{}) -> DaemonClient needs { DaemonClients, std.os.Libc } {
+    let cid = "${std.os.current_pid()}-${random_hex(4u64)}"
+    let h = DaemonClients.get_or_create_shared(hello.kind, hello.explicit_session, cid)
+    DaemonClient { key: h }
+}
+
+pub fn DaemonClient.client_id(c: DaemonClient) -> str needs { DaemonClients } {
+    DaemonClients.client_id_of(c.key)
+}
+
+pub fn DaemonClient.close(c: DaemonClient) needs { DaemonClients, std.os.Libc } {
+    let gen = DaemonClients.conn_snapshot(c.key).1
+    let taken = DaemonClients.handle_lost(c.key, gen)
+    close_raw_quiet(taken)
+}
+
+// release drops the connection and frees the client entry in the DaemonClients registry
+// so transient clients do not accumulate; handle must not be used afterwards.
+pub fn DaemonClient.release(c: DaemonClient) needs { DaemonClients, std.os.Libc } {
+    c.close()
+    DaemonClients.remove_client(c.key)
+}
+
+pub fn DaemonClient.cancel_inflight(c: DaemonClient) needs { DaemonClients } {
+    // External cancellation seam for in-flight calls on this client (sets their ctx cancelled).
+    DaemonClients.bump_cancel_gen(c.key)
+}
+
+fn set_client_spawn_exe(c: DaemonClient, exe: str) needs { DaemonClients } {
+    DaemonClients.set_spawn_exe(c.key, exe)
+}
+
+fn client_call_impl(
+    c: DaemonClient,
+    ctx: cave.runtime.CallContext,
+    tool: str,
+    args: std.json.Value,
+    raw_args: str,
+    call: cave.runtime.CallContext,
+) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } fails { DaemonError } {
+    match ctx_precheck_err(ctx) {
+        .Some(msg) => fail DaemonError { message: msg, sent: false },
+        .None => (),
+    }
+    let raw = ensure_conn(c)
+    if raw < 0 {
+        return CallOutcome { sent: false }
+    }
+
+    let req_session = "default"
+    let req_cwd = ""
+    let req_env = Map.new<str, str>()
+    if call.has_call {
+        req_session = call.session_id.clone()
+        req_cwd = call.cwd.clone()
+        req_env = call.env.clone()
+    } else {
+        let wd = std.sys.cwd() ?? ""
+        req_cwd = wd
+        req_session = "default"
+        let vars = std.sys.Env.vars()
+        for i in 0..vars.len() {
+            req_env.insert(vars[i].0.clone(), vars[i].1.clone())
+        }
+    }
+    if req_cwd == "" {
+        req_cwd = std.sys.cwd() ?? ""
+    }
+    let cbuf = std.bytes.Bytes.with_capacity(128u64 + req_env.len() * 16u64)
+    cbuf.push_str("{\"sessionId\":")
+    cave.types.push_json_str_opts(mut cbuf, req_session, true)
+    cbuf.push_str(",\"cwd\":")
+    cave.types.push_json_str_opts(mut cbuf, req_cwd, true)
+    cbuf.push_str(",\"env\":")
+    encode_env_json(req_env, mut cbuf, true)
+    cbuf.push_byte(125u8)
+    let ctx_json = cbuf.to_str() ?? "{}"
+
+    let payload_valid = true
+    let args_json = ""
+    if raw_args.len() > 0u64 {
+        match cave.types.compact_raw_json(raw_args, true) {
+            .Some(comp) => args_json = comp,
+            .None => payload_valid = false,
+        }
+    } else {
+        let args_clean = if args.is_null() { empty_object_value() } else { args }
+        args_json = cave.jsjson.stringify(args_clean)
+    }
+
+    let fbuf = std.bytes.Bytes.with_capacity(args_json.len() + ctx_json.len() + tool.len() + 64u64)
+    fbuf.push_str("\"args\":")
+    fbuf.push_str(args_json)
+    fbuf.push_str(",\"ctx\":")
+    fbuf.push_str(ctx_json)
+    fbuf.push_str(",\"tool\":")
+    cave.types.push_json_str_opts(mut fbuf, tool, true)
+    let fields_json = fbuf.to_str() ?? ""
+
+    let res = client_request_on(c.key, raw, ctx, "call", fields_json, 0i64, payload_valid)
+    if res.code == 2i64 {
+        fail DaemonError { message: res.err_msg, sent: true }
+    }
+    if res.code != 0i64 {
+        return CallOutcome { sent: true, result: error_result_d(CONNECTION_LOST_TEXT) }
+    }
+    if res.reply.has_err {
+        return CallOutcome { sent: true, result: error_result_d(res.reply.err_text) }
+    }
+    match decode_tool_result(res.reply.result_raw) {
+        .Some(tr) => CallOutcome { sent: true, result: tr },
+        .None => CallOutcome { sent: true, result: error_result_d(CONNECTION_LOST_TEXT) },
+    }
+}
+
+pub fn DaemonClient.call(
+    c: DaemonClient,
+    ctx: cave.runtime.CallContext,
+    tool: str,
+    args: std.json.Value,
+    call: cave.runtime.CallContext,
+) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } fails { DaemonError } {
+    client_call_impl(c, ctx, tool, args, "", call)?
+}
+
+pub fn DaemonClient.call_raw(
+    c: DaemonClient,
+    ctx: cave.runtime.CallContext,
+    tool: str,
+    args: std.json.Value,
+    raw_args: str,
+    call: cave.runtime.CallContext,
+) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } fails { DaemonError } {
+    client_call_impl(c, ctx, tool, args, raw_args, call)?
+}
+
+pub fn DaemonClient.list(
+    c: DaemonClient,
+    ctx: cave.runtime.CallContext,
+) -> Option<Vec<cave.types.ToolDefinition>> needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } fails { DaemonError } {
+    match ctx_precheck_err(ctx) {
+        .Some(msg) => fail DaemonError { message: msg, sent: false },
+        .None => (),
+    }
+    let raw = ensure_conn(c)
+    if raw < 0 {
+        return .None
+    }
+    let bg = cave.runtime.background_context()
+    let res = client_request_on(c.key, raw, bg, "list", "", HELLO_TIMEOUT_MS, true)
+    if res.code != 0i64 || res.reply.has_err {
+        return .None
+    }
+    decode_tool_list_tools(res.reply.result_raw)
+}

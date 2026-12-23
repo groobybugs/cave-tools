@@ -56,7 +56,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
 
     let mut_output = std.text.join(lines, "\n")
     if lines.len().to_f64() >= limit {
-        mut_output = std.text.concat(mut_output, "\n\n[${cave.runtime.js_number_string(limit)} results limit reached. Use limit=${cave.runtime.js_number_string(limit * 2.0)} for more]")
+        mut_output = std.text.concat(mut_output, "\n\n[${cave.jsval.js_number_to_string(limit)} results limit reached. Use limit=${cave.jsval.js_number_to_string(limit * 2.0)} for more]")
     }
     text_result(cave.compression.apply_budget(ctx, mut_output, "find"))
 }

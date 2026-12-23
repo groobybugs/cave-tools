@@ -388,36 +388,8 @@ priv fn ed_is_str_shape(edit: view std.json.Value) -> bool {
     }
 }
 
-priv fn ed_js_number_string(value: f64) -> str {
-    cave.runtime.js_number_string(value)
-}
-
 priv fn ed_js_string_value(value: view std.json.Value) -> str {
-    match value {
-        std.json.Value.Null => "null",
-        std.json.Value.Bool { value: b } => if b { "true" } else { "false" },
-        std.json.Value.Str { value: s } => s.clone(),
-        std.json.Value.Number { value: num } => {
-            let parsed = ed_parse_number(num.text) ?? 0.0
-            ed_js_number_string(parsed)
-        },
-        std.json.Value.List { .. } => {
-            let out = std.bytes.Bytes.with_capacity(16)
-            let n = value.len()
-            for i in 0..n {
-                if i > 0 {
-                    out.push_byte(44u8)
-                }
-                if value.at_view(i) is .Some(item) {
-                    if !item.is_null() {
-                        out.push_str(ed_js_string_value(item))
-                    }
-                }
-            }
-            std.text.from_utf8_lossy(out.view_of())
-        },
-        std.json.Value.Object { .. } => "[object Object]",
-    }
+    cave.jsval.js_string(value)
 }
 
 priv fn ed_utf16_length(value: str) -> i64 {

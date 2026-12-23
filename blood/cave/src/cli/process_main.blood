@@ -42,6 +42,10 @@ pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys
         cave.server.StatsWriter.Live,
         cave.server.Housekeeper.Live,
         cave.server.ServerLauncher.Real,
+        cave.daemon.DaemonClients.Live,
+        cave.daemon.DaemonState.Live,
+        cave.daemon.DaemonLauncher.Live,
+        std.os.Libc,
     } {
         // Go's internal/server registers these in an init function.
         cave.runtime.set_known_tool_names(cave.server.tool_names())

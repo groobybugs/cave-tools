@@ -91,9 +91,9 @@ test "replacers defensive slice helpers" {
     assert rp_js_substring("abcdef", -2, 99) == "abcdef"
     assert levenshtein("", "abc") == 3
     assert levenshtein("\u{1f600}\u{1f600}", "") == 4
-    assert ws_split_ws(" a").len() == 2 && ws_split_ws(" a")[0] == ""
-    assert ws_split_ws("").len() == 1 && ws_split_ws("")[0] == ""
-    assert ws_split_ws("a\u{85}b").len() == 1
-    assert ws_trim("  x  ") == "x" && ws_trim("   ").is_empty() && ws_trim("").is_empty()
-    assert ws_trim_end("x \t\u{feff}") == "x"
+    assert cave.jsre.split_ws(" a").len() == 2 && cave.jsre.split_ws(" a")[0] == ""
+    assert cave.jsre.split_ws("").len() == 1 && cave.jsre.split_ws("")[0] == ""
+    assert cave.jsre.split_ws("a\u{85}b").len() == 1
+    assert cave.jsre.trim("  x  ") == "x" && cave.jsre.trim("   ").is_empty() && cave.jsre.trim("").is_empty()
+    assert cave.jsre.trim_end("x \t\u{feff}") == "x"
 }

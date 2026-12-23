@@ -135,7 +135,7 @@ priv fn rt_strip_rg_prefixes(s: str) -> str {
         let b = sb[i]
         out.push_byte(if b == 92u8 { 47u8 } else { b })
     }
-    std.text.from_utf8_lossy(out.view_of())
+    cave.runtime.decode_utf8_go(out.view_of())
 }
 
 priv fn rt_js_slice_end_impl(limit: f64, length: u64) -> u64 {
@@ -159,110 +159,14 @@ priv fn rt_js_slice_end_impl(limit: f64, length: u64) -> u64 {
     mut_tr.to_u64()
 }
 
-// jsNumberString: formats float64 like ECMAScript Number::toString(10), using
-// std.json's shortest-round-trip decimal significand.
+// jsNumberString: formats float64 like ECMAScript Number::toString(10) via
+// the shared cave.jsval implementation.
 priv fn rt_js_number_string_impl(value: f64) -> str {
-    if std.f64.is_nan(value) {
-        return "NaN"
-    }
-    if std.f64.is_infinite(value) {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }
-    }
-    if value == 0.0 {
-        return "0"
-    }
-    let enc = std.json.encode(value)
-    let sb: [u8] = enc
-    let n = sb.len()
-    let epos = std.bytes.find_byte(sb, 0, n, 101u8)
-    let neg = sb[0] == 45u8
-    let mstart: u64 = if neg { 1 } else { 0 }
-    let mend = epos
-    let exp: i64 = if epos < n {
-        let estart: u64 = if sb[epos + 1] == 43u8 || sb[epos + 1] == 45u8 { epos + 2 } else { epos + 1 }
-        let esign: i64 = if sb[epos + 1] == 45u8 { -1i64 } else { 1i64 }
-        let acc: i64 = 0
-        for j in estart..n {
-            acc = acc * 10 + (sb[j] - 48u8).to_i64()
-        }
-        acc * esign
-    } else {
-        0
-    }
-    let digits = std.bytes.Bytes.with_capacity(mend - mstart + 1)
-    let digits_before: i64 = 0
-    let seen_dot = false
-    for j in mstart..mend {
-        if sb[j] == 46u8 {
-            seen_dot = true
-        } else {
-            digits.push_byte(sb[j])
-            if !seen_dot {
-                digits_before += 1
-            }
-        }
-    }
-    let dv: [u8] = digits.view_of()
-    let dn = dv.len()
-    let point = digits_before + exp
-    let dstart: u64 = 0
-    while dstart + 1 < dn && dv[dstart] == 48u8 {
-        dstart += 1
-        point -= 1
-    }
-    let dend = dn
-    while dend > dstart && dv[dend - 1] == 48u8 {
-        dend -= 1
-    }
-    let sci_exp = point - 1
-    let out = std.bytes.Bytes.with_capacity(dn + 32)
-    if neg {
-        out.push_byte(45u8)
-    }
-    if sci_exp >= -6 && sci_exp < 21 {
-        if point <= 0 {
-            out.push_str("0.")
-            let zeros = -point
-            let z: u64 = 0
-            while z < zeros.to_u64() {
-                out.push_byte(48u8)
-                z += 1
-            }
-            out.push_bytes(dv[dstart..dend])
-        } else if point >= (dend - dstart).to_i64() {
-            out.push_bytes(dv[dstart..dend])
-            let zeros = (point - (dend - dstart).to_i64()).to_u64()
-            let z: u64 = 0
-            while z < zeros {
-                out.push_byte(48u8)
-                z += 1
-            }
-        } else {
-            let p_u = point.to_u64()
-            out.push_bytes(dv[dstart..dstart + p_u])
-            out.push_byte(46u8)
-            out.push_bytes(dv[dstart + p_u..dend])
-        }
-    } else {
-        out.push_byte(dv[dstart])
-        if dend - dstart > 1 {
-            out.push_byte(46u8)
-            out.push_bytes(dv[dstart + 1..dend])
-        }
-        out.push_byte(101u8)
-        if sci_exp >= 0 {
-            out.push_byte(43u8)
-            out.push_i64(sci_exp)
-        } else {
-            out.push_byte(45u8)
-            out.push_i64(-sci_exp)
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    cave.jsval.js_number_to_string(value)
 }
 
 pub fn js_number_string(value: f64) -> str {
-    rt_js_number_string_impl(value)
+    cave.jsval.js_number_to_string(value)
 }
 
 pub fn parse_path_lines(stdout: str, limit: f64) -> Vec<str> {
@@ -377,43 +281,31 @@ priv fn rt_spawn_bin_impl(ctx: CallContext, command: str, args: [str], cwd: str)
         std.sys.in_dir(mut cmd, cwd)
     }
     cmd.env = .Some(env_slice(get_env(ctx)))
-    let opts = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        own_group: false,
-        reset_sigpipe: true,
-        detached: false,
-    }
-    let spawned = try {
-        std.Result<std.sys.IoChild, std.sys.IoError>.Ok(std.sys.spawn_io(cmd, opts)?)
+    // Capture raw bytes: the Go reference keeps child stdout/stderr as raw
+    // strings and replaces invalid UTF-8 one byte at a time when a value is
+    // rendered. std.sys.Output decodes with Node's maximal-subpart rule, so
+    // reading raw bytes and decoding with decode_utf8_go keeps find/grep names
+    // identical to Go.
+    let ran = try {
+        std.Result<std.sys.BytesOutput, std.sys.IoError>.Ok(std.sys.run_bytes(cmd, 0u64)?)
     } catch {
-        e => std.Result<std.sys.IoChild, std.sys.IoError>.Err(e),
+        e => std.Result<std.sys.BytesOutput, std.sys.IoError>.Err(e),
     }
-    let child = match spawned {
-        .Ok(c) => c,
-        .Err(e) => {
-            let msg = rt_rg_spawn_err_text(command, cwd, e)
-            return SpawnBinResult { code: -1, err: .Some(msg) }
-        },
-    }
-    let closed = try {
-        std.Result<std.sys.Output, std.sys.IoError>.Ok(child.close()?)
-    } catch {
-        e => std.Result<std.sys.Output, std.sys.IoError>.Err(e),
-    }
-    match closed {
+    match ran {
         .Ok(out) => {
             let code: i64 = match out.status {
                 std.sys.Exit.Code { code } => code.to_i64(),
                 _ => -1i64,
             }
-            SpawnBinResult { stdout: out.stdout, stderr: out.stderr, code, err: .None }
+            SpawnBinResult {
+                stdout: cave.runtime.decode_utf8_go(out.stdout.view_of()),
+                stderr: cave.runtime.decode_utf8_go(out.stderr.view_of()),
+                code,
+                err: .None,
+            }
         },
         .Err(e) => {
-            let msg = match e {
-                std.sys.IoError { kind, path: _ } => kind.message(),
-            }
+            let msg = rt_rg_spawn_err_text(command, cwd, e)
             SpawnBinResult { code: -1, err: .Some(msg) }
         },
     }
@@ -432,7 +324,7 @@ priv fn rt_rg_files_impl(ctx: CallContext, cwd: str, pattern: str, limit: f64, h
         args.push("--exclude")
         args.push(".git")
         args.push("--max-results")
-        args.push(rt_js_number_string_impl(limit))
+        args.push(cave.jsval.js_number_to_string(limit))
         args.push(".")
         let fd_res = rt_spawn_bin_impl(ctx, fd, args, cwd)
         if fd_res.err is .None && (fd_res.code == 0 || fd_res.code == 1) {

@@ -548,22 +548,22 @@ func sortReplacements(replacements []replacement) {
 	})
 }
 
-// applyReplacements applies splices in reverse order to avoid index shifting.
+// applyReplacements applies the sorted splices in one forward pass. An append
+// can start inside a range an earlier chunk replaced (the last blank line), so
+// splicing in reverse order would drop appended lines.
 // port of src/tools/apply-patch.ts:applyReplacements
 func applyReplacements(lines []string, replacements []replacement) []string {
-	result := make([]string, len(lines))
-	copy(result, lines)
-
-	for i := len(replacements) - 1; i >= 0; i-- {
-		item := replacements[i]
-		next := make([]string, 0, len(result)-item.oldLen+len(item.newLines))
-		next = append(next, result[:item.start]...)
-		next = append(next, item.newLines...)
-		next = append(next, result[item.start+item.oldLen:]...)
-		result = next
+	result := make([]string, 0, len(lines))
+	cursor := 0
+	for _, item := range replacements {
+		if item.start > cursor {
+			result = append(result, lines[cursor:item.start]...)
+			cursor = item.start
+		}
+		result = append(result, item.newLines...)
+		cursor = max(cursor, item.start+item.oldLen)
 	}
-
-	return result
+	return append(result, lines[cursor:]...)
 }
 
 // deriveNewContents computes the patched text of one file.

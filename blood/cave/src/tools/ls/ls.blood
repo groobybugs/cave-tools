@@ -100,7 +100,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
             .Some(info) => info.kind,
             .None => continue(),
         }
-        let name = lossy_name(raw)
+        let name = cave.runtime.decode_utf8_go(raw)
         if kind == std.sys.FileKind.Dir {
             results.push(Entry { name: std.text.concat(name, "/"), is_directory: true, order: results.len() })
         } else if kind == std.sys.FileKind.File {
@@ -170,7 +170,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
 
     let mut_output = std.text.join(selected, "\n")
     if limit_reached {
-        mut_output = std.text.concat(mut_output, "\n\n[Directory listing truncated. Use offset=${cave.runtime.js_number_string(offset + selected.len().to_f64())} to continue]")
+        mut_output = std.text.concat(mut_output, "\n\n[Directory listing truncated. Use offset=${cave.jsval.js_number_to_string(offset + selected.len().to_f64())} to continue]")
     }
     text_result(cave.compression.apply_budget(ctx, mut_output, "ls"))
 }
@@ -189,34 +189,6 @@ priv fn entry_order(left: Entry, right: Entry) -> Ordering needs { std.sys.Env }
         return Ordering.Greater
     }
     if left.order < right.order { Ordering.Less } else if left.order > right.order { Ordering.Greater } else { Ordering.Equal }
-}
-
-// lossy_name replaces each invalid byte with one U+FFFD, like Go's encoding/json.
-priv fn lossy_name(raw: [u8]) -> str {
-    let out = ""
-    let i = 0u64
-    while i < raw.len() {
-        let width = 0u64
-        for n in 1u64..5u64 {
-            if width == 0u64 && i + n <= raw.len() {
-                let valid = try {
-                    let _ = std.text.from_utf8_slice(raw[i..i + n])?
-                    true
-                } catch {
-                    std.Malformed { .. } => false,
-                }
-                if valid { width = n }
-            }
-        }
-        if width == 0u64 {
-            out.push("\u{fffd}")
-            i += 1u64
-        } else {
-            out.push(std.bytes.to_str(raw[i..i + width]) ?? "")
-            i += width
-        }
-    }
-    out
 }
 
 // sort_entries orders entries like Go's sortEntries (stable sort by type then name).

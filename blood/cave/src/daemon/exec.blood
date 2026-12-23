@@ -1,0 +1,9 @@
+namespace cave.daemon
+
+// Effective environment for a CallContext that already carries call values (daemon calls).
+fn call_ctx_env_map(ctx: cave.runtime.CallContext) -> Map<str, str> {
+    if ctx.has_call {
+        return ctx.env.clone()
+    }
+    Map.new<str, str>()
+}

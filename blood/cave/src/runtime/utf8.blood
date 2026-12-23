@@ -84,6 +84,44 @@ pub fn decode_utf8_replace(bytes: [u8]) -> str {
     rt_decode_utf8_replace_impl(bytes)
 }
 
+// Go's []rune / encoding/json replacement for invalid UTF-8: one U+FFFD per
+// invalid byte (utf8.DecodeRune advances one byte on error). This differs from
+// decode_utf8_replace (Node's maximal ill-formed subpart) for truncated
+// multi-byte sequences: [0xf0, 0x9f, 0x98] is three U+FFFD here and one there.
+pub fn decode_utf8_go(bytes: [u8]) -> str {
+    if bytes.len() == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let lead = bytes[i]
+        if lead < 0x80u8 {
+            let start = i
+            i += 1u64
+            while i < n && bytes[i] < 0x80u8 {
+                i += 1u64
+            }
+            out.push_bytes(bytes[start..i])
+            continue
+        }
+        let step: u64 = try {
+            std.bytes.utf8_step(bytes, i)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+        }
+        if step == 0u64 {
+            rt_push_replacement_char(mut out)
+            i += 1u64
+        } else {
+            out.push_bytes(bytes[i..i + step])
+            i += step
+        }
+    }
+    out.to_str() ?? ""
+}
+
 priv fn rt_push_replacement_char(mut out: std.bytes.Bytes) {
     out.push_byte(0xefu8)
     out.push_byte(0xbfu8)

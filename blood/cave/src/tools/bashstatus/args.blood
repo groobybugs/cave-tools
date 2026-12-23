@@ -1,7 +1,7 @@
 namespace cave.tools.bashstatus
 
 // JS value coercions for MCP tool arguments, port of
-// go/internal/tools/bashstatus/args.go.
+// go/internal/tools/bashstatus/args.go. Shared semantics live in cave.jsval.
 
 priv fn json_get(args: view std.json.Value, key: str) -> Option<std.json.Value> {
     match args {
@@ -18,47 +18,8 @@ priv fn json_get(args: view std.json.Value, key: str) -> Option<std.json.Value> 
     }
 }
 
-priv fn value_number_f64(text: str) -> f64 {
-    let parsed = try {
-        std.Option<f64>.Some(std.num.parse_f64(text)?)
-    } catch {
-        std.Malformed { .. } => std.Option<f64>.None,
-    }
-    match parsed {
-        .Some(x) => x,
-        .None => std.f64.NAN,
-    }
-}
-
 priv fn js_string_value(value: view std.json.Value) -> str {
-    match value {
-        .Null => "null",
-        .Bool { value: b } => if b { "true" } else { "false" },
-        .Number { value: n } => {
-            let parsed = try {
-                std.Option<f64>.Some(std.num.parse_f64(n.text)?)
-            } catch {
-                std.Malformed { .. } => std.Option<f64>.None,
-            }
-            match parsed {
-                .Some(x) => cave.types.js_number_string(x),
-                .None => n.text.clone(),
-            }
-        },
-        .Str { value: s } => s.clone(),
-        .List { items } => {
-            let parts: Vec<str> = Vec.with_capacity<str>(items.len())
-            for i in 0..items.len() {
-                if items[i] is .Null {
-                    parts.push("")
-                } else {
-                    parts.push(js_string_value(items[i]))
-                }
-            }
-            std.text.join(parts, ",")
-        },
-        .Object { .. } => "[object Object]",
-    }
+    cave.jsval.js_string(value)
 }
 
 priv fn js_arg_string(args: view std.json.Value, key: str) -> str {
@@ -69,122 +30,17 @@ priv fn js_arg_string(args: view std.json.Value, key: str) -> str {
 }
 
 priv fn js_truthy(value: view std.json.Value) -> bool {
-    match value {
-        .Null => false,
-        .Bool { value: b } => b,
-        .Str { value: s } => s.len() > 0u64,
-        .Number { value: n } => {
-            let parsed = try {
-                std.Option<f64>.Some(std.num.parse_f64(n.text)?)
-            } catch {
-                std.Malformed { .. } => std.Option<f64>.None,
-            }
-            match parsed {
-                .Some(x) => x != 0.0 && !std.f64.is_nan(x),
-                .None => true,
-            }
-        },
-        .List { .. } => true,
-        .Object { .. } => true,
-    }
+    cave.jsval.js_truthy(value)
 }
 
-priv fn string_to_number(value: str) -> f64 needs { Regexes } {
-    let s = cave.jsre.trim(value)
-    if s == "" {
-        return 0.0
-    }
-    if s == "Infinity" || s == "+Infinity" {
-        return std.f64.INFINITY
-    }
-    if s == "-Infinity" {
-        return 0.0 - std.f64.INFINITY
-    }
-    if s.starts_with("0x") || s.starts_with("0X") {
-        let parsed = try {
-            std.Option<u64>.Some(std.num.parse_u64_radix(s[2..], 16u8)?)
-        } catch {
-            std.Malformed { .. } => std.Option<u64>.None,
-            std.Overflow { .. } => std.Option<u64>.None,
-        }
-        return match parsed {
-            .Some(n) => n.to_f64(),
-            .None => std.f64.NAN,
-        }
-    }
-    if s.starts_with("0b") || s.starts_with("0B") {
-        let parsed = try {
-            std.Option<u64>.Some(std.num.parse_u64_radix(s[2..], 2u8)?)
-        } catch {
-            std.Malformed { .. } => std.Option<u64>.None,
-            std.Overflow { .. } => std.Option<u64>.None,
-        }
-        return match parsed {
-            .Some(n) => n.to_f64(),
-            .None => std.f64.NAN,
-        }
-    }
-    if s.starts_with("0o") || s.starts_with("0O") {
-        let parsed = try {
-            std.Option<u64>.Some(std.num.parse_u64_radix(s[2..], 8u8)?)
-        } catch {
-            std.Malformed { .. } => std.Option<u64>.None,
-            std.Overflow { .. } => std.Option<u64>.None,
-        }
-        return match parsed {
-            .Some(n) => n.to_f64(),
-            .None => std.f64.NAN,
-        }
-    }
-    if !Regexes.is_decimal_literal(s) {
-        return std.f64.NAN
-    }
-    let parsed = try {
-        std.Option<f64>.Some(std.num.parse_f64(s)?)
-    } catch {
-        std.Malformed { .. } => std.Option<f64>.None,
-    }
-    match parsed {
-        .Some(x) => x,
-        .None => {
-            // Go's strconv.ParseFloat reports ErrRange with ±Inf / 0; the
-            // Blood parser fails Malformed, so classify by the leading sign
-            // and exponent when the lexeme already passed the decimal grammar.
-            if s.starts_with("-") {
-                if has_negative_exponent(s) { 0.0 - 0.0 } else { 0.0 - std.f64.INFINITY }
-            } else {
-                if has_negative_exponent(s) { 0.0 } else { std.f64.INFINITY }
-            }
-        },
-    }
+// The Go bashstatus helper parses radix literals with strconv.ParseUint(..., 64)
+// and nil as Number(null) = 0.
+priv fn string_to_number(value: str) -> f64 {
+    cave.jsval.string_to_number_u64(value)
 }
 
-priv fn has_negative_exponent(s: str) -> bool {
-    let e = std.bytes.find_byte(s, 0u64, s.len(), 101u8)
-    let upper = std.bytes.find_byte(s, 0u64, s.len(), 69u8)
-    let at = if e == s.len() { upper } else if upper == s.len() { e } else if e < upper { e } else { upper }
-    if at == s.len() {
-        return false
-    }
-    let sign: u8 = s.byte(at + 1u64)
-    sign == 45u8
-}
-
-priv fn js_number(value: view std.json.Value) -> f64 needs { Regexes } {
-    match value {
-        .Null => 0.0,
-        .Bool { value: b } => if b { 1.0 } else { 0.0 },
-        .Number { value: n } => value_number_f64(n.text),
-        .Str { value: s } => string_to_number(s),
-        .List { items } => {
-            if items.len() == 0u64 {
-                0.0
-            } else {
-                string_to_number(js_string_value(value))
-            }
-        },
-        .Object { .. } => std.f64.NAN,
-    }
+priv fn js_number(value: view std.json.Value) -> f64 {
+    cave.jsval.js_number_u64(value)
 }
 
 priv fn is_false_value(value: Option<std.json.Value>) -> bool {
@@ -194,7 +50,7 @@ priv fn is_false_value(value: Option<std.json.Value>) -> bool {
     }
 }
 
-priv fn nonnegative_integer(value: Option<std.json.Value>, fallback: f64) -> (f64, bool) needs { Regexes } {
+priv fn nonnegative_integer(value: Option<std.json.Value>, fallback: f64) -> (f64, bool) {
     match value {
         .None => (fallback, true),
         .Some(v) => {

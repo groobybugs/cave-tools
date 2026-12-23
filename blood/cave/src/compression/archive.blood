@@ -223,7 +223,7 @@ priv fn utf8_last(s: str, end: u64) -> (u64, i64) {
 pub fn expand_archive(id: str) -> Option<str> needs { std.sys.Fs, std.sys.FsSys, std.sys.Env } {
     let path = content_path(id)
     let data = std.sys.Fs.read(path) ?? return .None
-    .Some(std.text.from_utf8_lossy(data))
+    .Some(cave.runtime.decode_utf8_go(data))
 }
 
 /// Archive rows newest first; a storage failure yields an empty list.

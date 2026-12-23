@@ -232,13 +232,7 @@ pub fn format_go_float(x: f64) -> str {
 
 // js_number_string mirrors ECMAScript Number::toString(10) for sessionID coercion.
 pub fn js_number_string(value: f64) -> str {
-    if value != value { return "NaN" }
-    if value - value != 0.0 {
-        if value > 0.0 { return "Infinity" }
-        return "-Infinity"
-    }
-    if value == 0.0 { return "0" }
-    format_go_float(value)
+    cave.jsval.js_number_to_string(value)
 }
 
 // compact_raw_json validates raw as one JSON document and compacts whitespace outside strings.
