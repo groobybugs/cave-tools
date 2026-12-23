@@ -3,7 +3,7 @@
 package cliui
 
 // Whole-process differential: the real Go CLI binary (go/cmd/cave-tools-go)
-// against the Blood CLI process entry (blood run cave.cli.process_main_entry).
+// against the Blood CLI process entry (blood run cave.main).
 // stdout, stderr and exit code are compared byte for byte after replacing the
 // sandbox roots and the documented nondeterministic values.
 
@@ -82,7 +82,6 @@ func (s *processSandbox) environ(extra map[string]string) []string {
 		"CAVE_RAW":              "",
 		"CAVE_TOOLS_DAEMON":     "0",
 		"CAVE_TOOLS_PROFILE":    "",
-		"CAVE_TOOLS_VERSION":    "test",
 		"TERM":                  "dumb",
 		"LANG":                  "C",
 		"USER":                  "tester",
@@ -168,7 +167,7 @@ func exitCode(err error) int {
 
 // bloodCLIArgv is the Blood process invocation for the given CLI args.
 func bloodCLIArgv(args []string) []string {
-	argv := []string{"blood", "run", "cave.cli.process_main_entry", "--"}
+	argv := []string{"blood", "run", "cave.main", "--"}
 	return append(argv, args...)
 }
 
@@ -523,7 +522,7 @@ func TestProcessJobs(t *testing.T) {
 	bloodSide := newProcessSandbox(t, "blood")
 	goID := startJob([]string{goCLIBin, "bash_start", "--command", "echo job-output", "--description", "parity job"}, goSide, false)
 	bloodTool, _ := findBloodTool()
-	bloodID := startJob([]string{"run", "cave.cli.process_main_entry", "--", "bash_start", "--command", "echo job-output", "--description", "parity job"}, bloodSide, true)
+	bloodID := startJob([]string{"run", "cave.main", "--", "bash_start", "--command", "echo job-output", "--description", "parity job"}, bloodSide, true)
 	_ = bloodTool
 	if goID == "" || bloodID == "" {
 		t.Fatalf("missing ids: go=%q blood=%q", goID, bloodID)
@@ -554,7 +553,7 @@ func TestProcessClosedStdoutPipe(t *testing.T) {
 	goSide := newProcessSandbox(t, "go")
 	bloodSide := newProcessSandbox(t, "blood")
 	want := runProcess(t, "go", []string{goCLIBin, "raw", "yes x"}, goSide.environ(nil), goSide.cwd, nil, 1)
-	got := runProcess(t, "blood", []string{findBloodToolOrFatal(t), "run", "cave.cli.process_main_entry", "--", "raw", "yes x"}, bloodSide.environ(nil), parityCwd(t), nil, 1)
+	got := runProcess(t, "blood", []string{findBloodToolOrFatal(t), "run", "cave.main", "--", "raw", "yes x"}, bloodSide.environ(nil), parityCwd(t), nil, 1)
 	// The Go process is expected to die of SIGPIPE (141) or exit 0 depending
 	// on how the write races; record both and require the same.
 	t.Logf("closed pipe: go code=%d stderr=%q; blood code=%d stderr=%q", want.code, want.stderr, got.code, got.stderr)

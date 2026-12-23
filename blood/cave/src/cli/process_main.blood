@@ -1,14 +1,8 @@
 namespace cave.cli
 
-// Whole-process CLI entry for the parity harness: the real merged layers, the
-// real tool registry, and cave.cli.run. Built and run with
-//   blood run src/cli/process_main.blood -- <cave-tools args...>
-
-pub fn process_version() -> str needs { std.sys.Env } {
-    std.sys.Env.var("CAVE_TOOLS_VERSION") ?? "test"
-}
-
-pub fn process_main_entry() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
+// Whole-process entry shared by cave.main: the real merged layers, the real
+// tool registry, and cave.cli.run. The root provides cave.runtime.Posix.
+pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
     provide {
         std.sys.SystemFs,
         std.sys.FsSys,
@@ -18,7 +12,6 @@ pub fn process_main_entry() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std
         std.sys.SystemEnv,
         std.sys.SystemStdio,
         std.sys.Random.Live,
-        cave.runtime.Posix,
         cave.cli.CliRx.Live,
         cave.cli.CliHost.RealTools,
         cave.compression.StatsState.Live,
@@ -44,7 +37,7 @@ pub fn process_main_entry() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std
             return (cave.runtime.run_job_worker(args_from(argv, 1u64)) & 255i64).to_u8()
         }
         let ctx = cave.runtime.local_context("cli-process")
-        let code = run(ctx, argv, process_version())
+        let code = run(ctx, argv, version)
         return (code & 255i64).to_u8()
     }
 }
