@@ -242,6 +242,28 @@ func compareProcess(t *testing.T, args []string, stdin []byte, extra map[string]
 	}
 }
 
+// compareProcessAcceptStatusLine is compareProcess allowing the one built-in
+// search status line in Blood status output.
+func compareProcessAcceptStatusLine(t *testing.T, args []string, stdin []byte, extra map[string]string, setup func(goSide, bloodSide *processSandbox)) {
+	t.Helper()
+	goSide := newProcessSandbox(t, "go")
+	bloodSide := newProcessSandbox(t, "blood")
+	if setup != nil {
+		setup(goSide, bloodSide)
+	}
+	want := goCLI(t, goSide, args, stdin, extra, 0)
+	got := bloodCLI(t, bloodSide, args, stdin, extra, 0)
+	roots := map[string]string{goSide.root: "<ROOT>", bloodSide.root: "<ROOT>"}
+	wantOut := normalizeProcess(want.stdout, roots)
+	gotOut := acceptBuiltinStatusLine(t, normalizeProcess(got.stdout, roots))
+	wantErr := normalizeProcess(want.stderr, roots)
+	gotErr := normalizeProcess(got.stderr, roots)
+	if wantOut != gotOut || wantErr != gotErr || want.code != got.code {
+		t.Fatalf("process %v differs:\n go:    code=%d stdout=%q stderr=%q\n blood: code=%d stdout=%q stderr=%q",
+			args, want.code, wantOut, wantErr, got.code, gotOut, gotErr)
+	}
+}
+
 // compareProcessFull is compareProcess but also hands both sides their own
 // sandbox for a post-run side-effect comparison.
 func compareProcessWithCheck(t *testing.T, args []string, stdin []byte, extra map[string]string, setup func(goSide, bloodSide *processSandbox), check func(t *testing.T, goSide, bloodSide *processSandbox)) {
@@ -288,12 +310,12 @@ func TestProcessBasics(t *testing.T) {
 }
 
 func TestProcessStatusEmpty(t *testing.T) {
-	compareProcess(t, []string{"status"}, nil, nil, nil)
-	compareProcess(t, []string{"status", "--verbose"}, nil, nil, nil)
-	compareProcess(t, []string{"status", "-v"}, nil, map[string]string{"NO_COLOR": "1", "CAVE_TOOLS_ASCII": "1"}, nil)
-	compareProcess(t, []string{"status"}, nil, map[string]string{"NO_COLOR": "1", "CAVE_TOOLS_ASCII": "1"}, nil)
-	compareProcess(t, []string{"status"}, nil, map[string]string{"FORCE_COLOR": "1"}, nil)
-	compareProcess(t, []string{"status"}, nil, map[string]string{"CAVE_TOOLS_STATUS_RTK": "0"}, nil)
+	compareProcessAcceptStatusLine(t, []string{"status"}, nil, nil, nil)
+	compareProcessAcceptStatusLine(t, []string{"status", "--verbose"}, nil, nil, nil)
+	compareProcessAcceptStatusLine(t, []string{"status", "-v"}, nil, map[string]string{"NO_COLOR": "1", "CAVE_TOOLS_ASCII": "1"}, nil)
+	compareProcessAcceptStatusLine(t, []string{"status"}, nil, map[string]string{"NO_COLOR": "1", "CAVE_TOOLS_ASCII": "1"}, nil)
+	compareProcessAcceptStatusLine(t, []string{"status"}, nil, map[string]string{"FORCE_COLOR": "1"}, nil)
+	compareProcessAcceptStatusLine(t, []string{"status"}, nil, map[string]string{"CAVE_TOOLS_STATUS_RTK": "0"}, nil)
 	compareProcessWithCheck(t, []string{"status", "--emit-statusline"}, nil, nil, nil, func(t *testing.T, goSide, bloodSide *processSandbox) {
 		goBadge, goErr := os.ReadFile(filepath.Join(goSide.claude, ".cave-tools-statusline-suffix"))
 		bloodBadge, bloodErr := os.ReadFile(filepath.Join(bloodSide.claude, ".cave-tools-statusline-suffix"))
@@ -333,8 +355,10 @@ func TestProcessStatusWithData(t *testing.T) {
 			want := goCLI(t, goSide, args, nil, nil, 0)
 			got := bloodCLI(t, bloodSide, args, nil, nil, 0)
 			roots := map[string]string{goSide.root: "<ROOT>", bloodSide.root: "<ROOT>"}
-			if normalizeProcess(want.stdout, roots) != normalizeProcess(got.stdout, roots) || want.code != got.code {
-				t.Fatalf("status differs:\n go:    code=%d\n%s\n blood: code=%d\n%s", want.code, normalizeProcess(want.stdout, roots), got.code, normalizeProcess(got.stdout, roots))
+			wantOut := normalizeProcess(want.stdout, roots)
+			gotOut := acceptBuiltinStatusLine(t, normalizeProcess(got.stdout, roots))
+			if wantOut != gotOut || want.code != got.code {
+				t.Fatalf("status differs:\n go:    code=%d\n%s\n blood: code=%d\n%s", want.code, wantOut, got.code, gotOut)
 			}
 		})
 	}
@@ -482,7 +506,7 @@ func TestProcessBins(t *testing.T) {
 			}
 		}
 	}
-	compareProcess(t, []string{"bins"}, nil, nil, setup)
+	compareProcess(t, []string{"bins"}, nil, map[string]string{"CAVE_TOOLS_SEARCH": "external"}, setup)
 }
 
 func TestProcessStdinArguments(t *testing.T) {

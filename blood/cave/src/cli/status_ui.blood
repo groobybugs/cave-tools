@@ -408,6 +408,10 @@ pub fn render_status_cli(input: StatusRenderInput) -> str needs { std.sys.Env, s
         append_rtk_gain(mut lines, input, color)
         append_budgets(mut lines, input, color, true)
         lines.push("")
+        let search_line = cave.runtime.search_status_line(cave.runtime.background_context())
+        if search_line != "" {
+            lines.push(search_line)
+        }
         return std.text.join(lines, "\n")
     }
 
@@ -467,6 +471,10 @@ pub fn render_status_cli(input: StatusRenderInput) -> str needs { std.sys.Env, s
     }
 
     lines.push("")
+    let search_line = cave.runtime.search_status_line(cave.runtime.background_context())
+    if search_line != "" {
+        lines.push(search_line)
+    }
     std.text.join(lines, "\n")
 }
 

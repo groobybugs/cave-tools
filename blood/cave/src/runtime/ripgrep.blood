@@ -282,12 +282,7 @@ priv fn rt_spawn_bin_impl(ctx: CallContext, command: str, args: [str], cwd: str)
         .None
     }
     if hidden_command is .Some(_) {
-        let self_res = try {
-            std.Result<str, std.sys.IoError>.Ok(std.sys.Process.self_path()?)
-        } catch {
-            e => std.Result<str, std.sys.IoError>.Err(e),
-        }
-        match self_res {
+        match self_exe_path(SelfExeMode.Reexec) {
             .Ok(path) => program = path,
             .Err(e) => return SpawnBinResult { code: -1, err: .Some(rt_rg_spawn_err_text(command, cwd, e)) },
         }

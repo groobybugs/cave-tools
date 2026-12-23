@@ -84,16 +84,18 @@ func TestCLIUnicodeCollationDifferential(t *testing.T) {
 			steps:   []cliStep{{args: []string{"read", "uni", "--limit", "100"}}},
 		},
 		{
-			name:    "find.unicode-collation",
-			fixture: unicodeCollationFixture(),
+			name:         "find.unicode-collation",
+			fixture:      unicodeCollationFixture(),
+			candidateEnv: map[string]string{"CAVE_TOOLS_SEARCH": "external"},
 			steps: []cliStep{{
 				args: []string{"find", "*.txt", "uni", "--limit", "100"},
 				env:  map[string]string{"PATH": emptyBin},
 			}},
 		},
 		{
-			name:    "find.unicode-collation-md",
-			fixture: unicodeCollationFixture(),
+			name:         "find.unicode-collation-md",
+			fixture:      unicodeCollationFixture(),
+			candidateEnv: map[string]string{"CAVE_TOOLS_SEARCH": "external"},
 			steps: []cliStep{{
 				args: []string{"find", "*.md", "uni", "--limit", "100"},
 				env:  map[string]string{"PATH": emptyBin},

@@ -177,7 +177,7 @@ fn write_fd_deadline(raw_fd: i32, bytes: [u8], deadline_ns: u64) -> bool needs {
 
 // rpc sends hello (and method when not hello) and waits for reply with matching id.
 // Mirrors control.go rpc: connection error, malformed stream, EOF or 2 s timeout -> not found.
-fn rpc_control(method: str) -> RpcReplyParsed needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs } fails { DaemonError } {
+fn rpc_control(method: str) -> RpcReplyParsed needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs, std.sys.Process} fails { DaemonError } {
     let path = socket_path()?
     let conn_opt = dial_daemon(path, RPC_TIMEOUT_MS)
     let conn = match conn_opt {
@@ -237,7 +237,7 @@ fn rpc_control(method: str) -> RpcReplyParsed needs { std.sys.Env, std.os.Libc, 
 }
 
 // DaemonStatus implements `cave-tools daemon status`. Returns (exit_code, stdout_text).
-pub fn daemon_status() -> (i64, str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs } fails { DaemonError } {
+pub fn daemon_status() -> (i64, str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs, std.sys.Process } fails { DaemonError } {
     let reply = rpc_control("hello")?
     let path = socket_path()?
     if !reply.found || !reply.result_present {
@@ -250,7 +250,7 @@ pub fn daemon_status() -> (i64, str) needs { std.sys.Env, std.os.Libc, std.sys.F
 }
 
 // DaemonStop implements `cave-tools daemon stop`. Returns (exit_code, stdout_text).
-pub fn daemon_stop() -> (i64, str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs } fails { DaemonError } {
+pub fn daemon_stop() -> (i64, str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs, std.sys.Process} fails { DaemonError } {
     let reply = rpc_control("shutdown")?
     if !reply.found || !reply.result_present {
         return (1i64, "not running\n")

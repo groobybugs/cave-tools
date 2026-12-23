@@ -301,7 +301,7 @@ func TestStatsAndBudgetsCrossImplementation(t *testing.T) {
 		if goStatus.code != 0 || bloodStatus.code != 0 {
 			t.Fatalf("status codes go=%d blood=%d", goStatus.code, bloodStatus.code)
 		}
-		if normalizeStatusClock(goStatus.stdout) != normalizeStatusClock(bloodStatus.stdout) {
+		if normalizeStatusClock(goStatus.stdout) != normalizeStatusClock(acceptBuiltinStatusLine(t, bloodStatus.stdout)) {
 			t.Fatalf("status output differs across implementations\n--- go ---\n%s\n--- blood ---\n%s", goStatus.stdout, bloodStatus.stdout)
 		}
 		if goConfigure := h.goCLI(t, nil, "configure", "--action", "set_budget", "--tool_name", "read", "--max_lines", "33", "--max_chars", "77"); goConfigure.code != 0 {
@@ -331,10 +331,11 @@ func TestSharedSeededDatabase(t *testing.T) {
 	}
 
 	cases := []struct {
-		name string
-		args []string
-		env  map[string]string
-		norm func(string) string
+		name             string
+		args             []string
+		env              map[string]string
+		norm             func(string) string
+		acceptSearchLine bool
 	}{
 		{name: "jobs", args: []string{"jobs"}},
 		{name: "jobs-log", args: []string{"jobs", "log", "jobfixed", "2"}},
@@ -343,8 +344,8 @@ func TestSharedSeededDatabase(t *testing.T) {
 		{name: "bash-stop-finished", args: []string{"bash_stop", "jobfixed"}},
 		{name: "errors", args: []string{"errors"}},
 		{name: "errors-limit", args: []string{"errors", "--limit", "1"}},
-		{name: "status", args: []string{"status", "--verbose"}, env: map[string]string{"CAVE_TOOLS_ASCII": "1"}, norm: normalizeStatusClock},
-		{name: "status-plain", args: []string{"status"}, env: map[string]string{"CAVE_TOOLS_ASCII": "1"}, norm: normalizeStatusClock},
+		{name: "status", args: []string{"status", "--verbose"}, env: map[string]string{"CAVE_TOOLS_ASCII": "1"}, norm: normalizeStatusClock, acceptSearchLine: true},
+		{name: "status-plain", args: []string{"status"}, env: map[string]string{"CAVE_TOOLS_ASCII": "1"}, norm: normalizeStatusClock, acceptSearchLine: true},
 		{name: "compress-expand", args: []string{"compress", "x", "--action", "expand", "--archive_id", "archfixed"}},
 	}
 	for _, command := range cases {
@@ -357,6 +358,9 @@ func TestSharedSeededDatabase(t *testing.T) {
 			if command.norm != nil {
 				goText = command.norm(goText)
 				bloodText = command.norm(bloodText)
+			}
+			if command.acceptSearchLine {
+				bloodText = acceptBuiltinStatusLine(t, bloodText)
 			}
 			if goOut.code != bloodOut.code || goText != bloodText {
 				t.Fatalf("shared seeded state differs for %v\n--- go (code %d) ---\n%s\n--- blood (code %d) ---\n%s",

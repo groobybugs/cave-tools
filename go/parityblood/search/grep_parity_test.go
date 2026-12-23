@@ -182,3 +182,42 @@ func TestGrepNoMatchMessage(t *testing.T) {
 		t.Fatalf("result = %s", reply.Result)
 	}
 }
+
+// TestGrepOneSymbolLookaheadPinned pins the current bgrep dialect behavior:
+// `(?!a)` is accepted (not rejected like external rg), and `(?:a)` works.
+func TestGrepOneSymbolLookaheadPinned(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, "a.txt", "hello\nword\nalpha\n")
+	env := processEnv()
+	env["CAVE_TOOLS_SEARCH"] = "builtin"
+	p := startProbe(t)
+	resetStates(t, p, dir, env)
+	cases := []struct {
+		name    string
+		pattern string
+		want    string
+	}{
+		{name: "negative-looking", pattern: "(?!a)", want: "a.txt:1: hello\na.txt:2: word\na.txt:3: alpha"},
+		{name: "non-capturing", pattern: "(?:a)", want: "a.txt:3: alpha"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := p.call(t, map[string]any{
+				"fn":   "handle",
+				"tool": "grep",
+				"args": map[string]any{"pattern": tc.pattern, "path": "a.txt"},
+				"ctx":  map[string]any{"cwd": dir, "env": env},
+			})
+			if !reply.OK {
+				t.Fatalf("probe: %s", reply.Error)
+			}
+			var value any
+			if err := json.Unmarshal(reply.Result, &value); err != nil {
+				t.Fatal(err)
+			}
+			if got := resultText(value); got != tc.want {
+				t.Fatalf("pattern %q result = %q, want %q", tc.pattern, got, tc.want)
+			}
+		})
+	}
+}

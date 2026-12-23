@@ -5,6 +5,57 @@ pub const DEFAULT_MAX_LINES: i64 = 2000
 pub const DEFAULT_FORCE_KILL_MS: i64 = 3000
 pub const ERR_EMPTY_COMMAND: str = "The argument 'file' cannot be empty. Received ''"
 
+/// How a caller needs the running executable's path.
+@derive(Copy)
+pub enum SelfExeMode {
+    /// Re-exec the same running image (hidden search commands, job worker/supervisor).
+    Reexec,
+    /// The original path at process start (dist discovery; never /proc/self/exe).
+    Original,
+    /// Start a daemon from the replacement at the original path when present.
+    Daemon,
+}
+
+/// Shared self-executable path helper. Linux `readlink("/proc/self/exe")` appends
+/// " (deleted)" after an upgrade replaces or removes the file, so every caller
+/// goes through here: re-exec uses `/proc/self/exe` (same running image),
+/// daemon/original use the original path with the marker stripped, and daemon
+/// prefers a newly installed file at that path, falling back to the running
+/// image if the path was removed. On macOS the path saved at process start is
+/// used for all modes.
+pub fn self_exe_path(mode: SelfExeMode) -> std.Result<str, std.sys.IoError> needs { std.sys.Process, std.sys.Fs } {
+    let is_linux: bool = std.os.target() is std.os.Os.Linux
+    if is_linux && (mode is SelfExeMode.Reexec) {
+        return std.Result<str, std.sys.IoError>.Ok("/proc/self/exe")
+    }
+    let raw_res: std.Result<str, std.sys.IoError> = try {
+        std.Result<str, std.sys.IoError>.Ok(std.sys.Process.self_path()?)
+    } catch {
+        e => std.Result<str, std.sys.IoError>.Err(e),
+    }
+    let raw = match raw_res {
+        .Ok(p) => p,
+        .Err(e) => return std.Result<str, std.sys.IoError>.Err(e.clone()),
+    }
+    let original = raw
+    if is_linux && std.text.ends_with(original, " (deleted)") {
+        original = original[0..original.len - 10u64].clone()
+    }
+    if is_linux && (mode is SelfExeMode.Daemon) {
+        let exists_res: std.Result<bool, std.sys.IoError> = try {
+            std.Result<bool, std.sys.IoError>.Ok(std.sys.Fs.exists(original.clone())?)
+        } catch {
+            e => std.Result<bool, std.sys.IoError>.Err(e),
+        }
+        match exists_res {
+            .Ok(true) => return std.Result<str, std.sys.IoError>.Ok(original),
+            .Ok(false) => return std.Result<str, std.sys.IoError>.Ok("/proc/self/exe"),
+            .Err(e) => return std.Result<str, std.sys.IoError>.Err(e.clone()),
+        }
+    }
+    std.Result<str, std.sys.IoError>.Ok(original)
+}
+
 priv const PROC_BACKOFF_INITIAL_NS: u64 = 50000
 priv const PROC_BACKOFF_MAX_NS: u64 = 10000000
 priv const PROC_CAPTURE_CHUNK_BYTES: u64 = 32768
@@ -1353,16 +1404,11 @@ priv fn rt_start_durable_impl(
     ctx: CallContext,
     command: str,
     options: StartDurableBackgroundOptions,
-) -> BackgroundHandle needs { std.sys.Process, std.sys.ProcSys, std.sys.Env } {
+) -> BackgroundHandle needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs } {
     let executable = if options.executable != "" {
         options.executable.clone()
     } else {
-        let self_res = try {
-            std.Result<str, std.sys.IoError>.Ok(std.sys.Process.self_path()?)
-        } catch {
-            e => std.Result<str, std.sys.IoError>.Err(e),
-        }
-        match self_res {
+        match self_exe_path(SelfExeMode.Reexec) {
             .Ok(p) => p,
             .Err(_) => return BackgroundHandle { pid: 0, child_pid: 0, settled: true, result_code: .None, result_signal: .None },
         }
@@ -1382,6 +1428,6 @@ pub fn start_durable_background_command(
     ctx: CallContext,
     command: str,
     options: StartDurableBackgroundOptions,
-) -> BackgroundHandle needs { std.sys.Process, std.sys.ProcSys, std.sys.Env } {
+) -> BackgroundHandle needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs } {
     rt_start_durable_impl(ctx, command, options)
 }

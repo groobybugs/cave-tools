@@ -559,6 +559,12 @@ test "bashstatus running wait limit and cancellation" {
     }
 }
 
+priv fn st_test_fake_supervisor(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = cave.storage.filepath_join(dir, "fake-supervisor")
+    cave.runtime.write_file_mode(path, std.bytes.of_str("#!/bin/sh\nprintf '%s' \"$$$$\" > \"$4.launch\"\n"), 0o755u32)?
+    path
+}
+
 test "bashstatus waits for completion while parallel tasks use status, start and stop" {
     provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("cave-bashstatus-conc")?
@@ -570,12 +576,14 @@ test "bashstatus waits for completion while parallel tasks use status, start and
         std.sys.Fs.make_dir_all(claude)?
         let log_a = cave.storage.filepath_join(tmp.path(), "a.log")
         let log_b = cave.storage.filepath_join(tmp.path(), "b.log")
+        let fake_supervisor = st_test_fake_supervisor(tmp.path())?
         std.sys.write_text(log_b, "b\n")?
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("HOME", home)
             std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
             std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
             std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Env.Test.set("CAVE_TOOLS_TEST_JOB_EXECUTABLE", fake_supervisor)
             provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
                 let handle_a = st_start_fake("j-conc-a", "conc", "sleep 0.6; echo A-done; printf '[cave-job exit=0]\\n'", log_a)?
                 st_insert(cave.storage.JobRecord { job_id: "j-conc-b", pid: 4242, session_id: "conc", command: "already done", started_at: 1000, ended_at: .Some(2000), exit_code: .Some(0i64), state: cave.storage.JobExited, log_path: log_b.clone() })?

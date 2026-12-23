@@ -13,6 +13,7 @@ pub const BIN_FD: str = "fd"
 pub const SEARCH_MODE_ENV: str = "CAVE_TOOLS_SEARCH"
 pub const BUILTIN_RG: str = "built-in search (bgrep)"
 pub const BUILTIN_FD: str = "built-in search (bfd)"
+pub const BUILTIN_STATUS_LINE: str = "search: built-in search in use (rg: bgrep, fd: bfd)"
 
 
 @derive(Copy)
@@ -781,6 +782,14 @@ pub fn search_builtin_enabled(ctx: CallContext) -> bool needs { std.sys.Env } {
         .None => std.sys.Env.var(SEARCH_MODE_ENV) ?? "",
     }
     mode != "external"
+}
+
+/// The one line every status output adds when built-in search is active.
+pub fn search_status_line(ctx: CallContext) -> str needs { std.sys.Env } {
+    if search_builtin_enabled(ctx) {
+        return BUILTIN_STATUS_LINE.clone()
+    }
+    ""
 }
 
 // ensureBins (bins.go:EnsureBins). Results are cached per PATH in BinsState,

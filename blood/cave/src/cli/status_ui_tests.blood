@@ -111,7 +111,8 @@ test "render verbose status matches the TS golden" {
         std.sys.Env.Test.set("CAVE_TOOLS_ASCII", "1")
         let input = status_sample()
         input.verbose = true
-        assert render_status_cli(input) == VERBOSE_GOLDEN
+        let want = "${VERBOSE_GOLDEN}\nsearch: built-in search in use (rg: bgrep, fd: bfd)"
+        assert render_status_cli(input) == want
         }
     }
 }
@@ -125,6 +126,7 @@ test "empty status shows the no-data notice and RTK pill" {
         assert std.text.contains(out, "No session data yet")
         assert std.text.contains(out, "offline")
         assert std.text.contains(out, "RTK")
+        assert std.text.contains(out, "search: built-in search in use (rg: bgrep, fd: bfd)")
         }
     }
 }

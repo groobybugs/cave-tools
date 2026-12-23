@@ -700,7 +700,7 @@ fn set_env(env: Vec<str>, key: str, value: str) -> Vec<str> {
 }
 
 // acquire_lock takes the O_EXCL spawn lock (client.go acquireLock).
-fn acquire_lock(key: str) -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Clock, cave.runtime.Posix, std.sys.Fs } {
+fn acquire_lock(key: str) -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Clock, cave.runtime.Posix, std.sys.Fs, std.sys.Process} {
     let file = lock_path(.Some(key.clone())) ?? return false
     for attempt in 0..2 {
         let opened = try std.os.open(file, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600u32)
@@ -737,7 +737,7 @@ fn acquire_lock(key: str) -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSy
 }
 
 // release_lock removes the lock only when this process owns it (client.go releaseLock).
-fn release_lock(key: str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs } {
+fn release_lock(key: str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs, std.sys.Process} {
     let file = lock_path(.Some(key.clone())) ?? return
     let buf = std.bytes.Bytes.new()
     let ok = try {
@@ -756,19 +756,22 @@ fn release_lock(key: str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.
     }
 }
 
-fn release_lock_if_owner(key: str, owner: bool) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs } {
+fn release_lock_if_owner(key: str, owner: bool) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs, std.sys.Process} {
     if owner {
         release_lock(key)
     }
 }
 
 // spawn_daemon_process spawns detached `<exe> daemon start` (client.go spawnDaemon).
-fn spawn_daemon_process(h: str) needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.FsSys } {
+fn spawn_daemon_process(h: str) needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.FsSys, std.sys.Fs } {
     let override_exe = DaemonClients.spawn_exe_of(h)
     let exe = if override_exe != "" {
         override_exe
     } else {
-        std.os.self_path() ?? return
+        match cave.runtime.self_exe_path(cave.runtime.SelfExeMode.Daemon) {
+            .Ok(p) => p,
+            .Err(_) => return,
+        }
     }
     let home = std.sys.Env.var("HOME") ?? ""
     let cmd = std.sys.command(exe)

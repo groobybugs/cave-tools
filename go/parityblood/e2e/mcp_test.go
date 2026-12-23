@@ -194,11 +194,20 @@ func normalizeMCPLine(s *side, raw string, normalize func(string) string) string
 // response bytes. It returns the reference response line.
 func exchangeBoth(t *testing.T, pair *mcpPair, message map[string]any, normalize func(string) string) string {
 	t.Helper()
+	return exchangeBothWithCand(t, pair, message, normalize, nil)
+}
+
+// exchangeBothWithCand is exchangeBoth with an extra candidate-only normalizer.
+func exchangeBothWithCand(t *testing.T, pair *mcpPair, message map[string]any, normalize func(string) string, candNormalize func(string) string) string {
+	t.Helper()
 	refLine := pair.ref.exchangeRaw(t, message)
 	pair.cand.write(t, message)
 	candLine := pair.cand.readRaw(t)
 	refNorm := normalizeMCPLine(pair.refSide, refLine, normalize)
 	candNorm := normalizeMCPLine(pair.candSide, candLine, normalize)
+	if candNormalize != nil {
+		candNorm = candNormalize(candNorm)
+	}
 	if refNorm != candNorm {
 		t.Fatalf("response differs for %v\n--- go ---\n%s\n--- blood ---\n%s", message["method"], refNorm, candNorm)
 	}
@@ -379,10 +388,11 @@ func TestMCPCallCommonTools(t *testing.T) {
 
 		// All read modes and media/error shapes.
 		steps := []struct {
-			name      string
-			args      map[string]any
-			meta      map[string]any
-			normalize func(string) string
+			name             string
+			args             map[string]any
+			meta             map[string]any
+			normalize        func(string) string
+			acceptSearchLine bool
 		}{
 			{name: "read text", args: map[string]any{"file_path": "note.txt"}, meta: map[string]any{"sessionID": "wire"}},
 			{name: "read stub", args: map[string]any{"file_path": "note.txt"}, meta: map[string]any{"sessionID": "wire"}},
@@ -414,12 +424,18 @@ func TestMCPCallCommonTools(t *testing.T) {
 			{name: "configure reset cache", args: map[string]any{"action": "reset_cache"}},
 			{name: "configure reset stats", args: map[string]any{"action": "reset_stats"}},
 			{name: "configure unknown", args: map[string]any{"action": "nope"}},
-			{name: "status", args: map[string]any{}, normalize: normalizeStatusClock},
+			{name: "status", args: map[string]any{}, normalize: normalizeStatusClock, acceptSearchLine: true},
 		}
 		for index, step := range steps {
 			tool := strings.SplitN(step.name, " ", 2)[0]
 			frame := callFrame(10+index, "cave__"+tool, step.args, step.meta)
-			exchangeBoth(t, pair, frame, step.normalize)
+			if step.acceptSearchLine {
+				exchangeBothWithCand(t, pair, frame, step.normalize, func(text string) string {
+					return acceptBuiltinStatusLine(t, text)
+				})
+			} else {
+				exchangeBoth(t, pair, frame, step.normalize)
+			}
 		}
 		closePair(t, pair)
 	})

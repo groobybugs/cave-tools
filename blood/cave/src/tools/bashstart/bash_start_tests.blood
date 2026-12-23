@@ -38,6 +38,12 @@ priv fn bs_wait_reaped(pid: i64) needs { cave.runtime.JobPids, std.sys.ProcSys, 
 }
 
 
+priv fn bs_test_fake_supervisor(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = cave.storage.filepath_join(dir, "fake-supervisor")
+    cave.runtime.write_file_mode(path, std.bytes.of_str("#!/bin/sh\nprintf '%s' \"$$$$\" > \"$4.launch\"\n"), 0o755u32)?
+    path
+}
+
 priv fn bs_write_result(job_id: str, exit_code: i64, ended_at: i64) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let result = cave.runtime.DurableJobResult {
         version: 1,
@@ -92,6 +98,7 @@ test "bashstart starts jobs and redacts fallback description" {
         let data = cave.storage.filepath_join(tmp.path(), "data")
         let claude = cave.storage.filepath_join(tmp.path(), "claude")
         let work = cave.storage.filepath_join(tmp.path(), "work")
+        let fake_supervisor = bs_test_fake_supervisor(tmp.path())?
         std.sys.Fs.make_dir_all(home)?
         std.sys.Fs.make_dir_all(claude)?
         std.sys.Fs.make_dir_all(work)?
@@ -100,6 +107,7 @@ test "bashstart starts jobs and redacts fallback description" {
             std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
             std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
             std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Env.Test.set("CAVE_TOOLS_TEST_JOB_EXECUTABLE", fake_supervisor)
             provide { cave.storage.StorageState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live } {
                 let ctx = cave.runtime.local_context("bs-test")
 

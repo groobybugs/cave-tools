@@ -126,6 +126,16 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         lines.push(line)
     }
 
+    // Real CLI/MCP tool calls carry a call context; direct background-context
+    // handler probes stay Go-parity text. User-facing status always shows the
+    // line at the end once.
+    if ctx.has_call {
+        let search_line = cave.runtime.search_status_line(ctx)
+        if search_line != "" {
+            lines.push(search_line)
+        }
+    }
+
     let content = Vec.new<cave.types.Content>()
     content.push(cave.types.Content.Text(cave.types.text(std.text.join(lines, "\n"))))
     cave.types.ToolResult { content }

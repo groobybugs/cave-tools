@@ -492,7 +492,7 @@ func TestRenderStatus(t *testing.T) {
 	}
 	for _, variant := range variants {
 		t.Run(variant.name, func(t *testing.T) {
-			compare(t, "render_status", map[string]any{"input": variant.input, "env": variant.env}, nil)
+			compareAcceptStatusLine(t, "render_status", map[string]any{"input": variant.input, "env": variant.env}, nil)
 		})
 	}
 }

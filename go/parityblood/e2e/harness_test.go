@@ -107,14 +107,15 @@ type outcome struct {
 
 // side is one implementation's private sandbox.
 type side struct {
-	label  string
-	binary string
-	prefix []string
-	root   string
-	data   string
-	home   string
-	runDir string
-	claude string
+	label    string
+	binary   string
+	prefix   []string
+	root     string
+	data     string
+	home     string
+	runDir   string
+	claude   string
+	extraEnv map[string]string
 }
 
 // newSide creates a sandbox for one implementation and seeds fixture into root.
@@ -228,6 +229,9 @@ func (s *side) baseEnv(extra map[string]string) map[string]string {
 		"CAVE_TOOLS_STATUS_RTK": "0",
 		"CAVE_TOOLS_ERROR_LOG":  "1",
 	}
+	for key, value := range s.extraEnv {
+		merged[key] = value
+	}
 	for key, value := range extra {
 		merged[key] = value
 	}
@@ -325,6 +329,28 @@ var (
 // boundary between the two sequential runs.
 func normalizeStatusClock(text string) string {
 	return statusClockRE.ReplaceAllString(text, "updated <AGE> ago")
+}
+
+const builtinSearchStatusLine = "search: built-in search in use (rg: bgrep, fd: bfd)"
+
+// acceptBuiltinStatusLine removes exactly the one built-in search status line
+// Blood appends to status output (CLI: line + newline, MCP/JSON: escaped
+// newline + line). Zero or multiple occurrences fail.
+func acceptBuiltinStatusLine(t *testing.T, text string) string {
+	t.Helper()
+	if count := strings.Count(text, builtinSearchStatusLine); count != 1 {
+		t.Fatalf("Blood output must contain exactly one built-in search line, got %d:\n%s", count, text)
+	}
+	if i := strings.Index(text, builtinSearchStatusLine+"\n"); i >= 0 {
+		return text[:i] + text[i+len(builtinSearchStatusLine)+1:]
+	}
+	if i := strings.Index(text, "\\n"+builtinSearchStatusLine); i >= 0 {
+		return text[:i] + text[i+len(builtinSearchStatusLine)+2:]
+	}
+	if i := strings.Index(text, "\n"+builtinSearchStatusLine); i >= 0 {
+		return text[:i] + text[i+len(builtinSearchStatusLine)+1:]
+	}
+	return strings.Replace(text, builtinSearchStatusLine, "", 1)
 }
 
 // normalizeDaemonKey removes the temp-path-derived daemon socket suffix.
@@ -470,6 +496,10 @@ type cliCase struct {
 	skipTree bool
 	// normalize smooths only one of the documented nondeterministic fields.
 	normalize func(string) string
+	// candidateEnv overrides the Blood side environment for this case.
+	candidateEnv map[string]string
+	// acceptSearchLine allows exactly the one built-in status line in Blood output.
+	acceptSearchLine bool
 	// verify runs after the transcript/tree comparison for independent
 	// invariants a normalization could otherwise hide.
 	verify func(t *testing.T, ref, cand *side)
@@ -524,12 +554,18 @@ func runCLICase(t *testing.T, testCase cliCase) {
 	}
 	ref := newSide(t, "go", goBin, nil, fixture)
 	cand := newSide(t, "blood", bloodBin, nil, fixture)
+	if len(testCase.candidateEnv) > 0 {
+		cand.extraEnv = testCase.candidateEnv
+	}
 
 	beforeRoot := snapshotTree(t, ref.root, nil)
 	beforeClaude := snapshotTree(t, ref.claude, ref.normalize)
 
 	refRun := runTranscript(t, ref, testCase.steps, testCase.normalize)
 	candRun := runTranscript(t, cand, testCase.steps, testCase.normalize)
+	if testCase.acceptSearchLine {
+		candRun.text = acceptBuiltinStatusLine(t, candRun.text)
+	}
 	if refRun.text != candRun.text {
 		t.Fatalf("Go and Blood transcripts differ\n--- go ---\n%s\n--- blood ---\n%s", refRun.text, candRun.text)
 	}

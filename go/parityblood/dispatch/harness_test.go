@@ -586,6 +586,9 @@ func newPair(t *testing.T, sharedCWD string, extraProcessEnv map[string]string) 
 	bloodStartEnvMap["XDG_CACHE_HOME"] = bloodEnv.cache
 	bloodStartEnvMap["XDG_CONFIG_HOME"] = bloodEnv.config
 	bloodStartEnvMap["CAVE_PB_LOCAL_WEB_BASE"] = hLocalBase
+	// Existing parity cases compare against Go's external rg/fd order and
+	// availability; default-mode built-in cases opt out through extraProcessEnv.
+	bloodStartEnvMap["CAVE_TOOLS_SEARCH"] = "external"
 	for k, v := range extraProcessEnv {
 		bloodStartEnvMap[k] = v
 	}

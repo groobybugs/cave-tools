@@ -67,7 +67,7 @@ test "status report and ordering" {
         defer tmp.close_quiet()
         provide { std.sys.Env.Test, std.sys.Process.Test } {
             st_test_env_setup(tmp.path())?
-            let ctx = cave.runtime.background_context()
+            let ctx = cave.runtime.CallContext { has_call: true }
             for name in ["2", "10", "1", "zzz", "aaa"] {
                 cave.compression.set_budget(ctx, name, 3.0, 1.0, 1.0, .None)
             }
@@ -81,6 +81,7 @@ test "status report and ordering" {
             assert !report.is_error
             let text = st_test_text(report)
             assert text.starts_with("=== Cave Tools Status ===")
+            assert text.ends_with("\nsearch: built-in search in use (rg: bgrep, fd: bfd)")
             assert text.contains("RTK Available: Yes")
             assert text.contains("  Files tracked: 0")
             assert text.contains("  Edits:              1")

@@ -265,6 +265,13 @@ pub fn prepare_job(ctx: CallContext, input: StartJobInput) -> cave.storage.JobRe
         .None => "",
     }
     let launch_id = "${JOB_SUPERVISOR_PREFIX}${job_id}"
+    // In-process tests run inside the Blood test batch binary, which cannot
+    // dispatch the hidden worker command; they may point this seam at a fake
+    // supervisor. Production leaves it unset and re-execs the real binary.
+    let test_executable = match get_env_var(ctx, "CAVE_TOOLS_TEST_JOB_EXECUTABLE") {
+        .Some(v) => v,
+        .None => "",
+    }
     let handle = start_durable_background_command(ctx, input.command.clone(), StartDurableBackgroundOptions {
         cwd: workdir,
         shell: default_shell(ctx),
@@ -272,11 +279,12 @@ pub fn prepare_job(ctx: CallContext, input: StartJobInput) -> cave.storage.JobRe
         job_id: launch_id,
         log_path: log_path.clone(),
         result_path: result_path.clone(),
+        executable: test_executable,
     })
     let (_supervisor_code, _supervisor_signal) = BackgroundHandle.wait(mut handle)
     let worker_pid = read_launch_pid(result_path.clone())
-    if worker_pid <= 0 && handle.pid > 0 {
-        worker_pid = handle.pid
+    if worker_pid <= 0 {
+        fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: launch_pid_path(result_path.clone()) }
     }
     persist_job_identity(job_id, worker_pid)
 

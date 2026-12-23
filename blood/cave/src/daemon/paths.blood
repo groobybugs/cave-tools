@@ -154,13 +154,13 @@ fn go_logical_cwd() -> Option<str> needs { std.sys.Env, std.os.Libc } {
 }
 
 // ts_dist_dir mirrors Go tsDistDir().
-fn ts_dist_dir() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys } fails { DaemonError } {
+fn ts_dist_dir() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Fs } fails { DaemonError } {
     let hinted = std.sys.Env.var(DIST_DIR_ENV) ?? ""
     if hinted != "" && is_directory(hinted) {
         return hinted
     }
     let starts: Vec<str> = Vec.new()
-    match (try std.os.self_path()) {
+    match cave.runtime.self_exe_path(cave.runtime.SelfExeMode.Original) {
         .Ok(exe) => starts.push(posix_dir(exe)),
         .Err(_) => (),
     }
@@ -203,7 +203,7 @@ fn format_mtime_ms(ts: std.os.Timespec) -> str {
 }
 
 // BuildID returns the 16-hex-character fingerprint of package version and .js files.
-pub fn build_id() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } fails { DaemonError } {
+pub fn build_id() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
     let dist = ts_dist_dir()?
     let h = std.crypto.Sha256.new()
     let pkg_path = posix_join2(posix_dir(dist), "package.json")
@@ -283,7 +283,7 @@ fn claude_config_dir() -> str needs { std.sys.Env } {
 }
 
 // DaemonKey returns the 12-hex-character key covering build, data dir and config dir.
-pub fn daemon_key() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } fails { DaemonError } {
+pub fn daemon_key() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
     let build = build_id()?
     let data = cave.storage.cave_tools_data_dir()
     let cfg = claude_config_dir()
@@ -294,7 +294,7 @@ pub fn daemon_key() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.
     hex[0..12].clone()
 }
 
-fn key_or_default(key: Option<str>) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } fails { DaemonError } {
+fn key_or_default(key: Option<str>) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
     match key {
         .Some(k) => k.clone(),
         .None => daemon_key()?,
@@ -302,7 +302,7 @@ fn key_or_default(key: Option<str>) -> str needs { std.sys.Env, std.os.Libc, std
 }
 
 // SocketDir returns the directory holding the daemon socket.
-pub fn socket_dir(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } fails { DaemonError } {
+pub fn socket_dir(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
     let k = key_or_default(key)?
     let runtime = cave.jsre.trim(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "")
     let preferred = if runtime != "" {
@@ -377,7 +377,7 @@ fn chmod_dir_mode(path: str, mode: u32) -> Result<(), DaemonError> needs { cave.
 }
 
 // EnsureSocketDir creates the socket dir 0700 and refuses one we do not own or that is a symlink.
-pub fn ensure_socket_dir(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } fails { DaemonError } {
+pub fn ensure_socket_dir(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
     let dir = socket_dir(key)?
     match go_mkdir_all(dir) {
         .Some(merr) => fail DaemonError { message: merr },
@@ -407,14 +407,14 @@ pub fn ensure_socket_dir(key: Option<str> = .None) -> str needs { std.sys.Env, s
 }
 
 // SocketPath returns the unix socket path.
-pub fn socket_path(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } fails { DaemonError } {
+pub fn socket_path(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
     let k = key_or_default(key)?
     let dir = socket_dir(.Some(k.clone()))?
     posix_join2(dir, "daemon-${k}.sock")
 }
 
 // LockPath returns the spawn-lock path next to the socket.
-pub fn lock_path(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } fails { DaemonError } {
+pub fn lock_path(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
     let k = key_or_default(key)?
     let dir = socket_dir(.Some(k.clone()))?
     posix_join2(dir, "daemon-${k}.lock")
@@ -426,7 +426,7 @@ pub fn daemon_log_path() -> str needs { std.sys.Env } {
 }
 
 // CLIEntryPath returns the compiled TS CLI entry point path.
-pub fn cli_entry_path() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys } fails { DaemonError } {
+pub fn cli_entry_path() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Fs } fails { DaemonError } {
     let dist = ts_dist_dir()?
     posix_join2(dist, "cli.js")
 }

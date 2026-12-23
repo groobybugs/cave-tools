@@ -4,16 +4,6 @@ pub const VERSION: str = "0.7.0"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.os.Libc, std.sys.Poll } {
     provide { cave.runtime.Posix, std.tasks.PoolTasks, std.sys.Signals.Live } {
-        let code: u8 = cave.cli.process_main_with(VERSION)
-        let argv = std.os.args()
-        if code == 0u8 && argv.len() > 0u64 && argv[0] == "status" {
-            let emit_only = for i in 1u64..argv.len() {
-                if argv[i] == "--emit-statusline" { break true }
-            } else { false }
-            if !emit_only && (std.sys.Env.var("CAVE_TOOLS_SEARCH") ?? "") != "external" {
-                cave.cli.write_stdout("search: built-in search in use (rg: bgrep, fd: bfd)\n")
-            }
-        }
-        code
+        cave.cli.process_main_with(VERSION)
     }
 }

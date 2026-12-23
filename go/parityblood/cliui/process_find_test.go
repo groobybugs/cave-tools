@@ -17,7 +17,7 @@ func TestProcessFindKeepsFinderOrder(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "fd"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	extra := map[string]string{"PATH": bin + string(os.PathListSeparator) + os.Getenv("PATH")}
+	extra := map[string]string{"PATH": bin + string(os.PathListSeparator) + os.Getenv("PATH"), "CAVE_TOOLS_SEARCH": "external"}
 	work := t.TempDir()
 	compareProcess(t, []string{"find", "*.txt", work}, nil, extra, func(goSide, bloodSide *processSandbox) {
 		got := bloodCLI(t, bloodSide, []string{"find", "*.txt", work}, nil, extra, 0)

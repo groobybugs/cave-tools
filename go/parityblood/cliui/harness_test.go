@@ -411,6 +411,24 @@ func canonical(t *testing.T, raw json.RawMessage) any {
 }
 
 // normalize replaces every occurrence of each path with its placeholder.
+const builtinSearchStatusLine = "search: built-in search in use (rg: bgrep, fd: bfd)"
+
+// acceptBuiltinStatusLine removes exactly the one built-in status line Blood
+// appends to status output; zero or multiple occurrences fail.
+func acceptBuiltinStatusLine(t *testing.T, text string) string {
+	t.Helper()
+	if count := strings.Count(text, builtinSearchStatusLine); count != 1 {
+		t.Fatalf("Blood output must contain exactly one built-in search line, got %d:\n%s", count, text)
+	}
+	if i := strings.Index(text, builtinSearchStatusLine+"\n"); i >= 0 {
+		return text[:i] + text[i+len(builtinSearchStatusLine)+1:]
+	}
+	if i := strings.Index(text, "\n"+builtinSearchStatusLine); i >= 0 {
+		return text[:i] + text[i+len(builtinSearchStatusLine)+1:]
+	}
+	return strings.Replace(text, builtinSearchStatusLine, "", 1)
+}
+
 func normalize(value any, replacements map[string]string) any {
 	switch v := value.(type) {
 	case string:
@@ -468,6 +486,40 @@ func compare(t *testing.T, fn string, args map[string]any, replacements map[stri
 	gotGo := normalize(canonical(t, goResp.Result), replacements)
 	gotBlood := normalize(canonical(t, bloodResp.Result), replacements)
 	encodedGo, _ := json.Marshal(gotGo)
+	encodedBlood, _ := json.Marshal(gotBlood)
+	if !bytes.Equal(encodedGo, encodedBlood) {
+		t.Fatalf("%s differs (args %v):\n go:    %s\n blood: %s", fn, args, encodedGo, encodedBlood)
+	}
+}
+
+// compareAcceptStatusLine compares a status renderer result against Go after
+// accepting exactly the one built-in status line Blood adds.
+func compareAcceptStatusLine(t *testing.T, fn string, args map[string]any, replacements map[string]string) {
+	t.Helper()
+	payload := map[string]any{"fn": fn, "args": args}
+	goResp, err := sharedGo.call(payload)
+	if err != nil {
+		t.Fatalf("%s go: %v", fn, err)
+	}
+	bloodResp, err := sharedBlood.call(payload)
+	if err != nil {
+		t.Fatalf("%s blood: %v", fn, err)
+	}
+	if goResp.OK != bloodResp.OK || goResp.Error != bloodResp.Error {
+		t.Fatalf("%s envelope differs:\n go:    ok=%v err=%q\n blood: ok=%v err=%q", fn, goResp.OK, goResp.Error, bloodResp.OK, bloodResp.Error)
+	}
+	if !goResp.OK {
+		return
+	}
+	gotGo := normalize(canonical(t, goResp.Result), replacements)
+	gotBlood := normalize(canonical(t, bloodResp.Result), replacements)
+	goStr, goOK := gotGo.(string)
+	bloodStr, bloodOK := gotBlood.(string)
+	if !goOK || !bloodOK {
+		t.Fatalf("%s status result is not a string: go=%T blood=%T", fn, gotGo, gotBlood)
+	}
+	gotBlood = acceptBuiltinStatusLine(t, bloodStr)
+	encodedGo, _ := json.Marshal(goStr)
 	encodedBlood, _ := json.Marshal(gotBlood)
 	if !bytes.Equal(encodedGo, encodedBlood) {
 		t.Fatalf("%s differs (args %v):\n go:    %s\n blood: %s", fn, args, encodedGo, encodedBlood)

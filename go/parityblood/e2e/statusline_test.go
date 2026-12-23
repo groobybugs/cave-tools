@@ -88,7 +88,12 @@ func TestStatuslineLegacyStatsDifferential(t *testing.T) {
 			} {
 				want := ref.run(t, args, "", env)
 				got := cand.run(t, args, "", env)
-				if normalizeStatusOut(cand, got.stdout) != normalizeStatusOut(ref, want.stdout) ||
+				wantOut := normalizeStatusOut(ref, want.stdout)
+				gotOut := normalizeStatusOut(cand, got.stdout)
+				if len(args) == 1 || (len(args) == 2 && args[1] == "--verbose") {
+					gotOut = acceptBuiltinStatusLine(t, gotOut)
+				}
+				if gotOut != wantOut ||
 					normalizeStatusOut(cand, got.stderr) != normalizeStatusOut(ref, want.stderr) ||
 					got.code != want.code {
 					t.Fatalf("%v differs\n go: %+v\n blood: %+v", args, want, got)
@@ -123,7 +128,9 @@ func TestStatuslineLegacyStatsDifferential(t *testing.T) {
 			}
 			handshake(t, pair)
 			call := callFrame(2, "cave__status", map[string]any{}, nil)
-			exchangeBoth(t, pair, call, normalizeStatusClock)
+			exchangeBothWithCand(t, pair, call, normalizeStatusClock, func(text string) string {
+				return acceptBuiltinStatusLine(t, text)
+			})
 			if err := pair.ref.stop(t, 5*time.Second); err != nil {
 				t.Fatalf("stop go MCP: %v", err)
 			}
@@ -168,7 +175,8 @@ func TestStatuslineSymlinkRefusal(t *testing.T) {
 				args: []string{"status"},
 				env:  map[string]string{"CAVE_TOOLS_ASCII": "1"},
 			}},
-			normalize: normalizeStatusClock,
+			normalize:        normalizeStatusClock,
+			acceptSearchLine: true,
 		})
 	})
 }

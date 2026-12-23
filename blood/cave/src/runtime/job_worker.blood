@@ -41,12 +41,7 @@ pub fn run_job_worker(args: Vec<str>) -> i64 needs { Posix, std.sys.Fs, std.sys.
 // worker pid for prepare_job, and exits so the long-lived caller never owns an
 // unreaped worker child.
 priv fn spawn_detached_worker(job_id: str, log_path: str, result_path: str, shell: str, command: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let exe_res: std.Result<str, std.sys.IoError> = try {
-        std.Result<str, std.sys.IoError>.Ok(std.sys.Process.self_path()?)
-    } catch {
-        e => std.Result<str, std.sys.IoError>.Err(e),
-    }
-    let exe = match exe_res {
+    let exe = match self_exe_path(SelfExeMode.Reexec) {
         .Ok(p) => p,
         .Err(_) => return 1,
     }

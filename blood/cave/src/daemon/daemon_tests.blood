@@ -197,7 +197,7 @@ fn dt_call_ok(c: DaemonClient, tool: str, args: std.json.Value, callcc: cave.run
     c.call(bg, tool, args, callcc) ?? dt_unsent_outcome()
 }
 
-fn dt_paths_and_build_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } {
+fn dt_paths_and_build_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } {
     let bid = build_id() ?? ""
     if bid.len() != 16u64 || !dt_is_hex_lower(bid) {
         return false
@@ -251,7 +251,7 @@ test "daemon paths build id and socket naming" {
     }
 }
 
-fn dt_fallback_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } {
+fn dt_fallback_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix, std.sys.Process} {
     let sd_ws = socket_dir(.Some("abc")) ?? ""
     let long_key = std.text.repeat("k", 140u64)
     let fb = socket_dir(.Some(long_key)) ?? ""
@@ -293,7 +293,7 @@ test "daemon socket dir tmp fallback and utf16 length" {
     }
 }
 
-fn dt_ensure_dir_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } {
+fn dt_ensure_dir_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix, std.sys.Process} {
     let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     let d = ensure_socket_dir(.Some("k")) ?? ""
     if d != "${rt}/cave-tools" || dt_perm_of(d) != 448i64 {
@@ -421,7 +421,7 @@ test "daemon enabled codec and float helpers" {
     }
 }
 
-fn dt_locks_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix, std.sys.Clock } {
+fn dt_locks_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix, std.sys.Clock, std.sys.Process} {
     let key = "lockunit"
     let _ = ensure_socket_dir(.Some(key.clone())) ?? ""
     let lp = lock_path(.Some(key.clone())) ?? ""
@@ -1564,7 +1564,7 @@ fn dt_crosstalk_once(sp: str, round: i64) -> bool needs { std.os.Libc } {
     ok
 }
 
-fn dt_crosstalk_run() -> bool needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix } {
+fn dt_crosstalk_run() -> bool needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Fs, cave.runtime.Posix, std.sys.Process} {
     let sp = socket_path() ?? ""
     let ok = true
     for round in 0..3i64 {
@@ -1712,7 +1712,7 @@ test "daemon round trip latency sequential and 16 parallel" {
 
 // Point 3 (burst): 200 pipelined calls from one client. The main loop must not
 // sleep in poll while calls are still queued (it takes at most 64 per turn).
-fn dt_burst_run() -> bool needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, cave.runtime.Posix } {
+fn dt_burst_run() -> bool needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, cave.runtime.Posix, std.sys.Process} {
     let sp = socket_path() ?? ""
     let ok = false
     match dial_daemon(sp, 1000i64) {
@@ -1776,7 +1776,7 @@ fn dt_set_i64_cell(cell: std.sync.Shared<std.sync.Mutex<i64>>, value: i64) {
     cell.with_mutex(|mut v: i64| { v = value })
 }
 
-fn dt_slow_reader_cpu_run() -> i64 needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, cave.runtime.Posix } {
+fn dt_slow_reader_cpu_run() -> i64 needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, cave.runtime.Posix, std.sys.Process} {
     let sp = socket_path() ?? ""
     let used = -1i64
     match dial_daemon(sp, 1000i64) {

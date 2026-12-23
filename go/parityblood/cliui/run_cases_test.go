@@ -289,11 +289,15 @@ func TestRunBins(t *testing.T) {
 			}
 		}
 	}
-	goResp, err := sharedGo.call(map[string]any{"fn": "bins_run", "args": map[string]any{"fixture": map[string]any{"env": a.env(nil)}}})
+	envA := a.env(nil)
+	envA["CAVE_TOOLS_SEARCH"] = "external"
+	envB := b.env(nil)
+	envB["CAVE_TOOLS_SEARCH"] = "external"
+	goResp, err := sharedGo.call(map[string]any{"fn": "bins_run", "args": map[string]any{"fixture": map[string]any{"env": envA}}})
 	if err != nil {
 		t.Fatalf("go: %v", err)
 	}
-	bloodResp, err := sharedBlood.call(map[string]any{"fn": "bins_run", "args": map[string]any{"fixture": map[string]any{"env": b.env(nil)}}})
+	bloodResp, err := sharedBlood.call(map[string]any{"fn": "bins_run", "args": map[string]any{"fixture": map[string]any{"env": envB}}})
 	if err != nil {
 		t.Fatalf("blood: %v", err)
 	}
