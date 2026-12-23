@@ -40,7 +40,7 @@ test "process signal table and default shell" {
 }
 
 test "process run_command capture, caps, env, timeout, errors" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, CancelState.Live } {
         let dir = std.r#test.TempDir.with_prefix("rt-proc")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()

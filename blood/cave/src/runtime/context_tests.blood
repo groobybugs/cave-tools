@@ -40,7 +40,7 @@ test "context env from environ, cached env, basic getters" {
 }
 
 test "context run_with_context nested isolation and flags" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, CancelState.Live } {
         let base = rt_background_context_impl()
         let first = CallContext { session_id: "a", cwd: "/a", client_id: "a" }
         let second = CallContext { session_id: "b", cwd: "/b", client_id: "b" }

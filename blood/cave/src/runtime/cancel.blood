@@ -1,0 +1,214 @@
+namespace cave.runtime
+
+// Live cancellation state shared by CallContext copies.
+//
+// Blood CallContext is copied and cloned freely, and linear handles (Shared,
+// CancelSource) cannot be stored in a cloneable struct. Cancellation therefore
+// lives in a shareable service keyed by a plain str token copied with the
+// context. Every task/context with the same token observes the same WaitFlag.
+//
+// A key is created with new_cancel() or register_cancel_key(exported key, e.g.
+// an MCP request flag key). CancelHandle is a cheap copyable controller for that
+// key. Callers release the state with CancelHandle.close or release_cancel once
+// the call ends; all operations remain safe (no-ops) afterwards.
+
+priv struct CancelTable {
+    entries: Map<str, std.sync.WaitFlag>,
+    next: u64,
+}
+
+pub shareable service CancelState {
+    fn create() -> str
+    fn register(key: str) -> bool
+    fn cancel(key: str) -> bool
+    fn is_cancelled(key: str) -> bool
+    fn exists(key: str) -> bool
+    fn release(key: str) -> bool
+    fn count() -> u64
+}
+
+priv fn cx_next_key(mut t: CancelTable) -> str {
+    let done = false
+    let key = ""
+    while !done {
+        let n = t.next
+        t.next += 1u64
+        let candidate = "runtime-cancel-${n}"
+        if !t.entries.contains(candidate.clone()) {
+            key = candidate
+            done = true
+        }
+    }
+    key
+}
+
+pub layer CancelState.Live(): CancelState {
+    let cell: std.sync.Shared<std.sync.Mutex<CancelTable>> =
+        std.sync.Shared.new_mutex<CancelTable>(CancelTable {
+            entries: Map.new<str, std.sync.WaitFlag>(),
+            next: 1u64,
+        })
+    fn create() -> str {
+        std.sync.Shared.with_mutex(cell) { mut t =>
+            let key = cx_next_key(mut t)
+            t.entries.insert(key.clone(), std.sync.WaitFlag.new())
+            key
+        }
+    }
+    fn register(key: str) -> bool {
+        if key == "" {
+            return false
+        }
+        std.sync.Shared.with_mutex(cell) { mut t =>
+            if t.entries.contains(key.clone()) {
+                return false
+            }
+            t.entries.insert(key.clone(), std.sync.WaitFlag.new())
+            true
+        }
+    }
+    fn cancel(key: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut t =>
+            match t.entries.get_view(key) {
+                .Some(flag) => {
+                    flag.notify_all()
+                    true
+                },
+                .None => false,
+            }
+        }
+    }
+    fn is_cancelled(key: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut t =>
+            match t.entries.get_view(key) {
+                .Some(flag) => flag.is_set(),
+                .None => false,
+            }
+        }
+    }
+    fn exists(key: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut t => t.entries.contains(key.clone()) }
+    }
+    fn release(key: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut t =>
+            let removed = t.entries.remove(key.clone())
+            match removed {
+                .Some(_) => true,
+                .None => false,
+            }
+        }
+    }
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex(cell) { mut t => t.entries.len() }
+    }
+}
+
+pub struct CancelHandle {
+    pub key: str = "",
+}
+
+pub fn new_cancel() -> CancelHandle needs { CancelState } {
+    CancelHandle { key: CancelState.create() }
+}
+
+pub fn cancel_handle(key: str) -> CancelHandle {
+    CancelHandle { key: key.clone() }
+}
+
+pub fn register_cancel_key(key: str) -> bool needs { CancelState } {
+    CancelState.register(key)
+}
+
+pub fn cancel_key(key: str) -> bool needs { CancelState } {
+    CancelState.cancel(key)
+}
+
+pub fn is_cancelled_key(key: str) -> bool needs { CancelState } {
+    CancelState.is_cancelled(key)
+}
+
+pub fn release_cancel_key(key: str) -> bool needs { CancelState } {
+    CancelState.release(key)
+}
+
+pub fn cancel_state_count() -> u64 needs { CancelState } {
+    CancelState.count()
+}
+
+pub fn CancelHandle.cancel(h: CancelHandle) -> bool needs { CancelState } {
+    CancelState.cancel(h.key)
+}
+
+pub fn CancelHandle.is_cancelled(h: CancelHandle) -> bool needs { CancelState } {
+    CancelState.is_cancelled(h.key)
+}
+
+pub fn CancelHandle.close(h: CancelHandle) -> bool needs { CancelState } {
+    CancelState.release(h.key)
+}
+
+pub fn CancelHandle.attach(h: CancelHandle, ctx: CallContext) -> CallContext {
+    let out = ctx.clone()
+    out.cancel_key = h.key.clone()
+    out
+}
+
+pub fn release_cancel(ctx: CallContext) -> bool needs { CancelState } {
+    if ctx.cancel_key != "" {
+        CancelState.release(ctx.cancel_key)
+    } else {
+        false
+    }
+}
+
+pub const CANCEL_POLL_NS: u64 = 5000000u64
+
+priv fn cx_deadline_after(now: u64, ns: u64) -> u64 {
+    if now > 18446744073709551615u64 - ns {
+        18446744073709551615u64
+    } else {
+        now + ns
+    }
+}
+
+// Sleep until ns nanoseconds elapse or the context is cancelled. Returns true
+// when cancellation was observed (already cancelled or woke early), false on a
+// full timeout. Contexts without a live cancellation state sleep the full time.
+pub fn wait_cancel_ns(ctx: CallContext, ns: u64) -> bool needs { CancelState, std.sys.Clock } {
+    if ns == 0u64 {
+        return is_cancelled(ctx)
+    }
+    if is_cancelled(ctx) {
+        return true
+    }
+    let has_state = ctx.cancel_key != "" && CancelState.exists(ctx.cancel_key)
+    if !has_state {
+        std.time.sleep(std.time.nanos(ns))
+        return is_cancelled(ctx)
+    }
+    let deadline = cx_deadline_after(std.sys.Clock.now(), ns)
+    loop {
+        if is_cancelled(ctx) {
+            return true
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break
+        }
+        let mut_slice = deadline - now
+        if mut_slice > CANCEL_POLL_NS {
+            mut_slice = CANCEL_POLL_NS
+        }
+        std.time.sleep(std.time.nanos(mut_slice))
+    }
+    is_cancelled(ctx)
+}
+
+pub fn wait_cancel_ms(ctx: CallContext, ms: i64) -> bool needs { CancelState, std.sys.Clock } {
+    if ms <= 0i64 {
+        return is_cancelled(ctx)
+    }
+    let max_ms = 9223372036854775807i64 / 1000000i64
+    let capped = if ms > max_ms { max_ms } else { ms }
+    wait_cancel_ns(ctx, (capped * 1000000i64).to_u64())
+}
