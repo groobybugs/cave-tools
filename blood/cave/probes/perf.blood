@@ -1,0 +1,41 @@
+namespace perf_probe
+
+pub fn main() -> u8 needs {
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.storage.StorageState,
+    cave.runtime.ReadRegistry,
+    cave.runtime.FileMutation,
+    cave.tools.bash.BashRegex,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+} {
+    provide {
+        cave.compression.State.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.StructuredState.Live,
+        cave.compression.Snapshots.Live,
+        cave.storage.StorageState.Live,
+        cave.runtime.ReadRegistry.Live,
+        cave.runtime.FileMutation.Live,
+        cave.tools.bash.BashRegex.Live,
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.SystemStdio,
+    } {
+        return cave.perf.probe_main()
+    }
+}

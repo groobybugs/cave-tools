@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -364,5 +365,41 @@ func TestDeterministicParity(t *testing.T) {
 				},
 			})
 		})
+	}
+}
+
+// Known difference: when a chunk replaces the last blank line and the next one
+// only adds lines, Go applies the second one first and then overwrites part of
+// it, so an added line is lost without an error. Blood keeps every line.
+func TestAppendAfterLastBlankLineKeepsEveryLine(t *testing.T) {
+	probe := startProbe(t)
+	goDir, bloodDir := t.TempDir(), t.TempDir()
+	const before = "a\nb\n\n"
+	const patch = "*** Begin Patch\n*** Update File: ov.txt\n@@\n-b\n-\n+B\n+C\n@@\n+tail1\n+tail2\n*** End Patch"
+	spec := caseSpec{Name: "overlap", Tool: "apply_patch", Args: map[string]any{"patchText": patch}}
+	for _, dir := range []string{goDir, bloodDir} {
+		applyFixtures(t, dir, []fixture{fileFixture("ov.txt", before)})
+	}
+	if _, err := runGo(t, goDir, spec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := probe.call(t, "handle", map[string]any{
+		"tool": spec.Tool,
+		"ctx":  map[string]any{"cwd": bloodDir, "env": map[string]string{}, "session_id": "mutate-overlap", "client_id": "local", "has_call": true},
+		"args": spec.Args,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct{ dir, content string }{
+		{goDir, "a\nB\nC\ntail2\n"},
+		{bloodDir, "a\nB\nC\ntail1\ntail2\n"},
+	} {
+		got, err := os.ReadFile(filepath.Join(want.dir, "ov.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want.content {
+			t.Fatalf("%s: got %q want %q", want.dir, got, want.content)
+		}
 	}
 }

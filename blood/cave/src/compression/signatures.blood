@@ -23,10 +23,16 @@ pub struct Signature {
     pub indent: i64 = 0
 }
 
-// signaturePattern pairs a declaration kind with its line regex.
+// signaturePattern pairs a declaration kind with its compiled Pike matcher.
 priv struct SignaturePattern {
     kind: str = ""
-    re: cave.jsre.Regexp
+    pike: regex.Pike
+    num_subexp: u64 = 0
+}
+
+priv struct SigCompiled {
+    pike: regex.Pike
+    num_subexp: u64 = 0
 }
 
 // SignatureRegexes holds the compiled declaration patterns once.
@@ -52,8 +58,41 @@ priv const SIG_RUST_TYPE: str = r#"^(\s*)(pub\s+)?type\s+(\w+)"#
 priv const SIG_RUST_IMPL: str = r#"^(\s*)impl\s+(?:(\w+)\s+for\s+)?(\w+)"#
 priv const SIG_RUST_CONST: str = r#"^(\s*)(pub\s+)?(const|static)\s+(\w+)(?:\s*:\s*([^=]+))?\s*="#
 
+priv fn sig_compile_trap() -> SigCompiled {
+    assert false
+}
+
+priv fn compile_signature_pattern(source: str) -> SigCompiled {
+    let translated = try {
+        cave.jsre.translate(source, "")?
+    } catch {
+        cave.jsre.Error { .. } => return sig_compile_trap(),
+    }
+    let norm = try {
+        cave.jsre.normalize_re2_for_blood(translated)?
+    } catch {
+        cave.jsre.Error { .. } => return sig_compile_trap(),
+    }
+    let parsed = try {
+        regex.parse_runtime(norm.pattern)?
+    } catch {
+        regex.Refused { .. } => return sig_compile_trap(),
+    }
+    let pike = try {
+        regex.pike_from_parsed(parsed)?
+    } catch {
+        regex.Refused { .. } => return sig_compile_trap(),
+    }
+    SigCompiled { pike: pike, num_subexp: norm.num_subexp }
+}
+
 priv fn signature_pattern(kind: str, source: str) -> SignaturePattern {
-    SignaturePattern { kind: kind.clone(), re: cave.jsre.must_compile(source, "") }
+    let compiled = compile_signature_pattern(source)
+    SignaturePattern {
+        kind: kind.clone(),
+        pike: compiled.pike,
+        num_subexp: compiled.num_subexp,
+    }
 }
 
 priv fn signature_regexes() -> SignatureRegexes {
@@ -83,55 +122,257 @@ priv fn signature_regexes() -> SignatureRegexes {
     }
 }
 
+// sig_space_width returns the UTF-8 width of one JavaScript whitespace scalar
+// at byte index pos, or 0 when the byte there does not start whitespace.
+priv fn sig_space_width(b: [u8], pos: u64, end: u64) -> u64 {
+    let b0 = b[pos]
+    if b0 < 128u8 {
+        if b0 == 32u8 || (b0 >= 9u8 && b0 <= 13u8) {
+            return 1u64
+        }
+        return 0u64
+    }
+    if b0 == 0xC2u8 && pos + 1u64 < end && b[pos + 1u64] == 0xA0u8 {
+        return 2u64
+    }
+    if b0 == 0xE1u8 && pos + 2u64 < end && b[pos + 1u64] == 0x9Au8 && b[pos + 2u64] == 0x80u8 {
+        return 3u64
+    }
+    if b0 == 0xE2u8 && pos + 2u64 < end {
+        let b1 = b[pos + 1u64]
+        let b2 = b[pos + 2u64]
+        if b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8Au8) || b2 == 0xA8u8 || b2 == 0xA9u8 || b2 == 0xAFu8) {
+            return 3u64
+        }
+        if b1 == 0x81u8 && b2 == 0x9Fu8 {
+            return 3u64
+        }
+    }
+    if b0 == 0xE3u8 && pos + 2u64 < end && b[pos + 1u64] == 0x80u8 && b[pos + 2u64] == 0x80u8 {
+        return 3u64
+    }
+    if b0 == 0xEFu8 && pos + 2u64 < end && b[pos + 1u64] == 0xBBu8 && b[pos + 2u64] == 0xBFu8 {
+        return 3u64
+    }
+    0u64
+}
+
+priv fn sig_skip_space(b: [u8], start: u64, end: u64) -> u64 {
+    let p = start
+    while p < end {
+        let w = sig_space_width(b, p, end)
+        if w == 0u64 {
+            break
+        }
+        p += w
+    }
+    p
+}
+
+priv fn sig_token_at(b: [u8], pos: u64, end: u64, token: str) -> bool {
+    let tb: [u8] = token
+    let n = tb.len()
+    if pos + n > end {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if b[pos + i] != tb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sig_has_arrow(b: [u8], from: u64, end: u64) -> bool {
+    let arrow: [u8] = "=>"
+    std.bytes.find(b, from, end, arrow) < end
+}
+
+// sig_ts_candidates returns a bitmask of TS patterns that can start at this
+// line. The keyword prefixes are disjoint; the regex still validates the rest.
+priv fn sig_ts_candidates(b: [u8], start: u64, end: u64) -> u64 {
+    let mut_p = sig_skip_space(b, start, end)
+    if mut_p >= end {
+        return 0u64
+    }
+    if sig_token_at(b, mut_p, end, "export") {
+        let q = mut_p + 6u64
+        if q >= end {
+            return 0u64
+        }
+        let w = sig_space_width(b, q, end)
+        if w == 0u64 {
+            return 0u64
+        }
+        mut_p = sig_skip_space(b, q + w, end)
+        if mut_p >= end {
+            return 0u64
+        }
+    }
+    if sig_token_at(b, mut_p, end, "async") {
+        return 1u64 << 0
+    }
+    if sig_token_at(b, mut_p, end, "abstract") {
+        return 1u64 << 1
+    }
+    if sig_token_at(b, mut_p, end, "function") {
+        return 1u64 << 0
+    }
+    if sig_token_at(b, mut_p, end, "class") {
+        return 1u64 << 1
+    }
+    if sig_token_at(b, mut_p, end, "interface") {
+        return 1u64 << 2
+    }
+    if sig_token_at(b, mut_p, end, "type") {
+        return 1u64 << 3
+    }
+    if sig_token_at(b, mut_p, end, "enum") {
+        return 1u64 << 4
+    }
+    if sig_token_at(b, mut_p, end, "const") || sig_token_at(b, mut_p, end, "let") || sig_token_at(b, mut_p, end, "var") {
+        if sig_has_arrow(b, mut_p, end) {
+            return (1u64 << 5) | (1u64 << 6)
+        }
+        return 1u64 << 6
+    }
+    0u64
+}
+
+// sig_rust_candidates is the Rust counterpart of sig_ts_candidates.
+priv fn sig_rust_candidates(b: [u8], start: u64, end: u64) -> u64 {
+    let mut_p = sig_skip_space(b, start, end)
+    if mut_p >= end {
+        return 0u64
+    }
+    if sig_token_at(b, mut_p, end, "pub") {
+        let q = mut_p + 3u64
+        if q >= end {
+            return 0u64
+        }
+        let w = sig_space_width(b, q, end)
+        if w == 0u64 {
+            return 0u64
+        }
+        mut_p = sig_skip_space(b, q + w, end)
+        if mut_p >= end {
+            return 0u64
+        }
+    }
+    if sig_token_at(b, mut_p, end, "async") {
+        return 1u64 << 0
+    }
+    if sig_token_at(b, mut_p, end, "fn") {
+        return 1u64 << 0
+    }
+    if sig_token_at(b, mut_p, end, "struct") {
+        return 1u64 << 1
+    }
+    if sig_token_at(b, mut_p, end, "enum") {
+        return 1u64 << 2
+    }
+    if sig_token_at(b, mut_p, end, "trait") {
+        return 1u64 << 3
+    }
+    if sig_token_at(b, mut_p, end, "type") {
+        return 1u64 << 4
+    }
+    if sig_token_at(b, mut_p, end, "impl") {
+        return 1u64 << 5
+    }
+    if sig_token_at(b, mut_p, end, "const") || sig_token_at(b, mut_p, end, "static") {
+        return 1u64 << 6
+    }
+    0u64
+}
+
+priv fn sig_group(content: str, line_start: u64, cap: regex.Captures, g: u64) -> str {
+    match cap.group(g) {
+        .Some((lo, hi)) => content[line_start + lo..line_start + hi].clone(),
+        .None => "",
+    }
+}
+
 // extractTsSignatures scans TS/JS lines in order.
 // port of go/internal/compression/signatures.go:extractTsSignatures
 priv fn extract_ts_signatures(content: str, patterns: [SignaturePattern]) -> Vec<Signature> {
     let sigs: Vec<Signature> = Vec.new<Signature>()
-    for line in content.split("\n") {
-        for pattern in patterns {
-            let cap = cave.jsre.find_string_submatch(pattern.re, line)
-            if cap.len() == 0 {
-                continue
-            }
-            let indent = cave.runtime.utf16_length(cap[1])
-            let is_exported = cap[2] != ""
-            let is_arrow: bool = pattern.kind == SigFn &&
-                (cap[3] == "const" || cap[3] == "let" || cap[3] == "var")
-            let is_async: bool = cave.jsre.trim(cap[3]) == "async"
-            if is_arrow {
-                is_async = cave.jsre.trim(cap[5]) == "async"
-            }
+    let works: Vec<regex.PikeWork> = Vec.with_capacity<regex.PikeWork>(patterns.len())
+    let wi: u64 = 0
+    while wi < patterns.len() {
+        works.push(patterns[wi].pike.work())
+        wi += 1u64
+    }
+    let b: [u8] = content
+    let n = b.len()
+    let pos: u64 = 0
+    while true {
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        let line_end = if nl < n { nl } else { n }
+        if line_end > pos {
+            let candidates = sig_ts_candidates(b, pos, line_end)
+            if candidates != 0u64 {
+                let lb: [u8] = b[pos..line_end]
+                let pi: u64 = 0
+                while pi < patterns.len() {
+                    if (candidates & (1u64 << pi)) == 0u64 {
+                        pi += 1u64
+                        continue
+                    }
+                    let pattern = patterns[pi]
+                    let cap_opt = regex.captures_bytes(pattern.pike, mut works[pi], lb, 0u64)
+                    let .Some(cap) = cap_opt else {
+                        pi += 1u64
+                        continue
+                    }
+                    let indent = cave.runtime.utf16_length(sig_group(content, pos, cap, 1u64))
+                    let is_exported = sig_group(content, pos, cap, 2u64) != ""
+                    let g3 = sig_group(content, pos, cap, 3u64)
+                    let is_arrow: bool = pattern.kind == SigFn &&
+                        (g3 == "const" || g3 == "let" || g3 == "var")
+                    let is_async: bool = cave.jsre.trim(g3) == "async"
+                    if is_arrow {
+                        is_async = cave.jsre.trim(sig_group(content, pos, cap, 5u64)) == "async"
+                    }
 
-            let name = ""
-            let params = ""
-            let return_type = ""
+                    let name = ""
+                    let params = ""
+                    let return_type = ""
 
-            if pattern.kind == SigFn && !is_arrow {
-                name = cap[4].clone()
-                params = cap[5].clone()
-                return_type = cave.jsre.trim(cap[6])
-            } else if pattern.kind == SigFn {
-                name = cap[4].clone()
-                params = cap[6].clone()
-                return_type = cave.jsre.trim(cap[7])
-            } else if pattern.kind == SigConst {
-                name = cap[4].clone()
-                return_type = cave.jsre.trim(cap[5])
-            } else {
-                name = cap[cap.len() - 1u64].clone()
+                    if pattern.kind == SigFn && !is_arrow {
+                        name = sig_group(content, pos, cap, 4u64)
+                        params = sig_group(content, pos, cap, 5u64)
+                        return_type = cave.jsre.trim(sig_group(content, pos, cap, 6u64))
+                    } else if pattern.kind == SigFn {
+                        name = sig_group(content, pos, cap, 4u64)
+                        params = sig_group(content, pos, cap, 6u64)
+                        return_type = cave.jsre.trim(sig_group(content, pos, cap, 7u64))
+                    } else if pattern.kind == SigConst {
+                        name = sig_group(content, pos, cap, 4u64)
+                        return_type = cave.jsre.trim(sig_group(content, pos, cap, 5u64))
+                    } else {
+                        name = sig_group(content, pos, cap, pattern.num_subexp)
+                    }
+
+                    sigs.push(Signature {
+                        kind: pattern.kind.clone(),
+                        name: cave.jsre.trim(name),
+                        params: cave.jsre.trim(params),
+                        return_type: cave.jsre.trim(return_type),
+                        is_async: is_async,
+                        is_exported: is_exported,
+                        indent: indent,
+                    })
+                    break
+                }
             }
-
-            sigs.push(Signature {
-                kind: pattern.kind.clone(),
-                name: cave.jsre.trim(name),
-                params: cave.jsre.trim(params),
-                return_type: cave.jsre.trim(return_type),
-                is_async: is_async,
-                is_exported: is_exported,
-                indent: indent,
-            })
+        }
+        if nl >= n {
             break
         }
+        pos = nl + 1u64
     }
     sigs
 }
@@ -140,48 +381,76 @@ priv fn extract_ts_signatures(content: str, patterns: [SignaturePattern]) -> Vec
 // port of go/internal/compression/signatures.go:extractRustSignatures
 priv fn extract_rust_signatures(content: str, patterns: [SignaturePattern]) -> Vec<Signature> {
     let sigs: Vec<Signature> = Vec.new<Signature>()
-    for line in content.split("\n") {
-        for pattern in patterns {
-            let cap = cave.jsre.find_string_submatch(pattern.re, line)
-            if cap.len() == 0 {
-                continue
-            }
-            let indent = cave.runtime.utf16_length(cap[1])
-            let is_exported = cap[2] != ""
-            let is_async = cave.jsre.trim(cap[3]) == "async"
+    let works: Vec<regex.PikeWork> = Vec.with_capacity<regex.PikeWork>(patterns.len())
+    let wi: u64 = 0
+    while wi < patterns.len() {
+        works.push(patterns[wi].pike.work())
+        wi += 1u64
+    }
+    let b: [u8] = content
+    let n = b.len()
+    let pos: u64 = 0
+    while true {
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        let line_end = if nl < n { nl } else { n }
+        if line_end > pos {
+            let candidates = sig_rust_candidates(b, pos, line_end)
+            if candidates != 0u64 {
+                let lb: [u8] = b[pos..line_end]
+                let pi: u64 = 0
+                while pi < patterns.len() {
+                    if (candidates & (1u64 << pi)) == 0u64 {
+                        pi += 1u64
+                        continue
+                    }
+                    let pattern = patterns[pi]
+                    let cap_opt = regex.captures_bytes(pattern.pike, mut works[pi], lb, 0u64)
+                    let .Some(cap) = cap_opt else {
+                        pi += 1u64
+                        continue
+                    }
+                    let indent = cave.runtime.utf16_length(sig_group(content, pos, cap, 1u64))
+                    let is_exported = sig_group(content, pos, cap, 2u64) != ""
+                    let is_async = cave.jsre.trim(sig_group(content, pos, cap, 3u64)) == "async"
 
-            let name = ""
-            let params = ""
-            let return_type = ""
+                    let name = ""
+                    let params = ""
+                    let return_type = ""
 
-            if pattern.kind == SigFn {
-                name = cap[4].clone()
-                params = cap[5].clone()
-                return_type = cave.jsre.trim(cap[6])
-            } else if pattern.kind == SigImpl {
-                name = cap[3].clone()
-                let for_type = cap[2].clone()
-                if for_type != "" {
-                    return_type = "for ${cave.jsre.trim(for_type)}"
+                    if pattern.kind == SigFn {
+                        name = sig_group(content, pos, cap, 4u64)
+                        params = sig_group(content, pos, cap, 5u64)
+                        return_type = cave.jsre.trim(sig_group(content, pos, cap, 6u64))
+                    } else if pattern.kind == SigImpl {
+                        name = sig_group(content, pos, cap, 3u64)
+                        let for_type = sig_group(content, pos, cap, 2u64)
+                        if for_type != "" {
+                            return_type = "for ${cave.jsre.trim(for_type)}"
+                        }
+                    } else if pattern.kind == SigConst {
+                        name = sig_group(content, pos, cap, 4u64)
+                        return_type = cave.jsre.trim(sig_group(content, pos, cap, 5u64))
+                    } else {
+                        name = sig_group(content, pos, cap, pattern.num_subexp)
+                    }
+
+                    sigs.push(Signature {
+                        kind: pattern.kind.clone(),
+                        name: cave.jsre.trim(name),
+                        params: cave.jsre.trim(params),
+                        return_type: cave.jsre.trim(return_type),
+                        is_async: is_async,
+                        is_exported: is_exported,
+                        indent: indent,
+                    })
+                    break
                 }
-            } else if pattern.kind == SigConst {
-                name = cap[4].clone()
-                return_type = cave.jsre.trim(cap[5])
-            } else {
-                name = cap[cap.len() - 1u64].clone()
             }
-
-            sigs.push(Signature {
-                kind: pattern.kind.clone(),
-                name: cave.jsre.trim(name),
-                params: cave.jsre.trim(params),
-                return_type: cave.jsre.trim(return_type),
-                is_async: is_async,
-                is_exported: is_exported,
-                indent: indent,
-            })
+        }
+        if nl >= n {
             break
         }
+        pos = nl + 1u64
     }
     sigs
 }
