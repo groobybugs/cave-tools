@@ -1,0 +1,87 @@
+namespace cave.tools.bashstop
+
+// Port of go/internal/tools/bashstop/bash_stop.go.
+
+const supported_signals: [str; 4] = ["SIGTERM", "SIGINT", "SIGKILL", "SIGHUP"]
+
+priv fn is_supported_signal(name: str) -> bool {
+    for i in 0..4u64 {
+        if supported_signals[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__bash_stop",
+        description: "Stop a cave__bash_start job by signalling its process group; escalates to SIGKILL after 3s. Requires the jobId returned by cave__bash_start.",
+        input_schema: r#"{"type":"object","properties":{"jobId":{"type":"string","description":"Job id from cave__bash_start to stop"},"signal":{"type":"string","description":"SIGTERM, SIGINT, SIGHUP, or SIGKILL","default":"SIGTERM"}},"required":["jobId"]}"#,
+    }
+}
+
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.storage.StorageState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
+    fails { cave.runtime.RuntimeError }
+{
+    let job_id = bs_stop_js_arg_string(args, "jobId")
+    let requested = "SIGTERM"
+    match bs_stop_get(args, "signal") {
+        .Some(raw) => {
+            if !(raw is .Null) {
+                requested = bs_stop_js_string(raw)
+            }
+        },
+        .None => (),
+    }
+    if !is_supported_signal(requested) {
+        let joined = ""
+        for index in 0..4u64 {
+            if index > 0u64 {
+                joined.push(", ")
+            }
+                joined.push(supported_signals[index])
+        }
+        return error_result("Unsupported signal: ${requested}. Use one of: ${joined}")
+    }
+
+    if !bs_stop_object_has(args, "jobId") {
+        if bs_stop_object_has(args, "job_id") {
+            return error_result("Missing required key \"jobId\". Use \"jobId\", not \"job_id\"; aliases are not accepted.")
+        }
+    }
+
+    let stopped: Option<cave.storage.JobRecord> = try {
+        cave.runtime.stop_job(job_id, .Some(requested.clone()))?
+    } catch {
+        e => fail cave.runtime.RuntimeError { message: bsqlite.error_text(e) },
+    }
+    let job = match stopped {
+        .Some(j) => j,
+        .None => return error_result("Unknown job: ${job_id}. Check the jobId from cave__bash_start, or list jobs with cave__bash_status without jobId."),
+    }
+    if job.state != cave.storage.JobKilled {
+        let exit = ""
+        match job.exit_code {
+            .Some(code) => exit = ", exit ${code}",
+            .None => (),
+        }
+        return text_result("${job.job_id} already finished (state: ${job.state}${exit}).")
+    }
+    text_result("${job.job_id} killed (sent ${requested} to process group ${job.pid}; SIGKILL follows in 3s if needed). Log: ${job.log_path}")
+}
+
+priv fn text_result(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+        is_error: false,
+    }
+}
+
+priv fn error_result(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+        is_error: true,
+    }
+}

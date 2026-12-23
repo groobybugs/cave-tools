@@ -1,0 +1,223 @@
+namespace cave.tools.bashstop
+
+priv fn stp_text(r: cave.types.ToolResult) -> str {
+    match r.content[0] {
+        .Text(t) => t.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn stp_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn stp_insert(job: cave.storage.JobRecord) -> ()
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { bsqlite.Error }
+{
+    cave.storage.insert_job(job)?
+}
+
+priv fn stp_wait_reaped(pid: i64) needs { cave.runtime.JobPids, std.sys.ProcSys, std.sys.Clock } {
+    let deadline = std.time.wall_ns() + 5000000000i64
+    loop {
+        cave.runtime.JobPids.reap()
+        if !cave.runtime.is_process_alive(pid) {
+            return
+        }
+        if std.time.wall_ns() >= deadline {
+            return
+        }
+        cave.runtime.sleep_ms(10)
+    }
+}
+
+priv fn stp_start_fake(job_id: str, command: str, log_path: str)
+    -> cave.runtime.BackgroundHandle
+    needs { cave.storage.StorageState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process }
+    fails { bsqlite.Error, std.sys.IoError }
+{
+    std.sys.write_text(log_path, "")?
+    let fd = std.sys.Fs.open(log_path, .Append)?
+    let raw_fd = std.os.into_raw(move fd)
+    let handle = cave.runtime.start_background_command(
+        cave.runtime.background_context(),
+        command,
+        cave.runtime.StartBackgroundOptions { shell: "/bin/sh", log_fd: raw_fd.to_i64() },
+    )
+    let parent_copy = std.os.from_raw(raw_fd)
+    std.sys.Fs.close_quiet(move parent_copy)
+    std.sys.Fs.make_dir_all(cave.storage.jobs_dir())?
+    cave.runtime.persist_job_identity(job_id, handle.pid)
+    let started_at = cave.runtime.now_ms()
+    let inserted = cave.storage.with_shared_db { mut db =>
+        try {
+            cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord {
+                job_id: job_id.clone(),
+                pid: handle.pid,
+                session_id: "stop-test",
+                command: command.clone(),
+                started_at: started_at,
+                state: cave.storage.JobRunning,
+                log_path: log_path.clone(),
+            })?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        }
+    }
+    inserted?
+    handle
+}
+
+test "bashstop validates arguments and synthetic job states" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-bashstop-meta")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        let log_path = cave.storage.filepath_join(tmp.path(), "done.log")
+        std.sys.write_text(log_path, "done\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+                let def = definition()
+                assert def.name == "cave__bash_stop"
+                assert def.annotations == ""
+                assert def.description == "Stop a cave__bash_start job by signalling its process group; escalates to SIGKILL after 3s. Requires the jobId returned by cave__bash_start."
+                assert def.input_schema.contains("\"required\":[\"jobId\"]")
+
+                stp_insert(cave.storage.JobRecord { job_id: "j-stop-done", pid: 4242, session_id: "s1", command: "exit 7", started_at: 1000, ended_at: .Some(2000), exit_code: .Some(7i64), state: cave.storage.JobExited, log_path: log_path.clone() })?
+                stp_insert(cave.storage.JobRecord { job_id: "j-stop-signal", pid: 4242, session_id: "s1", command: "sleep 1", started_at: 1000, ended_at: .Some(2000), signal: .Some("SIGTERM"), state: cave.storage.JobExited, log_path: log_path.clone() })?
+                stp_insert(cave.storage.JobRecord { job_id: "j-stop-lost", pid: 4242, session_id: "s1", command: "lost", started_at: 1000, ended_at: .Some(2000), state: cave.storage.JobLost, log_path: log_path.clone() })?
+                stp_insert(cave.storage.JobRecord { job_id: "j-stop-killed", pid: 4242, session_id: "s1", command: "sleep 1", started_at: 1000, ended_at: .Some(2000), signal: .Some("SIGKILL"), state: cave.storage.JobKilled, log_path: log_path.clone() })?
+
+                let ctx = cave.runtime.local_context("stp-test")
+                let bad = std.json.object()
+                bad.push("jobId", stp_str("j-x"))
+                bad.push("signal", stp_str("SIGBOGUS"))
+                let bad_result = handle(ctx, bad.finish())?
+                assert bad_result.is_error
+                assert stp_text(bad_result) == "Unsupported signal: SIGBOGUS. Use one of: SIGTERM, SIGINT, SIGKILL, SIGHUP"
+
+                let alias = std.json.object()
+                alias.push("job_id", stp_str("j-missing"))
+                let alias_result = handle(ctx, alias.finish())?
+                assert alias_result.is_error
+                assert stp_text(alias_result) == "Missing required key \"jobId\". Use \"jobId\", not \"job_id\"; aliases are not accepted."
+
+                let unknown = std.json.object()
+                unknown.push("jobId", stp_str("j-surely-missing"))
+                let unknown_result = handle(ctx, unknown.finish())?
+                assert unknown_result.is_error
+                assert stp_text(unknown_result) == "Unknown job: j-surely-missing. Check the jobId from cave__bash_start, or list jobs with cave__bash_status without jobId."
+
+                let done = std.json.object()
+                done.push("jobId", stp_str("j-stop-done"))
+                let done_result = handle(ctx, done.finish())?
+                assert !done_result.is_error && stp_text(done_result) == "j-stop-done already finished (state: exited, exit 7)."
+
+                let sig = std.json.object()
+                sig.push("jobId", stp_str("j-stop-signal"))
+                sig.push("signal", std.json.Value.Null)
+                let sig_result = handle(ctx, sig.finish())?
+                assert !sig_result.is_error && stp_text(sig_result) == "j-stop-signal already finished (state: exited)."
+
+                let lost = std.json.object()
+                lost.push("jobId", stp_str("j-stop-lost"))
+                let lost_result = handle(ctx, lost.finish())?
+                assert !lost_result.is_error && stp_text(lost_result) == "j-stop-lost already finished (state: lost)."
+
+                // A killed row replies with the killed message again (Go behavior).
+                let killed = std.json.object()
+                killed.push("jobId", stp_str("j-stop-killed"))
+                let killed_result = handle(ctx, killed.finish())?
+                assert !killed_result.is_error
+                assert stp_text(killed_result) == "j-stop-killed killed (sent SIGTERM to process group 4242; SIGKILL follows in 3s if needed). Log: ${log_path}"
+
+                let bool_sig = std.json.object()
+                bool_sig.push("jobId", stp_str("j-stop-done"))
+                bool_sig.push("signal", std.json.Value.Bool { value: true })
+                let bool_result = handle(ctx, bool_sig.finish())?
+                assert bool_result.is_error
+                assert stp_text(bool_result) == "Unsupported signal: true. Use one of: SIGTERM, SIGINT, SIGKILL, SIGHUP"
+
+                let null_id = std.json.object()
+                null_id.push("jobId", std.json.Value.Null)
+                let null_result = handle(ctx, null_id.finish())?
+                assert null_result.is_error
+                assert stp_text(null_result).starts_with("Unknown job: null. Check the jobId from cave__bash_start")
+            }
+        }
+    }
+}
+
+test "bashstop kills jobs twice and force-kills a SIGTERM-ignoring worker" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-bashstop-kill")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        let log_normal = cave.storage.filepath_join(tmp.path(), "normal.log")
+        let log_stubborn = cave.storage.filepath_join(tmp.path(), "stubborn.log")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+                let handle_normal = stp_start_fake("j-stop-run", "sleep 30", log_normal)?
+                let normal_pid = handle_normal.pid
+                let ctx = cave.runtime.local_context("stp-test")
+                let args = std.json.object()
+                args.push("jobId", stp_str("j-stop-run"))
+                let stop1 = handle(ctx, args.finish())?
+                let want_normal = "j-stop-run killed (sent SIGTERM to process group ${normal_pid}; SIGKILL follows in 3s if needed). Log: ${log_normal}"
+                assert !stop1.is_error && stp_text(stop1) == want_normal
+                let args2 = std.json.object()
+                args2.push("jobId", stp_str("j-stop-run"))
+                let stop2 = handle(ctx, args2.finish())?
+                assert !stop2.is_error && stp_text(stop2) == want_normal
+
+                let handle_stubborn = stp_start_fake("j-stop-stubborn", "trap '' TERM; sleep 30", log_stubborn)?
+                let stubborn_pid = handle_stubborn.pid
+                // Give the shell time to install its TERM trap.
+                cave.runtime.sleep_ms(80)
+
+                let stubborn_args = std.json.object()
+                stubborn_args.push("jobId", stp_str("j-stop-stubborn"))
+                let stubborn_stop = handle(ctx, stubborn_args.finish())?
+                assert !stubborn_stop.is_error
+                assert stp_text(stubborn_stop) == "j-stop-stubborn killed (sent SIGTERM to process group ${stubborn_pid}; SIGKILL follows in 3s if needed). Log: ${log_stubborn}"
+                // SIGTERM is ignored, so the shell is still alive.
+                assert cave.runtime.is_process_alive(stubborn_pid)
+                // The identity-checked SIGKILL helper ends it after the 3s grace.
+                let grace_timer = std.time.Timer.start()
+                let (s_code, s_sig) = cave.runtime.BackgroundHandle.wait(mut handle_stubborn)
+                let grace_ns = grace_timer.elapsed_ns()
+                assert s_code is .None && s_sig is .Some(_)
+                let .Some(got_sig) = s_sig else { fail std.Malformed { at: 0u64 } }
+                assert got_sig == "SIGKILL"
+                assert grace_ns >= 2500000000u64
+                let (n_code, n_sig) = cave.runtime.BackgroundHandle.wait(mut handle_normal)
+                assert n_code is .None && n_sig is .Some(_)
+                let .Some(n_got) = n_sig else { fail std.Malformed { at: 0u64 } }
+                assert n_got == "SIGTERM"
+                // Let both detached force-kill helpers exit, then reap them.
+                cave.runtime.sleep_ms(400)
+                cave.runtime.JobPids.reap()
+                stp_wait_reaped(normal_pid)
+                stp_wait_reaped(stubborn_pid)
+            }
+        }
+    }
+}

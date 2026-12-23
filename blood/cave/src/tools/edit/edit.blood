@@ -174,33 +174,6 @@ pub fn definition() -> cave.types.ToolDefinition {
     }
 }
 
-// Integration point: stands for go/internal/compression.HashContent.
-// Uses std.crypto directly because the stats lane owns compression/utils.go.
-priv fn ed_hash_content(content: [u8]) -> str {
-    let h = std.crypto.Sha256.new()
-    h.update(content)
-    let d = h.finish()
-    std.enc.hex_str(d)
-}
-
-// Integration point: stands for go/internal/compression.InvalidateFileCache.
-priv fn ed_invalidate_file_cache(ctx: cave.runtime.CallContext, file_path: str) -> () {
-    let _ = ctx
-    let _ = file_path
-}
-
-// Integration point: stands for go/internal/compression.RecordEdit.
-priv fn ed_record_edit(ctx: cave.runtime.CallContext, file_path: str) -> () {
-    let _ = ctx
-    let _ = file_path
-}
-
-// Integration point: stands for go/internal/compression.RecordRangeEchoSaved.
-priv fn ed_record_range_echo_saved(ctx: cave.runtime.CallContext, chars: i64) -> () {
-    let _ = ctx
-    let _ = chars
-}
-
 priv fn ed_ok(text: str) -> cave.types.ToolResult {
     cave.types.ToolResult {
         content: [cave.types.Content.Text(cave.types.text(text))],
@@ -624,7 +597,7 @@ priv fn ed_check_expected_hash(expected: Option<std.json.Value>, source_bytes: [
     if !ed_is_hex(want) {
         return .Some(ed_err("expected_hash must be hexadecimal"))
     }
-    let actual = ed_hash_content(source_bytes)
+    let actual = cave.compression.hash_content(source_bytes)
     let actual_lc = cave.jsre.to_lower_js(actual)
     if actual_lc == want || actual_lc.starts_with(want) {
         return .None
@@ -804,7 +777,7 @@ priv fn ed_write_edited(
     bom: bool,
     updated: str,
 ) -> Option<cave.types.ToolResult>
-    needs { cave.runtime.FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
     let payload = cave.runtime.join_bom(updated, bom)
     let written: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
         .Ok(cave.runtime.write_if_unchanged(ctx, file_path, source_bytes, payload)?)
@@ -813,9 +786,9 @@ priv fn ed_write_edited(
     }
     match written {
         .Ok(result) => {
-            ed_invalidate_file_cache(ctx, result.canonical)
-            ed_record_edit(ctx, result.canonical)
-            ed_invalidate_file_cache(ctx, file_path)
+            cave.compression.invalidate_file_cache(ctx, result.canonical)
+            cave.compression.record_edit(ctx, result.canonical)
+            cave.compression.invalidate_file_cache(ctx, file_path)
             .None
         },
         .Err(e) => .Some(ed_err(e.message)),
@@ -823,7 +796,7 @@ priv fn ed_write_edited(
 }
 
 pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
-    needs { cave.runtime.FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
     fails { cave.runtime.RuntimeError } {
     if !args.is_object() {
         return ed_err("edit arguments must be an object")
@@ -918,7 +891,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
 }
 
 priv fn ed_single_locked(ctx: cave.runtime.CallContext, file_path: str, args: std.json.Value) -> cave.types.ToolResult
-    needs { cave.runtime.FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
     fails { cave.runtime.RuntimeError } {
     let loaded = ed_load_file(file_path)
     if loaded.failure is .Some(failure) {
@@ -951,7 +924,7 @@ priv fn ed_single_locked(ctx: cave.runtime.CallContext, file_path: str, args: st
             let message = if result.error.is_empty() { "move failed" } else { result.error }
             return ed_err(message)
         }
-        ed_record_range_echo_saved(ctx, result.moved_chars)
+        cave.compression.record_range_echo_saved(ctx, result.moved_chars)
         if ed_write_edited(ctx, file_path, source_bytes.view_of(), bom, result.content) is .Some(write_err) {
             return write_err
         }
@@ -986,7 +959,7 @@ priv fn ed_single_locked(ctx: cave.runtime.CallContext, file_path: str, args: st
             let message = if result.error.is_empty() { "range edit failed" } else { result.error }
             return ed_err(message)
         }
-        ed_record_range_echo_saved(ctx, result.replaced_chars)
+        cave.compression.record_range_echo_saved(ctx, result.replaced_chars)
         if ed_write_edited(ctx, file_path, source_bytes.view_of(), bom, result.content) is .Some(write_err) {
             return write_err
         }
@@ -1046,7 +1019,7 @@ priv fn ed_validate_batch_item_shape(index: i64, raw: view std.json.Value) -> Op
 }
 
 priv fn ed_handle_batch_edits(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
-    needs { cave.runtime.FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
     let raw_edits_len = match args.get_view("edits") {
         .Some(v) => v.len(),
         .None => 0u64,
@@ -1195,7 +1168,7 @@ priv fn ed_batch_locked(
     top_level_hash: bool,
     top_level_hash_proof: bool,
 ) -> cave.types.ToolResult
-    needs { cave.runtime.FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
     fails { cave.runtime.RuntimeError } {
     let loaded_files = Vec.new<EdLoadedFile>()
     for gi in 0..groups.len() {
@@ -1285,7 +1258,7 @@ priv fn ed_apply_edits_to_content(
     content: str,
     items: [EdBatchItem],
     file_hash_provided: bool,
-) -> EdApplyResult {
+) -> EdApplyResult needs { cave.compression.StatsState } {
     let _ = file_path
     let ranges = Vec.new<EdRangeEdit>()
     let moves = Vec.new<EdMoveEdit>()
@@ -1421,7 +1394,7 @@ priv fn ed_apply_edits_to_content(
             let message = if result.error.is_empty() { "move failed" } else { result.error }
             return EdApplyResult { content: "", failure: .Some(ed_err("edits[${m.index}]: ${message}")) }
         }
-        ed_record_range_echo_saved(ctx, result.moved_chars)
+        cave.compression.record_range_echo_saved(ctx, result.moved_chars)
         updated = result.content
     }
 
@@ -1450,7 +1423,7 @@ priv fn ed_apply_edits_to_content(
             let message = if result.error.is_empty() { "range edit failed" } else { result.error }
             return EdApplyResult { content: "", failure: .Some(ed_err("edits[${r.index}]: ${message}")) }
         }
-        ed_record_range_echo_saved(ctx, result.replaced_chars)
+        cave.compression.record_range_echo_saved(ctx, result.replaced_chars)
         updated = result.content
     }
 

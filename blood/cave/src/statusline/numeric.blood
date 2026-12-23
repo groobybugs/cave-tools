@@ -1,0 +1,104 @@
+namespace cave.statusline
+
+// Port of go/internal/statusline/numeric.go: JavaScript number formatting
+// helpers used by the statusline badge renderer.
+
+// JsMathRound mirrors Math.round: floor(x + 0.5), including negative halves
+// rounding toward positive infinity. Out-of-range results follow Go on amd64,
+// where the float-to-int64 conversion yields the minimum int64.
+pub fn js_math_round(value: f64) -> i64 {
+    if std.f64.is_nan(value) || std.f64.is_infinite(value) {
+        return 0i64
+    }
+    let rounded = std.f64.floor(value + 0.5)
+    if rounded >= 9223372036854775808.0 || rounded < -9223372036854775808.0 {
+        return -9223372036854775808i64
+    }
+    rounded.to_i64()
+}
+
+// st_f64_parts decomposes a finite non-negative float into (mantissa, exponent)
+// with value == mantissa * 2^exponent, exactly as math/big.Rat.SetFloat64 does.
+priv fn st_f64_parts(x: f64) -> (u64, i64) {
+    let bits = std.f64.to_bits(x)
+    let exp_bits = (bits >> 52u64) & 0x7FFu64
+    let frac = bits & 0xFFFFFFFFFFFFFu64
+    if exp_bits == 0u64 {
+        (frac, -1074i64)
+    } else {
+        (frac | 0x10000000000000u64, exp_bits.to_i64() - 1075i64)
+    }
+}
+
+// st_pow10 multiplies a BigInt by 10 `digits` times so no BigInt.pow bound can
+// trap for large toFixed digit counts.
+priv fn st_pow10(digits: u64) -> std.bigint.BigInt {
+    let ten = std.bigint.BigInt.from_u64(10u64)
+    let out = std.bigint.BigInt.from_u64(1u64)
+    let i: u64 = 0
+    while i < digits {
+        out = std.bigint.BigInt.mul(out, ten)
+        i += 1u64
+    }
+    out
+}
+
+// JsToFixed mirrors Number.prototype.toFixed, including its round-half-away
+// rule: Go's strconv rounds half to even, which would turn 14.5k into "14k".
+pub fn js_to_fixed(x: f64, digits: i64) -> str {
+    if std.f64.is_nan(x) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(x) {
+        if x > 0.0 {
+            return "Infinity"
+        }
+        return "-Infinity"
+    }
+    if std.f64.abs(x) >= 1e21 {
+        // Go: strconv.FormatFloat(x, 'g', -1, 64). For |x| >= 1e21 'g' always
+        // takes its exponent form, which format_go_float renders identically.
+        return cave.types.format_go_float(x)
+    }
+    let neg = x < 0.0
+    let abs = std.f64.abs(x)
+    let (mant, exp) = st_f64_parts(abs)
+    let m = std.bigint.BigInt.from_u64(mant)
+    let num: std.bigint.BigInt = if exp >= 0i64 {
+        std.bigint.BigInt.shl(m, exp.to_u64())
+    } else {
+        m
+    }
+    let den: std.bigint.BigInt = if exp >= 0i64 {
+        std.bigint.BigInt.one()
+    } else {
+        std.bigint.BigInt.shl(std.bigint.BigInt.one(), (0i64 - exp).to_u64())
+    }
+    let scale: std.bigint.BigInt = if digits > 0i64 {
+        st_pow10(digits.to_u64())
+    } else {
+        std.bigint.BigInt.one()
+    }
+    let scaled = std.bigint.BigInt.mul(num, scale)
+    let (q, rem) = std.bigint.BigInt.div_rem(scaled, den) ?? (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+    let twice = std.bigint.BigInt.shl(rem, 1u64)
+    let mut_q = q
+    if twice >= den {
+        mut_q = std.bigint.BigInt.add(mut_q, std.bigint.BigInt.one())
+    }
+    let out = std.bigint.BigInt.to_str(mut_q)
+    if digits > 0i64 {
+        let d = digits.to_u64()
+        while out.len() <= d {
+            let padded = "0"
+            padded.push(out)
+            out = padded
+        }
+        let cut = out.len() - d
+        out = "${out[0..cut]}.${out[cut..]}"
+    }
+    if neg {
+        return "-${out}"
+    }
+    out
+}

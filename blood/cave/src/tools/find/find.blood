@@ -15,7 +15,7 @@ pub fn definition() -> cave.types.ToolDefinition {
 }
 
 // handle is the cave__find handler.
-pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { cave.runtime.RuntimeError } {
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, cave.compression.StatsState, cave.compression.StatsRegex } fails { cave.runtime.RuntimeError } {
     let pattern = js_arg_string(args, "pattern")
     let limit = DEFAULT_LIMIT
     match arg(args, "limit") {
@@ -58,7 +58,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
     if lines.len().to_f64() >= limit {
         mut_output = std.text.concat(mut_output, "\n\n[${cave.runtime.js_number_string(limit)} results limit reached. Use limit=${cave.runtime.js_number_string(limit * 2.0)} for more]")
     }
-    text_result(apply_budget(ctx, mut_output, "find"))
+    text_result(cave.compression.apply_budget(ctx, mut_output, "find"))
 }
 
 pub fn text_result(text: str) -> cave.types.ToolResult {

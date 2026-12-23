@@ -152,6 +152,7 @@ priv struct StatsData {
     budget_order: Vec<str> = Vec.new<str>(),
     rtk_available_cache: Option<bool> = .None,
     stats_persist_scheduled: bool = false,
+    persist_busy: bool = false,
     dirty_buckets: Vec<StatsBucketKey> = Vec.new<StatsBucketKey>(),
     pending_read_paths: Map<str, str> = Map.new<str, str>(),
 }
@@ -217,6 +218,37 @@ priv fn st_dirty_contains(keys: Vec<StatsBucketKey>, key: StatsBucketKey) -> boo
         }
     }
     false
+}
+
+priv fn st_take_dirty_locked(mut st: StatsData) -> Vec<cave.storage.PersistedStats> needs { std.sys.Clock } {
+    let out: Vec<cave.storage.PersistedStats> = Vec.new<cave.storage.PersistedStats>()
+    if st.dirty_buckets.len() == 0 {
+        st.stats_persist_scheduled = false
+        return out
+    }
+    let keys: Vec<StatsBucketKey> = st.dirty_buckets.clone()
+    st.dirty_buckets = Vec.new<StatsBucketKey>()
+    st.stats_persist_scheduled = false
+    for key in keys {
+        if st.buckets.get_view(key) is .Some(b) {
+            out.push(st_build_stats_locked(st, b.to_owned()))
+        }
+    }
+    out
+}
+
+priv fn st_take_read_paths_locked(mut st: StatsData) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(st.pending_read_paths.len())
+    if st.pending_read_paths.len() == 0 {
+        return out
+    }
+    let keys = st.pending_read_paths.keys()
+    for key in keys {
+        let value = st.pending_read_paths.get_cloned(key) ?? ""
+        out.push((key.clone(), value))
+    }
+    st.pending_read_paths = Map.new<str, str>()
+    out
 }
 
 // st_persist_mark_locked mirrors persistStatsLocked's coalescing mark: the
@@ -499,6 +531,9 @@ pub shareable service StatsState {
     fn build_local_stats() -> cave.storage.PersistedStats
     fn build_client_stats(pid: i64) -> Option<cave.storage.PersistedStats>
     fn remove_client_bucket(pid: i64)
+    fn try_begin_save() -> bool
+    fn end_save()
+    fn take_pending() -> (Vec<cave.storage.PersistedStats>, Vec<(str, str)>)
     fn take_dirty_stats() -> Vec<cave.storage.PersistedStats>
     fn take_pending_read_paths() -> Vec<(str, str)>
     fn cache_lookup(session_id: str, file_path: str) -> Option<(str, f64)>
@@ -610,38 +645,39 @@ pub layer StatsState.Live(): StatsState needs { std.sys.Process, std.sys.Clock }
         })
     }
 
+    fn try_begin_save() -> bool {
+        std.sync.Shared.with_mutex<StatsData, bool>(cell, |mut st: StatsData| {
+            if st.persist_busy {
+                return false
+            }
+            st.persist_busy = true
+            true
+        })
+    }
+
+    fn end_save() {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            st.persist_busy = false
+        })
+    }
+
+    fn take_pending() -> (Vec<cave.storage.PersistedStats>, Vec<(str, str)>) {
+        std.sync.Shared.with_mutex<StatsData, (Vec<cave.storage.PersistedStats>, Vec<(str, str)>)>(cell, |mut st: StatsData| {
+            let pending = st_take_dirty_locked(mut st)
+            let paths = st_take_read_paths_locked(mut st)
+            (pending, paths)
+        })
+    }
+
     fn take_dirty_stats() -> Vec<cave.storage.PersistedStats> {
         std.sync.Shared.with_mutex<StatsData, Vec<cave.storage.PersistedStats>>(cell, |mut st: StatsData| {
-            let out: Vec<cave.storage.PersistedStats> = Vec.new<cave.storage.PersistedStats>()
-            if st.dirty_buckets.len() == 0 {
-                st.stats_persist_scheduled = false
-                return out
-            }
-            let keys: Vec<StatsBucketKey> = st.dirty_buckets.clone()
-            st.dirty_buckets = Vec.new<StatsBucketKey>()
-            st.stats_persist_scheduled = false
-            for key in keys {
-                if st.buckets.get_view(key) is .Some(b) {
-                    out.push(st_build_stats_locked(st, b.to_owned()))
-                }
-            }
-            out
+            st_take_dirty_locked(mut st)
         })
     }
 
     fn take_pending_read_paths() -> Vec<(str, str)> {
         std.sync.Shared.with_mutex<StatsData, Vec<(str, str)>>(cell, |mut st: StatsData| {
-            let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(st.pending_read_paths.len())
-            if st.pending_read_paths.len() == 0 {
-                return out
-            }
-            let keys = st.pending_read_paths.keys()
-            for key in keys {
-                let value = st.pending_read_paths.get_cloned(key) ?? ""
-                out.push((key.clone(), value))
-            }
-            st.pending_read_paths = Map.new<str, str>()
-            out
+            st_take_read_paths_locked(mut st)
         })
     }
 

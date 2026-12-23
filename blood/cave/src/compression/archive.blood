@@ -68,7 +68,7 @@ pub fn store_archive(output: str, command: str) -> (str, str) needs { std.sys.Fs
     let archived_path = content_path(id)
     // Archives can hold private file contents (grep) or command output: keep
     // them owner-only regardless of umask.
-    std.sys.Fs.make_dir_all(dir)?
+    cave.runtime.mkdir_all_mode(dir, 0o700u32)?
     chmod_path(cave.storage.archive_dir(), 0o700)?
     chmod_path(dir, 0o700)?
     std.sys.write_text(archived_path, output)?

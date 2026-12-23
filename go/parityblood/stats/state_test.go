@@ -34,6 +34,9 @@ func clearGoDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	if _, err := conn.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		t.Fatalf("busy_timeout: %v", err)
+	}
 	for _, table := range []string{"sessions", "tool_stats", "bounce_stats", "read_registry", "lifetime_baseline", "meta", "jobs", "archive_meta"} {
 		if _, err := conn.Exec("DELETE FROM " + table); err != nil {
 			t.Fatalf("clear %s: %v", table, err)

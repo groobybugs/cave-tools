@@ -44,9 +44,9 @@ priv fn open_shared_db(dir: str) -> bsqlite.Database needs { std.sys.Fs, std.sys
     let jobs = filepath_join(dir, "jobs")
     let archives = filepath_join(dir, "archives")
     let prepared = try {
-        std.sys.Fs.make_dir_all(dir)?
-        std.sys.Fs.make_dir_all(jobs)?
-        std.sys.Fs.make_dir_all(archives)?
+        cave.runtime.mkdir_all_mode(dir, 0o700u32)?
+        cave.runtime.mkdir_all_mode(jobs, 0o700u32)?
+        cave.runtime.mkdir_all_mode(archives, 0o700u32)?
         true
     }
     if prepared is .Err(_) { fail bsqlite.Error.Io }

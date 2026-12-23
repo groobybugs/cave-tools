@@ -44,7 +44,7 @@ priv fn ed_test_list(vals: Vec<std.json.Value>) -> std.json.Value {
 }
 
 test "edit string, fuzzy, crlf and bom behavior" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("edit-string")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -108,7 +108,7 @@ test "edit string, fuzzy, crlf and bom behavior" {
 }
 
 test "edit range, move, checksum, hash and strict proofs" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("edit-range")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -170,7 +170,7 @@ test "edit range, move, checksum, hash and strict proofs" {
         assert ed_test_text(rbc).contains("window:")
         assert std.sys.Fs.read_text(badcs)? == "a\nb\nc\n"
 
-        let hash = ed_hash_content(std.bytes.of_str("hello\n").view_of())
+        let hash = cave.compression.hash_content(std.bytes.of_str("hello\n").view_of())
         let hf = ed_test_write(base, "hash.txt", "hello\n")
         let hobj = std.json.object()
         hobj.push("file_path", std.json.Value.Str { value: hf.clone() })
@@ -217,7 +217,7 @@ test "edit range, move, checksum, hash and strict proofs" {
 }
 
 test "edit batch planning, overlap guards and multi-file" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("edit-batch")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -284,7 +284,7 @@ test "edit batch planning, overlap guards and multi-file" {
 }
 
 test "edit parallel calls on same file preserve every edit" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, std.tasks.PoolTasks, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("edit-par")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()

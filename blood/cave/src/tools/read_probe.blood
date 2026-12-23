@@ -1,0 +1,976 @@
+namespace cave.tools.read_probe
+
+// JSON-lines probe driver for go/parityblood/read. Built via probes/read.blood.
+// Not library API: probes/read.blood holds only main and calls read_probe_main.
+
+priv fn rp_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn rp_ok(value_json: str) -> str {
+    std.text.concat("{\"ok\":true,\"result\":", std.text.concat(value_json, "}"))
+}
+
+priv fn rp_err(message: str) -> str {
+    std.text.concat("{\"ok\":false,\"error\":", std.text.concat(rp_json_str(message), "}"))
+}
+
+priv fn rp_arg(root: std.json.Value, key: str) -> std.json.Value {
+    cave.tools.read.arg_or_null(root, key)
+}
+
+priv fn rp_field_str(root: std.json.Value, key: str, def: str) -> str {
+    match rp_arg(root, key) {
+        .Str { value: text } => text,
+        _ => def,
+    }
+}
+
+priv fn rp_field_bool(root: std.json.Value, key: str, def: bool) -> bool {
+    match rp_arg(root, key) {
+        .Bool { value: b } => b,
+        _ => def,
+    }
+}
+
+priv fn rp_map(root: std.json.Value, key: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let v = rp_arg(root, key)
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let val: str = match values[i].clone() {
+                    .Str { value: text } => text,
+                    _ => "",
+                }
+                out.insert(keys[i].clone(), val)
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn rp_ctx(root: std.json.Value) -> cave.runtime.CallContext {
+    let cv = rp_arg(root, "ctx")
+    match cv {
+        .Object { .. } => {
+            cave.runtime.CallContext {
+                session_id: rp_field_str(cv, "session_id", ""),
+                cwd: rp_field_str(cv, "cwd", ""),
+                env: rp_map(cv, "env"),
+                client_id: rp_field_str(cv, "client_id", "local"),
+                client_pid: match rp_arg(cv, "client_pid") {
+                    .Number { value: n } => .Some((std.num.parse_f64(n.text) ?? 0.0).to_i64()),
+                    _ => .None,
+                },
+                has_call: rp_field_bool(cv, "has_call", true),
+            }
+        },
+        _ => cave.runtime.background_context(),
+    }
+}
+
+fn hex_nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        c - 48u8
+    } else if c >= 97u8 && c <= 102u8 {
+        c - 97u8 + 10u8
+    } else if c >= 65u8 && c <= 70u8 {
+        c - 65u8 + 10u8
+    } else {
+        0u8
+    }
+}
+
+fn unhex(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i + 1u64 < b.len() {
+        let hi = hex_nibble(b[i]).to_u32()
+        let lo = hex_nibble(b[i + 1u64]).to_u32()
+        out.push((hi * 16u32 + lo).to_u8())
+        i += 2u64
+    }
+    out
+}
+
+fn hex_of(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..b.len() {
+        let x = b[i]
+        out.push_byte(std.enc.hex_digit_lower((x >> 4u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((x & 15u8).to_u64()))
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn f64_json(v: f64) -> str {
+    if std.f64.is_nan(v) {
+        return rp_json_str("NaN")
+    }
+    if std.f64.is_infinite(v) {
+        return rp_json_str(if v > 0.0 { "Infinity" } else { "-Infinity" })
+    }
+    std.json.encode(v)
+}
+
+fn parse_f64_text(s: str) -> f64 {
+    if s == "NaN" {
+        return std.f64.NAN
+    }
+    if s == "Infinity" || s == "+Inf" {
+        return std.f64.INFINITY
+    }
+    if s == "-Infinity" || s == "-Inf" {
+        return std.f64.NEG_INFINITY
+    }
+    std.num.parse_f64(s) ?? std.f64.NAN
+}
+
+fn definition_json() -> str {
+    let d = cave.tools.read.definition()
+    let b = std.bytes.Bytes.new()
+    let _ok = cave.types.push_tool_definition(mut b, d)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn stats_json(ctx: cave.runtime.CallContext) -> str needs { cave.compression.StatsState, cave.compression.Snapshots } {
+    let diag = cave.compression.get_dedup_diagnostics(ctx)
+    let cs = cave.compression.get_cache_stats(ctx)
+    let ss = cave.compression.get_savings_stats(ctx)
+    let bs = cave.compression.get_bounce_stats(ctx)
+    let (snap_files, snap_bytes) = cave.compression.get_snapshot_stats()
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"coldFirst\":")
+    b.push_i64(diag.cold_first)
+    b.push_str(",\"forcedBypassed\":")
+    b.push_i64(diag.forced_bypassed)
+    b.push_str(",\"repeatedMiss\":")
+    b.push_i64(diag.repeated_miss)
+    b.push_str(",\"hit\":")
+    b.push_i64(diag.hit)
+    b.push_str(",\"cacheHits\":")
+    b.push_i64(cs.hits)
+    b.push_str(",\"cacheMisses\":")
+    b.push_i64(cs.misses)
+    b.push_str(",\"cacheTotal\":")
+    b.push_i64(cs.total)
+    b.push_str(",\"filesTracked\":")
+    b.push_i64(cs.files_tracked)
+    b.push_str(",\"totalCalls\":")
+    b.push_i64(ss.total_calls)
+    b.push_str(",\"rawChars\":")
+    b.push_i64(ss.raw_chars)
+    b.push_str(",\"compressedChars\":")
+    b.push_i64(ss.compressed_chars)
+    b.push_str(",\"dedupSavedChars\":")
+    b.push_i64(ss.dedup_saved_chars)
+    b.push_str(",\"totalBounces\":")
+    b.push_i64(bs.total_bounces)
+    b.push_str(",\"totalWastedChars\":")
+    b.push_i64(bs.total_wasted_chars)
+    b.push_str(",\"snapFiles\":")
+    b.push_i64(snap_files)
+    b.push_str(",\"snapBytes\":")
+    b.push_i64(snap_bytes)
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn reset_all() needs { cave.compression.StatsState, cave.compression.Snapshots } {
+    let ctx = cave.runtime.background_context()
+    cave.compression.reset_cache(ctx)
+    cave.compression.reset_stats(ctx)
+    cave.compression.reset_snapshots()
+    cave.compression.reset_subagent_context_cache()
+}
+
+fn handle_dispatch(root: std.json.Value) -> str needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.Snapshots,
+    cave.compression.State,
+    cave.runtime.ReadRegistry,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
+    let ctx = rp_ctx(root)
+    let args = rp_arg(root, "args")
+    let r = try {
+        cave.tools.read.handle(ctx, args)?
+    } catch {
+        e => return rp_err(e.message),
+    }
+    rp_ok(cave.types.encode_tool_result_opts(r, false))
+}
+
+fn time_handle_dispatch(root: std.json.Value) -> str needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.Snapshots,
+    cave.compression.State,
+    cave.runtime.ReadRegistry,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
+    let ctx = rp_ctx(root)
+    let args = rp_arg(root, "args")
+    let iterations: u64 = match rp_arg(root, "iterations") {
+        .Number { value: n } => (std.num.parse_f64(n.text) ?? 1.0).to_u64(),
+        _ => 1u64,
+    }
+    let mix: u64 = 0u64
+    let timer = std.time.Timer.start()
+    for _ in 0..iterations {
+        let r = try {
+            cave.tools.read.handle(ctx, args)?
+        } catch {
+            e => return rp_err(e.message),
+        }
+        mix = std.u64.black_box(mix ^ r.content.len())
+    }
+    let ns = timer.elapsed_ns()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ns\":")
+    out.push_u64(ns)
+    out.push_str(",\"mix\":")
+    out.push_u64(mix)
+    out.push_byte(125u8)
+    rp_ok(std.text.from_utf8_lossy(out.view_of()))
+}
+
+@overflow(wrap)
+fn time_loop(n: u64, body: (u64) -> u64 from { body }) -> (u64, u64) needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let acc: u64 = 0x9e3779b97f4a7c15u64
+    for i in 0..n {
+        let k = std.u64.black_box(i)
+        acc = (acc << 7u64) ^ (std.u64.black_box(body(k)) + i)
+    }
+    (timer.elapsed_ns(), std.u64.black_box(acc))
+}
+
+fn rp_bench_out(pair: (u64, u64)) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ns\":")
+    b.push_u64(pair.0)
+    b.push_str(",\"mix\":")
+    b.push_u64(pair.1)
+    b.push_byte(125u8)
+    rp_ok(std.text.from_utf8_lossy(b.view_of()))
+}
+
+fn mix_str(s: str) -> u64 {
+    let n = s.len()
+    let m: u64 = n * 131u64 + 7u64
+    if n > 0u64 {
+        return m ^ s.byte(0).to_u64() ^ (s.byte(n / 2u64).to_u64() << 8u64) ^ (s.byte(n - 1u64).to_u64() << 16u64)
+    }
+    m
+}
+
+fn mix_b(b: [u8]) -> u64 {
+    let n = b.len()
+    let m: u64 = n * 257u64 + 11u64
+    if n > 0u64 {
+        return m ^ b[0].to_u64() ^ (b[n / 2u64].to_u64() << 8u64) ^ (b[n - 1u64].to_u64() << 16u64)
+    }
+    m
+}
+
+fn mix_opt_str(o: Option<str>) -> u64 {
+    match o {
+        .Some(s) => mix_str(s),
+        .None => 0u64,
+    }
+}
+
+fn mix_sel(s: cave.tools.read.SelectResult) -> u64 {
+    let flags: u64 = (if s.truncated { 1u64 } else { 0u64 }) | (if s.truncated_by_bytes { 2u64 } else { 0u64 })
+    mix_str(s.body) ^ (s.last_read_line.to_u64() * 2654435761u64) ^ flags
+}
+
+fn mix_json_val(v: std.json.Value) -> u64 {
+    match v {
+        .Str { value: t } => mix_str(t),
+        .Bool { value: b } => if b { 1u64 } else { 0u64 },
+        .Null => 3u64,
+        _ => 4u64,
+    }
+}
+
+fn mix_tr(r: cave.types.ToolResult) -> u64 {
+    let base = if r.is_error { 1u64 } else { 0u64 }
+    if r.content.len() > 0u64 {
+        match r.content[0] {
+            .Text(t) => base ^ mix_str(t.text),
+            _ => base ^ 99u64,
+        }
+    } else {
+        base
+    }
+}
+
+// safe_off returns a char-boundary offset in 0..32 for varying input per iteration.
+fn safe_off(s: str, k: u64) -> u64 {
+    if s.len() <= 32u64 { return 0u64 }
+    s.floor_char_boundary(k % 32u64)
+}
+
+fn byte_off(n: u64, k: u64) -> u64 {
+    if n <= 32u64 { return 0u64 }
+    k % 32u64
+}
+
+fn time_pure_dispatch(root: std.json.Value, fn_name: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let iterations: u64 = match rp_arg(root, "iterations") {
+        .Number { value: n } => (std.num.parse_f64(n.text) ?? 1.0).to_u64(),
+        _ => 1u64,
+    }
+    let text = rp_field_str(root, "text", "")
+    let text2 = rp_field_str(root, "text2", "")
+    let n = rp_field_f64(root, "n", 2000.0)
+    let path = rp_field_str(root, "path", text)
+
+    if fn_name == "node_extname" {
+        return rp_bench_out(time_loop(iterations, { k =>mix_str(cave.tools.read.node_extname(text)) ^ k
+        }))
+    }
+    if fn_name == "node_dirname" {
+        return rp_bench_out(time_loop(iterations, { k =>mix_str(cave.tools.read.node_dirname(text)) ^ k
+        }))
+    }
+    if fn_name == "node_basename" {
+        return rp_bench_out(time_loop(iterations, { k =>mix_str(cave.tools.read.node_basename(text)) ^ k
+        }))
+    }
+    if fn_name == "path_clean_posix" {
+        return rp_bench_out(time_loop(iterations, { k =>mix_str(cave.tools.read.path_clean_posix(text)) ^ k
+        }))
+    }
+    if fn_name == "filepath_join" {
+        return rp_bench_out(time_loop(iterations, { k =>mix_str(cave.tools.read.filepath_join(text, text2)) ^ k
+        }))
+    }
+    if fn_name == "eval_symlinks" {
+        return rp_bench_out(time_loop(iterations, { _ =>
+            mix_opt_str(cave.tools.read.eval_symlinks(path)) ^ iterations
+        }))
+    }
+    if fn_name == "js_number_string" {
+        let v = parse_f64_text(rp_field_str(root, "number", "1.5"))
+        return rp_bench_out(time_loop(iterations, { _k =>mix_str(cave.tools.read.js_number_string(v)) ^ _k }))
+    }
+    if fn_name == "utf16_prefix" {
+        let kcut: i64 = n.to_i64()
+        return rp_bench_out(time_loop(iterations, { k =>let cut = kcut + (k % 3u64).to_i64() - 1
+            mix_str(cave.tools.read.utf16_prefix(text, cut)) ^ k
+        }))
+    }
+    if fn_name == "utf16_len" {
+        return rp_bench_out(time_loop(iterations, { k =>cave.tools.read.utf16_len(text).to_u64() ^ k
+        }))
+    }
+    if fn_name == "utf8_valid" {
+        let raw = unhex(text)
+        let rv = raw.view_of()
+        return rp_bench_out(time_loop(iterations, { k =>let o = byte_off(rv.len(), k)
+            if cave.tools.read.utf8_valid(rv[o..rv.len()]) { 1u64 } else { 0u64 }
+        }))
+    }
+    if fn_name == "decode_utf8_strict" {
+        let raw = unhex(text)
+        let rv = raw.view_of()
+        return rp_bench_out(time_loop(iterations, { k =>let o = byte_off(rv.len(), k)
+            mix_opt_str(cave.tools.read.decode_utf8_strict(rv[o..rv.len()])) ^ k
+        }))
+    }
+    if fn_name == "is_binary_header" {
+        let raw = unhex(text)
+        let rv = raw.view_of()
+        return rp_bench_out(time_loop(iterations, { k =>let o = byte_off(rv.len(), k)
+            if cave.tools.read.is_binary_header(rv[o..rv.len()], text2) { 1u64 } else { 0u64 }
+        }))
+    }
+    if fn_name == "bytes_start_with" {
+        let raw = unhex(text)
+        let pref = unhex(text2)
+        let rv = raw.view_of()
+        let pv = pref.view_of()
+        return rp_bench_out(time_loop(iterations, { k =>let o = byte_off(rv.len(), k)
+            if cave.tools.read.bytes_start_with(rv[o..rv.len()], pv) { 1u64 } else { 0u64 }
+        }))
+    }
+    if fn_name == "detect_image_magic" {
+        let raw = unhex(text)
+        let rv = raw.view_of()
+        return rp_bench_out(time_loop(iterations, { k =>let o = byte_off(rv.len(), k)
+            mix_opt_str(cave.tools.read.detect_image_magic(rv[o..rv.len()])) ^ k
+        }))
+    }
+    if fn_name == "is_incomplete_utf8_tail" {
+        let raw = unhex(text)
+        let rv = raw.view_of()
+        return rp_bench_out(time_loop(iterations, { k =>let o = k % 2u64
+            if cave.tools.read.is_incomplete_utf8_tail(rv[o..rv.len()]) { 1u64 } else { 0u64 }
+        }))
+    }
+    if fn_name == "validate_utf8_chunk" {
+        let raw = unhex(text)
+        let pend = unhex(text2)
+        let rv = raw.view_of()
+        let pv = pend.view_of()
+        return rp_bench_out(time_loop(iterations, { k =>let o = byte_off(rv.len(), k)
+            match cave.tools.read.validate_utf8_chunk(rv[o..rv.len()], pv) {
+                .Some(c) => mix_b(c.view_of()) ^ k,
+                .None => 0u64 ^ k,
+            }
+        }))
+    }
+    if fn_name == "lossy_per_byte" {
+        let raw = unhex(text)
+        let rv = raw.view_of()
+        return rp_bench_out(time_loop(iterations, { k =>let o = byte_off(rv.len(), k)
+            mix_str(cave.tools.read.lossy_per_byte(rv[o..rv.len()])) ^ k
+        }))
+    }
+    if fn_name == "select_lines" {
+        let lines = lines_arg(root)
+        let lv = lines.view_of()
+        let off = parse_f64_text(rp_field_str(root, "offset", "1"))
+        let lim = parse_f64_text(rp_field_str(root, "limit", "200"))
+        let ln = rp_field_bool(root, "line_numbers", false)
+        return rp_bench_out(time_loop(iterations, { k =>let s = try {
+                cave.tools.read.select_lines(lv, off + (k % 3u64).to_f64(), lim, ln)?
+            } catch {
+                cave.tools.read.ReadError { .. } => cave.tools.read.SelectResult {},
+            }
+            mix_sel(s) ^ k
+        }))
+    }
+    if fn_name == "read_bounded_slice" {
+        let off = parse_f64_text(rp_field_str(root, "offset", "1"))
+        let lim = parse_f64_text(rp_field_str(root, "limit", "200"))
+        return rp_bench_out(time_loop(iterations, { _ =>
+            let r = try {
+                cave.tools.read.read_bounded_slice(path, off, lim)?
+            } catch {
+                cave.tools.read.ReadError { .. } => ("", cave.tools.read.SelectResult {}),
+            }
+            mix_str(r.0) ^ mix_sel(r.1)
+        }))
+    }
+    if fn_name == "read_utf8_strict_snapshot" {
+        return rp_bench_out(time_loop(iterations, { _ =>
+            let r = try {
+                cave.tools.read.read_utf8_strict_snapshot(path)?
+            } catch {
+                cave.tools.read.ReadError { .. } => ("", ""),
+            }
+            mix_str(r.0) ^ mix_str(r.1)
+        }))
+    }
+    if fn_name == "read_file_all" {
+        return rp_bench_out(time_loop(iterations, { _ =>
+            let v = try {
+                cave.tools.read.read_file_all(path)?
+            } catch {
+                cave.tools.read.ReadError { .. } => Vec.new<u8>(),
+            }
+            mix_b(v.view_of())
+        }))
+    }
+    if fn_name == "read_header" {
+        let maxb: i64 = if n < 1.0 { 4096 } else { n.to_i64() }
+        return rp_bench_out(time_loop(iterations, { _ => mix_b(cave.tools.read.read_header(path, maxb).view_of()) }))
+    }
+    if fn_name == "sniff_image_mime" {
+        let ext = text2
+        return rp_bench_out(time_loop(iterations, { _ => mix_opt_str(cave.tools.read.sniff_image_mime(path, ext)) }))
+    }
+    if fn_name == "suggest_paths" {
+        return rp_bench_out(time_loop(iterations, { _ => mix_str(cave.tools.read.suggest_paths(path)) }))
+    }
+    if fn_name == "format_read_error" {
+        let fp = path
+        let err = cave.tools.read.ReadError {
+            message: rp_field_str(root, "err_msg", "open failed"),
+            not_found: rp_field_bool(root, "not_found", false),
+        }
+        return rp_bench_out(time_loop(iterations, { _ => mix_str(cave.tools.read.format_read_error(err, fp)) }))
+    }
+    if fn_name == "node_error_message_for" {
+        let op = rp_field_str(root, "op", "open")
+        return rp_bench_out(time_loop(iterations, { k =>mix_str(cave.tools.read.node_error_message_for(std.sys.IoKind.IsDir, op, text)) ^ k }))
+    }
+    if fn_name == "is_decimal_literal" {
+        return rp_bench_out(time_loop(iterations, { _k =>if cave.tools.read.is_decimal_literal(text) { 1u64 } else { 0u64 }
+        }))
+    }
+    if fn_name == "string_to_number" {
+        return rp_bench_out(time_loop(iterations, { k =>std.f64.to_bits(cave.tools.read.string_to_number(text)) ^ k
+        }))
+    }
+    if fn_name == "parse_radix_float" {
+        let radix = if text2 == "2" { 2.0 } else { 16.0 }
+        return rp_bench_out(time_loop(iterations, { k =>std.f64.to_bits(cave.tools.read.parse_radix_float(text, radix)) ^ k }))
+    }
+    if fn_name == "js_string" {
+        let v = rp_arg(root, "value")
+        return rp_bench_out(time_loop(iterations, { k =>mix_str(cave.tools.read.js_string(v)) ^ k }))
+    }
+    if fn_name == "js_number" {
+        let v = rp_arg(root, "value")
+        return rp_bench_out(time_loop(iterations, { k =>std.f64.to_bits(cave.tools.read.js_number(v)) ^ k }))
+    }
+    if fn_name == "is_falsy" {
+        return rp_bench_out(time_loop(iterations, { k =>if cave.tools.read.is_falsy(std.json.Value.Bool { value: (k % 2u64) == 0u64 }) { 1u64 } else { 0u64 }
+        }))
+    }
+    if fn_name == "arg" {
+        let v = rp_arg(root, "args_obj")
+        let key = rp_field_str(root, "key", "file_path")
+        return rp_bench_out(time_loop(iterations, { _ =>
+            match cave.tools.read.arg(v, key) {
+                .Some(inner) => mix_json_val(inner),
+                .None => 0u64,
+            }
+        }))
+    }
+    if fn_name == "arg_or_null" {
+        let v = rp_arg(root, "args_obj")
+        let key = rp_field_str(root, "key", "file_path")
+        return rp_bench_out(time_loop(iterations, { _ => mix_json_val(cave.tools.read.arg_or_null(v, key)) }))
+    }
+    if fn_name == "json_number_f64" {
+        let num = std.json.Number { text: rp_field_str(root, "num_text", "123.456") }
+        return rp_bench_out(time_loop(iterations, { k =>std.f64.to_bits(cave.tools.read.json_number_f64(num)) ^ k }))
+    }
+    if fn_name == "is_binary_ext" {
+        return rp_bench_out(time_loop(iterations, { k =>if cave.tools.read.is_binary_ext(if k % 2u64 == 0u64 { text } else { text2 }) { 1u64 } else { 0u64 }
+        }))
+    }
+    if fn_name == "image_mime" {
+        return rp_bench_out(time_loop(iterations, { k =>mix_opt_str(cave.tools.read.image_mime(if k % 2u64 == 0u64 { text } else { text2 })) ^ k
+        }))
+    }
+    if fn_name == "truncation_hint" {
+        let sel = cave.tools.read.SelectResult {
+            body: text,
+            last_read_line: 200,
+            truncated: rp_field_bool(root, "truncated", true),
+            truncated_by_bytes: rp_field_bool(root, "by_bytes", true),
+        }
+        return rp_bench_out(time_loop(iterations, { k =>mix_str(cave.tools.read.truncation_hint(sel)) ^ k }))
+    }
+    if fn_name == "text_result" {
+        return rp_bench_out(time_loop(iterations, { k =>mix_tr(cave.tools.read.text_result(text)) ^ k }))
+    }
+    if fn_name == "error_result" {
+        return rp_bench_out(time_loop(iterations, { k =>mix_tr(cave.tools.read.error_result(text)) ^ k }))
+    }
+    if fn_name == "trim_space_is_empty" {
+        return rp_bench_out(time_loop(iterations, { _k =>if cave.tools.read.trim_space_is_empty(text) { 1u64 } else { 0u64 }
+        }))
+    }
+    if fn_name == "js_slice_bounds" {
+        let a = parse_f64_text(rp_field_str(root, "start", "0"))
+        let b = parse_f64_text(rp_field_str(root, "end", "10"))
+        let len: i64 = n.to_i64()
+        return rp_bench_out(time_loop(iterations, { k =>let (x, y) = cave.tools.read.js_slice_bounds(a + (k % 7u64).to_f64(), b, len)
+            (x.to_u64() << 32u64) ^ y.to_u64()
+        }))
+    }
+    if fn_name == "js_integer" {
+        return rp_bench_out(time_loop(iterations, { k =>cave.tools.read.js_integer((k % 100000u64).to_f64() + 0.75).to_u64() }))
+    }
+    if fn_name == "go_float_to_int" {
+        return rp_bench_out(time_loop(iterations, { k =>cave.tools.read.go_float_to_int((k % 100000u64).to_f64() + 0.75).to_u64() }))
+    }
+    if fn_name == "go_math_max" {
+        return rp_bench_out(time_loop(iterations, { k =>std.f64.to_bits(cave.tools.read.go_math_max(n + (k % 7u64).to_f64(), n - 1.0)) }))
+    }
+    if fn_name == "go_math_min" {
+        return rp_bench_out(time_loop(iterations, { k =>std.f64.to_bits(cave.tools.read.go_math_min(n + (k % 7u64).to_f64(), n - 1.0)) }))
+    }
+    if fn_name == "go_errno_text" {
+        return rp_bench_out(time_loop(iterations, { k =>mix_str(cave.tools.read.go_errno_text((k % 40u64).to_i32() + 1)) }))
+    }
+    if fn_name == "go_errno_text_full" {
+        return rp_bench_out(time_loop(iterations, { k =>mix_str(cave.tools.read.go_errno_text_full((k % 40u64).to_i32() + 1)) }))
+    }
+    if fn_name == "definition" {
+        return rp_bench_out(time_loop(iterations, { k =>let d = cave.tools.read.definition()
+            (mix_str(d.name) ^ mix_str(d.description) ^ mix_str(d.input_schema) ^ mix_str(d.annotations)) ^ k
+        }))
+    }
+    return rp_err("unknown time_pure fn: ${fn_name}")
+}
+
+
+fn time_handle_many(root: std.json.Value) -> str needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.Snapshots,
+    cave.compression.State,
+    cave.runtime.ReadRegistry,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
+    let ctx = rp_ctx(root)
+    let iterations: u64 = match rp_arg(root, "iterations") {
+        .Number { value: n } => (std.num.parse_f64(n.text) ?? 1.0).to_u64(),
+        _ => 1u64,
+    }
+    let args_list: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match rp_arg(root, "args_list") {
+        .List { items } => {
+            for i in 0..items.len() {
+                args_list.push(items[i].clone())
+            }
+        },
+        _ => (),
+    }
+    if args_list.len() == 0u64 {
+        return rp_err("empty args_list")
+    }
+    let len = args_list.len()
+    let idx: u64 = 0u64
+    let mix: u64 = 0u64
+    let timer = std.time.Timer.start()
+    for _ in 0..iterations {
+        let r = try {
+            cave.tools.read.handle(ctx, args_list[idx % len])?
+        } catch {
+            e => return rp_err(e.message),
+        }
+        if r.content.len() > 0u64 {
+            match r.content[0] {
+                .Text(t) => mix = std.u64.black_box(mix ^ t.text.len()),
+                _ => (),
+            }
+        }
+        idx += 1u64
+    }
+    let ns = timer.elapsed_ns()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ns\":")
+    out.push_u64(ns)
+    out.push_str(",\"mix\":")
+    out.push_u64(mix)
+    out.push_byte(125u8)
+    rp_ok(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn rp_field_f64(root: std.json.Value, key: str, def: f64) -> f64 {
+    match rp_arg(root, key) {
+        .Number { value: n } => std.num.parse_f64(n.text) ?? def,
+        .Str { value: s } => parse_f64_text(s),
+        _ => def,
+    }
+}
+
+priv fn lines_arg(root: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match rp_arg(root, "lines") {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value: text } => out.push(text.clone()),
+                    _ => out.push(""),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn pure_dispatch(root: std.json.Value, fn_name: str) -> str needs { std.sys.Fs } {
+    if fn_name == "node_extname" {
+        return rp_ok(rp_json_str(cave.tools.read.node_extname(rp_field_str(root, "text", ""))))
+    }
+    if fn_name == "node_dirname" {
+        return rp_ok(rp_json_str(cave.tools.read.node_dirname(rp_field_str(root, "text", ""))))
+    }
+    if fn_name == "node_basename" {
+        return rp_ok(rp_json_str(cave.tools.read.node_basename(rp_field_str(root, "text", ""))))
+    }
+    if fn_name == "js_string" {
+        return rp_ok(rp_json_str(cave.tools.read.js_string(rp_arg(root, "value"))))
+    }
+    if fn_name == "js_number" {
+        return rp_ok(f64_json(cave.tools.read.js_number(rp_arg(root, "value"))))
+    }
+    if fn_name == "js_number_string" {
+        return rp_ok(rp_json_str(cave.tools.read.js_number_string(parse_f64_text(rp_field_str(root, "number", "0")))))
+    }
+    if fn_name == "utf16_prefix" {
+        return rp_ok(rp_json_str(cave.tools.read.utf16_prefix(rp_field_str(root, "text", ""), rp_field_f64(root, "n", 0.0).to_i64())))
+    }
+    if fn_name == "utf16_len" {
+        return rp_ok(std.text.show(cave.tools.read.utf16_len(rp_field_str(root, "text", ""))))
+    }
+    if fn_name == "js_slice_bounds" {
+        let (a, b) = cave.tools.read.js_slice_bounds(
+            parse_f64_text(rp_field_str(root, "start", "0")),
+            parse_f64_text(rp_field_str(root, "end", "0")),
+            rp_field_f64(root, "length", 0.0).to_i64(),
+        )
+        return rp_ok("[${a},${b}]")
+    }
+    if fn_name == "is_binary_header" {
+        let raw = unhex(rp_field_str(root, "hex", ""))
+        return rp_ok(if cave.tools.read.is_binary_header(raw.view_of(), rp_field_str(root, "ext", "")) { "true" } else { "false" })
+    }
+    if fn_name == "detect_image_magic" {
+        let raw = unhex(rp_field_str(root, "hex", ""))
+        return rp_ok(rp_json_str(cave.tools.read.detect_image_magic(raw.view_of()) ?? ""))
+    }
+    if fn_name == "decode_utf8_strict" {
+        let raw = unhex(rp_field_str(root, "hex", ""))
+        return match cave.tools.read.decode_utf8_strict(raw.view_of()) {
+            .Some(s) => rp_ok(std.text.concat("{\"valid\":true,\"text\":", std.text.concat(rp_json_str(s), "}"))),
+            .None => rp_ok("{\"valid\":false}"),
+        }
+    }
+    if fn_name == "validate_utf8_chunk" {
+        let raw = unhex(rp_field_str(root, "hex", ""))
+        let pend = unhex(rp_field_str(root, "pending", ""))
+        return match cave.tools.read.validate_utf8_chunk(raw.view_of(), pend.view_of()) {
+            .Some(c) => rp_ok(std.text.concat("{\"valid\":true,\"pending\":\"", std.text.concat(hex_of(c.view_of()), "\"}"))),
+            .None => rp_ok("{\"valid\":false}"),
+        }
+    }
+    if fn_name == "select_lines" {
+        let lines = lines_arg(root)
+        let off = parse_f64_text(rp_field_str(root, "offset", "1"))
+        let lim = parse_f64_text(rp_field_str(root, "limit", "200"))
+        let ln = rp_field_bool(root, "line_numbers", false)
+        let sel = try {
+            cave.tools.read.select_lines(lines.view_of(), off, lim, ln)?
+        } catch {
+            e => return rp_err(e.message),
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"body\":")
+        std.json.push_str(mut b, sel.body)
+        b.push_str(",\"lastReadLine\":")
+        b.push_i64(sel.last_read_line)
+        b.push_str(",\"truncated\":")
+        b.push_str(if sel.truncated { "true" } else { "false" })
+        b.push_str(",\"truncatedByBytes\":")
+        b.push_str(if sel.truncated_by_bytes { "true" } else { "false" })
+        b.push_byte(125u8)
+        return rp_ok(std.text.from_utf8_lossy(b.view_of()))
+    }
+    if fn_name == "is_falsy" {
+        return rp_ok(if cave.tools.read.is_falsy(rp_arg(root, "value")) { "true" } else { "false" })
+    }
+    if fn_name == "is_incomplete_utf8_tail" {
+        let raw = unhex(rp_field_str(root, "hex", ""))
+        return rp_ok(if cave.tools.read.is_incomplete_utf8_tail(raw.view_of()) { "true" } else { "false" })
+    }
+    if fn_name == "node_error_message_errno" {
+        let code: i32 = rp_field_f64(root, "errno", 2.0).to_i64().to_i32()
+        let op = rp_field_str(root, "op", "open")
+        let p = rp_field_str(root, "path", "/tmp/x")
+        let kind = std.sys.io_of(code, p).kind
+        return rp_ok(rp_json_str(cave.tools.read.node_error_message_for(kind, op, p)))
+    }
+    if fn_name == "read_bounded_slice" {
+        let off = parse_f64_text(rp_field_str(root, "offset", "1"))
+        let lim = parse_f64_text(rp_field_str(root, "limit", "200"))
+        let res: Result<(str, cave.tools.read.SelectResult), cave.tools.read.ReadError> = try {
+            .Ok(cave.tools.read.read_bounded_slice(rp_field_str(root, "path", ""), off, lim)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Err(e) => return rp_err(e.message),
+            .Ok(pair) => {
+                let sel = pair.1
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"hash\":")
+                std.json.push_str(mut b, pair.0)
+                b.push_str(",\"body\":")
+                std.json.push_str(mut b, sel.body)
+                b.push_str(",\"lastReadLine\":")
+                b.push_i64(sel.last_read_line)
+                b.push_str(",\"truncated\":")
+                b.push_str(if sel.truncated { "true" } else { "false" })
+                b.push_str(",\"truncatedByBytes\":")
+                b.push_str(if sel.truncated_by_bytes { "true" } else { "false" })
+                b.push_byte(125u8)
+                return rp_ok(std.text.from_utf8_lossy(b.view_of()))
+            },
+        }
+    }
+    rp_err("unknown pure fn: ${fn_name}")
+}
+
+fn dispatch(root: std.json.Value) -> str needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.Snapshots,
+    cave.compression.State,
+    cave.runtime.ReadRegistry,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
+    let fn_name = rp_field_str(root, "fn", "")
+    if fn_name == "definition" {
+        return rp_ok(definition_json())
+    }
+    if fn_name == "reset" {
+        reset_all()
+        return rp_ok("true")
+    }
+    if fn_name == "stats" {
+        return rp_ok(stats_json(rp_ctx(root)))
+    }
+    if fn_name == "handle" {
+        return handle_dispatch(root)
+    }
+    if fn_name == "time_handle" {
+        return time_handle_dispatch(root)
+    }
+    if fn_name == "time_handle_many" {
+        return time_handle_many(root)
+    }
+    if fn_name == "time_pure" {
+        let pure_fn = rp_field_str(root, "pure_fn", "")
+        return time_pure_dispatch(root, pure_fn)
+    }
+    if fn_name == "suggest_paths" {
+        return rp_ok(rp_json_str(cave.tools.read.suggest_paths(rp_field_str(root, "path", ""))))
+    }
+    if fn_name == "record_edit" {
+        cave.compression.record_edit(rp_ctx(root), rp_field_str(root, "path", ""))
+        return rp_ok("true")
+    }
+    if fn_name == "record_read" {
+        let was_c = rp_field_bool(root, "was_compressed", false)
+        let chars: i64 = rp_field_f64(root, "chars_sent", 0.0).to_i64()
+        cave.compression.record_read(rp_ctx(root), rp_field_str(root, "path", ""), was_c, chars)
+        return rp_ok("true")
+    }
+    if fn_name == "set_budget" {
+        let max_chars: Option<f64> = match rp_arg(root, "max_chars") {
+            .Number { value: n } => .Some(std.num.parse_f64(n.text) ?? 0.0),
+            _ => .None,
+        }
+        cave.compression.set_budget(
+            rp_ctx(root),
+            rp_field_str(root, "tool_name", "read"),
+            rp_field_f64(root, "max_lines", 200.0),
+            rp_field_f64(root, "head_lines", 100.0),
+            rp_field_f64(root, "tail_lines", 100.0),
+            max_chars,
+        )
+        return rp_ok("true")
+    }
+    if fn_name == "get_budget" {
+        let bcfg = cave.compression.get_budget(rp_field_str(root, "tool_name", "read"))
+        let mb = std.bytes.Bytes.new()
+        mb.push_str("{\"maxLines\":")
+        mb.push_str(std.json.encode(bcfg.max_lines))
+        mb.push_str(",\"headLines\":")
+        mb.push_str(std.json.encode(bcfg.head_lines))
+        mb.push_str(",\"tailLines\":")
+        mb.push_str(std.json.encode(bcfg.tail_lines))
+        if bcfg.max_chars is .Some(mc) {
+            mb.push_str(",\"maxChars\":")
+            mb.push_str(f64_json(mc))
+        }
+        mb.push_byte(125u8)
+        return rp_ok(std.text.from_utf8_lossy(mb.view_of()))
+    }
+    return pure_dispatch(root, fn_name)
+}
+
+fn handle_line(line: [u8]) -> str needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.Snapshots,
+    cave.compression.State,
+    cave.runtime.ReadRegistry,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
+    let root: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse_bytes(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let parsed = match root {
+        .Some(v) => v,
+        .None => return "{\"ok\":false,\"error\":\"invalid request json\"}",
+    }
+    dispatch(parsed)
+}
+
+pub fn read_probe_main() -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.Snapshots,
+    cave.compression.State,
+    cave.runtime.ReadRegistry,
+} {
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let read_more = true
+    while read_more {
+        chunk.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if line.len() > 0u64 {
+                let out = handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_str(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+            }
+            read_more = false
+            break
+        }
+        let cb: [u8] = chunk.view_of()
+        let at: u64 = 0u64
+        while at < cb.len() {
+            let nl = std.bytes.find_byte(cb, at, cb.len(), 10u8)
+            line.push_bytes(cb[at..nl])
+            if nl < cb.len() {
+                let out = handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_str(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+                line.clear()
+            }
+            at = if nl < cb.len() { nl + 1u64 } else { cb.len() }
+        }
+    }
+    0u8
+}
