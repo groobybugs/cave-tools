@@ -709,33 +709,9 @@ pub struct RawEntry {
 // lossy_per_byte replaces each invalid UTF-8 byte with one U+FFFD, matching Go's
 // encoding/json string sanitization (utf8.DecodeRune advances 1 byte on error).
 pub fn lossy_per_byte(bytes: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(bytes.len())
-    let n = bytes.len()
-    let i: u64 = 0u64
-    while i < n {
-        let b0 = bytes[i]
-        if b0 < 0x80u8 {
-            out.push_byte(b0)
-            i += 1u64
-            continue
-        }
-        let matched = false
-        for w in 2u64..5u64 {
-            if !matched && i + w <= n && utf8_valid(bytes[i..i + w]) {
-                out.push_bytes(bytes[i..i + w])
-                i += w
-                matched = true
-            }
-        }
-        if !matched {
-            out.push_byte(0xefu8)
-            out.push_byte(0xbfu8)
-            out.push_byte(0xbdu8)
-            i += 1u64
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    cave.runtime.decode_utf8_go(bytes)
 }
+
 
 fn collect_raw_entries(listing: std.os.DirListing) -> Vec<RawEntry> {
     let out: Vec<RawEntry> = Vec.new<RawEntry>()

@@ -657,7 +657,7 @@ func TestLargeInputsParity(t *testing.T) {
 	}
 }
 
-func TestKnownDifferenceInvalidUTF8Archive(t *testing.T) {
+func TestInvalidUTF8ArchiveParity(t *testing.T) {
 	se := newScenarioEnv(t, false, nil)
 	raw := []byte{0xf0, 0x9f, 0x98}
 	id := sha256Hex(raw)
@@ -667,17 +667,16 @@ func TestKnownDifferenceInvalidUTF8Archive(t *testing.T) {
 	}
 	blood := runBloodProbe(t, se, reqs)
 	goReplies := runGoHelper(t, se, reqs)
-	// Documented known difference: Go decodes each invalid UTF-8 byte as U+FFFD
-	// (3 replacements), while Blood's from_utf8_lossy collapses the truncated
-	// three-byte sequence to one U+FFFD. Both convert the raw archive through
-	// the merged compression package; this test pins the reported difference.
+	// Go keeps raw archive bytes and encoding/json replaces each invalid byte
+	// with U+FFFD (3 replacements for a truncated 4-byte sequence); Blood's
+	// shared Go-style decoder must produce the same text.
 	goText := textOfResult(t, goReplies[1].Value)
 	bloodText := textOfResult(t, blood[1].Value)
 	if goText != "\ufffd\ufffd\ufffd" {
 		t.Fatalf("Go invalid UTF-8 expansion = %q, want 3 replacement chars", goText)
 	}
-	if bloodText != "\ufffd" {
-		t.Fatalf("Blood invalid UTF-8 expansion = %q, want 1 replacement char", bloodText)
+	if bloodText != goText {
+		t.Fatalf("Blood invalid UTF-8 expansion = %q, want %q", bloodText, goText)
 	}
 }
 

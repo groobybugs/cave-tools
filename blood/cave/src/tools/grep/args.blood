@@ -1,200 +1,47 @@
 namespace cave.tools.grep
 
 // JS value coercions for MCP tool arguments (port of go/internal/tools/grep/args.go).
+// Shared semantics live in cave.jsval.
 
 // js_decimal_literal reports whether s matches the JS StrDecimalLiteral grammar.
 // strconv.ParseFloat is looser (it accepts "inf", "nan", hex floats and underscores).
 pub fn js_decimal_literal(s: str) -> bool {
-    let b: [u8] = s
-    let n = b.len()
-    let i: u64 = 0
-    if i < n && (b[i] == 43u8 || b[i] == 45u8) {
-        i += 1
-    }
-    let int_digits: u64 = 0
-    while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
-        int_digits += 1
-        i += 1
-    }
-    let frac_digits: u64 = 0
-    if i < n && b[i] == 46u8 {
-        i += 1
-        while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
-            frac_digits += 1
-            i += 1
-        }
-    }
-    if int_digits == 0 && frac_digits == 0 {
-        return false
-    }
-    if i < n && (b[i] == 101u8 || b[i] == 69u8) {
-        i += 1
-        if i < n && (b[i] == 43u8 || b[i] == 45u8) {
-            i += 1
-        }
-        let exp_digits: u64 = 0
-        while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
-            exp_digits += 1
-            i += 1
-        }
-        if exp_digits == 0 {
-            return false
-        }
-    }
-    i == n
+    cave.jsval.is_decimal_literal(s)
 }
 
 // json_number_f64 reads a JSON number's exact text as the float64 Go's
 // encoding/json would produce.
 pub fn json_number_f64(number: std.json.Number) -> f64 {
-    let parsed: Option<f64> = try {
-        .Some(std.json.decode<f64>(number.text)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
-    match parsed {
-        .Some(value) => value,
-        .None => {
-            // Only overflow reaches here: JSON validation already fixed the grammar.
-            if std.text.starts_with(number.text, "-") { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
-        },
-    }
+    cave.jsval.json_number_f64(number)
 }
 
 // js_string mirrors ECMAScript ToString for values that can appear in JSON arguments.
 pub fn js_string(value: std.json.Value) -> str {
-    match value {
-        .Null => "null",
-        .Str { value: text } => text.clone(),
-        .Bool { value: b } => if b { "true" } else { "false" },
-        .Number { value: number } => cave.runtime.js_number_string(json_number_f64(number)),
-        .List { items } => {
-            let parts = Vec.new<str>()
-            for i in 0..items.len() {
-                let item = items[i]
-                let is_null = match item {
-                    .Null => true,
-                    _ => false,
-                }
-                if is_null {
-                    parts.push("")
-                } else {
-                    parts.push(js_string(item))
-                }
-            }
-            std.text.join(parts, ",")
-        },
-        .Object { .. } => "[object Object]",
-    }
+    cave.jsval.js_string(value)
 }
 
 // string_to_number mirrors JS Number(string): whitespace trim, empty 0,
 // Infinity spellings, unsigned 0x/0b/0o prefixes and decimal/exponent syntax.
 pub fn string_to_number(value: str) -> f64 {
-    let s = cave.jsre.trim(value)
-    if s == "" {
-        return 0.0
-    }
-    if s == "Infinity" || s == "+Infinity" {
-        return std.f64.INFINITY
-    }
-    if s == "-Infinity" {
-        return std.f64.NEG_INFINITY
-    }
-    if std.text.starts_with(s, "0x") || std.text.starts_with(s, "0X") {
-        return radix_number(s, 16u8)
-    }
-    if std.text.starts_with(s, "0b") || std.text.starts_with(s, "0B") {
-        return radix_number(s, 2u8)
-    }
-    if std.text.starts_with(s, "0o") || std.text.starts_with(s, "0O") {
-        return radix_number(s, 8u8)
-    }
-    if !js_decimal_literal(s) {
-        return std.f64.NAN
-    }
-    let parsed: Option<f64> = try {
-        .Some(std.num.parse_f64(s)?)
-    } catch {
-        std.Malformed { .. } => .None,
-    }
-    match parsed {
-        .Some(number) => number,
-        .None => {
-            // A valid literal that does not parse is out of f64 range.
-            if js_literal_is_negative(s) {
-                if js_literal_exponent_negative(s) { 0.0 } else { std.f64.NEG_INFINITY }
-            } else if js_literal_exponent_negative(s) {
-                0.0
-            } else {
-                std.f64.INFINITY
-            }
-        },
-    }
-}
-
-priv fn js_literal_is_negative(s: str) -> bool {
-    s.len() > 0 && s.byte(0) == 45u8
-}
-
-priv fn js_literal_exponent_negative(s: str) -> bool {
-    let b: [u8] = s
-    let epos = std.bytes.find_byte(b, 0, b.len(), 101u8)
-    let epos2 = std.bytes.find_byte(b, 0, b.len(), 69u8)
-    let at = if epos < b.len() { epos } else { epos2 }
-    if at + 1 < b.len() && b[at + 1] == 45u8 {
-        return true
-    }
-    false
-}
-
-priv fn radix_number(s: str, radix: u8) -> f64 {
-    let body = s[2..]
-    let parsed: Option<u64> = try {
-        .Some(std.num.parse_u64_radix(body, radix)?)
-    } catch {
-        std.Malformed { .. } => .None,
-        std.Overflow { .. } => .None,
-    }
-    match parsed {
-        .Some(number) => number.to_f64(),
-        .None => std.f64.NAN,
-    }
+    cave.jsval.string_to_number_u64(value)
 }
 
 // js_number mirrors the ECMAScript ToNumber abstract operation.
 pub fn js_number(value: std.json.Value) -> f64 {
-    match value {
-        .Null => 0.0,
-        .Number { value: number } => json_number_f64(number),
-        .Str { value: text } => string_to_number(text),
-        .Bool { value: b } => if b { 1.0 } else { 0.0 },
-        .List { items } => if items.len() == 0 { 0.0 } else { string_to_number(js_string(value)) },
-        .Object { .. } => std.f64.NAN,
-    }
+    cave.jsval.js_number_u64(value)
 }
 
 // number_value reports whether value is a JS number (not a numeric string).
 pub fn number_value(value: std.json.Value) -> Option<f64> {
     match value {
-        .Number { value: number } => .Some(json_number_f64(number)),
+        .Number { value: number } => .Some(cave.jsval.json_number_f64(number)),
         _ => .None,
     }
 }
 
 // js_truthy mirrors ECMAScript ToBoolean.
 pub fn js_truthy(value: std.json.Value) -> bool {
-    match value {
-        .Null => false,
-        .Bool { value: b } => b,
-        .Str { value: text } => text != "",
-        .Number { value: n } => {
-            let number = json_number_f64(n)
-            number != 0.0 && !std.f64.is_nan(number)
-        },
-        .List { .. } => true,
-        .Object { .. } => true,
-    }
+    cave.jsval.js_truthy(value)
 }
 
 pub fn is_true(value: std.json.Value) -> bool {
@@ -232,7 +79,7 @@ pub fn arg(args: std.json.Value, key: str) -> Option<std.json.Value> {
 // js_arg_string mirrors String(args[key]) where a missing key is undefined.
 pub fn js_arg_string(args: std.json.Value, key: str) -> str {
     match arg(args, key) {
-        .Some(value) => js_string(value),
+        .Some(value) => cave.jsval.js_string(value),
         .None => "undefined",
     }
 }

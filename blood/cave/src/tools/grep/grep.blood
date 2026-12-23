@@ -104,7 +104,7 @@ pub fn format_matches(matches: [cave.runtime.GrepMatch], cwd: str, search_path: 
             if std.text.contains(item.text, "... (truncated)") {
                 f.lines_truncated = true
             }
-            let line_number = cave.runtime.js_number_string(item.line)
+            let line_number = cave.jsval.js_number_to_string(item.line)
             if item.r#match {
                 f.push_line(mut_relative, "${mut_relative}:${line_number}: ${item.text}")
             } else {
@@ -118,7 +118,7 @@ pub fn format_matches(matches: [cave.runtime.GrepMatch], cwd: str, search_path: 
     let full = std.text.join(f.all_lines, "\n")
     let notices = Vec.new<str>()
     if truncated {
-        notices.push("${cave.runtime.js_number_string(effective_limit)} matches limit. Use limit=${cave.runtime.js_number_string(effective_limit * 2.0)} for more, or refine pattern")
+        notices.push("${cave.jsval.js_number_to_string(effective_limit)} matches limit. Use limit=${cave.jsval.js_number_to_string(effective_limit * 2.0)} for more, or refine pattern")
     }
     if f.lines_truncated {
         notices.push("Some lines truncated. Use cave__read to see full lines")

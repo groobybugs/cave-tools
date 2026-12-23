@@ -444,7 +444,7 @@ priv fn lr_is_hex_byte(byte: u8) -> bool {
 
 @overflow(wrap)
 pub fn verify_range_checksum(content: str, start_line: i64, end_line: i64, expected: str) -> VerifyRangeChecksumResult {
-    let trimmed = ws_trim(expected)
+    let trimmed = cave.jsre.trim(expected)
     // ToLowerJS only changes UTF-16 length for U+0130 (-> "i" + U+0307, one extra unit).
     let tb: [u8] = trimmed
     let extra: i64 = 0
@@ -492,7 +492,7 @@ pub fn verify_range_checksum(content: str, start_line: i64, end_line: i64, expec
 pub fn active_edit_mode(env: std.Map<str, str>) -> str {
     let raw = env.get("CAVE_TOOLS_MODE") ?? ""
     let effective = if raw.is_empty() { "enforce" } else { raw }
-    let normalized = ws_trim(std.text.lower(effective))
+    let normalized = cave.jsre.trim(std.text.lower(effective))
     if normalized == "off" || normalized == "hint" || normalized == "enforce" || normalized == "strict" {
         return normalized
     }
