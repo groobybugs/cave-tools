@@ -9,9 +9,12 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/groobybugs/cave-tools/go/internal/cli"
 	"github.com/groobybugs/cave-tools/go/internal/runtime"
+	"github.com/groobybugs/cave-tools/go/internal/server"
 )
 
 // version is the package.json version this port targets. Override it at build
@@ -23,7 +26,32 @@ import (
 var version = "0.7.0"
 
 func main() {
+	if isMCPInvocation(os.Args) {
+		installShutdownSignalHandler()
+	}
 	os.Exit(run(os.Args, os.Stdin, os.Stdout, os.Stderr))
+}
+
+func isMCPInvocation(argv []string) bool {
+	return len(argv) <= 1 || argv[1] == "mcp"
+}
+
+// installShutdownSignalHandler saves the final stats and badge on SIGTERM or
+// SIGINT, then restores the default disposition and re-raises the same signal
+// so the process still exits with that signal's status.
+func installShutdownSignalHandler() {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		sig, ok := <-sigCh
+		if !ok {
+			return
+		}
+		server.FinalizeShutdown()
+		signal.Stop(sigCh)
+		signal.Reset(sig)
+		reRaiseSignal(sig)
+	}()
 }
 
 // run executes one binary invocation and returns its exit code. The durable

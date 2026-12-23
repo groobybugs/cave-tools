@@ -27,6 +27,7 @@ type Emitter struct {
 	disabled func() bool
 	timer    *time.Timer
 	dirty    bool
+	active   bool
 }
 
 func newEmitter(delay time.Duration, build func() string, write func(string), disabled func() bool) *Emitter {
@@ -48,6 +49,7 @@ func (e *Emitter) Schedule() {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.active = true
 	e.dirty = true
 	if e.timer != nil {
 		e.timer.Stop()
@@ -69,6 +71,29 @@ func (e *Emitter) Flush() {
 	e.emitLocked()
 }
 
+// FlushFinal writes the badge from the final database state. Unlike Flush it
+// rebuilds even when a debounced write already cleared dirty: that earlier
+// build may have read the database before the final stats save committed.
+func (e *Emitter) FlushFinal() {
+	if e == nil || (e.disabled != nil && e.disabled()) {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.timer != nil {
+		e.timer.Stop()
+		e.timer = nil
+	}
+	if !e.active {
+		return
+	}
+	e.dirty = false
+	defer func() { _ = recover() }()
+	if suffix := e.build(); suffix != "" {
+		e.write(suffix)
+	}
+}
+
 func (e *Emitter) fire() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -82,7 +107,9 @@ func (e *Emitter) emitLocked() {
 	}
 	e.dirty = false
 	defer func() { _ = recover() }()
-	e.write(e.build())
+	if suffix := e.build(); suffix != "" {
+		e.write(suffix)
+	}
 }
 
 var defaultEmitter = NewEmitter()
@@ -92,3 +119,6 @@ func Schedule() { defaultEmitter.Schedule() }
 
 // Flush writes the process-wide pending badge now (server shutdown).
 func Flush() { defaultEmitter.Flush() }
+
+// FlushFinal rebuilds and writes the process-wide badge from the final DB.
+func FlushFinal() { defaultEmitter.FlushFinal() }
