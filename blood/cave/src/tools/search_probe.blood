@@ -176,7 +176,7 @@ priv fn sp_tool_result_json(r: cave.types.ToolResult) -> str {
     cave.types.encode_tool_result_opts(r, false)
 }
 
-priv fn sp_time_handle(root: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State } fails { cave.runtime.RuntimeError } {
+priv fn sp_time_handle(root: std.json.Value) -> str needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State } fails { cave.runtime.RuntimeError } {
     let raw_iterations = sp_arg(root, "iterations")
     let iterations = match raw_iterations {
         .Number { value } => cave.tools.grep.json_number_f64(value),
@@ -190,7 +190,7 @@ priv fn sp_time_handle(root: std.json.Value) -> str needs { std.sys.Process, std
     sp_ok(std.text.show(timer.elapsed_ns()))
 }
 
-priv fn sp_handle(root: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State } fails { cave.runtime.RuntimeError } {
+priv fn sp_handle(root: std.json.Value) -> str needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State } fails { cave.runtime.RuntimeError } {
     let tool = sp_arg_str(root, "tool")
     let ctx = sp_ctx(root)
     let args = sp_arg(root, "args")
@@ -331,7 +331,7 @@ priv fn sp_pure(root: std.json.Value, fn_name: str) -> str needs { std.sys.Fs, s
     sp_err("unknown fn: ${fn_name}")
 }
 
-priv fn sp_dispatch(root: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State, cave.compression.Snapshots } fails { cave.runtime.RuntimeError } {
+priv fn sp_dispatch(root: std.json.Value) -> str needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State, cave.compression.Snapshots } fails { cave.runtime.RuntimeError } {
     let fn_name = sp_arg_str(root, "fn")
     if fn_name == "definition" {
         return sp_ok(sp_definition_json(sp_arg_str(root, "tool")))
@@ -363,7 +363,7 @@ priv fn sp_dispatch(root: std.json.Value) -> str needs { std.sys.Process, std.sy
     sp_pure(root, fn_name)
 }
 
-priv fn sp_handle_line(line: [u8]) -> str needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State, cave.compression.Snapshots } {
+priv fn sp_handle_line(line: [u8]) -> str needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State, cave.compression.Snapshots } {
     let root: Option<std.json.Value> = try {
         .Some(std.json.Value.parse_bytes(line)?)
     } catch {
@@ -384,7 +384,7 @@ priv fn sp_handle_line(line: [u8]) -> str needs { std.sys.Process, std.sys.Fs, s
     }
 }
 
-pub fn search_probe_main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State, cave.compression.Snapshots } {
+pub fn search_probe_main() -> u8 needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State, cave.compression.Snapshots } {
     let line = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.with_capacity(65536u64)
     let read_more = true

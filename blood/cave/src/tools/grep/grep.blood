@@ -170,7 +170,7 @@ pub fn relative_path(from: str, to: str) -> str {
 }
 
 // handle is the cave__grep handler.
-pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State } fails { cave.runtime.RuntimeError } {
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State } fails { cave.runtime.RuntimeError } {
     let raw_pattern = match arg(args, "pattern") {
         .Some(value) => value,
         .None => return error_result("Error: pattern must be a non-empty string"),

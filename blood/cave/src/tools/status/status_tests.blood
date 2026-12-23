@@ -9,6 +9,13 @@ priv fn st_test_env_setup(tmp_path: str) -> () needs { std.sys.Fs, std.sys.Env, 
     std.sys.Fs.make_dir_all(data)?
     std.sys.Fs.make_dir_all(claude)?
     std.sys.Fs.make_dir_all(emptybin)?
+    // IsRtkAvailable resolves rtk on PATH before probing it; Process.Test
+    // accepts any non-empty program, so a stand-in file keeps this "Yes".
+    let rtk = cave.storage.filepath_join(emptybin.clone(), "rtk")
+    std.sys.write_text(rtk.clone(), "#!/bin/sh\n")?
+    let rtk_fd = std.sys.Fs.open(rtk, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move rtk_fd)
+    std.sys.set_file_mode(rtk_fd, 0o755u32)?
     std.sys.Env.Test.set("HOME", home)
     std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
     std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)

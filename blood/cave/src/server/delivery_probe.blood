@@ -1,0 +1,1070 @@
+namespace cave.server
+
+// JSON-lines probe dispatcher for go/parityblood/delivery.
+// Input line: {"fn": "...", "args": {...}} -> {"ok":true,"result":...} or {"ok":false,"error":"..."}.
+// Per-request env runs inside std.sys.Env.Test so requests never mutate process env,
+// unless the probe runs in --mcp mode (real process env, real persisted jobs).
+
+priv fn dp_str_json(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    cave.types.push_go_json_str(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dp_ok_raw(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 32u64)
+    out.push_str("{\"ok\":true,\"result\":")
+    out.push_str(raw)
+    out.push_byte(0x7du8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dp_ok_str(s: str) -> str {
+    dp_ok_raw(dp_str_json(s))
+}
+
+priv fn dp_ok_bool(b: bool) -> str {
+    dp_ok_raw(if b { "true" } else { "false" })
+}
+
+priv fn dp_ok_i64(v: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_i64(v)
+    dp_ok_raw(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn dp_strs_json(xs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(xs.len() * 16u64 + 8u64)
+    out.push_byte(0x5bu8)
+    for i in 0..xs.len() {
+        if i > 0u64 {
+            out.push_byte(0x2cu8)
+        }
+        cave.types.push_go_json_str(mut out, xs[i])
+    }
+    out.push_byte(0x5du8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dp_ok_strs(xs: Vec<str>) -> str {
+    dp_ok_raw(dp_strs_json(xs))
+}
+
+priv fn dp_err(msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 32u64)
+    out.push_str("{\"ok\":false,\"error\":")
+    cave.types.push_go_json_str(mut out, msg)
+    out.push_byte(0x7du8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dp_arg_str(a: std.json.Value, key: str, def: str) -> str {
+    match a.get_view(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => s.to_owned(),
+            .None => def.clone(),
+        },
+        .None => def.clone(),
+    }
+}
+
+priv fn dp_arg_bool(a: std.json.Value, key: str, def: bool) -> bool {
+    match a.get_view(key) {
+        .Some(v) => v.as_bool() ?? def,
+        .None => def,
+    }
+}
+
+priv fn dp_arg_i64(a: std.json.Value, key: str, def: i64) -> i64 {
+    match a.get_view(key) {
+        .Some(v) => match v {
+            .Number { value } => std.num.parse_i64(value.text) ?? def,
+            _ => def,
+        },
+        .None => def,
+    }
+}
+
+priv fn dp_arg_opt_i64(a: std.json.Value, key: str) -> Option<i64> {
+    match a.get_view(key) {
+        .Some(v) => {
+            if v.kind() is std.json.Kind.Null {
+                .None
+            } else {
+                match v {
+                    .Number { value } => .Some(std.num.parse_i64(value.text) ?? 0i64),
+                    _ => .None,
+                }
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn dp_arg_opt_str(a: std.json.Value, key: str) -> Option<str> {
+    match a.get_view(key) {
+        .Some(v) => {
+            if v.kind() is std.json.Kind.Null {
+                .None
+            } else {
+                match v.as_str_view() {
+                    .Some(s) => .Some(s.to_owned()),
+                    .None => .None,
+                }
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn dp_value_to_job(v: std.json.Value) -> cave.storage.JobRecord {
+    cave.storage.JobRecord {
+        job_id: dp_arg_str(v, "jobId", ""),
+        pid: dp_arg_i64(v, "pid", 0i64),
+        session_id: dp_arg_str(v, "sessionId", ""),
+        command: dp_arg_str(v, "command", ""),
+        workdir: dp_arg_opt_str(v, "workdir"),
+        started_at: dp_arg_i64(v, "startedAt", 0i64),
+        ended_at: dp_arg_opt_i64(v, "endedAt"),
+        exit_code: dp_arg_opt_i64(v, "exitCode"),
+        signal: dp_arg_opt_str(v, "signal"),
+        state: dp_arg_str(v, "state", ""),
+        log_path: dp_arg_str(v, "logPath", ""),
+    }
+}
+
+priv fn dp_tool_result(v: std.json.Value) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    match v.get_view("content") {
+        .Some(cv) => match cv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items[i].clone()
+                    let typ = dp_arg_str(item.clone(), "type", "text")
+                    if typ == "image" {
+                        content.push(cave.types.Content.Image(cave.types.image(dp_arg_str(item.clone(), "data", ""), dp_arg_str(item.clone(), "mimeType", ""))))
+                    } else if typ == "resource" {
+                        content.push(cave.types.Content.Resource(cave.types.resource_block(
+                            dp_arg_str(item.clone(), "uri", ""),
+                            dp_arg_str(item.clone(), "mimeType", ""),
+                            dp_arg_str(item.clone(), "blob", ""),
+                        )))
+                    } else {
+                        content.push(cave.types.Content.Text(cave.types.text(dp_arg_str(item, "text", ""))))
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    let is_error = dp_arg_bool(v.clone(), "is_error", false)
+    let meta = match v.get_view("meta") {
+        .Some(m) => m.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    cave.types.ToolResult { content, is_error, meta }
+}
+
+pub fn task_wire_json(w: cave.mcp.TaskWire) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    cave.mcp.push_task_wire(mut out, w)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dp_wire_or_null(found: bool, w: cave.mcp.TaskWire) -> str {
+    if found {
+        task_wire_json(w)
+    } else {
+        "null"
+    }
+}
+
+priv fn dp_new_core_lock(jobs_dir: str, now_ns: i64) -> std.sync.Shared<std.sync.Mutex<cave.mcp.ServerCore>> {
+    let opts = cave.mcp.ServerOptions {
+        fixed_wall_ns: now_ns,
+        has_fixed_wall: true,
+    }
+    let core = cave.mcp.new_server_core(opts, "0.1.0", jobs_dir.clone(), "[]", Map.new<str, bool>(), false)
+    std.sync.Shared.new_mutex<cave.mcp.ServerCore>(core)
+}
+
+priv fn dp_job_result_json(r: cave.types.ToolResult) -> str {
+    cave.types.encode_tool_result_opts(r, false)
+}
+
+priv fn dp_task_tuple_json(done: bool, err_msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("{\"done\":")
+    out.push_str(if done { "true" } else { "false" })
+    out.push_str(",\"error\":")
+    cave.types.push_go_json_str(mut out, err_msg)
+    out.push_byte(0x7du8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dp_meta_arg(a: std.json.Value) -> std.json.Value {
+    match a.get_view("meta") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn dp_value_arg(a: std.json.Value, key: str) -> std.json.Value {
+    match a.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn dp_unit_arg(a: std.json.Value, key: str) -> Option<u16> {
+    match a.get_view(key) {
+        .Some(v) => match v {
+            .Number { value } => {
+                let parsed = std.num.parse_i64(value.text) ?? -1i64
+                if parsed >= 0i64 && parsed <= 65535i64 { .Some(parsed.to_u16()) } else { .None }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+// Dispatches one request inside an Env.Test scope seeded from args.env.
+priv fn dp_dispatch(fn_name: str, a: std.json.Value) -> str
+    needs { cave.web.WebRx, cave.runtime.Posix, cave.runtime.ProgressState, cave.runtime.FileMutation,
+        JobPiggybackTracker,
+        cave.runtime.CancelState,
+        DeliveryEnv,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+        cave.compression.State,
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
+        cave.mcp.JobTaskHost,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Env,
+        std.sys.Env.TestControl,
+        std.sys.Clock,
+        std.sys.ProcSys,
+        std.sys.Process,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } {
+    if fn_name == "bench" {
+        return delivery_bench(a)
+    }
+    if fn_name == "job_piggyback_notify_off" {
+        return dp_ok_bool(job_piggyback_notify_off())
+    }
+    if fn_name == "job_piggyback_enabled" {
+        return dp_ok_bool(job_piggyback_enabled(dp_arg_str(a, "host", "")))
+    }
+    if fn_name == "detect_call_host_live" {
+        return dp_ok_str(detect_call_host_live(dp_meta_arg(a), dp_arg_str(a, "client_name", "")))
+    }
+    if fn_name == "job_notify_failures_only" {
+        return dp_ok_bool(job_notify_failures_only())
+    }
+    if fn_name == "job_notify_output_mode" {
+        return dp_ok_i64(job_notify_output_mode())
+    }
+    if fn_name == "job_failed" {
+        match a.get_view("job") {
+            .Some(v) => {
+                if v.kind() is std.json.Kind.Null {
+                    return dp_ok_bool(false)
+                }
+                return dp_ok_bool(job_failed(.Some(dp_value_to_job(v.to_owned()))))
+            },
+            .None => return dp_ok_bool(false),
+        }
+    }
+    if fn_name == "job_header_line" {
+        return dp_ok_bool(job_header_line(dp_arg_str(a, "line", "")))
+    }
+    if fn_name == "go_trim_space" {
+        return dp_ok_str(go_trim_space(dp_arg_str(a, "text", "")))
+    }
+    if fn_name == "piggy_utf16" {
+        let units = piggy_utf16(dp_arg_str(a, "text", ""))
+        let out = std.bytes.Bytes.with_capacity(units.len() * 6u64 + 8u64)
+        out.push_byte(0x5bu8)
+        for i in 0..units.len() {
+            if i > 0u64 { out.push_byte(0x2cu8) }
+            out.push_i64(units[i].to_i64())
+        }
+        out.push_byte(0x5du8)
+        return dp_ok_raw(std.text.from_utf8_lossy(out.view_of()))
+    }
+    if fn_name == "piggy_from_utf16" {
+        let units = Vec.new<u16>()
+        match a.get_view("units") {
+            .Some(v) => match v {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        match items[i] {
+                            .Number { value } => {
+                                let parsed = std.num.parse_i64(value.text) ?? 0i64
+                                units.push(parsed.to_u16())
+                            },
+                            _ => units.push(0u16),
+                        }
+                    }
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+        return dp_ok_str(piggy_from_utf16(units.view_of()))
+    }
+    if fn_name == "go_decode_utf8_hex" {
+        let raw_hex = dp_arg_str(a, "hex", "")
+        let bytes = match cave.mcp.hex_decode_bytes(raw_hex) {
+            .Some(b) => b,
+            .None => return dp_err("bad hex"),
+        }
+        return dp_ok_str(go_decode_utf8_bytes(bytes.view_of()))
+    }
+    if fn_name == "parse_task_time" {
+        return dp_ok_i64(parse_task_time(dp_arg_str(a, "value", ""), dp_arg_i64(a, "now_ns", 0i64)))
+    }
+    if fn_name == "is_pending_in_memory_task_result" {
+        if !dp_arg_bool(a, "has_handle", false) {
+            return dp_ok_bool(false)
+        }
+        let w = cave.mcp.TaskWire {
+            task_id: "t",
+            status: "working",
+            created_at: "",
+            last_updated_at: "",
+            job_id: dp_arg_str(a, "job_id", ""),
+            has_ttl: false,
+            ttl_ms: 0i64,
+            poll_interval_ms: 0i64,
+            result_json: "",
+            has_error: false,
+            err_code: -32603i64,
+            err_message: "",
+        }
+        return dp_ok_bool(is_pending_in_memory_task_result(.Some(w)))
+    }
+    if fn_name == "tasks_enabled" {
+        return dp_ok_bool(tasks_enabled())
+    }
+    if fn_name == "task_after_ms" {
+        return dp_ok_i64(task_after_ms())
+    }
+    if fn_name == "task_after" {
+        return dp_ok_i64(task_after())
+    }
+    if fn_name == "request_declares_tasks" {
+        return dp_ok_bool(request_declares_tasks(dp_meta_arg(a)))
+    }
+    if fn_name == "request_declares_tasks_params" {
+        return dp_ok_bool(request_declares_tasks_params(dp_arg_str(a, "params_raw", "")))
+    }
+    if fn_name == "is_task_eligible_tool" {
+        return dp_ok_bool(is_task_eligible_tool(dp_arg_str(a, "name", "")))
+    }
+    if fn_name == "unknown_task_message" {
+        return dp_ok_str(unknown_task_message(dp_arg_str(a, "task_id", "")))
+    }
+    if fn_name == "new_task_id" {
+        return dp_ok_str(new_task_id())
+    }
+    if fn_name == "piggyback_register" {
+        piggyback_register(dp_arg_str(a, "session_id", ""), dp_arg_str(a, "job_id", ""))
+        return dp_ok_bool(true)
+    }
+    if fn_name == "piggyback_remove" {
+        piggyback_remove(dp_arg_str(a, "session_id", ""), dp_arg_str(a, "job_id", ""))
+        return dp_ok_bool(true)
+    }
+    if fn_name == "piggyback_pending" {
+        return dp_ok_strs(JobPiggybackTracker.pending_ids(dp_arg_str(a, "session_id", "")))
+    }
+    if fn_name == "claim_remove_restore" {
+        JobPiggybackTracker.reset()
+        let session = dp_arg_str(a, "session_id", "sess-race")
+        let job_id = dp_arg_str(a, "job_id", "job-a")
+        piggyback_register(session, job_id)
+        let claimed = JobPiggybackTracker.claim_pending(session)
+        let second = JobPiggybackTracker.claim_pending(session)
+        piggyback_remove(session, job_id)
+        JobPiggybackTracker.restore_pending(session, claimed)
+        let pending = JobPiggybackTracker.pending_ids(session)
+        let out = std.bytes.Bytes.with_capacity(128u64)
+        out.push_str("{\"second\":")
+        out.push_str(if second.len() == 0u64 { "true" } else { "false" })
+        out.push_str(",\"pending\":")
+        out.push_str(dp_strs_json(pending))
+        out.push_str(",\"active\":")
+        out.push_str(if JobPiggybackTracker.is_active(session) { "true" } else { "false" })
+        out.push_byte(0x7du8)
+        JobPiggybackTracker.reset()
+        return dp_ok_raw(std.text.from_utf8_lossy(out.view_of()))
+    }
+    if fn_name == "piggyback_reset" {
+        JobPiggybackTracker.reset()
+        return dp_ok_bool(true)
+    }
+    if fn_name == "seed_job" {
+        let job = dp_value_to_job(dp_value_arg(a, "job"))
+        let inserted: std.Result<(), bsqlite.Error> = try {
+            cave.storage.insert_job(job)?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        }
+        return match inserted {
+            .Ok(_) => dp_ok_bool(true),
+            .Err(e) => dp_err(bsqlite.error_text(e)),
+        }
+    }
+    if fn_name == "delete_job" {
+        let job_id = dp_arg_str(a, "job_id", "")
+        let removed: std.Result<(), bsqlite.Error> = try {
+            cave.storage.delete_job(job_id)?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        }
+        return match removed {
+            .Ok(_) => dp_ok_bool(true),
+            .Err(e) => dp_err(bsqlite.error_text(e)),
+        }
+    }
+    if fn_name == "bounded_job_tail" {
+        let job = dp_value_to_job(dp_value_arg(a, "job"))
+        return dp_ok_str(bounded_job_tail(job))
+    }
+    if fn_name == "format_job_summary" {
+        let job = dp_value_to_job(dp_value_arg(a, "job"))
+        return dp_ok_str(format_job_summary(job))
+    }
+    if fn_name == "piggyback_drain" {
+        let summaries = piggyback_drain(dp_arg_str(a, "session_id", ""))
+        return dp_ok_strs(summaries)
+    }
+    if fn_name == "parallel_drain" {
+        let session = dp_arg_str(a, "session_id", "")
+        let workers = dp_arg_i64(a, "workers", 1i64)
+        let count = if workers <= 0i64 { 1u64 } else { workers.to_u64() }
+        let collected = Vec.new<str>()
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
+            for _i in 0..count {
+                let t = fork {
+                    piggyback_drain(session.clone())
+                }
+                tasks.push_linear(move t)
+            }
+            std.Vec.drain_with(move tasks, { move task => {
+                let got = std.tasks.Task.join_ok(move task)
+                for s in got {
+                    collected.push(s.clone())
+                }
+            } })
+        }
+        collected.sort()
+        return dp_ok_strs(collected)
+    }
+    if fn_name == "apply_job_piggyback" {
+        let res_v = dp_value_arg(a, "result")
+        let is_tool = dp_arg_bool(res_v.clone(), "is_tool", true)
+        let params_raw = dp_arg_str(a, "params_raw", "")
+        let client_name = dp_arg_str(a, "client_name", "")
+        if !is_tool {
+            let out = apply_job_piggyback(.None, params_raw, client_name)
+            if out is .None {
+                return dp_ok_raw("{\"nonToolResult\":true}")
+            }
+            return dp_ok_raw("{\"unexpected\":true}")
+        }
+        let tr = dp_tool_result(res_v)
+        let out = apply_job_piggyback(.Some(tr), params_raw, client_name)
+        match out {
+            .Some(r) => return dp_ok_raw(dp_job_result_json(r)),
+            .None => return dp_ok_raw("{\"nonToolResult\":true}"),
+        }
+    }
+    if fn_name == "job_task_key_path" {
+        return dp_ok_str(job_task_key_path(dp_arg_str(a, "jobs_dir", "")))
+    }
+    if fn_name == "job_task_mac" {
+        let key = match cave.mcp.hex_decode_bytes(dp_arg_str(a, "key_hex", "")) {
+            .Some(k) => k,
+            .None => return dp_err("bad key hex"),
+        }
+        let mac = job_task_mac(key.view_of(), dp_arg_str(a, "job_id", ""), dp_arg_str(a, "session_id", ""))
+        return dp_ok_str(cave.mcp.hex_encode_lower(mac.view_of()))
+    }
+    if fn_name == "new_job_task_id" {
+        let result = new_job_task_id(dp_arg_str(a, "jobs_dir", ""), dp_arg_str(a, "job_id", ""), dp_arg_str(a, "session_id", ""))
+        return match result {
+            .Some(id) => dp_ok_str(id),
+            .None => dp_ok_raw("null"),
+        }
+    }
+    if fn_name == "job_id_from_task_id" {
+        let tup = job_id_from_task_id(dp_arg_str(a, "jobs_dir", ""), dp_arg_str(a, "task_id", ""), dp_arg_str(a, "session_id", ""))
+        let out = std.bytes.Bytes.with_capacity(96u64)
+        out.push_str("{\"error\":")
+        cave.types.push_go_json_str(mut out, tup.2)
+        out.push_str(",\"jobId\":")
+        cave.types.push_go_json_str(mut out, tup.1)
+        out.push_str(",\"ok\":")
+        out.push_str(if tup.0 { "true" } else { "false" })
+        out.push_byte(0x7du8)
+        return dp_ok_raw(std.text.from_utf8_lossy(out.view_of()))
+    }
+    if fn_name == "job_record_task_wire" {
+        let job = dp_value_to_job(dp_value_arg(a, "job"))
+        let w = job_record_task_wire(
+            dp_arg_str(a, "task_id", ""),
+            job,
+            dp_arg_i64(a, "now_ns", 0i64),
+            dp_arg_str(a, "status_result_json", ""),
+        )
+        return dp_ok_raw(task_wire_json(w))
+    }
+    if fn_name == "mem_task_snapshot_pure" {
+        let rec = cave.mcp.MemTaskRecord {
+            id: dp_arg_str(a, "id", ""),
+            session_id: dp_arg_str(a, "session_id", ""),
+            status: dp_arg_str(a, "status", "working"),
+            created_ns: dp_arg_i64(a, "created_ns", 0i64),
+            updated_ns: dp_arg_i64(a, "updated_ns", 0i64),
+            result_json: dp_arg_str(a, "result_json", ""),
+            has_error: dp_arg_bool(a, "has_error", false),
+            err_code: dp_arg_i64(a, "err_code", -32603i64),
+            err_message: dp_arg_str(a, "err_message", ""),
+            cancel_key: dp_arg_str(a, "cancel_key", ""),
+        }
+        return dp_ok_raw(task_wire_json(cave.mcp.mem_task_snapshot(rec, dp_arg_i64(a, "now_ns", 0i64))))
+    }
+    if fn_name == "task_store_scenario" {
+        let base = dp_arg_i64(a, "base_ns", 1700000000000000000i64)
+        let lock = dp_new_core_lock("", base)
+        std.sync.Shared.with_mutex(lock) { mut s =>
+            s.mem_tasks.insert("cave-working", cave.mcp.MemTaskRecord {
+                id: "cave-working", session_id: "s", status: TASK_WORKING,
+                created_ns: base - 60000000001i64, updated_ns: base - 60000000001i64,
+                result_json: "", has_error: false, err_code: -32603i64, err_message: "", cancel_key: "ck",
+            })
+            s.mem_tasks.insert("cave-done-old", cave.mcp.MemTaskRecord {
+                id: "cave-done-old", session_id: "s", status: TASK_COMPLETED,
+                created_ns: base - 7200000000000i64, updated_ns: base - 3600000000001i64,
+                result_json: "{\"content\":[]}", has_error: false, err_code: -32603i64, err_message: "", cancel_key: "",
+            })
+            s.mem_tasks.insert("cave-done-edge", cave.mcp.MemTaskRecord {
+                id: "cave-done-edge", session_id: "s", status: TASK_COMPLETED,
+                created_ns: base - 7200000000000i64, updated_ns: base - 3600000000000i64,
+                result_json: "{\"content\":[]}", has_error: false, err_code: -32603i64, err_message: "", cancel_key: "",
+            })
+            s.mem_tasks.insert("cave-failed-old", cave.mcp.MemTaskRecord {
+                id: "cave-failed-old", session_id: "s", status: TASK_FAILED,
+                created_ns: base - 9000000000000i64, updated_ns: base - 3600000000001i64,
+                result_json: "", has_error: true, err_code: -32603i64, err_message: "e", cancel_key: "",
+            })
+            s.mem_tasks.insert("cave-cancelled-recent", cave.mcp.MemTaskRecord {
+                id: "cave-cancelled-recent", session_id: "s", status: TASK_CANCELLED,
+                created_ns: base - 1000000000i64, updated_ns: base - 5i64,
+                result_json: "", has_error: false, err_code: -32603i64, err_message: "", cancel_key: "",
+            })
+            cave.mcp.prune_mem_tasks_locked(mut s, base)
+        }
+        let remaining = std.sync.Shared.with_mutex(lock) { mut s =>
+            let ks = Vec.new<str>()
+            for k in s.mem_tasks.keys_view() { ks.push(k.clone()) }
+            ks.sort()
+            ks
+        }
+        let working_wire = std.sync.Shared.with_mutex(lock) { mut s =>
+            match s.mem_tasks.get_view("cave-working") {
+                .Some(r) => cave.mcp.mem_task_snapshot(r.clone(), base),
+                .None => cave.mcp.empty_task_wire(),
+            }
+        }
+        let done_edge_wire = std.sync.Shared.with_mutex(lock) { mut s =>
+            match s.mem_tasks.get_view("cave-done-edge") {
+                .Some(r) => cave.mcp.mem_task_snapshot(r.clone(), base),
+                .None => cave.mcp.empty_task_wire(),
+            }
+        }
+        let (cancel_wrong, _) = cancel_task_for(lock, "cave-working", "other", "")
+        let (cancel_ok, _) = cancel_task_for(lock, "cave-working", "s", "")
+        let working_status = std.sync.Shared.with_mutex(lock) { mut s =>
+            match s.mem_tasks.get_view("cave-working") {
+                .Some(r) => r.status.clone(),
+                .None => "",
+            }
+        }
+        let unknown_snapshot = cave.mcp.snapshot_mem_task_for(lock, "cave-missing", "s", base).is_some()
+        let (unknown_cancel, _) = cave.mcp.cancel_mem_task(lock, "cave-missing", "s", base)
+        cave.mcp.release_core_handle(move lock)
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        out.push_str("{\"remaining\":[")
+        for i in 0..remaining.len() {
+            if i > 0u64 { out.push_byte(0x2cu8) }
+            cave.types.push_go_json_str(mut out, remaining[i])
+        }
+        out.push_str("],\"working_wire\":")
+        out.push_str(task_wire_json(working_wire))
+        out.push_str(",\"done_edge_wire\":")
+        out.push_str(task_wire_json(done_edge_wire))
+        out.push_str(",\"cancel_wrong\":")
+        out.push_str(if cancel_wrong { "true" } else { "false" })
+        out.push_str(",\"cancel_ok\":")
+        out.push_str(if cancel_ok { "true" } else { "false" })
+        out.push_str(",\"working_status\":")
+        cave.types.push_go_json_str(mut out, working_status)
+        out.push_str(",\"unknown_snapshot\":")
+        out.push_str(if unknown_snapshot { "true" } else { "false" })
+        out.push_str(",\"unknown_cancel\":")
+        out.push_str(if unknown_cancel { "true" } else { "false" })
+        out.push_byte(0x7du8)
+        return dp_ok_raw(std.text.from_utf8_lossy(out.view_of()))
+    }
+    if fn_name == "job_task_snapshot" {
+        let lock = dp_new_core_lock(dp_arg_str(a, "jobs_dir", ""), dp_arg_i64(a, "now_ns", 0i64))
+        let snapshot = job_task_snapshot(
+            lock,
+            dp_arg_str(a, "task_id", ""),
+            dp_arg_str(a, "session_id", ""),
+            dp_arg_str(a, "jobs_dir", ""),
+        )
+        cave.mcp.release_core_handle(move lock)
+        if snapshot.2 != "" {
+            return dp_err(snapshot.2)
+        }
+        return dp_ok_raw(dp_wire_or_null(snapshot.0, snapshot.1))
+    }
+    if fn_name == "task_snapshot_for" {
+        let lock = dp_new_core_lock(dp_arg_str(a, "jobs_dir", ""), dp_arg_i64(a, "now_ns", 0i64))
+        let snapshot = task_snapshot_for(
+            lock,
+            dp_arg_str(a, "task_id", ""),
+            dp_arg_str(a, "session_id", ""),
+            dp_arg_str(a, "jobs_dir", ""),
+        )
+        cave.mcp.release_core_handle(move lock)
+        if snapshot.2 != "" {
+            return dp_err(snapshot.2)
+        }
+        return dp_ok_raw(dp_wire_or_null(snapshot.0, snapshot.1))
+    }
+    if fn_name == "cancel_job_task" {
+        let tup = cancel_job_task(
+            dp_arg_str(a, "jobs_dir", ""),
+            dp_arg_str(a, "task_id", ""),
+            dp_arg_str(a, "session_id", ""),
+        )
+        return dp_ok_raw(dp_task_tuple_json(tup.0, tup.1))
+    }
+    if fn_name == "cancel_task_for" {
+        let lock = dp_new_core_lock(dp_arg_str(a, "jobs_dir", ""), dp_arg_i64(a, "now_ns", 0i64))
+        let tup = cancel_task_for(
+            lock,
+            dp_arg_str(a, "task_id", ""),
+            dp_arg_str(a, "session_id", ""),
+            dp_arg_str(a, "jobs_dir", ""),
+        )
+        cave.mcp.release_core_handle(move lock)
+        return dp_ok_raw(dp_task_tuple_json(tup.0, tup.1))
+    }
+    if fn_name == "job_status_result" {
+        let job = dp_value_to_job(dp_value_arg(a, "job"))
+        let ctx = cave.runtime.background_context()
+        let res: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(job_status_result(ctx, job)?)
+        } catch {
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+        return match res {
+            .Ok(r) => dp_ok_raw(dp_job_result_json(r)),
+            .Err(e) => dp_err(e.message),
+        }
+    }
+    dp_err("unknown fn")
+}
+
+pub fn delivery_probe_dispatch(line: str) -> str
+    needs { cave.web.WebRx, cave.runtime.Posix, cave.runtime.ProgressState, cave.runtime.FileMutation,
+        JobPiggybackTracker,
+        cave.runtime.CancelState,
+        DeliveryEnv,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+        cave.compression.State,
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
+        cave.mcp.JobTaskHost,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.ProcSys,
+        std.sys.Process,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let req = match parsed {
+        .Some(v) => v,
+        .None => return dp_err("bad request json"),
+    }
+    if !req.is_object() {
+        return dp_err("bad request json")
+    }
+    let fn_name = dp_arg_str(req.clone(), "fn", "")
+    let args = match req.get_view("args") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    provide { std.sys.Env.Test } {
+        dp_apply_env(args.clone())
+        dp_dispatch(fn_name, args)
+    }
+}
+
+priv fn dp_apply_env(a: std.json.Value) needs { std.sys.Env.TestControl } {
+    match a.get_view("env") {
+        .Some(obj) => match obj {
+            .Object { keys, values } => {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0..n {
+                    let key = keys[i].clone()
+                    match values[i].as_str_view() {
+                        .Some(sv) => std.sys.Env.Test.set(key, sv),
+                        .None => std.sys.Env.Test.unset(key),
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+}
+
+pub fn delivery_tools() -> Vec<cave.types.ToolDefinition> {
+    let tools = Vec.with_capacity<cave.types.ToolDefinition>(5u64)
+    tools.push(cave.types.ToolDefinition {
+        name: "cave__bash",
+        input_schema: r#"{"type":"object"}"#,
+        description: "delivery probe bash",
+        annotations: "",
+        meta: .Null,
+    })
+    tools.push(cave.types.ToolDefinition {
+        name: "cave__bash_start",
+        input_schema: r#"{"type":"object"}"#,
+        description: "delivery probe bash_start",
+        annotations: "",
+        meta: .Null,
+    })
+    tools.push(cave.types.ToolDefinition {
+        name: "cave__bash_status",
+        input_schema: r#"{"type":"object"}"#,
+        description: "delivery probe bash_status",
+        annotations: "",
+        meta: .Null,
+    })
+    tools.push(cave.types.ToolDefinition {
+        name: "cave__bash_stop",
+        input_schema: r#"{"type":"object"}"#,
+        description: "delivery probe bash_stop",
+        annotations: "",
+        meta: .Null,
+    })
+    tools.push(cave.types.ToolDefinition {
+        name: "cave__read",
+        input_schema: r#"{"type":"object"}"#,
+        description: "delivery probe read",
+        annotations: "",
+        meta: .Null,
+    })
+    tools
+}
+
+priv fn dp_finish_tool_result(ctx: cave.mcp.CallContext, args: std.json.Value, result: cave.types.ToolResult) -> cave.types.ToolResult
+    needs {
+        JobPiggybackTracker,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+        cave.compression.State,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.ProcSys,
+    } {
+    if (std.sys.Env.var("DELIVERY_PROBE_PIGGYBACK") ?? "") == "0" {
+        return result.clone()
+    }
+    if request_declares_tasks(ctx.meta.clone()) {
+        return result.clone()
+    }
+    let out = apply_job_piggyback_parts(
+        .Some(result.clone()),
+        ctx.tool_name.clone(),
+        ctx.session_id.clone(),
+        ctx.meta.clone(),
+        .Some(args.clone()),
+        "",
+    )
+    match out {
+        .Some(r) => r,
+        .None => result,
+    }
+}
+
+pub fn delivery_tool_handler(ctx: cave.mcp.CallContext, args: std.json.Value)
+    -> std.Result<cave.types.ToolResult, cave.mcp.ToolError>
+    needs { cave.runtime.ProgressState,
+        JobPiggybackTracker,
+        cave.runtime.CancelState,
+        DeliveryEnv,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+        cave.compression.State,
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Clock,
+        std.sys.ProcSys,
+        std.sys.Process,
+        std.sys.Random,
+    } {
+    let env_map = DeliveryEnv.snapshot()
+    provide { std.sys.Env.Fixed(env_map) } {
+        return delivery_tool_handler_inner(ctx, args)
+    }
+}
+
+priv fn delivery_tool_handler_inner(ctx: cave.mcp.CallContext, args: std.json.Value)
+    -> std.Result<cave.types.ToolResult, cave.mcp.ToolError>
+    needs { cave.runtime.ProgressState,
+        JobPiggybackTracker,
+        cave.runtime.CancelState,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+        cave.compression.State,
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.ProcSys,
+        std.sys.Process,
+        std.sys.Random,
+    } {
+    let name = ctx.tool_name.clone()
+    if name == "cave__bash" || name == "cave__read" {
+        let delay = dp_arg_i64(args.clone(), "delay_ms", 0i64)
+        if delay > 0i64 {
+            if ctx.sleep_ms(delay) {
+                return .Err(cave.mcp.ToolError { message: "context canceled", code: -32603i64, data_json: "" })
+            }
+        }
+        let fail = dp_arg_str(args.clone(), "fail_protocol", "")
+        if fail != "" {
+            return .Err(cave.mcp.ToolError { message: fail, code: -32603i64, data_json: "" })
+        }
+        let text = dp_arg_str(args.clone(), "text", "ok")
+        let is_err = dp_arg_bool(args.clone(), "is_error", false)
+        let result = cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text(text))],
+            is_error: is_err,
+            meta: .Null,
+        }
+        return .Ok(dp_finish_tool_result(ctx, args, result))
+    }
+    if name == "cave__bash_start" {
+        let command = dp_arg_str(args.clone(), "command", "")
+        let call_ctx = cave.runtime.local_context(ctx.session_id.clone())
+        let started: std.Result<cave.storage.JobRecord, cave.mcp.ToolError> = try {
+            let job = cave.runtime.start_job(call_ctx, cave.runtime.StartJobInput {
+                command: command.clone(),
+                session_id: ctx.session_id.clone(),
+                workdir: .None,
+            })?
+            std.Result<cave.storage.JobRecord, cave.mcp.ToolError>.Ok(job)
+        } catch {
+            _ => std.Result<cave.storage.JobRecord, cave.mcp.ToolError>.Err(cave.mcp.ToolError { message: "job start failed", code: -32603i64, data_json: "" }),
+        }
+        let job = match started {
+            .Ok(j) => j,
+            .Err(e) => return .Err(e),
+        }
+        let result = cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text("Background job started\njobId: ${job.job_id}\nlogPath: ${job.log_path}"))],
+            is_error: false,
+            meta: .Null,
+        }
+        return .Ok(dp_finish_tool_result(ctx, args, result))
+    }
+    if name == "cave__bash_status" {
+        let job_id = dp_arg_str(args.clone(), "jobId", "")
+        if job_id == "" {
+            return .Ok(cave.types.ToolResult {
+                content: [cave.types.Content.Text(cave.types.text("No background jobs for this session."))],
+                is_error: false,
+                meta: .Null,
+            })
+        }
+        let got: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(job_status_result(
+                cave.runtime.background_context(),
+                cave.storage.JobRecord { job_id: job_id.clone() },
+            )?)
+        } catch {
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+        let result = match got {
+            .Ok(r) => r,
+            .Err(e) => return .Err(cave.mcp.ToolError { message: e.message, code: -32603i64, data_json: "" }),
+        }
+        if (std.sys.Env.var("DELIVERY_PROBE_PIGGYBACK") ?? "") != "0" {
+            piggyback_remove(ctx.session_id, job_id)
+        }
+        return .Ok(result)
+    }
+    if name == "cave__bash_stop" {
+        let job_id = dp_arg_str(args.clone(), "jobId", "")
+        let stopped: std.Result<Option<cave.storage.JobRecord>, bsqlite.Error> = try {
+            std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Ok(cave.runtime.stop_job(job_id.clone(), .None)?)
+        } catch {
+            e => std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Err(e),
+        }
+        match stopped {
+            .Err(e) => return .Err(cave.mcp.ToolError { message: bsqlite.error_text(e), code: -32603i64, data_json: "" }),
+            .Ok(_) => (),
+        }
+        if (std.sys.Env.var("DELIVERY_PROBE_PIGGYBACK") ?? "") != "0" {
+            piggyback_remove(ctx.session_id, job_id.clone())
+        }
+        return .Ok(cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text("stopped ${job_id}"))],
+            is_error: false,
+            meta: .Null,
+        })
+    }
+    .Err(cave.mcp.ToolError { message: "unhandled delivery fixture: ${name}", code: -32603i64, data_json: "" })
+}
+
+pub fn delivery_mcp_main() -> u8
+    needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
+        JobPiggybackTracker,
+        cave.runtime.CancelState,
+        DeliveryEnv,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+        cave.compression.State,
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
+        cave.mcp.JobTaskHost,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.ProcSys,
+        std.sys.Random,
+        std.sys.Process,
+        std.sys.Stdio,
+        std.tasks.Tasks,
+    } {
+    let opts = cave.mcp.default_options()
+    cave.mcp.run_stdio(delivery_tools(), "0.1.0", opts, delivery_tool_handler)
+}
+
+pub fn delivery_probe_main() -> u8
+    needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
+        JobPiggybackTracker,
+        cave.runtime.CancelState,
+        DeliveryEnv,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+        cave.compression.State,
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
+        cave.mcp.JobTaskHost,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.ProcSys,
+        std.sys.Random,
+        std.sys.Process,
+        std.sys.Stdio,
+        std.tasks.Tasks,
+    } {
+    let args = std.os.args()
+    if args.len() > 0u64 && args[0] == cave.runtime.JOB_WORKER_COMMAND {
+        let rest = Vec.new<str>()
+        for i in 1u64..args.len() {
+            rest.push(args[i].clone())
+        }
+        return cave.runtime.run_job_worker(rest).to_u8()
+    }
+    if args.len() > 0u64 && args[0] == "--mcp" {
+        return delivery_mcp_main()
+    }
+
+    let inbuf = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let scanned: u64 = 0u64
+    loop {
+        let found = std.bytes.find_byte(inbuf.view_of(), scanned, inbuf.len(), 10u8)
+        if found < inbuf.len() {
+            let text = std.text.from_utf8_lossy(inbuf.view_of()[pos..found])
+            pos = found + 1u64
+            scanned = pos
+            if text.len() > 0u64 {
+                let out = delivery_probe_dispatch(text)
+                let out_b = std.bytes.Bytes.with_capacity(out.len() + 1u64)
+                out_b.push_str(out)
+                out_b.push_byte(10u8)
+                let _ = try { std.sys.Stdio.write_out(out_b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            }
+            continue
+        }
+        let n = inbuf.len()
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(inbuf.view_of()[pos..n])
+        let rem = n - pos
+        pos = 0u64
+        scanned = rem
+        let got = try { std.sys.Stdio.read_in(mut next)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 {
+            if next.len() > 0u64 {
+                let text = std.text.from_utf8_lossy(next.view_of())
+                if text.len() > 0u64 {
+                    let out = delivery_probe_dispatch(text)
+                    let out_b = std.bytes.Bytes.with_capacity(out.len() + 1u64)
+                    out_b.push_str(out)
+                    out_b.push_byte(10u8)
+                    let _ = try { std.sys.Stdio.write_out(out_b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+            break
+        }
+        inbuf.clear()
+        inbuf.push_bytes(next.view_of())
+    }
+    0u8
+}

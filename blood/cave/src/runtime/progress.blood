@@ -1,0 +1,191 @@
+namespace cave.runtime
+
+// Keyed progress reporting shared between the runtime context and MCP.
+//
+// CallContext copies carry a plain progress_key token. MCP opens an entry for
+// each request/task that has a progressToken, handing the writer sink to the
+// shareable service. Tools report through `report_progress(ctx, ...)`; the
+// service formats and enqueues the notification on the same MCP output
+// channel as responses, so ordering is preserved and there are no callbacks
+// stored in cloneable state. Entries are closed at call end and any remaining
+// sinks are released when the service layer finishes.
+
+pub struct OutputItem {
+    pub kind: u8,
+    pub batch_id: u64,
+    pub slot: u64,
+    pub text: str,
+}
+
+priv struct ProgressEntry {
+    pub key: str,
+    pub token_json: str,
+    pub out: std.sync.Sink<OutputItem>,
+}
+
+priv struct ProgressTable {
+    entries: Vec<ProgressEntry>,
+}
+
+pub shareable service ProgressState {
+    fn open(key: str, token_json: str, move out: std.sync.Sink<OutputItem>) -> bool
+    fn emit(key: str, progress: f64, total: f64, message: str) -> bool
+    fn close(key: str) -> bool
+    fn exists(key: str) -> bool
+    fn count() -> u64
+}
+
+fn pr_release_entry(move e: ProgressEntry) {
+    std.sync.Sink.release(move e.out)
+}
+
+fn pr_release_all(move t: ProgressTable) {
+    std.Vec.drain_with(move t.entries, { move e => pr_release_entry(move e) })
+}
+
+fn pr_cleanup(move cell: std.sync.Shared<std.sync.Mutex<ProgressTable>>) {
+    std.sync.Shared.release_mutex_with(move cell) { move t =>
+        pr_release_all(move t)
+    }
+}
+
+fn pr_build_line(token_json: str, progress: f64, total: f64, message: str) -> str {
+    if progress != progress || progress - progress != 0.0 || total != total || total - total != 0.0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":")
+    out.push_str(token_json)
+    if message != "" {
+        out.push_str(",\"message\":")
+        cave.types.push_go_json_str(mut out, message)
+    }
+    out.push_str(",\"progress\":")
+    out.push_str(cave.types.format_go_float(progress))
+    if total != 0.0 {
+        out.push_str(",\"total\":")
+        out.push_str(cave.types.format_go_float(total))
+    }
+    out.push_str("}}")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub layer ProgressState.Live(): ProgressState {
+    let cell: std.sync.Shared<std.sync.Mutex<ProgressTable>> =
+        std.sync.Shared.new_mutex<ProgressTable>(ProgressTable {
+            entries: Vec.new_linear<ProgressEntry>(),
+        })
+    defer pr_cleanup(move cell)
+    fn open(key: str, token_json: str, move out: std.sync.Sink<OutputItem>) -> bool {
+        if key == "" {
+            std.sync.Sink.release(move out)
+            return false
+        }
+        std.sync.Shared.with_mutex(cell) { mut t =>
+            let i = 0u64
+            while i < t.entries.len() {
+                if t.entries[i].key == key {
+                    let old_opt = t.entries.try_remove(i)
+                    match old_opt {
+                        .Some(e) => pr_release_entry(move e),
+                        .None => (),
+                    }
+                    break
+                }
+                i = i + 1u64
+            }
+            let entry = ProgressEntry { key: key.clone(), token_json: token_json.clone(), out: move out }
+            t.entries.push_linear(move entry)
+            true
+        }
+    }
+    fn emit(key: str, progress: f64, total: f64, message: str) -> bool {
+        if key == "" { return false }
+        std.sync.Shared.with_mutex(cell) { mut t =>
+            let i = 0u64
+            let found = false
+            let line = ""
+            while i < t.entries.len() {
+                if t.entries[i].key == key {
+                    found = true
+                    line = pr_build_line(t.entries[i].token_json.clone(), progress, total, message)
+                    if line != "" {
+                        let item = OutputItem { kind: 0u8, batch_id: 0u64, slot: 0u64, text: line.clone() }
+                        let _ = std.sync.Sink.try_send(t.entries[i].out, move item)
+                    }
+                    break
+                }
+                i = i + 1u64
+            }
+            found && line != ""
+        }
+    }
+    fn close(key: str) -> bool {
+        let removed: std.Option<ProgressEntry> = std.sync.Shared.with_mutex(cell) { mut t =>
+            let i = 0u64
+            let found = false
+            while i < t.entries.len() {
+                if t.entries[i].key == key {
+                    found = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if found {
+                t.entries.try_remove(i)
+            } else {
+                std.Option<ProgressEntry>.None
+            }
+        }
+        match removed {
+            .Some(e) => {
+                pr_release_entry(move e)
+                true
+            },
+            .None => false,
+        }
+    }
+    fn exists(key: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut t =>
+            let found = false
+            for i in 0..t.entries.len() {
+                if t.entries[i].key == key {
+                    found = true
+                }
+            }
+            found
+        }
+    }
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex(cell) { mut t => t.entries.len() }
+    }
+}
+
+pub fn open_progress(key: str, token_json: str, move out: std.sync.Sink<OutputItem>) -> bool needs { ProgressState } {
+    ProgressState.open(key, token_json, move out)
+}
+
+pub fn close_progress(key: str) -> bool needs { ProgressState } {
+    ProgressState.close(key)
+}
+
+pub fn progress_entry_count() -> u64 needs { ProgressState } {
+    ProgressState.count()
+}
+
+pub fn report_progress(ctx: CallContext, progress: f64, total: f64, message: str) needs { ProgressState, CancelState } {
+    if !ctx.progress_enabled || ctx.progress_key == "" {
+        return
+    }
+    if is_cancelled(ctx) {
+        return
+    }
+    let _ = ProgressState.emit(ctx.progress_key, progress, total, message)
+}
+
+pub fn with_progress_key(ctx: CallContext, key: str) -> CallContext {
+    let out = ctx.clone()
+    out.progress_key = key.clone()
+    out.progress_enabled = key != ""
+    out
+}

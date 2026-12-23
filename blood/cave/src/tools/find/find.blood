@@ -15,7 +15,7 @@ pub fn definition() -> cave.types.ToolDefinition {
 }
 
 // handle is the cave__find handler.
-pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, cave.compression.StatsState, cave.compression.StatsRegex } fails { cave.runtime.RuntimeError } {
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, cave.compression.StatsState, cave.compression.StatsRegex } fails { cave.runtime.RuntimeError } {
     let pattern = js_arg_string(args, "pattern")
     let limit = DEFAULT_LIMIT
     match arg(args, "limit") {

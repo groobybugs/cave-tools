@@ -4,12 +4,17 @@ namespace cave.statusline
 // helpers used by the statusline badge renderer.
 
 // JsMathRound mirrors Math.round: floor(x + 0.5), including negative halves
-// rounding toward positive infinity.
+// rounding toward positive infinity. Out-of-range results follow Go on amd64,
+// where the float-to-int64 conversion yields the minimum int64.
 pub fn js_math_round(value: f64) -> i64 {
     if std.f64.is_nan(value) || std.f64.is_infinite(value) {
         return 0i64
     }
-    std.f64.floor(value + 0.5).to_i64()
+    let rounded = std.f64.floor(value + 0.5)
+    if rounded >= 9223372036854775808.0 || rounded < -9223372036854775808.0 {
+        return -9223372036854775808i64
+    }
+    rounded.to_i64()
 }
 
 // st_f64_parts decomposes a finite non-negative float into (mantissa, exponent)

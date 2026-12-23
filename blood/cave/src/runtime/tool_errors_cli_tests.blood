@@ -1,0 +1,114 @@
+namespace cave.runtime
+
+// Port of go/internal/runtime/tool_errors_cli_test.go.
+
+namespace cave.runtime
+
+// Port of go/internal/runtime/tool_errors_cli_test.go for the CLI lane's copy
+// of the errors command, plus the 5 MB stdout test.
+
+test "errors command empty" {
+    provide { std.sys.Host, ToolErrorsState.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("errors-cli")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(base.clone(), "home"))?
+        std.sys.Fs.make_dir_all(std.path.join(base.clone(), "claude"))?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", std.path.join(base.clone(), "home"))
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", std.path.join(base.clone(), "data"))
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", std.path.join(base.clone(), "claude"))
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Env.Test.set("CAVE_TOOLS_ERROR_LOG", "")
+            std.sys.Env.Test.set("CAVE_TOOLS_MODE", "")
+            set_auto_flush_disabled_for_tests(true)
+            reset_tool_error_state_for_tests()
+            assert run_errors_command([]) == 0i64
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert std.text.contains(out, "error log: ")
+            assert std.text.contains(out, "total: 0")
+            assert std.text.contains(out, "No tool errors recorded.")
+        }
+    }
+}
+
+test "errors command populated" {
+    provide { std.sys.Host, ToolErrorsState.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("errors-cli-pop")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(base.clone(), "home"))?
+        std.sys.Fs.make_dir_all(std.path.join(base.clone(), "claude"))?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", std.path.join(base.clone(), "home"))
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", std.path.join(base.clone(), "data"))
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", std.path.join(base.clone(), "claude"))
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Env.Test.set("CAVE_TOOLS_ERROR_LOG", "")
+            std.sys.Env.Test.set("CAVE_TOOLS_MODE", "")
+            set_auto_flush_disabled_for_tests(true)
+            reset_tool_error_state_for_tests()
+            set_known_tool_names(["cave__ls", "cave__read"])
+            let now = std.time.wall_ns() / 1000000i64
+            let result = std.json.Value.parse("{\"content\":[{\"type\":\"text\",\"text\":\"Path not found\"}],\"isError\":true}") ?? std.json.Value.Null
+            let args = std.json.Value.parse("{\"path\":\"/nonexistent-cli\"}") ?? std.json.Value.Null
+            observe_tool_call(CallContext {}, ObserveToolCallOptions {
+                tool: "cave__ls",
+                args,
+                schema_props: ["path"],
+                session_id: "test-session",
+                started_at: now - 5i64,
+                result,
+            })
+            flush_tool_error_queue()
+            assert run_errors_command(["--limit", "5"]) == 0i64
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert std.text.contains(out, "total: 1")
+            assert std.text.contains(out, "by code:")
+            assert std.text.contains(out, "by tool:")
+            assert std.text.contains(out, "recent (last 5):")
+            assert std.text.contains(out, "tool=cave__ls")
+            assert std.text.contains(out, "outcome=soft")
+            assert std.text.contains(out, "by code: not_found=1")
+        }
+    }
+}
+
+test "errors command rejects bad limits" {
+    provide { std.sys.Host, ToolErrorsState.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("errors-cli-bad")?
+        defer std.r#test.TempDir.close(move tmp)?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", std.path.join(tmp.path(), "data"))
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", std.path.join(tmp.path(), "claude"))
+            let cases: Vec<Vec<str>> = [
+                ["--limit", "0"],
+                ["--limit", "2.5"],
+                ["--limit", "abc"],
+                ["--bogus"],
+                ["extra"],
+                ["--limit"],
+            ]
+            for i in 0..cases.len() {
+                std.sys.Stdio.Capture.clear_stderr()
+                assert run_errors_command(cases[i].clone()) == 2i64
+                assert std.text.contains(std.sys.Stdio.Capture.stderr_text() ?? "", "Usage: cave-tools errors [--limit N]")
+            }
+        }
+    }
+}
+
+test "parse_limit clamps and rejects unsafe integers" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let (limit, code, ok) = parse_limit(["--limit", "999"])
+            assert ok && code == 0i64 && limit == 500i64
+            let (default_limit, _, default_ok) = parse_limit([])
+            assert default_ok && default_limit == 20i64
+            let (_, bad_code, bad_ok) = parse_limit(["--limit", "9007199254740992"])
+            assert !bad_ok && bad_code == 2i64
+        }
+    }
+}
+

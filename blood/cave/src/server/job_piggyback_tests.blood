@@ -1,0 +1,479 @@
+namespace cave.server
+
+priv fn pt_join(a: str, b: str) -> str {
+    cave.storage.filepath_join(a, b)
+}
+
+priv fn pt_mkdir(p: str) -> () needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(p)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn pt_write(p: str, text: str) needs { std.sys.Fs } {
+    pt_mkdir(std.path.parent(p) ?? ".")
+    let _ = try { std.sys.Fs.write(p, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn pt_set_default_env(base: str) needs { std.sys.Env.TestControl } {
+    let home = pt_join(base, "home")
+    let data = pt_join(base, "data")
+    let claude = pt_join(base, "claude")
+    std.sys.Env.Test.set("HOME", home)
+    std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+    std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+    std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+    std.sys.Env.Test.set("CAVE_TOOLS_TASKS", "1")
+    std.sys.Env.Test.unset("CAVE_TOOLS_JOB_NOTIFY")
+    std.sys.Env.Test.unset("CAVE_TOOLS_JOB_PIGGYBACK")
+    std.sys.Env.Test.unset("CAVE_TOOLS_JOB_NOTIFY_MODE")
+    std.sys.Env.Test.unset("CAVE_TOOLS_JOB_NOTIFY_OUTPUT")
+}
+
+priv fn pt_job(id: str, state: str) -> cave.storage.JobRecord {
+    cave.storage.JobRecord {
+        job_id: id.clone(),
+        pid: 10i64,
+        session_id: "sess-a",
+        command: "echo hi",
+        started_at: 1000i64,
+        ended_at: .Some(2000i64),
+        exit_code: .Some(0i64),
+        state: state.clone(),
+        log_path: "",
+    }
+}
+
+priv fn pt_text_result(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+        is_error: false,
+        meta: .Null,
+    }
+}
+
+priv fn pt_text_result_err(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+        is_error: true,
+        meta: .Null,
+    }
+}
+
+priv fn pt_params(tool: str, arguments_json: str, session: str) -> str {
+    "{\"name\":\"${tool}\",\"arguments\":${arguments_json},\"_meta\":{\"sessionID\":\"${session}\"}}"
+}
+
+priv fn pt_result_texts(r: cave.types.ToolResult) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..r.content.len() {
+        match r.content[i] {
+            .Text(t) => out.push(t.text.clone()),
+            _ => out.push(""),
+        }
+    }
+    out
+}
+
+test "piggyback env switches and host auto" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("CAVE_TOOLS_JOB_NOTIFY")
+        std.sys.Env.Test.unset("CAVE_TOOLS_JOB_PIGGYBACK")
+        std.sys.Env.Test.unset("CAVE_TOOLS_JOB_NOTIFY_MODE")
+        std.sys.Env.Test.unset("CAVE_TOOLS_JOB_NOTIFY_OUTPUT")
+        assert !job_piggyback_notify_off()
+        assert job_piggyback_enabled("unknown")
+        assert job_piggyback_enabled("claude")
+        assert !job_piggyback_enabled("opencode")
+        assert !job_piggyback_enabled("codex")
+        assert !job_piggyback_enabled("cursor")
+        assert job_piggyback_enabled("OpenCode") // host strings are compared exactly; detection lowercases first
+
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_PIGGYBACK", "1")
+        assert job_piggyback_enabled("codex")
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_PIGGYBACK", " OFF ")
+        assert !job_piggyback_enabled("unknown")
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_PIGGYBACK", "true")
+        assert job_piggyback_enabled("cursor")
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY", "False")
+        assert job_piggyback_notify_off()
+        assert !job_piggyback_enabled("unknown")
+
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_MODE", " Failures ")
+        assert job_notify_failures_only()
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_MODE", "failuresx")
+        assert !job_notify_failures_only()
+
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", "off")
+        assert job_notify_output_mode() == JOB_OUTPUT_OFF
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", "0")
+        assert job_notify_output_mode() == JOB_OUTPUT_OFF
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", "false")
+        assert job_notify_output_mode() == JOB_OUTPUT_OFF
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", "failures")
+        assert job_notify_output_mode() == JOB_OUTPUT_FAILURES
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", "anything")
+        assert job_notify_output_mode() == JOB_OUTPUT_ALL
+
+        // Go strings.TrimSpace: U+0085 and NBSP are whitespace; U+FEFF is not.
+        assert go_trim_space("\u{0085}\u{00a0}on\u{00a0}") == "on"
+        assert go_trim_space("\u{feff}on") == "\u{feff}on"
+    }
+}
+
+test "job_failed and summary states" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, cave.compression.State.Live } {
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", "all")
+        let running = pt_job("r", cave.storage.JobRunning)
+        assert !job_failed(.Some(running))
+        assert !job_failed(.None)
+        let lost = pt_job("l", cave.storage.JobLost)
+        assert job_failed(.Some(lost))
+        let killed = pt_job("k", cave.storage.JobKilled)
+        assert !job_failed(.Some(killed))
+        let ok = cave.storage.JobRecord { job_id: "e0", state: cave.storage.JobExited, exit_code: .Some(0i64) }
+        assert !job_failed(.Some(ok))
+        let code1 = cave.storage.JobRecord { job_id: "e1", state: cave.storage.JobExited, exit_code: .Some(1i64) }
+        assert job_failed(.Some(code1))
+        let nilcode = cave.storage.JobRecord { job_id: "en", state: cave.storage.JobExited, exit_code: .None }
+        assert job_failed(.Some(nilcode))
+        let sig = cave.storage.JobRecord { job_id: "es", state: cave.storage.JobExited, exit_code: .Some(0i64), signal: .Some("") }
+        assert job_failed(.Some(sig))
+
+        let sigJob = cave.storage.JobRecord { job_id: "es2", state: cave.storage.JobExited, exit_code: .Some(0i64), signal: .Some("SIGKILL") }
+        assert format_job_summary(sigJob) == "cave job es2 exited with exit code 0 (signal SIGKILL)"
+        let lostJob = pt_job("jl", cave.storage.JobLost)
+        assert format_job_summary(lostJob) == "cave job jl lost"
+        assert format_job_summary(pt_job("jk", cave.storage.JobKilled)) == ""
+        assert format_job_summary(pt_job("jw", "weird")) == ""
+
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", "off")
+        let code2 = cave.storage.JobRecord { job_id: "e2", state: cave.storage.JobExited, exit_code: .Some(2i64) }
+        assert format_job_summary(code2) == "cave job e2 exited with exit code 2"
+        assert format_job_summary(lostJob) == "cave job jl lost"
+    }
+}
+
+test "bounded tail strips header redacts paths and enforces limits" {
+    provide { std.sys.Host, cave.compression.State.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("piggy-tail")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        provide { std.sys.Env.Test } {
+            pt_set_default_env(base)
+            let data = pt_join(base, "data")
+            let log = pt_join(base, "job.log")
+            let body = "# cave-job j1\n# command: echo secret-command\n# started: now\n\nfirst\r\ntoken=0123456789abcdef0123456789abcdef\ncmd echo secret-command\nlog ${log}\ndata ${data}\nlast\n"
+            pt_write(log, body)
+            let job = cave.storage.JobRecord {
+                job_id: "j1",
+                command: "echo secret-command",
+                state: cave.storage.JobExited,
+                exit_code: .Some(0i64),
+                log_path: log.clone(),
+            }
+            let tail = bounded_job_tail(job.clone())
+            assert !tail.contains("# cave-job")
+            assert !tail.contains("echo secret-command")
+            assert !tail.contains(log)
+            assert !tail.contains(data)
+            assert tail.contains("first")
+            assert tail.contains("last")
+            assert tail.contains("REDACTED")
+            assert !tail.contains("0123456789abcdef0123456789abcdef")
+
+            // Missing, empty, directory and symlink logs.
+            let missing = cave.storage.JobRecord { job_id: "m", log_path: pt_join(base, "missing.log"), command: "x", state: cave.storage.JobExited }
+            assert bounded_job_tail(missing) == ""
+            let empty = pt_join(base, "empty.log")
+            pt_write(empty, "")
+            assert bounded_job_tail(cave.storage.JobRecord { job_id: "e", log_path: empty, command: "x", state: cave.storage.JobExited }) == ""
+            let dirp = pt_join(base, "adir")
+            pt_mkdir(dirp)
+            assert bounded_job_tail(cave.storage.JobRecord { job_id: "d", log_path: dirp, command: "x", state: cave.storage.JobExited }) == ""
+            let link = pt_join(base, "link.log")
+            let _ = try { std.sys.Fs.symlink(log.clone(), link.clone())?; true } catch { std.sys.IoError { .. } => false }
+            assert bounded_job_tail(cave.storage.JobRecord { job_id: "s", log_path: link, command: "x", state: cave.storage.JobExited }) == ""
+
+            // 40 lines -> only last 20 kept, truncation hint present.
+            let many = pt_join(base, "many.log")
+            let sb = std.text.with_capacity(1024u64)
+            for i in 0..40u64 {
+                sb.push("line-${i}\n")
+            }
+            pt_write(many, sb.clone())
+            let many_tail = bounded_job_tail(cave.storage.JobRecord { job_id: "many", log_path: many.clone(), command: "", state: cave.storage.JobExited })
+            assert many_tail.starts_with("line-20\n")
+            assert many_tail.contains("line-39")
+            assert !many_tail.contains("line-19\n")
+            assert many_tail.contains("... (truncated; call cave__bash_status { \"jobId\": \"many\" } for full output)")
+
+            // Long line capped to 240 UTF-16 units (237 + "..."), never splitting an emoji into invalid UTF-8.
+            let longline = pt_join(base, "long.log")
+            let lb = std.text.with_capacity(1024u64)
+            lb.push("a")
+            for _i in 0..130u64 {
+                lb.push("😀")
+            }
+            pt_write(longline, lb.clone())
+            let long_tail = bounded_job_tail(cave.storage.JobRecord { job_id: "long", log_path: longline, command: "", state: cave.storage.JobExited })
+            let long_first = long_tail.split("\n")[0]
+            assert long_first.ends_with("...")
+            assert cave.runtime.utf16_length(long_first) == 240i64 // 237 + 3 for "...", since 1 + 2*118 = 237 cuts exactly before next emoji
+            assert long_tail.contains("... (truncated; call cave__bash_status { \"jobId\": \"long\" } for full output)")
+
+            // Body > 1500 UTF-16 units drops whole leading lines; when the 1500 window starts mid-line, drops that partial line.
+            let wide = pt_join(base, "wide.log")
+            let wb = std.text.with_capacity(4096u64)
+            for i in 0..100u64 {
+                wb.push("row-${i} ")
+                for _j in 0..30u64 {
+                    wb.push("x")
+                }
+                wb.push("\n")
+            }
+            pt_write(wide, wb.clone())
+            let wide_tail = bounded_job_tail(cave.storage.JobRecord { job_id: "wide", log_path: wide, command: "", state: cave.storage.JobExited })
+            assert cave.runtime.utf16_length(wide_tail) <= 1500i64 + 100i64
+            assert wide_tail.contains("... (truncated; call cave__bash_status { \"jobId\": \"wide\" } for full output)")
+
+            // CRLF, BOM, accents and invalid UTF-8 bytes never trap and stay valid text.
+            let raw = pt_join(base, "raw.log")
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_bytes([0xefu8, 0xbbu8, 0xbfu8])
+            bytes.push_str("café\r\n")
+            bytes.push_bytes([0xffu8, 0xfeu8, 0xc3u8, 0x28u8])
+            bytes.push_str("\r\n😀 end\r\n")
+            let _ = try { std.sys.Fs.write(raw.clone(), std.bytes.Bytes.into_vec(move bytes))?; true } catch { std.sys.IoError { .. } => false }
+            let raw_tail = bounded_job_tail(cave.storage.JobRecord { job_id: "raw", log_path: raw, command: "", state: cave.storage.JobExited })
+            assert raw_tail.contains("café")
+            assert raw_tail.contains("😀 end")
+            assert raw_tail.contains("\u{fffd}")
+            assert !raw_tail.contains("\r")
+        }
+    }
+}
+
+test "apply piggyback sessions explicit suppression and registration" {
+    provide {
+        std.sys.Host,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        cave.storage.StorageState.Live,
+        cave.runtime.JobPids.Live,
+        cave.compression.State.Live,
+        cave.server.JobPiggybackTracker.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("piggy-apply")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        provide { std.sys.Env.Test } {
+            pt_set_default_env(base)
+            let env_snapshot = std.sys.Env.snapshot()
+            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.runtime.CancelState.Live, cave.runtime.ProgressState.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.tools.bashstatus.Regexes.Live, cave.mcp.JobTaskHost.Live } {
+                let logA = pt_join(base, "a.log")
+                pt_write(logA, "alpha-body\n")
+                let logB = pt_join(base, "b.log")
+                pt_write(logB, "beta-body\n")
+
+                // Seed two jobs in this process's shared SQLite database.
+                let seed = cave.storage.with_shared_db { mut db =>
+                        try {
+                            cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord {
+                                job_id: "job-a", pid: 10i64, session_id: "sess-a", command: "cmd-a",
+                                started_at: 1000i64, ended_at: .Some(2000i64), exit_code: .Some(0i64),
+                                state: cave.storage.JobExited, log_path: logA.clone(),
+                            })?
+                            cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord {
+                                job_id: "job-b", pid: 11i64, session_id: "sess-a", command: "cmd-b",
+                                started_at: 1000i64, ended_at: .Some(2000i64), exit_code: .Some(4i64),
+                                state: cave.storage.JobExited, log_path: logB.clone(),
+                            })?
+                            std.Result<(), bsqlite.Error>.Ok(())
+                        } catch {
+                            e => std.Result<(), bsqlite.Error>.Err(e),
+                        }
+                    }
+                assert seed is .Ok(_)
+
+                // Session isolation.
+                piggyback_register("sess-a", "job-a")
+                let none_b = apply_job_piggyback(.Some(pt_text_result("b")), pt_params("cave__read", "{}", "sess-b"), "")
+                assert pt_result_texts(none_b ?? pt_text_result("")).len() == 1u64
+                assert JobPiggybackTracker.pending_ids("sess-a").len() == 1u64
+
+                // sess-a drains once.
+                let got_a = apply_job_piggyback(.Some(pt_text_result("a")), pt_params("cave__read", "{}", "sess-a"), "") ?? pt_text_result("")
+                let texts_a = pt_result_texts(got_a)
+                assert texts_a.len() == 2u64
+                assert texts_a[0] == "a"
+                assert texts_a[1].starts_with("[cave-job completed]\n")
+                assert texts_a[1].contains("cave job job-a exited with exit code 0")
+                assert texts_a[1].contains("alpha-body")
+                // next call gets nothing
+                let again = apply_job_piggyback(.Some(pt_text_result("a2")), pt_params("cave__read", "{}", "sess-a"), "") ?? pt_text_result("")
+                assert pt_result_texts(again).len() == 1u64
+
+                // Explicit status removes only the named job and does not drain other pending jobs.
+                piggyback_register("sess-a", "job-a")
+                piggyback_register("sess-a", "job-b")
+                let status_res = apply_job_piggyback(.Some(pt_text_result("status")), pt_params("cave__bash_status", "{\"jobId\":\"job-a\"}", "sess-a"), "") ?? pt_text_result("")
+                assert pt_result_texts(status_res).len() == 1u64
+                assert JobPiggybackTracker.pending_ids("sess-a").len() == 1u64
+                assert JobPiggybackTracker.pending_ids("sess-a")[0] == "job-b"
+                // next call delivers job-b
+                let after_status = apply_job_piggyback(.Some(pt_text_result("x")), pt_params("cave__read", "{}", "sess-a"), "") ?? pt_text_result("")
+                assert pt_result_texts(after_status).len() == 2u64
+                assert pt_result_texts(after_status)[1].contains("job-b")
+
+                // bash_start registers after draining; job is delivered on the following call.
+                piggyback_register("sess-a", "job-a")
+                let start_res = apply_job_piggyback(
+                    .Some(pt_text_result("Background job started\njobId: job-b\n")),
+                    pt_params("cave__bash_start", "{}", "sess-a"),
+                    "",
+                ) ?? pt_text_result("")
+                let start_texts = pt_result_texts(start_res)
+                assert start_texts.len() == 2u64
+                assert start_texts[1].contains("job-a")
+                // job-b already delivered in start? No: start drained job-a, then registered job-b.
+                assert JobPiggybackTracker.pending_ids("sess-a").len() == 1u64
+                assert JobPiggybackTracker.pending_ids("sess-a")[0] == "job-b"
+                let after_start = apply_job_piggyback(.Some(pt_text_result("y")), pt_params("cave__read", "{}", "sess-a"), "") ?? pt_text_result("")
+                assert pt_result_texts(after_start).len() == 2u64
+                assert pt_result_texts(after_start)[1].contains("job-b")
+
+                // Failed bash_start result still drains pending jobs but does not register.
+                piggyback_register("sess-a", "job-a")
+                let err_start = apply_job_piggyback(
+                    .Some(pt_text_result_err("Background job started\njobId: job-b\n")),
+                    pt_params("cave__bash_start", "{}", "sess-a"),
+                    "",
+                ) ?? pt_text_result("")
+                assert pt_result_texts(err_start).len() == 2u64
+                assert JobPiggybackTracker.pending_ids("sess-a").len() == 0u64
+
+                // Non-tool result (task handle) passes through unchanged and leaves pending jobs alone.
+                piggyback_register("sess-a", "job-a")
+                let task_res = apply_job_piggyback(.None, pt_params("cave__bash_start", "{}", "sess-a"), "")
+                assert task_res is .None
+                assert JobPiggybackTracker.pending_ids("sess-a").len() == 1u64
+                JobPiggybackTracker.reset()
+
+                // Host auto-disabled for codex; forced by env.
+                piggyback_register("sess-a", "job-a")
+                let codex_off = apply_job_piggyback(.Some(pt_text_result("c")), pt_params("cave__read", "{}", "sess-a"), "codex") ?? pt_text_result("")
+                assert pt_result_texts(codex_off).len() == 1u64
+                assert JobPiggybackTracker.pending_ids("sess-a").len() == 1u64
+                std.sys.Env.Test.set("CAVE_TOOLS_JOB_PIGGYBACK", "1")
+                let codex_on = apply_job_piggyback(.Some(pt_text_result("c")), pt_params("cave__read", "{}", "sess-a"), "codex") ?? pt_text_result("")
+                assert pt_result_texts(codex_on).len() == 2u64
+                std.sys.Env.Test.set("CAVE_TOOLS_JOB_PIGGYBACK", "0")
+                let disabled = apply_job_piggyback(.Some(pt_text_result("d")), pt_params("cave__read", "{}", "sess-a"), "") ?? pt_text_result("")
+                assert pt_result_texts(disabled).len() == 1u64
+
+                // output off still delivers header only, even on an error result.
+                std.sys.Env.Test.set("CAVE_TOOLS_JOB_PIGGYBACK", "1")
+                std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", "off")
+                piggyback_register("sess-a", "job-b")
+                let off_res = apply_job_piggyback(.Some(pt_text_result_err("boom")), pt_params("cafe__read", "{}", "sess-a"), "") ?? pt_text_result("")
+                // tool name typo -> not canonical, so no drain; keep for next call
+                assert pt_result_texts(off_res).len() == 1u64
+                let off_res2 = apply_job_piggyback(.Some(pt_text_result_err("boom")), pt_params("cave__read", "{}", "sess-a"), "") ?? pt_text_result("")
+                let off_texts = pt_result_texts(off_res2)
+                assert off_texts.len() == 2u64
+                assert off_texts[1] == "[cave-job completed]\ncave job job-b exited with exit code 4"
+            }
+        }
+    }
+}
+
+test "parallel drains deliver each finished job exactly once" {
+    provide {
+        std.sys.Host,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        std.tasks.PoolTasks,
+        cave.storage.StorageState.Live,
+        cave.runtime.JobPids.Live,
+        cave.compression.State.Live,
+        cave.server.JobPiggybackTracker.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("piggy-par")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        provide { std.sys.Env.Test } {
+            pt_set_default_env(base)
+            let env_snapshot = std.sys.Env.snapshot()
+            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.runtime.CancelState.Live, cave.runtime.ProgressState.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.tools.bashstatus.Regexes.Live, cave.mcp.JobTaskHost.Live } {
+                let logPath = pt_join(base, "p.log")
+                pt_write(logPath, "parallel\n")
+                let seed = cave.storage.with_shared_db { mut db =>
+                        try {
+                            cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord {
+                                job_id: "par-1", pid: 10i64, session_id: "par-sess", command: "x",
+                                started_at: 1000i64, ended_at: .Some(2000i64), exit_code: .Some(0i64),
+                                state: cave.storage.JobExited, log_path: logPath.clone(),
+                            })?
+                            std.Result<(), bsqlite.Error>.Ok(())
+                        } catch {
+                            e => std.Result<(), bsqlite.Error>.Err(e),
+                        }
+                    }
+                assert seed is .Ok(_)
+                piggyback_register("par-sess", "par-1")
+                scope {
+                    let tasks = Vec.new_linear<std.tasks.Task<i64, std.tasks.NoError>>()
+                    for _i in 0..32u64 {
+                        let t = fork {
+                            let got = piggyback_drain("par-sess")
+                            got.len().to_i64()
+                        }
+                        tasks.push_linear(move t)
+                    }
+                    let total = 0i64
+                    std.Vec.drain_with(move tasks, { move task => {
+                        total = total + std.tasks.Task.join_ok(move task)
+                    } })
+                    assert total == 1i64
+                }
+                assert JobPiggybackTracker.pending_ids("par-sess").len() == 0u64
+            }
+        }
+    }
+}
+
+test "remove during claimed drain is not restored" {
+    provide { cave.server.JobPiggybackTracker.Live } {
+        piggyback_register("sess-race", "job-a")
+        piggyback_register("sess-race", "job-b")
+        let claimed = JobPiggybackTracker.claim_pending("sess-race")
+        assert claimed.len() == 2u64 && claimed[0] == "job-a" && claimed[1] == "job-b"
+        // An explicit status/stop call arriving while the drain is checking jobs
+        // must win: the claimed job must not be restored afterwards.
+        piggyback_remove("sess-race", "job-a")
+        assert JobPiggybackTracker.removed_ids("sess-race").len() == 1u64
+        assert JobPiggybackTracker.removed_ids("sess-race")[0] == "job-a"
+        JobPiggybackTracker.restore_pending("sess-race", claimed)
+        let pending = JobPiggybackTracker.pending_ids("sess-race")
+        assert pending.len() == 1u64 && pending[0] == "job-b"
+    }
+}
+
+test "two concurrent drains for one session are serialized by claim state" {
+    provide { cave.server.JobPiggybackTracker.Live } {
+        piggyback_register("sess-two", "job-1")
+        piggyback_register("sess-two", "job-2")
+        let first = JobPiggybackTracker.claim_pending("sess-two")
+        assert first.len() == 2u64
+        assert JobPiggybackTracker.is_active("sess-two")
+        // A second drain of the same session gets nothing while the first claims the ids.
+        let second = JobPiggybackTracker.claim_pending("sess-two")
+        assert second.len() == 0u64
+        // Removal for a claimed id is visible to the first drain's completion.
+        piggyback_remove("sess-two", "job-1")
+        let removed = JobPiggybackTracker.complete_drain("sess-two", first)
+        assert removed.len() == 1u64 && removed[0] == "job-1"
+        let pending = JobPiggybackTracker.pending_ids("sess-two")
+        assert pending.len() == 1u64 && pending[0] == "job-2"
+        assert !JobPiggybackTracker.is_active("sess-two")
+    }
+}

@@ -676,7 +676,7 @@ priv fn is_busy_err(e: bsqlite.Error) -> bool {
 pub fn open_db_at(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let dir = std.path.parent(path) ?? ""
     if dir.len() > 0u64 {
-        let made = try { std.sys.Fs.make_dir_all(dir)?; true }
+        let made = try { cave.runtime.mkdir_all_mode(dir, 0o700u32)?; true }
         if made is .Err(_) { fail bsqlite.Error.Io }
     }
     tighten_sidecars(path)
@@ -723,7 +723,7 @@ pub fn open_db() -> bsqlite.Database needs { std.sys.Fs, std.sys.Env, std.sys.Cl
     let jobs = jobs_dir()
     let archives = archive_dir()
     let prep = try {
-        std.sys.Fs.make_dir_all(data)?
+        cave.runtime.mkdir_all_mode(data, 0o700u32)?
         true
     }
     if prep is .Err(_) { fail bsqlite.Error.Io }

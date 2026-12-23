@@ -18,6 +18,8 @@ pub enum HttpError {
     Timeout { seconds: u64 },
     /// The request was cancelled.
     Aborted,
+    /// A response body read was interrupted by context cancellation.
+    Canceled,
     /// A transport-level failure (Node's "fetch failed").
     FetchFailed,
     /// A redirect-policy failure with the caller's exact message.
@@ -36,6 +38,7 @@ pub fn HttpError.message(move e: HttpError) -> str {
         HttpError.Credentials => "URL must not include credentials",
         HttpError.Timeout { seconds } => "Request timed out after ${seconds}s",
         HttpError.Aborted => "This operation was aborted",
+        HttpError.Canceled => "context canceled",
         HttpError.FetchFailed => "fetch failed",
         HttpError.Redirect { message } => message,
         HttpError.TooLarge => "Response too large",
@@ -438,7 +441,7 @@ fn expired(deadline: Option<u64>, now: u64) -> bool {
 pub fn http_request(
     ctx: cave.runtime.CallContext,
     request: HttpRequest,
-) -> HttpResponse needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } fails { HttpError } {
+) -> HttpResponse needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } fails { HttpError } {
     let parsed = match parse_url(request.url) {
         .Some(u) => u,
         .None => fail HttpError.Parse { url: request.url.clone() },
@@ -502,6 +505,12 @@ pub fn http_request(
         }
         let stderr_text = bytes_text_lossy(run.stderr.view_of())
         let parsed_status = parse_curl_status(stderr_text)
+        if run.cancelled {
+            if parsed_status.status != 0u16 {
+                fail HttpError.Canceled
+            }
+            fail HttpError.FetchFailed
+        }
         if parsed_status.status == 0u16 {
             fail HttpError.FetchFailed
         }

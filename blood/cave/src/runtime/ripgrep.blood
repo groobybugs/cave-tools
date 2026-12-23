@@ -269,158 +269,7 @@ pub fn parse_path_lines(stdout: str, limit: f64) -> Vec<str> {
     rt_parse_path_lines_impl(stdout, limit)
 }
 
-priv fn rt_ascii_weight(c: u8) -> i32 {
-    match c {
-        32u8 => 0i32, //  
-        33u8 => 6i32, // !
-        34u8 => 10i32, // "
-        35u8 => 22i32, // #
-        36u8 => 32i32, // $
-        37u8 => 23i32, // %
-        38u8 => 21i32, // &
-        39u8 => 9i32, // '
-        40u8 => 11i32, // (
-        41u8 => 12i32, // )
-        42u8 => 18i32, // *
-        43u8 => 26i32, // +
-        44u8 => 3i32, // ,
-        45u8 => 2i32, // -
-        46u8 => 8i32, // .
-        47u8 => 19i32, // /
-        48u8 => 33i32, // 0
-        49u8 => 34i32, // 1
-        50u8 => 35i32, // 2
-        51u8 => 36i32, // 3
-        52u8 => 37i32, // 4
-        53u8 => 38i32, // 5
-        54u8 => 39i32, // 6
-        55u8 => 40i32, // 7
-        56u8 => 41i32, // 8
-        57u8 => 42i32, // 9
-        58u8 => 5i32, // :
-        59u8 => 4i32, // ;
-        60u8 => 27i32, // <
-        61u8 => 28i32, // =
-        62u8 => 29i32, // >
-        63u8 => 7i32, // ?
-        64u8 => 17i32, // @
-        65u8 => 43i32, // A
-        66u8 => 44i32, // B
-        67u8 => 45i32, // C
-        68u8 => 46i32, // D
-        69u8 => 47i32, // E
-        70u8 => 48i32, // F
-        71u8 => 49i32, // G
-        72u8 => 50i32, // H
-        73u8 => 51i32, // I
-        74u8 => 52i32, // J
-        75u8 => 53i32, // K
-        76u8 => 54i32, // L
-        77u8 => 55i32, // M
-        78u8 => 56i32, // N
-        79u8 => 57i32, // O
-        80u8 => 58i32, // P
-        81u8 => 59i32, // Q
-        82u8 => 60i32, // R
-        83u8 => 61i32, // S
-        84u8 => 62i32, // T
-        85u8 => 63i32, // U
-        86u8 => 64i32, // V
-        87u8 => 65i32, // W
-        88u8 => 66i32, // X
-        89u8 => 67i32, // Y
-        90u8 => 68i32, // Z
-        91u8 => 13i32, // [
-        92u8 => 20i32, // \
-        93u8 => 14i32, // ]
-        94u8 => 25i32, // ^
-        95u8 => 1i32, // _
-        96u8 => 24i32, // `
-        97u8 => 43i32, // a
-        98u8 => 44i32, // b
-        99u8 => 45i32, // c
-        100u8 => 46i32, // d
-        101u8 => 47i32, // e
-        102u8 => 48i32, // f
-        103u8 => 49i32, // g
-        104u8 => 50i32, // h
-        105u8 => 51i32, // i
-        106u8 => 52i32, // j
-        107u8 => 53i32, // k
-        108u8 => 54i32, // l
-        109u8 => 55i32, // m
-        110u8 => 56i32, // n
-        111u8 => 57i32, // o
-        112u8 => 58i32, // p
-        113u8 => 59i32, // q
-        114u8 => 60i32, // r
-        115u8 => 61i32, // s
-        116u8 => 62i32, // t
-        117u8 => 63i32, // u
-        118u8 => 64i32, // v
-        119u8 => 65i32, // w
-        120u8 => 66i32, // x
-        121u8 => 67i32, // y
-        122u8 => 68i32, // z
-        123u8 => 15i32, // {
-        124u8 => 30i32, // |
-        125u8 => 16i32, // }
-        126u8 => 31i32, // ~
-        _ => 1000i32 + c.to_i32(),
-    }
-}
-
-priv fn rt_locale_weight(b: u8) -> i32 {
-    if b < 128u8 {
-        return rt_ascii_weight(b)
-    }
-    2000i32 + b.to_i32()
-}
-
-// Root/en-style collation comparator: exact Go asciiCompare for printable ASCII
-// strings (ICU primary weights, then length, then lowercase-before-uppercase),
-// deterministic byte-weighted order for non-ASCII bytes.
-priv fn rt_locale_compare(a: str, b: str) -> i32 {
-    let ab: [u8] = a
-    let bb: [u8] = b
-    let shared = if ab.len() < bb.len() { ab.len() } else { bb.len() }
-    let i: u64 = 0
-    while i < shared {
-        let lw = rt_locale_weight(ab[i])
-        let rw = rt_locale_weight(bb[i])
-        if lw != rw {
-            return if lw < rw { -1 } else { 1 }
-        }
-        i += 1
-    }
-    if ab.len() != bb.len() {
-        return if ab.len() < bb.len() { -1 } else { 1 }
-    }
-    let j: u64 = 0
-    while j < ab.len() {
-        if ab[j] != bb[j] {
-            let la: i32 = if ab[j] >= 65u8 && ab[j] <= 90u8 { 1 } else { 0 }
-            let lb: i32 = if bb[j] >= 65u8 && bb[j] <= 90u8 { 1 } else { 0 }
-            if la != lb {
-                return if la < lb { -1 } else { 1 }
-            }
-        }
-        j += 1
-    }
-    0
-}
-
-priv fn rt_sort_strings_locale(mut s: Vec<str>) {
-    if s.len() < 2 {
-        return
-    }
-    s.sort_by({ a, b => {
-        let c = rt_locale_compare(a, b)
-        if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
-    } })
-}
-
-priv fn rt_find_with_node_impl(cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Fs } {
+priv fn rt_find_with_node_impl(cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let has_slash = std.text.contains(pattern, "/")
     let matcher_pattern = if has_slash { pattern.clone() } else { "**/${pattern}" }
     let matcher_opt = rt_glob_matcher(matcher_pattern)
@@ -478,11 +327,11 @@ priv fn rt_find_with_node_impl(cwd: str, pattern: str, limit: f64, hidden: bool)
             }
         }
     }
-    rt_sort_strings_locale(mut results)
+    sort_strings_locale(mut results)
     results
 }
 
-pub fn find_with_node(cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Fs } {
+pub fn find_with_node(cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     rt_find_with_node_impl(cwd, pattern, limit, hidden)
 }
 
@@ -570,7 +419,7 @@ priv fn rt_spawn_bin_impl(ctx: CallContext, command: str, args: [str], cwd: str)
     }
 }
 
-priv fn rt_rg_files_impl(ctx: CallContext, cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+priv fn rt_rg_files_impl(ctx: CallContext, cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } fails { RuntimeError } {
     let bins = rt_ensure_bins_impl(ctx, { msg => { let _ = msg } })
     let fd = bins.fd
     if fd != "" {
@@ -618,7 +467,7 @@ priv fn rt_rg_files_impl(ctx: CallContext, cwd: str, pattern: str, limit: f64, h
     rt_parse_path_lines_impl(result.stdout, limit)
 }
 
-pub fn rg_files(ctx: CallContext, cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+pub fn rg_files(ctx: CallContext, cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } fails { RuntimeError } {
     rt_rg_files_impl(ctx, cwd, pattern, limit, hidden)?
 }
 
@@ -731,7 +580,7 @@ priv fn rt_rg_json_line_matches(line_b: [u8]) -> (bool, GrepMatch) fails { Runti
     (true, GrepMatch { path: relative, line: mut_ln, text: final_text })
 }
 
-priv fn rt_rg_grep_impl(ctx: CallContext, input: RgGrepInput) -> RgGrepResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+priv fn rt_rg_grep_impl(ctx: CallContext, input: RgGrepInput) -> RgGrepResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } fails { RuntimeError } {
     let args = Vec.new<str>()
     args.push("--no-config")
     args.push("--json")
@@ -803,7 +652,7 @@ priv fn rt_rg_grep_impl(ctx: CallContext, input: RgGrepInput) -> RgGrepResult ne
     }
 }
 
-pub fn rg_grep(ctx: CallContext, input: RgGrepInput) -> RgGrepResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+pub fn rg_grep(ctx: CallContext, input: RgGrepInput) -> RgGrepResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } fails { RuntimeError } {
     rt_rg_grep_impl(ctx, input)?
 }
 

@@ -161,18 +161,13 @@ priv fn rt_bins_exists_sync(path: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-// isExecutable (bins_unix.go): access(path, X_OK). Without access in allowed FFI
-// symbols, checks stat() (following symlinks) and any execute bit set.
-priv fn rt_is_executable_impl(path: str) -> bool needs { std.sys.Fs } {
-    let st = try {
-        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
-    } catch {
-        std.sys.IoError { .. } => return false,
-    }
-    (st.mode & 0o111u16) != 0u16
+// isExecutable (bins_unix.go): access(path, X_OK), the kernel's own answer
+// (effective bits, root, ACLs), not a stat() guess.
+priv fn rt_is_executable_impl(path: str) -> bool needs { cave.runtime.Posix } {
+    cave.runtime.can_access(std.path.OsPath.from_str(path), cave.runtime.X_OK)
 }
 
-pub fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+pub fn is_executable(path: str) -> bool needs { cave.runtime.Posix } {
     rt_is_executable_impl(path)
 }
 
@@ -211,6 +206,68 @@ pub fn which_user_rg(ctx: CallContext) -> str needs { std.sys.Fs, std.sys.Env } 
 
 pub fn which_user_fd(ctx: CallContext) -> str needs { std.sys.Fs, std.sys.Env } {
     rt_which_on_path_impl(ctx, ["fd", "fdfind"])
+}
+
+// rt_godebug_setting reads one GODEBUG setting: comma-separated key=value
+// entries, the last one for a key winning, with a trailing "#counter" dropped.
+priv fn rt_godebug_setting(name: str) -> Option<str> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("GODEBUG") ?? ""
+    let entries = raw.split(",")
+    let found: Option<str> = .None
+    for i in 0..entries.len() {
+        let pair = entries[i].split("=")
+        if pair.len() >= 2u64 && pair[0] == name {
+            let value_parts = pair[1].split("#")
+            found = .Some(value_parts[0].clone())
+        }
+    }
+    found
+}
+
+// look_path ports os/exec.LookPath on Unix: a name with a slash is used as
+// given, otherwise PATH is searched in order, "" meaning ".". An executable
+// reached through a relative PATH entry is refused (Go's ErrDot) unless
+// GODEBUG=execerrdot=0; on that refusal, and when nothing is found, the answer
+// is None. Existence and the execute permission come from stat, the portable
+// stand-in for access(2) here.
+pub fn look_path(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let allow_dot = match rt_godebug_setting("execerrdot") {
+        .Some(value) => value == "0",
+        .None => false,
+    }
+    if std.text.contains(name, "/") {
+        if rt_bins_is_executable_stat(name) {
+            return .Some(name.clone())
+        }
+        return .None
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let parts = path_env.split(":")
+    for i in 0..parts.len() {
+        let dir = if parts[i].is_empty() { "." } else { parts[i].clone() }
+        let candidate = rt_path_join2(dir, name)
+        if rt_bins_is_executable_stat(candidate) {
+            if !std.text.starts_with(candidate, "/") && !allow_dot {
+                return .None
+            }
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+// rt_bins_is_executable_stat answers whether path is an existing non-directory
+// with an execute bit (the permission-bits fallback of Go's findExecutable).
+priv fn rt_bins_is_executable_stat(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if st.kind == std.sys.FileKind.Dir {
+        return false
+    }
+    st.mode == 0u16 || (st.mode & 0o111u16) != 0u16
 }
 
 priv fn rt_hex_lo(n: u8) -> u8 {
@@ -465,7 +522,8 @@ priv fn rt_make_temp_work_dir(tool: str) -> str needs { std.sys.Fs, std.sys.Env,
     while attempt < 256 {
         let candidate = rt_path_join2(base, "cave-${tool}-${pid}-${attempt}")
         let made = try {
-            std.sys.Fs.create_dir(candidate)?
+            // os.MkdirTemp creates 0700, unlike create_dir's 0777.
+            std.sys.Fs.create_dir_mode(candidate, 0o700u32)?
             true
         } catch {
             std.sys.IoError { .. } => false,
@@ -557,7 +615,7 @@ priv fn rt_install_from_github(ctx: CallContext, tool: str, log: (str) -> () fro
     dest
 }
 
-priv fn rt_resolve_tool(ctx: CallContext, tool: str, user_path: str, log: (str) -> () from { log }) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn rt_resolve_tool(ctx: CallContext, tool: str, user_path: str, log: (str) -> () from { log }) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     if user_path != "" {
         return user_path.clone()
     }
@@ -585,7 +643,7 @@ priv fn rt_resolve_tool(ctx: CallContext, tool: str, user_path: str, log: (str) 
 // ensureBins (bins.go:EnsureBins). Without mutable globals in Blood there is no
 // per-PATH process cache; resolution checks user PATH and cached bin dir each
 // time and only downloads when both are absent, yielding identical results.
-priv fn rt_ensure_bins_impl(ctx: CallContext, log: (str) -> () from { log }) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn rt_ensure_bins_impl(ctx: CallContext, log: (str) -> () from { log }) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     let rg_names = Vec.new<str>()
     if std.os.target() is std.os.Os.Windows {
         rg_names.push("rg.exe")
@@ -604,19 +662,19 @@ priv fn rt_ensure_bins_impl(ctx: CallContext, log: (str) -> () from { log }) -> 
     BinResolution { rg, fd }
 }
 
-pub fn ensure_bins_with_log(ctx: CallContext, options: EnsureBinsOptions, log: (str) -> () from { log }) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn ensure_bins_with_log(ctx: CallContext, options: EnsureBinsOptions, log: (str) -> () from { log }) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     rt_ensure_bins_impl(ctx, log)
 }
 
-pub fn ensure_bins(ctx: CallContext, options: EnsureBinsOptions) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn ensure_bins(ctx: CallContext, options: EnsureBinsOptions) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     rt_ensure_bins_impl(ctx, { msg => { let _ = msg } })
 }
 
-pub fn resolve_rg(ctx: CallContext) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn resolve_rg(ctx: CallContext) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     rt_ensure_bins_impl(ctx, { msg => { let _ = msg } }).rg
 }
 
-pub fn resolve_fd(ctx: CallContext) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn resolve_fd(ctx: CallContext) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     rt_ensure_bins_impl(ctx, { msg => { let _ = msg } }).fd
 }
 

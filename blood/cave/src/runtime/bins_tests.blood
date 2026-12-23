@@ -29,7 +29,7 @@ test "bins platform, exe_name, archive spec table and sha256" {
 }
 
 test "bins bin_dir, cached path, which_on_path, is_executable on disk" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.Posix } {
         let dir = std.r#test.TempDir.with_prefix("rt-bins")?
         defer std.r#test.TempDir.close(move dir)?
         let home = dir.path()
@@ -71,5 +71,54 @@ test "bins bin_dir, cached path, which_on_path, is_executable on disk" {
         let bres = rt_ensure_bins_impl(ctx_cached, { m => { let _ = m } })
         assert bres.rg == "" // rg not at cached path yet
         assert bres.fd == ""
+    }
+}
+
+test "look_path applies Go PATH rules including ErrDot" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        provide { std.sys.Env.Test } {
+            let dir = std.r#test.TempDir.with_prefix("rt-look")?
+            defer std.r#test.TempDir.close(move dir)?
+            let base = dir.path()
+            let bindir = std.path.join(base.clone(), "bin")
+            std.sys.Fs.make_dir_all(bindir.clone())?
+            let rtk = std.path.join(bindir.clone(), "rtk")
+            std.sys.write_text(rtk.clone(), "#!/bin/sh\n")?
+            rt_set_mode_0755(rtk.clone())?
+            let plain = std.path.join(bindir.clone(), "plain")
+            std.sys.write_text(plain.clone(), "x")?
+
+            std.sys.Env.Test.set("GODEBUG", "")
+            std.sys.Env.Test.set("PATH", bindir.clone())
+            assert look_path("rtk") == .Some(rtk.clone())
+            assert look_path("plain") is .None
+            assert look_path("missing") is .None
+            assert look_path(rtk.clone()) == .Some(rtk.clone())
+            assert look_path("") is .None
+
+            // A directory named like the program is not executable.
+            std.sys.Fs.make_dir_all(std.path.join(bindir.clone(), "adir"))?
+            assert look_path("adir") is .None
+
+            // A match through a relative PATH entry is Go's ErrDot refusal.
+            let cwd = std.sys.cwd()?
+            let rel = std.path.relative(cwd, bindir.clone())
+            std.sys.Env.Test.set("PATH", rel.clone())
+            assert look_path("rtk") is .None
+            std.sys.Env.Test.set("GODEBUG", "execerrdot=0")
+            match look_path("rtk") {
+                .Some(found) => assert !std.text.starts_with(found, "/") && std.text.ends_with(found, "/rtk"),
+                .None => assert false,
+            }
+            std.sys.Env.Test.set("GODEBUG", "")
+
+            // An empty PATH element means "." and a non-executable match does
+            // not stop the search.
+            let other = std.path.join(base.clone(), "other")
+            std.sys.Fs.make_dir_all(other.clone())?
+            std.sys.write_text(std.path.join(other.clone(), "rtk"), "x")?
+            std.sys.Env.Test.set("PATH", ":${other}:${bindir}")
+            assert look_path("rtk") == .Some(rtk)
+        }
     }
 }

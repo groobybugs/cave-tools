@@ -15,6 +15,7 @@ pub struct CurlRun {
     pub timed_out: bool = false,
     pub too_large: bool = false,
     pub spawn_not_found: bool = false,
+    pub cancelled: bool = false,
 }
 
 priv const CURL_BACKOFF_INITIAL_NS: u64 = 50000
@@ -30,10 +31,16 @@ priv fn curl_sleep_ns(ns: u64) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.nanos(ns))
 }
 
-/// The environment curl runs with: the call's environment minus the variables
-/// that would change curl's TLS or proxy behavior behind our back.
-pub fn curl_child_env(ctx: cave.runtime.CallContext) -> Map<str, str> needs { std.sys.Env } {
-    let env = cave.runtime.get_env(ctx)
+/// The environment curl runs with: this process's environment minus the
+/// variables that would change curl's TLS or proxy behavior behind our back.
+/// Go's net/http reads proxy and CA settings from the process environment (not
+/// from the call context), so this mirrors that even inside a daemon call.
+pub fn curl_child_env() -> Map<str, str> needs { std.sys.Env } {
+    let env = Map.new<str, str>()
+    let vars = std.sys.Env.vars()
+    for i in 0..vars.len() {
+        env.insert(vars[i].0.clone(), vars[i].1.clone())
+    }
     // curl writes TLS session keys to this file; Go never does.
     let _ = env.remove("SSLKEYLOGFILE")
     // The proxy is decided by cave.http and passed explicitly; curl's own
@@ -57,7 +64,7 @@ pub fn run_curl(
     config: str,
     max_time_ms: u64,
     stdout_cap: u64,
-) -> CurlRun needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } {
+) -> CurlRun needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } {
     run_curl_with(ctx, CURL_BIN, config, max_time_ms, stdout_cap)
 }
 
@@ -68,7 +75,7 @@ pub fn run_curl_with(
     config: str,
     max_time_ms: u64,
     stdout_cap: u64,
-) -> CurlRun needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } {
+) -> CurlRun needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } {
     let cmd = std.sys.command(bin)
     std.sys.arg(mut cmd, "-q")
     std.sys.arg(mut cmd, "--silent")
@@ -87,7 +94,7 @@ pub fn run_curl_with(
         std.sys.arg(mut cmd, "--max-time")
         std.sys.arg(mut cmd, format_seconds(max_time_ms))
     }
-    cmd.env = .Some(cave.runtime.env_slice(curl_child_env(ctx)))
+    cmd.env = .Some(cave.runtime.env_slice(curl_child_env()))
 
     let spawn_opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
@@ -133,6 +140,7 @@ pub fn run_curl_with(
 
     let timed_out = false
     let too_large = false
+    let cancelled = false
     let term_sent = false
     let kill_sent = false
     let term_deadline: Option<u64> = .None
@@ -152,7 +160,8 @@ pub fn run_curl_with(
             if cancel_deadline is .Some(d) && now >= d {
                 mut_expired = true
             }
-            if ctx.kill_on_cancel && ctx.cancelled {
+            if cave.runtime.is_cancelled(ctx) {
+                cancelled = true
                 mut_expired = true
             }
             if mut_expired {
@@ -304,7 +313,7 @@ pub fn run_curl_with(
 
     if !write_failure.is_empty() {
         child.abort()
-        return CurlRun { exit_code: -1, timed_out, too_large }
+        return CurlRun { exit_code: -1, timed_out, too_large, cancelled }
     }
 
     let exit = try {
@@ -322,6 +331,7 @@ pub fn run_curl_with(
         stderr: std.bytes.Bytes.into_vec(move err_cap),
         timed_out,
         too_large,
+        cancelled,
     }
 }
 

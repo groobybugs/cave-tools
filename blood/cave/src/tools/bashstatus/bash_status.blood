@@ -5,6 +5,7 @@ namespace cave.tools.bashstatus
 const default_tail_lines: f64 = 50.0
 const max_wait_seconds: f64 = 300.0
 const tail_read_bytes: i64 = 65536
+const wait_tick_ms: i64 = 25
 
 pub fn definition() -> cave.types.ToolDefinition {
     cave.types.ToolDefinition {
@@ -164,7 +165,7 @@ priv fn wait_job_or_fail(job_id: str, wait_ms: i64) -> Option<cave.storage.JobRe
 }
 
 pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
-    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
     fails { cave.runtime.RuntimeError }
 {
     let session_id = "default"
@@ -217,7 +218,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
                     let mut_remaining = cave.storage.go_f64_to_i64(wait_seconds_final * 1000.0)
                     let wait_timer = std.time.Timer.start()
                     while job.state == cave.storage.JobRunning && mut_remaining > 0i64 && !cave.runtime.is_cancelled(ctx) && !wait_cancel_reached(ctx, wait_timer) {
-                        let interval_ms = if cave.runtime.PROGRESS_INTERVAL_MS < 1i64 { 1i64 } else { cave.runtime.PROGRESS_INTERVAL_MS }
+                        let interval_ms = if ctx.progress_interval_ms < 1i64 { 1i64 } else { ctx.progress_interval_ms }
                         let mut_slice = if interval_ms < mut_remaining { interval_ms } else { mut_remaining }
                         if ctx.cancel_after_ms >= 0i64 {
                             let left = ctx.cancel_after_ms - wait_timer.elapsed_ms().to_i64()
@@ -229,14 +230,34 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
                             }
                         }
                         mut_remaining -= mut_slice
-                        let waited = wait_job_or_fail(job_id, mut_slice)?
-                        match waited {
-                            .Some(w) => job = w,
-                            .None => (),
+                        // Wait in short chunks so live cancellation interrupts
+                        // a long progress slice promptly while progress events
+                        // still follow the configured interval.
+                        let slice_started = wait_timer.elapsed_ms().to_i64()
+                        let slice_done = false
+                        while !slice_done && !cave.runtime.is_cancelled(ctx) && !wait_cancel_reached(ctx, wait_timer) {
+                            let elapsed_in_slice = wait_timer.elapsed_ms().to_i64() - slice_started
+                            let left_in_slice = mut_slice - elapsed_in_slice
+                            if left_in_slice <= 0i64 || job.state != cave.storage.JobRunning {
+                                slice_done = true
+                                break
+                            }
+                            let chunk = if left_in_slice < wait_tick_ms { left_in_slice } else { wait_tick_ms }
+                            let waited = wait_job_or_fail(job_id, chunk)?
+                            match waited {
+                                .Some(w) => job = w,
+                                .None => (),
+                            }
                         }
                         if job.state != cave.storage.JobRunning || mut_remaining <= 0i64 || cave.runtime.is_cancelled(ctx) || wait_cancel_reached(ctx, wait_timer) {
                             break
                         }
+                        cave.runtime.report_progress(
+                            ctx,
+                            wait_timer.elapsed_ns().to_f64() / 1000000000.0,
+                            wait_seconds_final,
+                            "Waiting for cave job ${job_id}",
+                        )
                     }
                 } else {
                     let waited = wait_job_or_fail(job_id, cave.storage.go_f64_to_i64(wait_seconds_final * 1000.0))?

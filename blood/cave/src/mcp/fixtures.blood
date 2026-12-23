@@ -241,7 +241,7 @@ pub fn f64_duration_ns(ms: f64) -> u64 {
     ns.to_i64().to_u64()
 }
 
-pub fn fixture_sleep_ms(ctx: CallContext, ms: f64, ignore_cancel: bool) -> bool needs { std.sys.Clock } {
+pub fn fixture_sleep_ms(ctx: CallContext, ms: f64, ignore_cancel: bool) -> bool needs { std.sys.Clock, cave.runtime.CancelState } {
     if ms <= 0.0 { return false }
     let ns = f64_duration_ns(ms)
     if ns == 0u64 { return false }
@@ -252,7 +252,7 @@ pub fn fixture_sleep_ms(ctx: CallContext, ms: f64, ignore_cancel: bool) -> bool 
     ctx.sleep_ns(ns)
 }
 
-pub fn fixture_bash(ctx: CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> needs { std.sys.Clock } {
+pub fn fixture_bash(ctx: CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> needs { std.sys.Clock, cave.runtime.CancelState, cave.runtime.ProgressState } {
     let steps_f = fixture_arg_f64(args, "progress_steps")
     let steps: i64 = if steps_f > 0.0 && steps_f < 1000000000.0 { steps_f.to_i64() } else { 0i64 }
     let step_ms = fixture_arg_f64(args, "progress_ms")
@@ -324,7 +324,7 @@ pub fn fixture_media(args: std.json.Value) -> cave.types.ToolResult {
     }
 }
 
-pub fn fixture_slow(ctx: CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> needs { std.sys.Clock } {
+pub fn fixture_slow(ctx: CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> needs { std.sys.Clock, cave.runtime.CancelState } {
     if fixture_sleep_ms(ctx, fixture_arg_f64(args, "delay_ms"), fixture_arg_bool(args, "ignore_cancel")) {
         return .Err(fixture_cancelled())
     }
@@ -368,7 +368,7 @@ pub fn fixture_job_set(args: std.json.Value) -> std.Result<cave.types.ToolResult
     })
 }
 
-pub fn fixture_handler(ctx: CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> needs { FixtureJobs, std.sys.Clock } {
+pub fn fixture_handler(ctx: CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> needs { FixtureJobs, std.sys.Clock, cave.runtime.CancelState, cave.runtime.ProgressState } {
     let name = ctx.tool_name.clone()
     if name == "cave__bash" { return fixture_bash(ctx, args) }
     if name == "fixture_media" { return .Ok(fixture_media(args)) }
@@ -466,7 +466,7 @@ pub fn probe_setup_preset_key() needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-pub fn fixture_probe_run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.tasks.Tasks, JobTaskHost, FixtureJobs } {
+pub fn fixture_probe_run() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, JobTaskHost, FixtureJobs, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
     probe_setup_preset_key()
     let opts = probe_options()
     let version = std.sys.Env.var("CAVE_MCP_VERSION") ?? "1.2.3"

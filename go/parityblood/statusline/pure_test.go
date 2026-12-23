@@ -89,15 +89,6 @@ func TestJsMathRoundParity(t *testing.T) {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			v = 0
 		}
-		// Go's float-to-int64 conversion outside the int64 range is
-		// implementation-defined; Blood saturates. The range is documented as a
-		// known difference and excluded here.
-		if v > 9e18 {
-			v = 9e18
-		}
-		if v < -9e18 {
-			v = -9e18
-		}
 		values = append(values, v)
 	}
 	reqs := make([]map[string]any, 0, len(values))

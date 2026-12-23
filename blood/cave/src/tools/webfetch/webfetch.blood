@@ -126,6 +126,7 @@ fn wf_map_http_error(move e: cave.http.HttpError) -> WebError {
         cave.http.HttpError.Timeout { seconds } => WebError.Message { text: "Request timed out after ${seconds}s" },
         cave.http.HttpError.Redirect { message } => WebError.Message { text: message },
         cave.http.HttpError.Aborted => WebError.Message { text: "fetch failed" },
+        cave.http.HttpError.Canceled => WebError.Message { text: "context canceled" },
         cave.http.HttpError.FetchFailed => WebError.Message { text: "fetch failed" },
         cave.http.HttpError.TooLarge => wf_too_large(),
         cave.http.HttpError.Body { message } => WebError.Message { text: message },
@@ -139,7 +140,7 @@ pub fn fetch_bounded(
     url: str,
     move headers: Vec<(str, str)>,
     timeout_seconds: u64,
-) -> FetchResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } fails { WebError } {
+) -> FetchResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } fails { WebError } {
     if cave.http.headers_get(headers.view_of(), "Accept-Encoding").is_empty() {
         cave.http.headers_set(mut headers, "Accept-Encoding", ACCEPT_ENCODING)
     }
@@ -238,17 +239,6 @@ pub fn is_textual_mime(mime: str) -> bool {
         || mime == "application/x-javascript"
 }
 
-// --- Integration point ------------------------------------------------------
-// ApplyBudget is owned by lane "stats" and is not merged yet; this is the only
-// compression call still isolated.
-
-fn wf_apply_budget(ctx: cave.runtime.CallContext, text: str, tool_name: str) -> str {
-    // Integration point: cave.compression.apply_budget(ctx, text, tool_name).
-    let _ = ctx
-    let _ = tool_name
-    text.clone()
-}
-
 // --- Handler ----------------------------------------------------------------
 
 pub fn error_result(text: str) -> cave.types.ToolResult {
@@ -279,7 +269,7 @@ pub fn failure(url: str, move err: WebError) -> cave.types.ToolResult {
 pub fn handle(
     ctx: cave.runtime.CallContext,
     args: std.json.Value,
-) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { cave.runtime.RuntimeError } {
+) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys } fails { cave.runtime.RuntimeError } {
     let input = parse_input(args)
     if input.url.is_empty() {
         return error_result("Error: url is required")
@@ -342,7 +332,7 @@ pub fn handle(
     let redacted = if input.redact_secrets { cave.compression.redact_secrets(capped) } else { capped }
     let final_text = cap_utf8_bytes(redacted, MAX_RESPONSE_BYTES)
     let full = final_text.clone()
-    let shown = wf_apply_budget(ctx, final_text, "web")
+    let shown = cave.compression.apply_budget(ctx, final_text, "web")
     let archive = cave.compression.archive_handle(full, shown, "webfetch:${url}")
     text_result("${shown}${archive}")
 }

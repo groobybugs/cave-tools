@@ -1,0 +1,169 @@
+namespace cave.runtime
+
+// Port of the POSIX ownership and access(2) checks the Go runtime uses:
+// go/internal/runtime/bins_unix.go's isExecutable, tool_errors_unix.go's
+// permission tightening, and os.Getuid/Stat_t.uid callers.
+//
+// struct stat layouts differ by target; std.sys.CStat is the 144-byte buffer
+// std.sys.FsSys.lstat and std.os.Libc.fstat already fill, and std.sys.stat_uid
+// reads st_uid at the build target's offsets (x86_64/arm64 Linux, arm64
+// macOS), so nothing here depends on a layout.
+//
+// Every call is POSIX MT-Safe and reaches no process-global mutable state, so
+// the service is shareable and forked workers may call it.
+
+pub shareable extern service Posix {
+    /// The real uid of the process (`getuid`).
+    fn getuid() -> u32 = "getuid";
+    /// Checks `path` against `mode` (`F_OK`, `R_OK`, `W_OK`, `X_OK`).
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 fails { std.os.Errno } = "access";
+    /// Metadata of `path`, following a final symbolic link.
+    fn stat(path: std.ffi.CStr, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat";
+    /// Metadata of `path` itself, not following a final symbolic link.
+    fn lstat(path: std.ffi.CStr, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
+    /// Metadata of the file open as `fd`.
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+}
+
+pub const F_OK: i32 = 0
+pub const X_OK: i32 = 1
+pub const W_OK: i32 = 2
+pub const R_OK: i32 = 4
+
+// current_uid is os.Getuid.
+pub fn current_uid() -> u32 needs { Posix } {
+    Posix.getuid()
+}
+
+// st_owner_uid reads st_uid from a filled struct stat.
+pub fn st_owner_uid(st: std.sys.CStat) -> u32 {
+    std.sys.stat_uid(st)
+}
+
+// can_access is access(2): true when the real uid may use `path` as `mode`
+// asks. Paths are lossless byte strings, so any byte except NUL is allowed.
+pub fn can_access(path: std.path.OsPath, mode: i32) -> bool needs { Posix } {
+    provide { std.mem.Arena } {
+        let c = posix_cstr(path) ?? return false
+        try {
+            Posix.access(c, mode)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+}
+
+// owner_uid is stat(2).uid, following a final symbolic link.
+pub fn owner_uid(path: std.path.OsPath) -> Option<u32> needs { Posix } {
+    provide { std.mem.Arena } {
+        let c = posix_cstr(path) ?? return .None
+        let st = std.sys.zero_stat()
+        let ok = try {
+            Posix.stat(c, mut st)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !ok {
+            return .None
+        }
+        .Some(std.sys.stat_uid(st))
+    }
+}
+
+// owner_uid_nofollow is lstat(2).uid, not following a final symbolic link.
+pub fn owner_uid_nofollow(path: std.path.OsPath) -> Option<u32> needs { Posix } {
+    provide { std.mem.Arena } {
+        let c = posix_cstr(path) ?? return .None
+        let st = std.sys.zero_stat()
+        let ok = try {
+            Posix.lstat(c, mut st)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !ok {
+            return .None
+        }
+        .Some(std.sys.stat_uid(st))
+    }
+}
+
+// fd_owner_uid is fstat(2).uid for an open descriptor.
+pub fn fd_owner_uid(fd: std.os.Fd) -> Option<u32> needs { Posix } {
+    let raw = std.os.Fd.borrow(fd).raw_fd()
+    let st = std.sys.zero_stat()
+    let ok = try {
+        Posix.fstat(raw, mut st)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok {
+        return .None
+    }
+    .Some(std.sys.stat_uid(st))
+}
+
+// mkdir_all_mode is os.MkdirAll(path, mode) on POSIX: every missing component
+// is created with `mode` (masked by umask), an existing directory or
+// symlink-to-directory succeeds, and anything else standing at a component
+// fails. std.sys.Fs.make_dir_all hardcodes 0777, which differs whenever Go
+// passes a tighter mode (0700 for private directories).
+pub fn mkdir_all_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if existing is .Some(info) {
+        if info.kind == std.sys.FileKind.Dir {
+            return
+        }
+        fail std.sys.io(std.sys.IoKind.NotDir, path)
+    }
+    let i = path.len()
+    while i > 0u64 && path.byte(i - 1u64) == 47u8 {
+        i -= 1u64
+    }
+    let j = i
+    while j > 0u64 && path.byte(j - 1u64) != 47u8 {
+        j -= 1u64
+    }
+    if j > 1u64 {
+        // j-1 is a '/' byte, so this boundary is always a character boundary.
+        mkdir_all_mode(path[0u64..(j - 1u64)].clone(), mode)?
+    }
+    let made = try {
+        std.sys.Fs.create_dir_mode(path, mode)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if made {
+        return
+    }
+    // Go double-checks Lstat(path).IsDir() after a failed Mkdir (race/EEXIST).
+    let after: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if after is .Some(info) {
+        if info.kind == std.sys.FileKind.Dir {
+            return
+        }
+    }
+    fail std.sys.io(std.sys.IoKind.NotDir, path)
+}
+
+// posix_cstr NUL-terminates a path in the surrounding Arena; NUL inside the
+// path is Malformed, as no C call could address past it.
+priv fn posix_cstr(path: std.path.OsPath) -> Option<std.ffi.CStr> needs { std.mem.Arena } {
+    try {
+        .Some(std.ffi.CStr.from_bytes(path.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}

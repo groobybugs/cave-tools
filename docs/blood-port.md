@@ -72,6 +72,10 @@ server, daemon and CLI call through a `match` on the tool name:
 `is_error` where Go does. `definition` holds the same name, description, annotations
 and schema JSON as Go. Shared result types are in `src/types`.
 
+Servers that run tools in workers provide `std.sys.Env.Snapshot` at the root; workers
+use `fork` (never `par_map`) to inherit `std.sys.Env`. `std.sys.SystemEnv` is not
+shareable into forked workers, and `par_map` closures cannot capture `std.sys.Env`.
+
 Never start a child task that takes a file lock while its parent holds one: held locks
 are tracked per task, so the child would wait for the parent forever.
 
