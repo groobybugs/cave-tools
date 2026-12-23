@@ -2,7 +2,43 @@
 
 `blood/cave` is the Blood port of the Go implementation in `go/`. The Go code is the
 reference: same argv, stdin, env, database and files must give the same stdout,
-stderr, exit code, JSON-RPC messages and side effects. Go stays in the tree.
+stderr, exit code, JSON-RPC messages and side effects. Go stays in the tree as the
+fallback, so a behaviour change must be made in both.
+
+## Status
+
+Complete since 0.8.0: CLI, MCP server, daemon, background jobs, statistics, hooks'
+commands and all tools. Only `doctor` still runs in TypeScript. Linux x86-64 is the
+tested platform; macOS code paths exist but are untested, and Windows stays on Go.
+
+## Build, install, go back
+
+Needs the Blood 0.0.19 compiler (https://github.com/anomalyco/blood) in `BLOOD_BIN`,
+on `PATH` or at `~/.local/blood/blood`. HTTPS requests need `curl` at run time.
+
+    scripts/build-blood.sh              # writes blood/bin/cave-tools-blood
+    ./install.sh --all                  # Blood when that binary works
+    ./install.sh --all --impl go        # back to Go
+
+Restart the agents after either install. The build replaces the binary by rename, so
+running servers keep working on the old file until they restart. If the compiler says
+"cannot read safe package tree", run `blood pkg fetch` in `blood/cave`. Its build
+cache, `~/.cache/blood/objs`, can grow to several GB and is safe to delete.
+
+The version is in `package.json`, `blood/cave/src/main.blood`,
+`go/cmd/cave-tools-go/main.go` and the metric fallbacks (`src/call-metrics.ts`,
+`src/plugins/opencode/job-notify.mjs`, and `call_metrics` in Go and Blood).
+
+## Accepted differences from Go
+
+- `cave__grep` and `cave__find` use `bgrep` and `bfd`, copied from the Blood
+  repository into `blood/cave/src/search` (MIT; changes in its `NOTICE.md`).
+  `CAVE_TOOLS_SEARCH=external` uses the installed `rg` and `fd` instead.
+  - Results from several files can come in another order.
+  - The regex `(?!a)` is accepted, and the error text for `(?` differs.
+- `status` prints one more line, naming the search in use.
+- `--version` prints `cave-tools-blood`, and call metrics have `runtime: "blood"`.
+- `NO_PROXY` host names with Unicode compatibility characters are not normalized.
 
 ## Layout
 
@@ -91,3 +127,11 @@ functions. Never edit the Go reference or weaken a comparison to get a pass.
 
     cd blood/cave && blood check && blood lint && blood test
     cd go && go test -count=1 -tags parityblood ./parityblood/<lane>
+
+Before a merge, run every suite one package at a time (about 13 minutes):
+
+    cd go && go test -count=1 -tags parityblood -p 1 ./parityblood/...
+
+Use `-count=1`: the statistics suite shares state inside the process and fails when
+repeated. `blood/host` and `blood/storage` are the small feasibility programs that
+came first; the product does not use them, but their suites still run.

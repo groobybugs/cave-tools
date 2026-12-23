@@ -89,7 +89,9 @@ Installer/remover detect installed clients and prompt when run in an interactive
 - Blood, when `scripts/build-blood.sh` has built `blood/bin/cave-tools-blood`. Only `doctor` stays in TypeScript.
 - Otherwise the MCP entries use the Go binary (`go/bin/cave-tools-go`, see `docs/go-port.md`) when it exists, and the launcher runs TypeScript.
 
-`./install.sh --all --impl go` goes back to Go; restart the agents afterwards. `CAVE_TOOLS_IMPL=blood|go|ts` overrides the launcher for one command. Blood is not supported on Windows and is untested on macOS.
+`./install.sh --all --impl go` goes back to Go; restart the agents afterwards. `CAVE_TOOLS_IMPL=blood|go|ts` overrides the launcher for one command. If that variable is exported in a shell profile, it also overrides the installer's choice. Blood is not supported on Windows and is untested on macOS.
+
+The npm package ships neither native binary, so it runs TypeScript. Blood and Go need a checkout and a local build; see `docs/blood-port.md`.
 
 **`--with-extra-rules`** (opt-in) also writes a second fenced block — `<!-- cave-discipline-begin -->` — into every selected target's rules file, bundling five rules: (1) prefer cave-tools MCP, (2) prefer native shell on filtered hosts and `cave__bash` elsewhere, (3) use codebase-memory-mcp and `index_repository` at init, (4) wait for MCP init before proceeding, (5) subagents must follow these rules too. Off by default — personal/team extras layered on top of the standard cave-tools block. Pass the same flag to `remove:agents` to strip only the discipline block (leaves the cave-tools block intact).
 
@@ -222,10 +224,10 @@ The report is read-only and local (recording/writing is handled by the runtimes,
 Data lives in `$CAVE_TOOLS_METRICS_DIR`, `$CAVE_TOOLS_DATA_DIR/metrics`, or `~/.cache/cave-tools/metrics` (first configured path wins) as daily UTC JSONL files. The immutable record schema is:
 
 ```json
-{ "ts": 0, "version": "0.7.0", "host": "codex", "runtime": "ts", "event": "call", "ok": true, "ms": 12, "tool": "cave__bash", "lagMs": 5 }
+{ "ts": 0, "version": "0.8.0", "host": "codex", "runtime": "ts", "event": "call", "ok": true, "ms": 12, "tool": "cave__bash", "lagMs": 5 }
 ```
 
-`ts` is epoch milliseconds; `version` is the true package version when known; `host` is one of `codex|opencode|cursor|claude|unknown`; `runtime` is `ts|go|hook`; `event` is `call|register|drain|notify`; `ok` is boolean; `ms` is a nonnegative wall duration; optional `tool` is a bare safe identifier (`read`, `bash_status`, `cave__grep`, … — no paths, arguments, or free-form content); optional `lagMs` is a nonnegative notify lag (completion to summary produced, not confirmed delivery) when the writer knows it. Records with unknown keys or out-of-allowlist values are invalid and skipped. No identifiers, arguments, user paths, or content are recorded.
+`ts` is epoch milliseconds; `version` is the true package version when known; `host` is one of `codex|opencode|cursor|claude|unknown`; `runtime` is `ts|go|blood|hook`; `event` is `call|register|drain|notify`; `ok` is boolean; `ms` is a nonnegative wall duration; optional `tool` is a bare safe identifier (`read`, `bash_status`, `cave__grep`, … — no paths, arguments, or free-form content); optional `lagMs` is a nonnegative notify lag (completion to summary produced, not confirmed delivery) when the writer knows it. Records with unknown keys or out-of-allowlist values are invalid and skipped. No identifiers, arguments, user paths, or content are recorded.
 
 Opt out of recording with `CAVE_TOOLS_METRICS=off` (runtimes that write these files then record nothing; this read-only report still reads existing files — delete the metrics directory to erase them).
 
@@ -738,6 +740,7 @@ Both commands build the project once before the runner. Integration scripts requ
 
 - Node.js 20+
 - `pnpm` for development
+- The Blood runtime searches with its own built-in `bgrep` and `bfd` and needs no `rg` or `fd`. `CAVE_TOOLS_SEARCH=external` makes it use the CLIs below, as TypeScript and Go do.
 - Search CLIs resolve in order: user `PATH` (`rg`, `fd` / Debian `fdfind`) → downloaded cache (`~/.local/share/cave-tools/bin`) → Node walker for `cave__find`. `cave__grep` needs `rg`.
 - Optional: `rtk` for command rewriting in `cave__bash`
 - `cave-tools bins` (or `pnpm run install:agents`) downloads pinned `rg` 15.1.0 and `fd` 10.3.0 when PATH misses them

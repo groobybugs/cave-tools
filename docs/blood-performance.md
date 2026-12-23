@@ -1,5 +1,27 @@
 # Blood performance measurements
 
+## Whole program, 0.8.0
+
+Release binaries, one Linux x86-64 machine, medians in milliseconds, metrics on,
+daemon off. Go uses the installed `rg` and `fd`; Blood uses its built-in search.
+
+| operation | Go | Blood |
+|---|---:|---:|
+| MCP start and initialize | 3.28 | 1.39 |
+| read, small file | 0.20 | 0.09 |
+| read, 5 MB file | 0.25 | 0.17 |
+| edit | 0.26 | 0.12 |
+| grep, 1000 files | 4.70 | 3.02 |
+| find, 1000 files | 4.26 | 1.62 |
+| ls, 1000 files | 0.64 | 0.46 |
+| bash through MCP | 3.54 | 3.23 |
+| bash through the CLI | 9.33 | 8.51 |
+| memory after initialize, MB | 23.5 | 13.6 |
+| memory after the calls, MB | 28.4 | 24.0 |
+| binary size, MB | 23.3 | 15.7 |
+
+The rest of this file records the function-level work done during the port.
+
 ## Build and measurement
 
 - Blood: `blood 0.0.19`, probe built with
@@ -40,7 +62,7 @@
 
 ## Baseline ranking (before fixes)
 
-Raw source: `/tmp/opencode/perf-baseline.log` (captured in this worktree; loadavg
+Machine load (loadavg
 start 5.48 4.92 3.82, end 7.52 5.71 4.15). Time-lost ranking by median
 Blood minus median Go:
 
@@ -153,7 +175,7 @@ Fixes in `blood/cave/src/tools/applypatch/apply_patch.blood` (argument parsing u
 
 ## Final paired benchmark
 
-Raw source: `/tmp/opencode/perf-final2.log`. Machine activity during the run:
+Machine activity during the run:
 loadavg start 10.38 5.91 4.52, end 6.27 5.41 4.41; sibling workers were running
 `daemon.test`/`daemon-probe` and other Go compilation/tests (`stats.test` link) at
 the time; all benchmarks in this run were executed one at a time. Values are µs/op

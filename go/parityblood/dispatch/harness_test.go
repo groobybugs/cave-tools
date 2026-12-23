@@ -279,7 +279,7 @@ func runMain(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, "repoRoot:", err)
 		return 1
 	}
-	hBasePath = "/usr/bin:/bin:/home/jlopez/.local/bin"
+	hBasePath = "/usr/bin:/bin:/home/tester/.local/bin"
 
 	bloodTool, err := findBloodTool()
 	if err != nil {

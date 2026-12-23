@@ -128,13 +128,13 @@ triple (Linux only, labeled separately in the results).
 
 ```sh
 # one-time, in the port worktree (uncommitted build artifacts):
-ln -s /home/jlopez/AndroidStudioProjects/Per/cave-tools/node_modules node_modules
+ln -s <checkout>/node_modules node_modules
 pnpm build        # worktree dist/ is the Go daemon fingerprint target (only --daemon needs it)
 
 # final quiet run (coordinator):
 node scripts/bench-ts-go.mjs \
-  --ts-cli /home/jlopez/AndroidStudioProjects/Per/cave-tools/dist/cli.js \
-  --go-src /home/jlopez/orca/workspaces/cave-tools/go-w3d/go \
+  --ts-cli <checkout>/dist/cli.js \
+  --go-src <checkout>/go \
   --repeats 25 \
   --out /tmp/opencode/w5-bench/final-results.json
 ```

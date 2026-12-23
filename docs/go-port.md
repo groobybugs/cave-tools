@@ -29,8 +29,9 @@ deviations and limitations".
   land on `go-w5-fix-b`; they are written here as part of W5 because the
   coordinator merges that branch before `go-port` advances. Measurements are in
   `scripts/bench-ts-go.md` and summarized under "Performance".
-- TypeScript remains the default implementation. `CAVE_TOOLS_IMPL=go` opts
-  into the locally built Go binary; see "Implementations switch". No live
+- Since 0.8.0 the installer selects Blood when it is built, and Go is the
+  fallback (`./install.sh --all --impl go`); see `docs/blood-port.md`.
+  `CAVE_TOOLS_IMPL=go` opts into the locally built Go binary; see "Implementations switch". No live
   user installation or configuration was changed.
 
 ### Platform scope
@@ -84,7 +85,7 @@ cd go && go build -o bin/cave-tools-go ./cmd/cave-tools-go
 ```
 
 Version stamping: `cmd/cave-tools-go/main.go` declares
-`var version = "0.6.1"` and `go build` may override it with
+`var version` (kept equal to `package.json`) and `go build` may override it with
 
 ```sh
 VERSION=$(node -p "require('./package.json').version")

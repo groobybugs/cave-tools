@@ -1,6 +1,5 @@
 # blood-process-mcp PROOF
 
-Worktree: `~/orca/workspaces/cave-tools/blood-process-mcp`
 Status: **PASS** (both round 2 regressions fixed together; neither required trading one for the other)
 Reference: Go code at this worktree's HEAD, built by the parity test `TestMain` into a temporary directory under the OS temp directory (never `go/bin`).
 Toolchain: resolved by the parity test as `BLOOD_BIN`, then `blood` on `PATH`, then `<user home>/.local/blood/blood`; 0.0.19 was used and not updated or reinstalled.
