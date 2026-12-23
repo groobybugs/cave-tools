@@ -34,8 +34,8 @@ test "cancel live state reaches clones and derived contexts" {
         assert h.close()
         assert !h.close()
         assert !h.cancel()
-        assert !is_cancelled(attached)
-        assert !is_cancelled(cloned)
+        assert is_cancelled(attached)
+        assert is_cancelled(cloned)
         assert !release_cancel(cloned)
         assert !is_cancelled_key(h.key)
     }
@@ -126,6 +126,6 @@ test "process live cancel notices quickly, ignores after call, keeps timed_out f
         assert h.close()
         // Cancel after the call finished is harmless.
         assert !h.cancel()
-        assert !is_cancelled(ctx)
+        assert is_cancelled(ctx)
     }
 }

@@ -1,0 +1,43 @@
+namespace serverpool
+
+pub fn main() -> u8 needs { cave.runtime.Posix,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.tasks.Tasks,
+    cave.mcp.JobTaskHost,
+    cave.runtime.CancelState,
+    cave.runtime.ProgressState,
+    cave.runtime.FileMutation,
+    cave.web.WebRx,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+} {
+    provide {
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Env.Snapshot,
+        std.tasks.PoolTasks,
+        cave.mcp.JobTaskHost.None,
+        cave.runtime.CancelState.Live,
+        cave.runtime.ProgressState.Live,
+        cave.runtime.FileMutation.Live,
+        cave.web.WebRx.Live,
+        cave.compression.State.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+    } {
+        return cave.serverpool_probe.serverpool_probe_run()
+    }
+}

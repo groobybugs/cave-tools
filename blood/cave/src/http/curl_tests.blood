@@ -29,7 +29,7 @@ test "curl child env drops tls key log and proxy variables" {
 }
 
 test "missing curl executable is reported as such" {
-    provide { std.sys.Host, std.sys.ProcSys } {
+    provide { std.sys.Host, std.sys.ProcSys, cave.runtime.CancelState.Live } {
         let ctx = cave.runtime.CallContext { has_call: true }
         let run = run_curl_with(ctx, "definitely-not-curl-xyz", "url = \"http://127.0.0.1:1/\"\n", 1000u64, 1024u64)
         assert run.spawn_not_found

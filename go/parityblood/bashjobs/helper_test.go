@@ -33,12 +33,13 @@ type helperReq struct {
 }
 
 type helperCtx struct {
-	Cwd           string `json:"cwd"`
-	SessionID     string `json:"sessionId"`
-	Cancelled     bool   `json:"cancelled"`
-	Progress      bool   `json:"progress"`
-	KillOnCancel  bool   `json:"killOnCancel"`
-	CancelAfterMs *int64 `json:"cancelAfterMs"`
+	Cwd               string `json:"cwd"`
+	SessionID         string `json:"sessionId"`
+	Cancelled         bool   `json:"cancelled"`
+	Progress          bool   `json:"progress"`
+	KillOnCancel      bool   `json:"killOnCancel"`
+	CancelAfterMs     *int64 `json:"cancelAfterMs"`
+	LiveCancelAfterMs *int64 `json:"liveCancelAfterMs"`
 }
 
 func goHelperOK(raw []byte) string {
@@ -161,6 +162,17 @@ func buildGoContext(raw json.RawMessage) (context.Context, *runtime.CallContext,
 	}
 	if c.Progress {
 		ctx = runtime.WithProgressReporter(ctx, func(progress, total float64, message string) {})
+	}
+	if c.LiveCancelAfterMs != nil && *c.LiveCancelAfterMs >= 0 {
+		var liveTimer *time.Timer
+		liveTimer = time.AfterFunc(time.Duration(*c.LiveCancelAfterMs)*time.Millisecond, cancel)
+		baseCancel := cancel
+		cancel = func() {
+			if liveTimer != nil {
+				liveTimer.Stop()
+			}
+			baseCancel()
+		}
 	}
 	if c.Cancelled {
 		cancel()
@@ -405,6 +417,94 @@ func goHelperFixture(fn string, args map[string]any) string {
 	return goHelperErr("unknown fn")
 }
 
+type progressEvent struct {
+	Progress float64
+	Total    float64
+	Message  string
+}
+
+func resultTextAndError(r types.ToolResult) (string, bool) {
+	text := ""
+	for _, block := range r.Content {
+		if t, ok := block.(types.TextContent); ok {
+			text += t.Text
+			break
+		}
+	}
+	return text, r.IsError
+}
+
+func goStatusProgressSummary(req helperReq, args map[string]any) string {
+	ctx, call, cancel := buildGoContext(req.Ctx)
+	defer cancel()
+	events := []progressEvent{}
+	ctx = runtime.WithProgressReporter(ctx, func(progress, total float64, message string) {
+		events = append(events, progressEvent{Progress: progress, Total: total, Message: message})
+	})
+	oldInterval := runtime.ProgressInterval
+	runtime.ProgressInterval = 10 * time.Millisecond
+	defer func() { runtime.ProgressInterval = oldInterval }()
+	start := time.Now()
+	result, err := runGoHandlerTool(ctx, call, "handle_status", args)
+	elapsed := time.Since(start)
+	if err != nil {
+		return goHelperErr(err.Error())
+	}
+	text, isErr := resultTextAndError(result)
+	hasProgress := len(events) > 0
+	firstMessage := ""
+	firstTotal := 0.0
+	allPositive := true
+	monotonic := true
+	withinTotal := true
+	lastProgress := 0.0
+	for i, event := range events {
+		if i == 0 {
+			firstMessage = event.Message
+			firstTotal = event.Total
+		}
+		if !(event.Progress > 0) {
+			allPositive = false
+		}
+		if event.Progress < lastProgress {
+			monotonic = false
+		}
+		if event.Progress > event.Total {
+			withinTotal = false
+		}
+		lastProgress = event.Progress
+	}
+	jobID := mapStr(args, "jobId", "")
+	summary := struct {
+		HasProgress      bool    `json:"has_progress"`
+		FirstMessage     string  `json:"first_message"`
+		FirstTotal       float64 `json:"first_total"`
+		AllPositive      bool    `json:"all_positive"`
+		Monotonic        bool    `json:"monotonic"`
+		WithinTotal      bool    `json:"within_total"`
+		ResultIsError    bool    `json:"result_is_error"`
+		ResultRunning    bool    `json:"result_running"`
+		ResultHasJob     bool    `json:"result_has_job"`
+		ReturnedPromptly bool    `json:"returned_promptly"`
+	}{
+		HasProgress:      hasProgress,
+		FirstMessage:     firstMessage,
+		FirstTotal:       firstTotal,
+		AllPositive:      allPositive,
+		Monotonic:        monotonic,
+		WithinTotal:      withinTotal,
+		ResultIsError:    isErr,
+		ResultRunning:    strings.Contains(text, "running ("),
+		ResultHasJob:     strings.Contains(text, jobID),
+		ReturnedPromptly: elapsed < 2*time.Second,
+	}
+	b, err := json.Marshal(summary)
+	if err != nil {
+		return goHelperErr(err.Error())
+	}
+	return goHelperOK(b)
+}
+
 func goHelperBench(req helperReq, args map[string]any) string {
 	target := mapStr(args, "target", "handle_status")
 	iters := mapI64(args, "iters", 1)
@@ -465,6 +565,8 @@ func goHelperDispatch(line string) string {
 			return goHelperErr(err.Error())
 		}
 		return goHelperOK(b)
+	case "status_progress_summary":
+		return goStatusProgressSummary(req, decodeMap(req.Args))
 	case "fixture_set_budget":
 		return goHelperSetBudget(decodeMap(req.Args))
 	case "fixture_start_sigterm_job":

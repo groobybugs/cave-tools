@@ -1,7 +1,7 @@
 namespace bashjobs_probe
 
 pub fn main() -> u8
-    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     provide {
         cave.storage.StorageState.Live,
@@ -9,15 +9,17 @@ pub fn main() -> u8
         std.sys.SystemProcess,
         std.sys.ProcSys,
         std.sys.Clock.Live,
+        std.tasks.PoolTasks,
         std.sys.SystemFs,
         std.sys.FsSys,
-        std.sys.SystemEnv,
+        std.sys.Env.Snapshot,
         std.sys.SystemStdio,
         std.sys.Random.Live,
         cave.compression.State.Live,
         cave.compression.StatsState.Live,
         cave.compression.StatsRegex.Live,
         cave.tools.bashstatus.Regexes.Live,
+        cave.runtime.ProgressState.Live,
     } {
         return cave.tools.bashjobs_probe_main()
     }

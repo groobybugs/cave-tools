@@ -15,6 +15,7 @@ pub struct CurlRun {
     pub timed_out: bool = false,
     pub too_large: bool = false,
     pub spawn_not_found: bool = false,
+    pub cancelled: bool = false,
 }
 
 priv const CURL_BACKOFF_INITIAL_NS: u64 = 50000
@@ -57,7 +58,7 @@ pub fn run_curl(
     config: str,
     max_time_ms: u64,
     stdout_cap: u64,
-) -> CurlRun needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } {
+) -> CurlRun needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } {
     run_curl_with(ctx, CURL_BIN, config, max_time_ms, stdout_cap)
 }
 
@@ -68,7 +69,7 @@ pub fn run_curl_with(
     config: str,
     max_time_ms: u64,
     stdout_cap: u64,
-) -> CurlRun needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } {
+) -> CurlRun needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState } {
     let cmd = std.sys.command(bin)
     std.sys.arg(mut cmd, "-q")
     std.sys.arg(mut cmd, "--silent")
@@ -133,6 +134,7 @@ pub fn run_curl_with(
 
     let timed_out = false
     let too_large = false
+    let cancelled = false
     let term_sent = false
     let kill_sent = false
     let term_deadline: Option<u64> = .None
@@ -152,7 +154,8 @@ pub fn run_curl_with(
             if cancel_deadline is .Some(d) && now >= d {
                 mut_expired = true
             }
-            if ctx.kill_on_cancel && ctx.cancelled {
+            if cave.runtime.is_cancelled(ctx) {
+                cancelled = true
                 mut_expired = true
             }
             if mut_expired {
@@ -304,7 +307,7 @@ pub fn run_curl_with(
 
     if !write_failure.is_empty() {
         child.abort()
-        return CurlRun { exit_code: -1, timed_out, too_large }
+        return CurlRun { exit_code: -1, timed_out, too_large, cancelled }
     }
 
     let exit = try {
@@ -322,6 +325,7 @@ pub fn run_curl_with(
         stderr: std.bytes.Bytes.into_vec(move err_cap),
         timed_out,
         too_large,
+        cancelled,
     }
 }
 
