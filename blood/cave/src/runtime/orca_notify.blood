@@ -1,0 +1,370 @@
+namespace cave.runtime
+
+// Port of go/internal/runtime/orca_notify.go.
+// Best-effort, fail-open completion notice to the Orca terminal that owns a job.
+
+pub const ORCA_NOTIFY_TIMEOUT_NS: u64 = 5000000000u64
+pub const ORCA_TAIL_MAX_BYTES: u64 = 16384u64
+pub const ORCA_TAIL_MAX_LINES: u64 = 20u64
+pub const ORCA_TAIL_MAX_CHARS: i64 = 1500i64
+pub const ORCA_LINE_MAX_CHARS: i64 = 240i64
+pub const ORCA_TERMINAL_MAX_LENGTH: u64 = 128u64
+pub const ORCA_TRUNCATION_HINT_FMT: str = r#"... (truncated; call cave__bash_status { "jobId": "%s" } for full output)"#
+pub const ORCA_REDACTED_PATH_MARKER: str = "[REDACTED:path]"
+
+// Go strings.TrimSpace: Unicode White_Space at both ends.
+priv fn te_trim_space(s: str) -> str {
+    let start: u64 = 0u64
+    while start < s.len() {
+        let dec = std.text.decode_char(s, start)
+        if std.text.is_whitespace(dec.c) {
+            start += dec.len
+        } else {
+            break
+        }
+    }
+    let end: u64 = s.len()
+    while end > start {
+        let at = std.text.char_start_before(s, end)
+        let dec = std.text.decode_char(s, at)
+        if std.text.is_whitespace(dec.c) {
+            end = at
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn te_getenv(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+pub fn orca_redact_secrets(input: str) -> str needs { ToolErrorsState } {
+    ToolErrorsState.regex_redact(input)
+}
+
+pub fn orca_notify_enabled() -> bool needs { std.sys.Env } {
+    let raw = std.text.lower(te_trim_space(te_getenv("CAVE_TOOLS_ORCA_NOTIFY")))
+    raw == "1" || raw == "true" || raw == "on" || raw == "yes"
+}
+
+pub fn orca_job_succeeded(exit_code: Option<i64>, signal: Option<str>) -> bool {
+    match exit_code {
+        .Some(code) => {
+            if code != 0i64 {
+                return false
+            }
+            match signal {
+                .Some(s) => s == "",
+                .None => true,
+            }
+        }
+        .None => false,
+    }
+}
+
+pub fn orca_output_mode() -> str needs { std.sys.Env } {
+    let raw = std.text.lower(te_trim_space(te_getenv("CAVE_TOOLS_JOB_NOTIFY_OUTPUT")))
+    if raw == "off" {
+        return "off"
+    }
+    if raw == "failures" {
+        return "failures"
+    }
+    "all"
+}
+
+pub fn valid_orca_terminal_handle(handle: str) -> bool needs { ToolErrorsState } {
+    if handle == "" || handle.len() > ORCA_TERMINAL_MAX_LENGTH || handle.starts_with("-") {
+        return false
+    }
+    ToolErrorsState.regex_terminal_handle_shape(handle)
+}
+
+priv fn te_strip_suffix(value: str, suffix: str) -> str {
+    if value.ends_with(suffix) {
+        value[0..value.len() - suffix.len()].clone()
+    } else {
+        value.clone()
+    }
+}
+
+pub fn allowlisted_orca_command(raw: str) -> str {
+    let trimmed = te_trim_space(raw)
+    if trimmed == "" {
+        return ""
+    }
+    let lower = std.text.lower(rt_path_base(trimmed))
+    let base = te_strip_suffix(lower, ".exe")
+    let base2 = te_strip_suffix(base, ".cmd")
+    if base2 == "orca-ide" || base2 == "orca-dev" || base2 == "orca" {
+        trimmed
+    } else {
+        ""
+    }
+}
+
+pub fn orca_truncation_hint(job_id: str) -> str {
+    ORCA_TRUNCATION_HINT_FMT.replace("%s", job_id)
+}
+
+pub fn strip_job_log_header(lines: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    if lines.len() == 0u64 || !lines[0u64].starts_with("# cave-job ") {
+        for i in 0..lines.len() {
+            out.push(lines[i].clone())
+        }
+        return out
+    }
+    for i in 1u64..lines.len() {
+        if lines[i].starts_with("# started: ") {
+            let next: u64 = i + 1u64
+            let after: u64 = if next < lines.len() && te_trim_space(lines[next]) == "" {
+                next + 1u64
+            } else {
+                next
+            }
+            for j in after..lines.len() {
+                out.push(lines[j].clone())
+            }
+            return out
+        }
+    }
+    let next: u64 = 1u64
+    while next < lines.len() {
+        let line = lines[next]
+        if line.starts_with("# command: ") || line.starts_with("# started: ") {
+            next += 1u64
+            continue
+        }
+        break
+    }
+    for j in next..lines.len() {
+        out.push(lines[j].clone())
+    }
+    out
+}
+
+pub fn scrub_orca_paths(text: str, log_path: str) -> str needs { std.sys.Env } {
+    let replacements = Vec.new<str>()
+    let trimmed_log = te_trim_space(log_path)
+    if trimmed_log != "" {
+        replacements.push(trimmed_log)
+    }
+    let data_dir = te_trim_space(cave.storage.cave_tools_data_dir())
+    if data_dir != "" {
+        replacements.push(data_dir)
+    }
+    if replacements.len() >= 2u64 {
+        if replacements[0u64].len() < replacements[1u64].len() {
+            std.Vec.swap(mut replacements, 0u64, 1u64)
+        }
+    }
+    let result = text.clone()
+    for i in 0..replacements.len() {
+        result = result.replace(replacements[i], ORCA_REDACTED_PATH_MARKER)
+    }
+    result
+}
+
+pub fn truncate_orca_runes(text: str, max_chars: i64) -> (str, bool) {
+    let count = std.text.char_count(text)
+    if max_chars >= 0i64 && count <= max_chars.to_u64() {
+        return (text.clone(), false)
+    }
+    if max_chars <= 0i64 {
+        if count == 0u64 {
+            return (text.clone(), false)
+        }
+        return ("", true)
+    }
+    let pos: u64 = 0u64
+    let seen: u64 = 0u64
+    let want = max_chars.to_u64()
+    while pos < text.len() && seen < want {
+        let dec = std.text.decode_char(text, pos)
+        pos += dec.len
+        seen += 1u64
+    }
+    (text[0..pos].clone(), true)
+}
+
+pub fn read_orca_tail(log_path: str) -> (str, bool) needs { ToolErrorsState, std.sys.Fs, std.sys.Env } {
+    let info = try {
+        std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(log_path)?)
+    } catch {
+        e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e),
+    }
+    let st = match info {
+        .Ok(v) => v,
+        .Err(_) => return ("", false),
+    }
+    if st.kind == std.sys.FileKind.Symlink || st.kind != std.sys.FileKind.File || st.len <= 0u64 {
+        return ("", false)
+    }
+    let size = st.len
+    let start: u64 = if size > ORCA_TAIL_MAX_BYTES { size - ORCA_TAIL_MAX_BYTES } else { 0u64 }
+    let truncated = size > ORCA_TAIL_MAX_BYTES
+    let fd = try {
+        std.Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open(log_path, std.sys.OpenHow.Read)?)
+    } catch {
+        e => std.Result<std.os.Fd, std.sys.IoError>.Err(e),
+    }
+    let opened = match fd {
+        .Ok(v) => v,
+        .Err(_) => return ("", false),
+    }
+    defer std.sys.Fs.close_quiet(move opened)
+    let data = std.bytes.Bytes.with_capacity(ORCA_TAIL_MAX_BYTES)
+    let got: u64 = try {
+        std.sys.Fs.read_at(opened, start, ORCA_TAIL_MAX_BYTES, mut data)?
+    } catch {
+        std.sys.IoError { .. } => return ("", false),
+    }
+    if got == 0u64 || data.len() == 0u64 {
+        return ("", false)
+    }
+    let text = to_valid_utf8(data.view_of())
+    let redacted = orca_redact_secrets(text)
+    let normalized = redacted.replace("\r\n", "\n")
+    let scrubbed = scrub_orca_paths(normalized, log_path)
+    let mut_lines = strip_job_log_header(scrubbed.split("\n").view_of())
+    while mut_lines.len() > 0u64 && te_trim_space(mut_lines[mut_lines.len() - 1u64]) == "" {
+        std.Vec.truncate(mut mut_lines, mut_lines.len() - 1u64)
+    }
+    if mut_lines.len() == 0u64 {
+        return ("", false)
+    }
+    let lines = mut_lines
+    let cut_lines = lines.len() > ORCA_TAIL_MAX_LINES
+    if cut_lines {
+        std.Vec.drop_front(mut lines, lines.len() - ORCA_TAIL_MAX_LINES)
+    }
+    let truncated_all = truncated || cut_lines
+    for i in 0..lines.len() {
+        let (trimmed, cut) = truncate_orca_runes(lines[i], ORCA_LINE_MAX_CHARS)
+        if cut {
+            lines[i] = trimmed
+            truncated_all = true
+        }
+    }
+    while lines.len() > 1u64 {
+        let joined_try = std.text.join(lines, "\n")
+        if std.text.char_count(joined_try) <= ORCA_TAIL_MAX_CHARS.to_u64() {
+            break
+        }
+        std.Vec.drop_front(mut lines, 1u64)
+        truncated_all = true
+    }
+    let joined = std.text.join(lines, "\n")
+    let (trimmed, cut) = truncate_orca_runes(joined, ORCA_TAIL_MAX_CHARS)
+    let final_text = if cut { trimmed } else { joined }
+    (final_text, truncated_all || cut)
+}
+
+pub fn build_orca_notification_body(
+    job_id: str,
+    log_path: str,
+    exit_code: Option<i64>,
+    signal: Option<str>,
+ ) -> str needs { ToolErrorsState, std.sys.Fs, std.sys.Env } {
+    let header = "cave job ${job_id} exited with exit code "
+    match exit_code {
+        .Some(v) => std.text.push_i64(mut header, v),
+        .None => header.push("null"),
+    }
+    match signal {
+        .Some(s) => {
+            if s != "" {
+                header.push(" (signal ")
+                header.push(s)
+                header.push(")")
+            }
+        }
+        .None => (),
+    }
+    let mode = orca_output_mode()
+    if mode == "off" || (mode == "failures" && orca_job_succeeded(exit_code, signal)) {
+        return header
+    }
+    let (tail, truncated) = read_orca_tail(log_path)
+    if tail == "" {
+        return header
+    }
+    let body = "${header}\n${tail}"
+    if truncated {
+        return "${body}\n${orca_truncation_hint(job_id)}"
+    }
+    body
+}
+
+pub fn notify_orca_job_done(
+    job_id: str,
+    log_path: str,
+    exit_code: Option<i64>,
+    signal: Option<str>,
+) needs { ToolErrorsState, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !orca_notify_enabled() {
+        return
+    }
+    if std.text.lower(te_trim_space(te_getenv("CAVE_TOOLS_JOB_NOTIFY"))) == "off" {
+        return
+    }
+    let handle = te_trim_space(te_getenv("ORCA_TERMINAL_HANDLE"))
+    if !valid_orca_terminal_handle(handle) {
+        return
+    }
+    let orca_cmd = allowlisted_orca_command(te_getenv("ORCA_CLI_COMMAND"))
+    if orca_cmd == "" {
+        return
+    }
+    if std.text.lower(te_trim_space(te_getenv("CAVE_TOOLS_JOB_NOTIFY_MODE"))) == "failures" &&
+        orca_job_succeeded(exit_code, signal) {
+        return
+    }
+    let body = build_orca_notification_body(job_id, log_path, exit_code, signal)
+    let cmd = std.sys.command(orca_cmd)
+    std.sys.arg(mut cmd, "orchestration")
+    std.sys.arg(mut cmd, "send")
+    std.sys.arg(mut cmd, "--to")
+    std.sys.arg(mut cmd, handle)
+    std.sys.arg(mut cmd, "--subject")
+    std.sys.arg(mut cmd, "cave job done")
+    std.sys.arg(mut cmd, "--body")
+    std.sys.arg(mut cmd, body)
+    std.sys.timeout(mut cmd, ORCA_NOTIFY_TIMEOUT_NS)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.Result<std.sys.IoChild, std.sys.IoError>.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => std.Result<std.sys.IoChild, std.sys.IoError>.Err(e),
+    }
+    match spawned {
+        .Ok(child) => {
+            let exited: Option<std.sys.Exit> = try {
+                child.wait_within(ORCA_NOTIFY_TIMEOUT_NS)?
+            } catch {
+                std.sys.IoError { .. } => std.Option<std.sys.Exit>.None,
+            }
+            match exited {
+                .Some(_) => {
+                    let _ = try {
+                        child.close_exit()?
+                    } catch {
+                        std.sys.IoError { .. } => std.sys.Exit.Unknown,
+                    }
+                }
+                .None => child.abort(),
+            }
+        }
+        .Err(_) => (),
+    }
+}
