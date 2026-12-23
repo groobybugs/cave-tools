@@ -1,0 +1,121 @@
+namespace cave.runtime
+
+test "ripgrep parse_path_lines, slice end, js number string" {
+    let got = rt_parse_path_lines_impl("./a.txt\n.\\b.txt\n/abs/c.txt\n.//d.txt\n..\\e.txt\n\n  spaced.txt  \nnested\\f.txt\n", 10.0)
+    assert got.len() == 7
+    assert got[0] == "a.txt" && got[1] == "b.txt" && got[4] == "../e.txt" && got[6] == "nested/f.txt"
+    assert rt_parse_path_lines_impl("a\nb\nc\n", 1.5).len() == 1
+    assert rt_parse_path_lines_impl("a\nb\nc\n", -1.0).len() == 2
+    assert rt_parse_path_lines_impl("a\nb\nc\n", 0.0).len() == 0
+
+    assert rt_js_slice_end_impl(2.5, 5) == 2
+    assert rt_js_slice_end_impl(std.f64.from_bits(0x7ff8000000000000u64), 5) == 0
+    assert rt_js_slice_end_impl(-2.0, 5) == 3
+    assert rt_js_slice_end_impl(1e30, 5) == 5
+
+    assert rt_js_number_string_impl(1000.0) == "1000"
+    assert rt_js_number_string_impl(2.5) == "2.5"
+    assert rt_js_number_string_impl(1e21) == "1e+21"
+    assert rt_js_number_string_impl(1e19) == "10000000000000000000"
+    assert rt_js_number_string_impl(1e-6) == "0.000001"
+    assert rt_js_number_string_impl(1e-7) == "1e-7"
+    assert rt_js_number_string_impl(0.0) == "0"
+    assert rt_js_number_string_impl(std.f64.from_bits(0x7ff0000000000000u64)) == "Infinity"
+    assert rt_js_number_string_impl(std.f64.from_bits(0xfff0000000000000u64)) == "-Infinity"
+}
+
+test "ripgrep glob matcher and line windows" {
+    match rt_glob_matcher("**/*.ts") {
+        .Some(m) => {
+            assert m.matches("sub/deep.ts")
+            assert !m.matches("deep.ts")
+        },
+        .None => assert false,
+    }
+    match rt_glob_matcher("a.b") {
+        .Some(m) => {
+            assert m.matches("a.b")
+            assert !m.matches("axb")
+        },
+        .None => assert false,
+    }
+
+    let lines = ["alpha", "beta", "gamma", "delta", ""]
+    let w = rt_line_window_from_lines_impl(lines, 3.0, 1.5)
+    assert w.len() == 4
+    assert w[0].line == 1.5 && w[0].text == "" && !w[0].r#match
+    let w2 = rt_line_window_from_lines_impl(lines, 2.0, 1.0)
+    assert w2.len() == 3 && w2[1].text == "beta" && w2[1].r#match
+}
+
+test "ripgrep read_window_lines, read_line_window and find_with_node on temp tree" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("rt-rg")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let f = "$base/lines.txt"
+        std.sys.write_text(f, "l1\r\nl2\rl3\nl4")?
+        let lines = rt_read_window_lines_impl(f)?
+        assert lines.len() == 4 && lines[0] == "l1" && lines[1] == "l2" && lines[2] == "l3" && lines[3] == "l4"
+        let w = rt_read_line_window_impl(f, 2.0, 1.0)?
+        assert w.len() == 3 && w[1].text == "l2" && w[1].r#match
+
+        std.sys.write_text("$base/a.ts", "x")?
+        std.sys.write_text("$base/.hidden.ts", "x")?
+        std.sys.write_text("$base/B.ts", "x")?
+        std.sys.Fs.make_dir_all("$base/.git")?
+        std.sys.write_text("$base/.git/ignored.ts", "x")?
+        std.sys.Fs.make_dir_all("$base/sub")?
+        std.sys.write_text("$base/sub/deep.ts", "x")?
+
+        let vis = rt_find_with_node_impl(base, "*.ts", 50.0, false)
+        assert vis.len() == 3
+        assert vis[0] == "a.ts" && vis[1] == "B.ts" && vis[2] == "sub/deep.ts"
+        let hid = rt_find_with_node_impl(base, "*.ts", 50.0, true)
+        assert hid.len() == 4 // includes .hidden.ts, excludes .git/ignored.ts
+    }
+}
+
+test "ripgrep rg_grep and rg_files with mock scripts" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("rt-rg-mock")?
+        defer std.r#test.TempDir.close(move dir)?
+        let bin = dir.path()
+        let rg_path = "$bin/rg"
+        let rg_script = "#!/bin/sh\nif [ -n \"$$RGMOCK\" ]; then /bin/cat \"$$RGMOCK\"; fi\nif [ -n \"$$RGMOCK_ERR\" ]; then printf '%s' \"$$RGMOCK_ERR\" >&2; fi\nexit \"$${RGMOCK_EXIT:-0}\"\n"
+        std.sys.write_text(rg_path, rg_script)?
+        rt_set_mode_0755(rg_path)?
+        let mock_out = "$bin/out.json"
+        let body = "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"./src/a.ts\"},\"lines\":{\"text\":\"hello\\n\"},\"line_number\":7}}\n"
+        std.sys.write_text(mock_out, body)?
+
+        let env = Map.new<str, str>()
+        env.insert("PATH", bin.clone())
+        env.insert("HOME", bin.clone())
+        env.insert("RGMOCK", mock_out)
+        env.insert("RGMOCK_EXIT", "0")
+        env.insert("RGMOCK_ERR", "")
+        env.insert("CAVE_TOOLS_SEARCH", "external")
+        let ctx = CallContext { cwd: bin.clone(), env, has_call: true, disable_bin_download: true }
+
+        let input = RgGrepInput { cwd: bin.clone(), pattern: "hello", limit: 10.0 }
+        let r = rt_rg_grep_impl(ctx, input)?
+        assert r.matches.len() == 1
+        assert r.matches[0].path == "src/a.ts" && r.matches[0].line == 7 && r.matches[0].text == "hello"
+        assert !r.truncated
+
+        // missing rg when PATH has no rg
+        let env_none = Map.new<str, str>()
+        env_none.insert("PATH", "")
+        env_none.insert("HOME", bin.clone())
+        env_none.insert("CAVE_TOOLS_SEARCH", "external")
+        let ctx_none = CallContext { cwd: bin.clone(), env: env_none, has_call: true, disable_bin_download: true }
+        let gerr = try {
+            rt_rg_grep_impl(ctx_none, input)?
+            "none"
+        } catch {
+            RuntimeError { message } => message,
+        }
+        assert gerr == "ripgrep not available (not on PATH and download failed)"
+    }
+}

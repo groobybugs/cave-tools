@@ -1,0 +1,138 @@
+namespace cave.daemon
+
+// Fixture ToolHost mirroring go/internal/daemon/server_test.go fixtureTools/fixtureCall,
+// used by Blood tests, parity probe and spawned daemon helper (real tools wired later).
+// Calls real cave.compression.apply_budget and cave.runtime.run_command like Go fixtureCall.
+
+fn fixture_schema() -> str {
+    "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}"
+}
+
+pub fn fixture_tools() -> Vec<cave.types.ToolDefinition> {
+    let out: Vec<cave.types.ToolDefinition> = Vec.new()
+    let names = [
+        "cave__fixture_echo",
+        "cave__fixture_slow",
+        "cave__fixture_error",
+        "cave__fixture_stats",
+        "cave__fixture_number",
+        "cave__fixture_shell",
+    ]
+    let descs = [
+        "fixture echo",
+        "fixture slow",
+        "fixture error",
+        "fixture stats",
+        "fixture number",
+        "fixture shell",
+    ]
+    for i in 0..6u64 {
+        out.push(cave.types.ToolDefinition {
+            name: names[i].clone(),
+            input_schema: fixture_schema(),
+            description: descs[i].clone(),
+            annotations: "",
+            meta: std.json.Value.Null,
+        })
+    }
+    out
+}
+
+fn fx_arg_str(args: std.json.Value, key: str) -> str {
+    match args.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn fx_arg_true(args: std.json.Value, key: str) -> bool {
+    match args.get_view(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+fn fx_text_result(text: str) -> cave.types.ToolResult {
+    let blocks: Vec<cave.types.Content> = Vec.new()
+    blocks.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content: blocks, is_error: false, meta: std.json.Value.Null }
+}
+
+fn fixture_shell_run(ctx: cave.runtime.CallContext, command: str) -> cave.types.ToolResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, cave.runtime.PosixFfi, std.os.Libc } fails { cave.runtime.RuntimeError } {
+    let r = cave.runtime.run_command(ctx, command, cave.runtime.RunCommandOptions{})?
+    fx_text_result(r.output)
+}
+
+fn fixture_call_dispatch(ctx: cave.runtime.CallContext, tool: str, args: std.json.Value) -> cave.types.ToolResult needs { cave.compression.StatsState, cave.compression.StatsRegex, cave.runtime.CancelState, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.sys.Env, cave.runtime.PosixFfi } fails { cave.runtime.RuntimeError } {
+    let text = fx_arg_str(args, "text")
+    if tool == "cave__fixture_echo" {
+        let _ = cave.compression.apply_budget(ctx, "fixture-raw-text", "fixture")
+        let cwd_v = ctx.cwd.clone()
+        let env_map = call_ctx_env_map(ctx)
+        let mark = env_map.get_cloned_str("CT_MARK") ?? ""
+        let pid_s = match ctx.client_pid {
+            .Some(p) => "${p}",
+            .None => "nil",
+        }
+        let line = "echo:${text}|cwd=${cwd_v}|mark=${mark}|session=${ctx.session_id}|ns=${ctx.session_namespace}|pid=${pid_s}|client=${ctx.client_id}"
+        let blocks: Vec<cave.types.Content> = Vec.new()
+        blocks.push(cave.types.Content.Text(cave.types.text(line)))
+        if fx_arg_true(args, "media") {
+            blocks.push(cave.types.Content.Image(cave.types.image("aGk=", "image/png")))
+            blocks.push(cave.types.Content.Resource(cave.types.resource_block("file:///fixture", "application/pdf", "aGk=")))
+        }
+        let mut_r = cave.types.ToolResult { content: blocks, is_error: false, meta: std.json.Value.Null }
+        if fx_arg_true(args, "meta") {
+            let inner = std.json.object()
+            inner.push("ok", std.json.Value.Bool { value: true })
+            let outer = std.json.object()
+            outer.push("fixture", inner.finish())
+            mut_r.meta = outer.finish()
+        }
+        return mut_r
+    }
+    if tool == "cave__fixture_slow" {
+        let mut_ms: f64 = 0.0
+        match args.get_view("ms") {
+            .Some(v) => {
+                if cave.jsjson.value_as_f64(v) is .Some(f) {
+                    if std.f64.is_finite(f) { mut_ms = f }
+                }
+            },
+            .None => (),
+        }
+        let mut_ms_i: i64 = if mut_ms > 0.0 { mut_ms.to_i64() } else { 0i64 }
+        if mut_ms_i > 600000i64 { mut_ms_i = 600000i64 }
+        if mut_ms_i > 0i64 {
+            let _ = std.os.term_poll(-1, 0, mut_ms_i.to_i32())
+        }
+        return fx_text_result("slow:${text}")
+    }
+    if tool == "cave__fixture_error" {
+        fail cave.runtime.RuntimeError { message: "fixture failure" }
+    }
+    if tool == "cave__fixture_stats" {
+        let _ = cave.compression.apply_budget(ctx, std.text.repeat("x", 100u64), "fixture")
+        return fx_text_result("stats")
+    }
+    if tool == "cave__fixture_number" {
+        let rendered = "absent"
+        match args.get_view("n") {
+            .None => (),
+            .Some(v) => {
+                if v.is_null() {
+                    rendered = "null"
+                } else if v.is_number() {
+                    if cave.jsjson.value_as_f64(v) is .Some(f) {
+                        rendered = format_go_g_f64(f)
+                    }
+                }
+            },
+        }
+        return fx_text_result(rendered)
+    }
+    if tool == "cave__fixture_shell" {
+        return fixture_shell_run(ctx, text)?
+    }
+    fail cave.runtime.RuntimeError { message: "unknown fixture tool \"${tool}\"" }
+}

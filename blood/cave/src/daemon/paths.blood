@@ -1,0 +1,432 @@
+namespace cave.daemon
+
+// Port of go/internal/daemon/paths.go and paths_unix.go (Linux and macOS).
+
+const MAX_SOCKET_PATH: i64 = 100
+const DIST_DIR_ENV: str = "CAVE_TOOLS_GO_DIST_DIR"
+const PATHS_PLATFORM: str = "unix"
+
+fn stat_is_dir(st: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(st) & 0o170000u16) == 0o040000u16
+}
+
+fn stat_is_regular(st: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(st) & 0o170000u16) == 0o100000u16
+}
+
+fn stat_is_symlink(st: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(st) & 0o170000u16) == 0o120000u16
+}
+
+fn is_directory(path: str) -> bool needs { std.os.Libc } {
+    match (try std.os.stat_bytes(path)) {
+        .Ok(st) => stat_is_dir(st),
+        .Err(_) => false,
+    }
+}
+
+fn is_file(path: str) -> bool needs { std.os.Libc } {
+    match (try std.os.stat_bytes(path)) {
+        .Ok(st) => stat_is_regular(st),
+        .Err(_) => false,
+    }
+}
+
+fn bytes_ends_with_js(b: [u8]) -> bool {
+    b.len() >= 3u64 && b[b.len() - 3u64] == 46u8 && b[b.len() - 2u64] == 106u8 && b[b.len() - 1u64] == 115u8
+}
+
+fn io_kind_go_errno_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => "no such file or directory",
+        std.sys.IoKind.Denied => "permission denied",
+        std.sys.IoKind.NotDir => "not a directory",
+        std.sys.IoKind.IsDir => "is a directory",
+        std.sys.IoKind.Exists => "file exists",
+        std.sys.IoKind.BrokenPipe => "broken pipe",
+        std.sys.IoKind.TimedOut => "i/o timeout",
+        std.sys.IoKind.WouldBlock => "resource temporarily unavailable",
+        std.sys.IoKind.NotEmpty => "directory not empty",
+        std.sys.IoKind.Invalid => "invalid argument",
+        std.sys.IoKind.UnexpectedEof => "unexpected EOF",
+        std.sys.IoKind.Other { code } => errno_lower(std.os.Errno { code: code }),
+    }
+}
+
+// collect_js appends raw full-path bytes of every .js file below dir (like Go collectJS:
+// DirEntry.IsDir() false for symlinks, .js files appended whether symlink or regular file).
+// Uses lossless listing so non-UTF-8 filenames keep exact raw bytes for BuildID hashing and sorting.
+fn collect_js(dir: str, mut out: Vec<std.bytes.Bytes>) needs { std.sys.Fs, std.os.Libc } fails { DaemonError } {
+    let stack: Vec<str> = Vec.new()
+    stack.push(dir.clone())
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? ""
+        let l_res = try std.sys.Fs.list_lossless(cur)
+        let listing = match l_res {
+            .Ok(l) => l,
+            .Err(e) => fail DaemonError { message: "open ${cur}: ${io_kind_go_errno_text(e.kind)}" },
+        }
+        for i in 0..listing.entries.len() {
+            let ent = listing.entries[i]
+            let full = posix_join2(cur, ent.name)
+            let is_d = ent.kind is .Dir
+            let entry_is_dir = if is_d {
+                match (try std.os.lstat(full)) {
+                    .Ok(st) => stat_is_dir(st),
+                    .Err(_) => false,
+                }
+            } else {
+                false
+            }
+            if entry_is_dir {
+                stack.push(full)
+                continue
+            }
+            if ends_with_js(ent.name) {
+                let b = std.bytes.Bytes.new()
+                b.push_str(full)
+                out.push(b)
+            }
+        }
+        // Non-UTF-8 names come in listing.invalid as raw bytes; preserve exact bytes for .js files.
+        for i in 0..listing.invalid.len() {
+            let raw_name = listing.invalid[i].clone()
+            let b = std.bytes.Bytes.new()
+            b.push_str(cur)
+            b.push_byte(47u8)
+            b.push_bytes(raw_name.view_of())
+            if bytes_ends_with_js(b.view_of()) {
+                let is_dir = match (try std.os.lstat_bytes(b.view_of())) {
+                    .Ok(st) => stat_is_dir(st),
+                    .Err(_) => false,
+                }
+                if !is_dir {
+                    out.push(b)
+                }
+            }
+        }
+    }
+}
+
+// node_tmp_dir mirrors Node os.tmpdir() on POSIX (paths_unix.go nodeTmpDir).
+fn node_tmp_dir() -> str needs { std.sys.Env } {
+    let names = ["TMPDIR", "TMP", "TEMP", "TEMPDIR"]
+    for i in 0..4u64 {
+        let path = std.sys.Env.var(names[i]) ?? ""
+        if path == "" {
+            continue
+        }
+        if path.len() > 1u64 && path.ends_with("/") {
+            return path[0..path.len() - 1u64].clone()
+        }
+        return path
+    }
+    "/tmp"
+}
+
+// current_uid_int mirrors os.Getuid() via Posix getuid.
+fn current_uid_int() -> i64 needs { cave.runtime.Posix } {
+    cave.runtime.current_uid().to_i64()
+}
+
+// go_logical_cwd mirrors Go os.Getwd() on Unix: returns $PWD when it is an absolute path
+// whose stat(2) device+inode match "." (statNolog), otherwise physical getcwd via std.sys.cwd().
+fn go_logical_cwd() -> Option<str> needs { std.sys.Env, std.os.Libc } {
+    let pwd = std.sys.Env.var("PWD") ?? ""
+    if pwd.starts_with("/") {
+        let dot_r = try std.os.stat_bytes(".")
+        let pwd_r = try std.os.stat_bytes(pwd)
+        match dot_r {
+            .Ok(dot) => {
+                match pwd_r {
+                    .Ok(d) => {
+                        if std.sys.stat_dev(dot) == std.sys.stat_dev(d) && std.sys.stat_ino(dot) == std.sys.stat_ino(d) {
+                            return .Some(pwd)
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    .None
+}
+
+// ts_dist_dir mirrors Go tsDistDir().
+fn ts_dist_dir() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Fs } fails { DaemonError } {
+    let hinted = std.sys.Env.var(DIST_DIR_ENV) ?? ""
+    if hinted != "" && is_directory(hinted) {
+        return hinted
+    }
+    let starts: Vec<str> = Vec.new()
+    match cave.runtime.self_exe_path(cave.runtime.SelfExeMode.Original) {
+        .Ok(exe) => starts.push(posix_dir(exe)),
+        .Err(_) => (),
+    }
+    match go_logical_cwd() {
+        .Some(cwd) => starts.push(cwd),
+        .None => {
+            match (try std.sys.cwd()) {
+                .Ok(cwd) => starts.push(cwd),
+                .Err(_) => (),
+            }
+        },
+    }
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for s in 0..starts.len() {
+        let mut_dir = starts[s].clone()
+        while true {
+            if seen.contains(mut_dir) {
+                break
+            }
+            seen.insert(mut_dir.clone(), true)
+            let dist = posix_join2(mut_dir, "dist")
+            let pkg = posix_join2(mut_dir, "package.json")
+            if is_directory(dist) && is_file(pkg) {
+                return dist
+            }
+            let parent = posix_dir(mut_dir)
+            if parent == mut_dir {
+                break
+            }
+            mut_dir = parent
+        }
+    }
+    fail DaemonError { message: "dist directory not found" }
+}
+
+// format_mtime_ms mirrors formatMtimeMs in Go paths.go.
+fn format_mtime_ms(ts: std.os.Timespec) -> str {
+    let ms = ts.sec.to_f64() * 1000.0 + ts.nsec.to_f64() / 1000000.0
+    format_fixed_f64(ms)
+}
+
+// BuildID returns the 16-hex-character fingerprint of package version and .js files.
+pub fn build_id() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
+    let dist = ts_dist_dir()?
+    let h = std.crypto.Sha256.new()
+    let pkg_path = posix_join2(posix_dir(dist), "package.json")
+    let pkg_bytes = std.bytes.Bytes.new()
+    let pkg_ok = try {
+        std.os.read_file(pkg_path, mut pkg_bytes)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if pkg_ok {
+        let text = std.text.from_utf8_lossy(pkg_bytes.view_of())
+        match (try std.json.Value.parse(text)) {
+            .Ok(v) => {
+                match v {
+                    .Object { keys, values } => {
+                        let have_ver = false
+                        let ver_str = ""
+                        let m = std.num.min<u64>(keys.len(), values.len())
+                        for i in 0..m {
+                            if keys[i] == "version" || ascii_lower_str(keys[i]) == "version" {
+                                match values[i] {
+                                    .Str { value } => {
+                                        ver_str = value.clone()
+                                        have_ver = true
+                                    },
+                                    _ => {
+                                        have_ver = false
+                                        ver_str = ""
+                                    },
+                                }
+                            }
+                        }
+                        if have_ver {
+                            let vb: [u8] = ver_str
+                            h.update(vb)
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    let files: Vec<std.bytes.Bytes> = Vec.new()
+    collect_js(dist, mut files)?
+    files.sort_by({ (a: std.bytes.Bytes, b: std.bytes.Bytes) -> std.Ordering => std.bytes.cmp(a.view_of(), b.view_of()) })
+    for i in 0..files.len() {
+        let file = files[i]
+        let st = match (try std.os.stat_bytes(file.view_of())) {
+            .Ok(s) => s,
+            .Err(e) => fail DaemonError { message: path_err_msg("stat", std.text.from_utf8_lossy(file.view_of()), e) },
+        }
+        h.update(file.view_of())
+        h.update(b"\x00")
+        let sz = "${std.sys.stat_size(st)}"
+        let szb: [u8] = sz
+        h.update(szb)
+        h.update(b"\x00")
+        let mt = format_mtime_ms(std.sys.stat_mtime(st))
+        let mtb: [u8] = mt
+        h.update(mtb)
+        h.update(b"\n")
+    }
+    let hex = std.enc.hex_32(h.finish())
+    hex[0..16].clone()
+}
+
+// claude_config_dir mirrors claudeConfigDir in Go paths.go.
+fn claude_config_dir() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    if dir != "" {
+        return dir
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    posix_join2(home, ".claude")
+}
+
+// DaemonKey returns the 12-hex-character key covering build, data dir and config dir.
+pub fn daemon_key() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
+    let build = build_id()?
+    let data = cave.storage.cave_tools_data_dir()
+    let cfg = claude_config_dir()
+    let input = "${build}\u{0}${data}\u{0}${cfg}"
+    let b: [u8] = input
+    let sum = std.crypto.sha256(b)
+    let hex = std.enc.hex_32(sum)
+    hex[0..12].clone()
+}
+
+fn key_or_default(key: Option<str>) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
+    match key {
+        .Some(k) => k.clone(),
+        .None => daemon_key()?,
+    }
+}
+
+// SocketDir returns the directory holding the daemon socket.
+pub fn socket_dir(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
+    let k = key_or_default(key)?
+    let runtime = cave.jsre.trim(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "")
+    let preferred = if runtime != "" {
+        posix_join2(runtime, "cave-tools")
+    } else {
+        posix_join2(cave.storage.cave_tools_data_dir(), "run")
+    }
+    let sock_name = "daemon-${k}.sock"
+    let full = posix_join2(preferred, sock_name)
+    if js_utf16_len(full) <= MAX_SOCKET_PATH {
+        return preferred
+    }
+    let uid = "${current_uid_int()}"
+    let mut_dir = node_tmp_dir()
+    if js_utf16_len(mut_dir) >= 40i64 {
+        mut_dir = "/tmp"
+    }
+    posix_join2(mut_dir, "cave-tools-${uid}")
+}
+
+// go_mkdir_all mirrors os.MkdirAll(path, 0700) error construction exactly.
+fn go_mkdir_all(path: str) -> Option<str> from {} needs { std.os.Libc } {
+    match (try std.os.stat_bytes(path)) {
+        .Ok(st) => {
+            if stat_is_dir(st) {
+                return .None
+            }
+            return .Some("mkdir ${path}: not a directory")
+        },
+        .Err(_) => (),
+    }
+    let b: [u8] = path
+    let mut_i: i64 = b.len().to_i64() - 1i64
+    while mut_i >= 0i64 && b[mut_i.to_u64()] == 47u8 {
+        mut_i -= 1i64
+    }
+    while mut_i >= 0i64 && b[mut_i.to_u64()] != 47u8 {
+        mut_i -= 1i64
+    }
+    if mut_i < 0i64 {
+        mut_i = 0i64
+    }
+    let p_len = mut_i.to_u64()
+    if p_len > 0u64 {
+        let parent = path[0..p_len].clone()
+        let perr = go_mkdir_all(parent)
+        if perr.is_some() {
+            return perr
+        }
+    }
+    match (try std.os.mkdir(path, 0o700u32)) {
+        .Ok(_) => return .None,
+        .Err(e) => {
+            match (try std.os.lstat(path)) {
+                .Ok(st2) => {
+                    if stat_is_dir(st2) {
+                        return .None
+                    }
+                },
+                .Err(_) => (),
+            }
+            return .Some(path_err_msg("mkdir", path, e))
+        },
+    }
+}
+
+fn chmod_dir_mode(path: str, mode: u32) -> Result<(), DaemonError> needs { cave.runtime.Posix } {
+    match (try cave.runtime.chmod_path(path, mode)) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(DaemonError { message: path_err_msg("chmod", path, e) }),
+    }
+}
+
+// EnsureSocketDir creates the socket dir 0700 and refuses one we do not own or that is a symlink.
+pub fn ensure_socket_dir(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
+    let dir = socket_dir(key)?
+    match go_mkdir_all(dir) {
+        .Some(merr) => fail DaemonError { message: merr },
+        .None => (),
+    }
+    let st = match (try std.os.lstat(dir)) {
+        .Ok(s) => s,
+        .Err(e) => fail DaemonError { message: path_err_msg("lstat", dir, e) },
+    }
+    if stat_is_symlink(st) || !stat_is_dir(st) {
+        fail DaemonError { message: "unsafe socket dir: ${dir}" }
+    }
+    let owner = match cave.runtime.owner_uid_nofollow(std.path.OsPath.from_str(dir)) {
+        .Some(u) => u.to_i64(),
+        .None => -1i64,
+    }
+    if owner != current_uid_int() {
+        fail DaemonError { message: "socket dir not owned by this user: ${dir}" }
+    }
+    if (std.sys.stat_mode(st) & 0o777u16) != 0o700u16 {
+        match chmod_dir_mode(dir, 0o700u32) {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+    dir
+}
+
+// SocketPath returns the unix socket path.
+pub fn socket_path(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
+    let k = key_or_default(key)?
+    let dir = socket_dir(.Some(k.clone()))?
+    posix_join2(dir, "daemon-${k}.sock")
+}
+
+// LockPath returns the spawn-lock path next to the socket.
+pub fn lock_path(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
+    let k = key_or_default(key)?
+    let dir = socket_dir(.Some(k.clone()))?
+    posix_join2(dir, "daemon-${k}.lock")
+}
+
+// DaemonLogPath returns the shared daemon log file.
+pub fn daemon_log_path() -> str needs { std.sys.Env } {
+    posix_join2(cave.storage.cave_tools_data_dir(), "daemon.log")
+}
+
+// CLIEntryPath returns the compiled TS CLI entry point path.
+pub fn cli_entry_path() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Fs } fails { DaemonError } {
+    let dist = ts_dist_dir()?
+    posix_join2(dist, "cli.js")
+}

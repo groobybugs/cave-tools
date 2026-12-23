@@ -1,0 +1,127 @@
+namespace cave.compression
+
+test "format signatures typescript and rust" {
+    provide { State.Live } {
+        let ts_sample = "export async function loadUser(id: string): Promise<User> {\n  return db.get(id);\n}\n\nclass UserService {\n  constructor() {}\n}\n\nexport interface User {\n  id: string;\n}\n"
+        let ts_sample2 = "export function add(a: number, b: number): number {\n  return a + b;\n}\n\nexport class Box {\n  constructor(public v: number) {}\n}\n"
+        let ts_lines: Vec<str> = [
+            "export type ID = string | number;",
+            "enum Color { Red }",
+            "const MAX = 10;",
+            "let count: number = 0;",
+            "export const load = async (id: string): Promise<User> => {",
+            "  return db.get(id);",
+            "};",
+            "  export abstract class Base<T> {",
+            "}",
+            "var legacy: any = 1;",
+            "const typed: Loader = (x) => x;",
+        ]
+        let ts_sample3 = std.text.join(ts_lines, "\n")
+        let rust_lines: Vec<str> = [
+            "pub async fn fetch(id: u64) -> Result<User> {",
+            "  let x = 1;",
+            "}",
+            "",
+            "pub struct User {",
+            "    id: u64,",
+            "}",
+            "pub enum Kind {",
+            "    A,",
+            "}",
+            "pub trait Store {",
+            "}",
+            "pub type ID = u64;",
+            "impl Store for User {",
+            "}",
+            "impl User {",
+            "}",
+            "pub const MAX: usize = 10;",
+            "static GLOBAL: u8 = 1;",
+            "    fn indented(a: u8) -> u8 {",
+        ]
+        let rust_sample = std.text.join(rust_lines, "\n")
+
+        assert format_signatures(ts_sample, ".ts") == "export async fn loadUser(id: string) → Promise<User>\nclass UserService\nexport interface User"
+        assert format_signatures(ts_sample2, ".ts") == "export fn add(a: number, b: number) → number\nexport class Box"
+        assert format_signatures(ts_sample3, ".ts") == "export type ID\nenum Color\nconst MAX\nconst count: number\nexport async fn load(id: string) → Promise<User>\n  export class Base\nconst legacy: any\nconst typed: Loader"
+        assert format_signatures(rust_sample, ".rs") == "export async fn fetch(id: u64) → Result<User>\nexport class User\nexport enum Kind\nexport interface Store\nexport type ID\nimpl User for Store\nimpl User\nexport const MAX: usize\nconst GLOBAL: u8\n    fn indented(a: u8) → u8"
+        assert format_signatures("plain text", ".md") == ""
+
+        assert !std.text.contains(format_signatures(ts_sample, ".ts"), "return db.get")
+        assert !std.text.contains(format_signatures(ts_sample2, ".ts"), "return a + b")
+
+        let extracted = extract_signatures(ts_sample, ".ts")
+        assert extracted.len() == 3u64
+        assert extracted[0].kind == SigFn && extracted[0].name == "loadUser"
+        assert extracted[0].params == "id: string" && extracted[0].return_type == "Promise<User>"
+        assert extracted[0].is_async && extracted[0].is_exported && extracted[0].indent == 0i64
+        assert extracted[1].kind == SigClass && extracted[1].name == "UserService" && !extracted[1].is_exported && extracted[1].indent == 0i64
+        assert extracted[2].kind == SigInterface && extracted[2].name == "User" && extracted[2].is_exported && extracted[2].indent == 0i64
+
+        let imp = Signature { kind: SigImpl, name: "User", return_type: "for Store", indent: 2i64 }
+        assert format_signature(imp) == "  impl User for Store"
+    }
+}
+
+test "signature JS whitespace and compact type" {
+    provide { State.Live } {
+        let content = "\u{00a0}export function foo(a: string): void {"
+        assert format_signatures(content, ".ts") == " export fn foo(a: string) → void"
+        let sigs = extract_signatures(content, ".ts")
+        assert sigs.len() == 1u64 && sigs[0].indent == 1i64 && sigs[0].name == "foo"
+
+        let content2 = "export function bar(a:\u{00a0}string):\u{00a0}\u{00a0}void {"
+        assert format_signatures(content2, ".ts") == "export fn bar(a: string) → void"
+
+        let content3 = "export const x:\u{feff}Loader = 1;"
+        assert format_signatures(content3, ".ts") == "export const x: Loader"
+
+        let t1: Vec<str> = ["a\u{feff}b", "  a   b  ", "a\u{00a0}\u{00a0}b", "a\u{0085}b", "\u{feff}x\u{feff}"]
+        let t2: Vec<str> = ["a b", "a b", "a b", "a\u{0085}b", "x"]
+        for i in 0..t1.len() {
+            let sig = Signature { kind: SigConst, name: "x", return_type: t1[i].clone() }
+            assert format_signature(sig) == "const x: ${t2[i]}"
+        }
+    }
+}
+
+test "arrow functions are functions" {
+    provide { State.Live } {
+        let content = "export const f = async (a: number): Promise<void> => {}\nconst g = (b) => b\nconst h = 1\n"
+        let sigs = extract_signatures(content, ".ts")
+        assert sigs.len() == 3u64
+
+        let f = sigs[0]
+        assert f.kind == SigFn && f.name == "f" && f.is_async && f.params == "a: number"
+        assert f.return_type == "Promise<void>" && f.is_exported
+        assert format_signature(f) == "export async fn f(a: number) → Promise<void>"
+
+        let g = sigs[1]
+        assert g.kind == SigFn && g.name == "g" && !g.is_async && g.params == "b"
+        assert format_signature(g) == "fn g(b)"
+
+        let h = sigs[2]
+        assert h.kind == SigConst && h.name == "h" && !h.is_async
+    }
+}
+
+test "signature near miss and embedded cases" {
+    provide { State.Live } {
+        // Near misses: comments, plain calls, incomplete declarations.
+        assert format_signatures("// export function nope(a: string): void {}", ".ts") == ""
+        assert format_signatures("callFunction(x)", ".ts") == ""
+        assert format_signatures("export function noParens", ".ts") == ""
+        assert format_signatures("pub f", ".rs") == ""
+        assert format_signatures("", ".ts") == ""
+        // Extension is lowercased, and declarations embedded in a larger file keep order.
+        let mixed = "const before = 1;\nexport function mid(a: number): string {\n  return 'x';\n}\nclass After {}"
+        assert format_signatures(mixed, ".TS") == "const before\nexport fn mid(a: number) → string\nclass After"
+        assert format_signatures(mixed, ".JSX") == "const before\nexport fn mid(a: number) → string\nclass After"
+        // The Rust const pattern also matches a plain `const before = 1;`.
+        assert format_signatures(mixed, ".rs") == "const before"
+        // Rust near-misses and doc lines.
+        let rust = "/// doc\n// pub fn commented\npub fn real(x: &str) -> bool {\n    true\n}\nnonpub fn fake() {}"
+        assert format_signatures(rust, ".rs") == "export fn real(x: &str) → bool"
+    }
+}

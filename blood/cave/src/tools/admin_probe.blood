@@ -1,0 +1,432 @@
+namespace cave.tools.admin_probe
+
+// JSON-lines probe driver for go/parityblood/admin. Not library API.
+// Input: {"fn": "...", "args": {...}} -> {"ok":true,"value":...} or
+// {"ok":false,"error":"..."}.
+
+priv fn ad_arg_str(args: std.json.DocNode, key: str, fallback: str = "") -> str {
+    match args.get(key) {
+        .Some(v) => v.as_str() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn ad_arg_bool(args: std.json.DocNode, key: str, fallback: bool = false) -> bool {
+    match args.get(key) {
+        .Some(v) => v.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn ad_arg_i64(args: std.json.DocNode, key: str, fallback: i64 = 0) -> i64 {
+    match args.get(key) {
+        .Some(v) => v.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn ad_arg_f64(args: std.json.DocNode, key: str, fallback: f64 = 0.0) -> f64 {
+    match args.get(key) {
+        .Some(v) => v.as_f64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn ad_reply_value(raw: str) -> str {
+    "{\"ok\":true,\"value\":${raw}}"
+}
+
+priv fn ad_reply_null() -> str {
+    "{\"ok\":true,\"value\":null}"
+}
+
+priv fn ad_reply_bool(value: bool) -> str {
+    if value { "{\"ok\":true,\"value\":true}" } else { "{\"ok\":true,\"value\":false}" }
+}
+
+priv fn ad_reply_str(value: str) -> str {
+    "{\"ok\":true,\"value\":${cave.types.quote_go_json_str(value)}}"
+}
+
+priv fn ad_reply_error(message: str) -> str {
+    "{\"ok\":false,\"error\":${cave.types.quote_go_json_str(message)}}"
+}
+
+priv fn ad_ctx() -> cave.runtime.CallContext {
+    cave.runtime.background_context()
+}
+
+priv fn ad_tool_args(args: std.json.DocNode) -> std.json.Value {
+    match args.get("args") {
+        .Some(node) => node.to_value(),
+        .None => std.json.object().finish(),
+    }
+}
+
+priv fn ad_definition(args: std.json.DocNode) -> str {
+    let tool = ad_arg_str(args, "tool")
+    let def = if tool == "compress" {
+        cave.tools.compress.definition()
+    } else if tool == "status" {
+        cave.tools.status.definition()
+    } else if tool == "configure" {
+        cave.tools.configure.definition()
+    } else {
+        return ad_reply_error("unknown tool")
+    }
+    let out = std.bytes.Bytes.with_capacity(2048)
+    if !cave.types.push_tool_definition(mut out, def) {
+        return ad_reply_error("definition encode failed")
+    }
+    ad_reply_value(std.bytes.to_str(out.view_of()) ?? "")
+}
+
+priv fn ad_dispatch(fn_name: str, args: std.json.DocNode) -> str
+    needs { cave.runtime.ReadRegistry,
+        cave.runtime.PosixFfi,
+        std.os.Libc,
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.compression.State,
+        cave.compression.Snapshots,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.ProcSys,
+        std.sys.Stdio,
+    } {
+    if fn_name == "definition" {
+        return ad_definition(args)
+    }
+    if fn_name == "handle" {
+        let tool = ad_arg_str(args, "tool")
+        let tool_args = ad_tool_args(args)
+        let ctx = ad_ctx()
+        let outcome: std.Result<cave.types.ToolResult, str> = try {
+            if tool == "compress" {
+                std.Result<cave.types.ToolResult, str>.Ok(cave.tools.compress.handle(ctx, tool_args)?)
+            } else if tool == "status" {
+                std.Result<cave.types.ToolResult, str>.Ok(cave.tools.status.handle(ctx, tool_args)?)
+            } else if tool == "configure" {
+                std.Result<cave.types.ToolResult, str>.Ok(cave.tools.configure.handle(ctx, tool_args)?)
+            } else {
+                std.Result<cave.types.ToolResult, str>.Err("unknown tool")
+            }
+        } catch {
+            e => std.Result<cave.types.ToolResult, str>.Err("handler failed")
+        }
+        match outcome {
+            .Ok(result) => {
+                let raw = cave.types.encode_tool_result_opts(result, true)
+                return ad_reply_value(raw)
+            },
+            .Err(message) => return ad_reply_error(message),
+        }
+    }
+    if fn_name == "reset_stats" {
+        cave.compression.reset_stats(ad_ctx())
+        return ad_reply_null()
+    }
+    if fn_name == "reset_cache" {
+        cave.compression.reset_cache(ad_ctx())
+        return ad_reply_null()
+    }
+    if fn_name == "record_read" {
+        cave.compression.record_read(
+            ad_ctx(),
+            ad_arg_str(args, "file_path"),
+            ad_arg_bool(args, "was_compressed"),
+            ad_arg_i64(args, "chars_sent"),
+        )
+        return ad_reply_null()
+    }
+    if fn_name == "record_edit" {
+        cave.compression.record_edit(ad_ctx(), ad_arg_str(args, "file_path"))
+        return ad_reply_null()
+    }
+    if fn_name == "record_range_echo_saved" {
+        cave.compression.record_range_echo_saved(ad_ctx(), ad_arg_i64(args, "chars"))
+        return ad_reply_null()
+    }
+    if fn_name == "fs_write" {
+        let path = ad_arg_str(args, "path")
+        let content = ad_arg_str(args, "content")
+        let ok = try {
+            cave.runtime.ensure_parent_directory(path)?
+            std.sys.write_text(path, content)?
+            true
+        } catch {
+            cave.runtime.RuntimeError { .. } | std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            return ad_reply_error("fs_write failed")
+        }
+        return ad_reply_null()
+    }
+    if fn_name == "update_file_cache" {
+        let update = cave.compression.FileCacheUpdate {}
+        match args.get("content") {
+            .Some(node) => {
+                if node.is_str() {
+                    update.content = .Some(std.bytes.of_str(node.as_str() ?? ""))
+                }
+            },
+            .None => (),
+        }
+        match args.get("hash") {
+            .Some(node) => update.hash = node.as_str() ?? "",
+            .None => (),
+        }
+        match args.get("mtime_ms") {
+            .Some(node) => {
+                match node.as_f64() {
+                    .Some(value) => update.mtime_ms = .Some(value),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        match args.get("emitted_chars") {
+            .Some(node) => {
+                match node.as_i64() {
+                    .Some(value) => update.emitted_chars = .Some(value),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        match args.get("delivery_key") {
+            .Some(node) => {
+                if node.is_str() {
+                    update.delivery_key = .Some(node.as_str() ?? "")
+                }
+            },
+            .None => (),
+        }
+        cave.compression.update_file_cache(
+            ad_ctx(),
+            ad_arg_str(args, "file_path"),
+            ad_arg_str(args, "session_id"),
+            update,
+        )
+        return ad_reply_null()
+    }
+    if fn_name == "store_archive" {
+        let pair = cave.compression.store_archive(ad_arg_str(args, "output"), ad_arg_str(args, "command")) ?? ("", "")
+        if pair.0.is_empty() {
+            return ad_reply_error("store_archive failed")
+        }
+        return ad_reply_str(pair.0)
+    }
+    if fn_name == "write_raw_archive" {
+        let bytes = Vec.new<u8>()
+        match args.get("bytes") {
+            .Some(node) => {
+                if node.is_array() {
+                    let it = node.elems()
+                    loop {
+                        match it.next(node) {
+                            .None => break,
+                            .Some(item) => {
+                                let value = item.as_i64() ?? 0i64
+                                bytes.push(value.to_u8())
+                            },
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        let id = cave.runtime.sha256_hex(bytes.view_of())
+        let prefix = if id.len() > 2u64 { id[0..2u64].clone() } else { id.clone() }
+        let dir = cave.storage.filepath_join(cave.storage.archive_dir(), prefix)
+        let path = cave.storage.filepath_join(dir, "${id}.txt")
+        let ok = try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write(path, bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            return ad_reply_error("write_raw_archive failed")
+        }
+        return ad_reply_str(id)
+    }
+    if fn_name == "reset_rtk_availability_cache" {
+        cave.compression.reset_rtk_availability_cache()
+        return ad_reply_null()
+    }
+    if fn_name == "is_rtk_available" {
+        return ad_reply_bool(cave.compression.is_rtk_available())
+    }
+    if fn_name == "rewrite_rtk" {
+        let rewritten = cave.compression.rewrite_command_with_rtk(
+            ad_ctx(),
+            ad_arg_str(args, "command"),
+            ad_arg_bool(args, "incoming_already_wrapped"),
+        )
+        return ad_reply_str(rewritten)
+    }
+    if fn_name == "reset_codebook" {
+        cave.compression.reset_codebook()
+        return ad_reply_null()
+    }
+    if fn_name == "add_codebook_file" {
+        cave.compression.add_codebook_file(ad_arg_str(args, "path"), ad_arg_str(args, "content"))
+        return ad_reply_null()
+    }
+    if fn_name == "noop" {
+        return ad_reply_null()
+    }
+    if fn_name == "bench" {
+        let tool = ad_arg_str(args, "tool")
+        let input_text = ad_arg_str(args, "text")
+        let raw_iters = ad_arg_i64(args, "iters", 1)
+        let iters: u64 = if raw_iters < 1i64 { 1u64 } else { raw_iters.to_u64() }
+        let ctx = ad_ctx()
+        let checksum: i64 = 0
+        if tool == "definition" {
+            let which = ad_arg_str(args, "which")
+            let timer = std.time.Timer.start()
+            let i: u64 = 0u64
+            while i < iters {
+                checksum += ad_bench_definition(which)
+                i += 1u64
+            }
+            let ns = timer.elapsed_ns()
+            return "{\"ok\":true,\"value\":{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}}"
+        }
+        if iters == 1u64 {
+            let prepared = ad_bench_args(tool, input_text)
+            let timer = std.time.Timer.start()
+            checksum += ad_bench_call(tool, ctx, prepared)
+            let ns = timer.elapsed_ns()
+            return "{\"ok\":true,\"value\":{\"ns\":${ns},\"iters\":1,\"checksum\":${checksum}}}"
+        }
+        let timer = std.time.Timer.start()
+        let i: u64 = 0u64
+        while i < iters {
+            let prepared = ad_bench_args(tool, input_text)
+            checksum += ad_bench_call(tool, ctx, prepared)
+            i += 1u64
+        }
+        let ns = timer.elapsed_ns()
+        return "{\"ok\":true,\"value\":{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}}"
+    }
+    ad_reply_error("unknown fn")
+}
+
+priv fn ad_bench_args(tool: str, text: str) -> std.json.Value {
+    let obj = std.json.object()
+    if tool == "compress" {
+        obj.push("text", std.json.Value.Str { value: text.clone() })
+    } else if tool == "configure" {
+        obj.push("action", std.json.Value.Str { value: "set_budget" })
+        obj.push("tool_name", std.json.Value.Str { value: text.clone() })
+        obj.push("max_lines", std.json.Value.Str { value: "40" })
+        obj.push("head_lines", std.json.Value.Str { value: "10" })
+        obj.push("tail_lines", std.json.Value.Str { value: "10" })
+    }
+    obj.finish()
+}
+
+priv fn ad_bench_call(tool: str, ctx: cave.runtime.CallContext, args: std.json.Value) -> i64
+    needs {
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.compression.State,
+        cave.compression.Snapshots,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.ProcSys,
+        cave.runtime.PosixFfi,
+        std.os.Libc,
+    } {
+    let result: cave.types.ToolResult = try {
+        if tool == "compress" {
+            cave.tools.compress.handle(ctx, args)?
+        } else if tool == "status" {
+            cave.tools.status.handle(ctx, args)?
+        } else {
+            cave.tools.configure.handle(ctx, args)?
+        }
+    } catch {
+        cave.runtime.RuntimeError { .. } => return -1i64,
+    }
+    match result.content[0] {
+        cave.types.Content.Text(t) => t.text.len().to_i64(),
+        _ => 0i64,
+    }
+}
+
+priv fn ad_bench_definition(which: str) -> i64 {
+    let def = if which == "compress" {
+        cave.tools.compress.definition()
+    } else if which == "status" {
+        cave.tools.status.definition()
+    } else {
+        cave.tools.configure.definition()
+    }
+    def.name.len().to_i64() + def.input_schema.len().to_i64() + def.description.len().to_i64()
+}
+
+pub fn admin_probe_main() -> u8
+    needs { cave.runtime.ReadRegistry,
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.compression.State,
+        cave.compression.Snapshots,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Stdio,
+        std.sys.ProcSys,
+        cave.runtime.PosixFfi,
+        std.os.Libc,
+    } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? return 1u8
+    let d: [u8] = input.view_of()
+    let n = d.len()
+    let start: u64 = 0
+    while start < n {
+        let pos: u64 = start
+        while pos < n && d[pos] != 10u8 {
+            pos += 1u64
+        }
+        if pos > start {
+            let doc = try {
+                std.json.Doc.parse_bytes(d[start..pos])?
+            } catch {
+                std.json.Bad { .. } => {
+                    let bad = "{\"ok\":false,\"error\":\"invalid request json\"}\n"
+                    std.sys.Stdio.write_out(std.bytes.of_str(bad)) ?? return 1u8
+                    if pos >= n { break }
+                    start = pos + 1u64
+                    continue
+                },
+            }
+            let root = doc.root()
+            let fn_name = ad_arg_str(root, "fn")
+            let args = match root.get("args") {
+                .Some(a) => a,
+                .None => root,
+            }
+            let resp = ad_dispatch(fn_name, args)
+            let rb = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
+            rb.push_str(resp)
+            rb.push_byte(10u8)
+            std.sys.Stdio.write_out(rb.view_of()) ?? return 1u8
+        }
+        if pos >= n { break }
+        start = pos + 1u64
+    }
+    0u8
+}

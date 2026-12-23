@@ -1,0 +1,48 @@
+namespace cave.tools.bash
+
+// JS value coercions for MCP tool arguments (port of
+// go/internal/tools/bash/args.go). Shared semantics live in cave.jsval.
+
+priv fn js_string(value: std.json.Value) -> str {
+    cave.jsval.js_string(value)
+}
+
+priv fn js_arg_string(args: std.json.Value, key: str) -> str {
+    cave.tools.find.js_arg_string(args, key)
+}
+
+priv fn js_number(value: std.json.Value) -> f64 {
+    cave.jsval.js_number_u64(value)
+}
+
+priv fn string_to_number(value: str) -> f64 {
+    cave.jsval.string_to_number_u64(value)
+}
+
+priv fn js_truthy(value: std.json.Value) -> bool {
+    cave.jsval.js_truthy(value)
+}
+
+priv fn js_number_string(value: f64) -> str {
+    cave.jsval.js_number_to_string(value)
+}
+
+priv fn arg(args: std.json.Value, key: str) -> Option<std.json.Value> {
+    cave.tools.find.arg(args, key)
+}
+
+// is_true reports whether value is the JSON boolean true (TS `=== true`).
+priv fn is_true(value: std.json.Value) -> bool {
+    match value {
+        .Bool { value: flag } => flag,
+        _ => false,
+    }
+}
+
+// is_false reports whether value is the JSON boolean false (TS `=== false`).
+priv fn is_false(value: std.json.Value) -> bool {
+    match value {
+        .Bool { value: flag } => !flag,
+        _ => false,
+    }
+}

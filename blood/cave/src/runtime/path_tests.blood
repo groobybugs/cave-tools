@@ -1,0 +1,97 @@
+namespace cave.runtime
+
+test "path clean join dir base rel resolve" {
+    assert rt_path_clean("") == "."
+    assert rt_path_clean("/") == "/"
+    assert rt_path_clean("//a//b/..") == "/a"
+    assert rt_path_clean("a/b/../../c") == "c"
+    assert rt_path_clean("../a") == "../a"
+    assert rt_path_join2("", "") == ""
+    assert rt_path_join2("", "a/b") == "a/b"
+    assert rt_path_join2("/a", "/b") == "/a/b"
+    assert rt_path_join2("", "x") == "x"
+    assert rt_path_dir("/a/b.txt") == "/a"
+    assert rt_path_dir("a") == "."
+    assert rt_path_dir("/") == "/"
+    assert rt_path_base("/a/b/") == "b"
+    assert rt_path_base("/") == "/"
+    assert rt_path_base("") == "."
+    assert rt_to_posix_path_impl(r#"a\b/c"#) == "a/b/c"
+    assert rt_resolve_path_impl("/cwd", "a/b") == "/cwd/a/b"
+    assert rt_resolve_path_impl("/cwd", "/abs/./x") == "/abs/x"
+
+    let (r1, ok1) = rt_path_rel("/a/b", "/a/b/c/d")
+    assert ok1 && r1 == "c/d"
+    let (r2, ok2) = rt_path_rel("/a/b", "/a/x")
+    assert ok2 && r2 == "../x"
+    let (r3, ok3) = rt_path_rel(".", "./a")
+    assert ok3 && r3 == "a"
+}
+
+test "path contains_path boundaries" {
+    assert rt_contains_path_impl("/a/b", "/a/b")
+    assert rt_contains_path_impl("/a/b", "/a/b/c.txt")
+    assert rt_contains_path_impl("/a/b", "/a/b/c/../d")
+    assert !rt_contains_path_impl("/a/b", "/a/b-sibling")
+    assert !rt_contains_path_impl("/a/b", "/a")
+    assert !rt_contains_path_impl("/a/b", "..")
+    assert !rt_contains_path_impl("rel", "/abs")
+}
+
+test "path real_path_safe, existing dir, mutation target with symlinks" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("rt-path")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let real = "$base/real"
+        std.sys.Fs.make_dir_all("$real/sub")?
+        let target = "$real/file.txt"
+        std.sys.write_text(target, "hi")?
+        std.sys.Fs.symlink(real, "$base/linkdir")?
+
+        let ctx = CallContext { cwd: base.clone(), has_call: true }
+        assert rt_real_path_safe_impl(ctx, "linkdir/file.txt")? == target
+        assert rt_real_path_safe_impl(ctx, "missing.txt")? == "$base/missing.txt"
+        assert rt_real_path_safe_impl(ctx, "linkdir/missing")? == "$base/linkdir/missing"
+        assert rt_resolve_existing_dir_impl(ctx, "linkdir")? == real
+        assert rt_resolve_existing_dir_impl(ctx, "")? == base
+
+        let bad = try {
+            rt_resolve_existing_dir_impl(ctx, "linkdir/file.txt")?
+            false
+        } catch {
+            RuntimeError { message } => std.text.starts_with(message, "Not a directory: "),
+        }
+        assert bad
+
+        let m1 = rt_resolve_mutation_target_impl(ctx, "linkdir/file.txt")?
+        assert m1.existed && m1.canonical == target
+        let m2 = rt_resolve_mutation_target_impl(ctx, "linkdir/new.txt")?
+        assert !m2.existed && m2.canonical == "$real/new.txt"
+        let m3 = rt_resolve_mutation_target_impl(ctx, "missing/deep/new.txt")?
+        assert !m3.existed && m3.canonical == "$base/missing/deep/new.txt"
+
+        // ensure parent directory creates nested dirs and matches not-a-directory error
+        rt_ensure_parent_dir_impl("$base/x/y/z/file.txt")?
+        let made = std.sys.Fs.stat("$base/x/y/z")?
+        assert made.kind == std.sys.FileKind.Dir
+        let block_msg = try {
+            rt_ensure_parent_dir_impl("$target/sub/f.txt")?
+            "no error"
+        } catch {
+            RuntimeError { message } => message,
+        }
+        assert block_msg == "mkdir $target: not a directory"
+
+        // symlink loop fails EvalSymlinks too many links, not ENOENT
+        std.sys.Fs.symlink("loop-b", "$base/loop-a")?
+        std.sys.Fs.symlink("loop-a", "$base/loop-b")?
+        let loop_err = try {
+            rt_real_path_safe_impl(ctx, "loop-a")?
+            "none"
+        } catch {
+            RuntimeError { message } => message,
+        }
+        assert loop_err == "EvalSymlinks: too many links"
+    }
+}

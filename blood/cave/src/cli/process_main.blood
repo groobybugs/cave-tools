@@ -1,0 +1,68 @@
+namespace cave.cli
+
+// Whole-process entry shared by cave.main: the real merged layers, the real
+// tool registry, and cave.cli.run. The root provides cave.runtime.Posix and
+// std.tasks.PoolTasks (the process-wide worker capability).
+pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.os.Libc, std.sys.Poll, std.sys.Signals } {
+    let env_snapshot = std.sys.Env.snapshot()
+    provide {
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.Env.Snapshot,
+        std.sys.SystemStdio,
+        std.sys.Random.Live,
+        cave.cli.CliRx.Live,
+        cave.cli.CliHost.RealTools,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.State.Live,
+        cave.compression.StructuredState.Live,
+        cave.compression.Snapshots.Live,
+        cave.runtime.ReadRegistry.Live,
+        cave.runtime.CancelState.Live,
+        cave.runtime.ProgressState.Live,
+        cave.tools.bash.BashRegex.Live,
+        cave.tools.bashstatus.Regexes.Live,
+        cave.runtime.FileMutation.Live,
+        cave.runtime.ToolErrorsState.Live,
+        cave.runtime.JobPids.Live,
+        cave.storage.StorageState.Live,
+        cave.web.WebRx.Live,
+        cave.server.CallMetrics.Live,
+        cave.server.JobPiggybackTracker.Live,
+        cave.statusline.EmitterState.Live,
+        std.tasks.PoolTasks,
+        cave.mcp.PingResponder.None,
+        cave.server.DeliveryEnv.Fixed(env_snapshot.clone()),
+        cave.mcp.ToolDispatch.Real(env_snapshot.clone()),
+        cave.mcp.JobTaskHost.Live,
+        cave.server.StatsWriter.Live,
+        cave.server.Housekeeper.Live,
+        cave.server.ServerLauncher.Real,
+        cave.daemon.DaemonClients.Live,
+        cave.daemon.DaemonState.Live,
+        cave.daemon.DaemonLauncher.Live,
+        std.os.Libc,
+    } {
+        // Go's internal/server registers these in an init function.
+        cave.runtime.set_known_tool_names(cave.server.tool_names())
+        let argv = std.os.args()
+        if argv.len() > 0u64 && argv[0] == "__bgrep" {
+            return bgrep.hidden_main()
+        }
+        if argv.len() > 0u64 && argv[0] == "__bfd" {
+            return bfd.hidden_main()
+        }
+        // Like go/cmd/cave-tools-go/main.go: the durable job worker selector
+        // runs before any CLI parsing.
+        if argv.len() > 0u64 && argv[0] == cave.runtime.JOB_WORKER_COMMAND {
+            return (cave.runtime.run_job_worker(args_from(argv, 1u64)) & 255i64).to_u8()
+        }
+        let ctx = cave.runtime.local_context("cli-process")
+        let code = run(ctx, argv, version)
+        return (code & 255i64).to_u8()
+    }
+}

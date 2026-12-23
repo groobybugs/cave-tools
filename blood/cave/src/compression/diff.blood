@@ -1,0 +1,191 @@
+namespace cave.compression
+
+// Port of go/internal/compression/diff.go (line-based unified diff, no header).
+
+pub const CONTEXT_LINES: i64 = 3
+pub const MAX_LCS_CELLS: i64 = 4_000_000
+
+priv struct DiffOp {
+    kind: u8,
+    line: str,
+    old_no: i64,
+    new_no: i64,
+}
+
+priv fn di_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn di_diff_ops(a: [str], b: [str]) -> Option<Vec<DiffOp>> {
+    let pre: u64 = 0
+    let alen = a.len()
+    let blen = b.len()
+    while pre < alen && pre < blen && a[pre] == b[pre] {
+        pre += 1
+    }
+    let suf: u64 = 0
+    while suf < alen - pre && suf < blen - pre && a[alen - 1 - suf] == b[blen - 1 - suf] {
+        suf += 1
+    }
+
+    let n = alen - pre - suf
+    let m = blen - pre - suf
+    let rows = n + 1
+    let cols = m + 1
+    if rows > u64.MAX || cols > u64.MAX {
+        return .None
+    }
+    // Go checks int64(n+1)*int64(m+1) > maxLCSCells. On 64-bit values this
+    // cannot overflow for realistic inputs; guard with division to stay exact.
+    let max_cells: u64 = 4_000_000u64
+    if rows > max_cells || cols > max_cells || rows > max_cells / cols {
+        return .None
+    }
+
+    // lcs[i][j] = LCS length of a[pre+i..pre+n] and b[pre+j..pre+m].
+    let w = m + 1
+    let lcs = std.Vec.filled<u32>(rows * w, 0u32)
+    let mut_i = n
+    while mut_i > 0u64 {
+        let i = mut_i - 1
+        let mut_j = m
+        while mut_j > 0u64 {
+            let j = mut_j - 1
+            if a[pre + i] == b[pre + j] {
+                lcs[i * w + j] = lcs[(i + 1) * w + j + 1] + 1u32
+            } else {
+                let down = lcs[(i + 1) * w + j]
+                let right = lcs[i * w + j + 1]
+                lcs[i * w + j] = if down >= right { down } else { right }
+            }
+            mut_j -= 1
+        }
+        mut_i -= 1
+    }
+
+    let ops = Vec.new<DiffOp>()
+    for k in 0..pre {
+        let no = k.to_i64() + 1
+        ops.push(DiffOp { kind: 32u8, line: a[k].clone(), old_no: no, new_no: no })
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n || j < m {
+        if i < n && j < m && a[pre + i] == b[pre + j] {
+            ops.push(DiffOp {
+                kind: 32u8,
+                line: a[pre + i].clone(),
+                old_no: (pre + i).to_i64() + 1,
+                new_no: (pre + j).to_i64() + 1,
+            })
+            i += 1
+            j += 1
+        } else if i < n && (j == m || lcs[(i + 1) * w + j] >= lcs[i * w + j + 1]) {
+            ops.push(DiffOp {
+                kind: 45u8,
+                line: a[pre + i].clone(),
+                old_no: (pre + i).to_i64() + 1,
+                new_no: (pre + j).to_i64(),
+            })
+            i += 1
+        } else {
+            ops.push(DiffOp {
+                kind: 43u8,
+                line: b[pre + j].clone(),
+                old_no: (pre + i).to_i64(),
+                new_no: (pre + j).to_i64() + 1,
+            })
+            j += 1
+        }
+    }
+    for k in 0..suf {
+        let old_no = (alen - suf + k).to_i64() + 1
+        let new_no = (blen - suf + k).to_i64() + 1
+        ops.push(DiffOp {
+            kind: 32u8,
+            line: a[alen - suf + k].clone(),
+            old_no,
+            new_no,
+        })
+    }
+    .Some(ops)
+}
+
+// UnifiedDiff renders unified-diff hunks (no ---/+++ header). Some("") when
+// equal; None when the changed middle is too large to diff cheaply.
+pub fn unified_diff(old_text: str, new_text: str) -> Option<str> {
+    if old_text == new_text {
+        return .Some("")
+    }
+    let old_lines = old_text.split("\n")
+    let new_lines = new_text.split("\n")
+    let ops_opt = di_diff_ops(old_lines.view_of(), new_lines.view_of())
+    let ops = match ops_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+
+    let changed = Vec.new<u64>()
+    for idx in 0..ops.len() {
+        if ops[idx].kind != 32u8 {
+            changed.push(idx)
+        }
+    }
+    if changed.len() == 0 {
+        return .Some("")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let first = true
+    let c: u64 = 0
+    while c < changed.len() {
+        let cc = changed[c]
+        let start = if cc > 3u64 { cc - 3u64 } else { 0u64 }
+        let end = cc
+        while c + 1 < changed.len() && changed[c + 1] - end <= 6u64 {
+            c += 1
+            end = changed[c]
+        }
+        c += 1
+        let stop = if end + 3u64 < ops.len() { end + 3u64 } else { ops.len() - 1 }
+
+        let old_count: i64 = 0
+        let new_count: i64 = 0
+        for hi in start..stop + 1 {
+            if ops[hi].kind != 43u8 {
+                old_count += 1
+            }
+            if ops[hi].kind != 45u8 {
+                new_count += 1
+            }
+        }
+        let old_start = ops[start].old_no
+        let mut_old_start = ops[start].old_no
+        for hi in start..stop + 1 {
+            if ops[hi].kind != 43u8 {
+                mut_old_start = ops[hi].old_no
+                break
+            }
+        }
+        let mut_new_start = ops[start].new_no
+        for hi in start..stop + 1 {
+            if ops[hi].kind != 45u8 {
+                mut_new_start = ops[hi].new_no
+                break
+            }
+        }
+        let hdr = "@@ -${mut_old_start},${old_count} +${mut_new_start},${new_count} @@"
+        if !first {
+            out.push_byte(10u8)
+        }
+        out.push_str(hdr)
+        for hi in start..stop + 1 {
+            out.push_byte(10u8)
+            out.push_byte(ops[hi].kind)
+            out.push_str(ops[hi].line)
+        }
+        first = false
+        let _ = old_start
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}

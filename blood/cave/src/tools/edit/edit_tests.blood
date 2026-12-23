@@ -1,0 +1,320 @@
+namespace cave.tools.edit
+
+priv fn ed_test_text(r: cave.types.ToolResult) -> str {
+    match r.content[0] {
+        cave.types.Content.Text(t) => t.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn ed_test_str_obj(key: str, value: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push(key, std.json.Value.Str { value: value.clone() })
+    obj.finish()
+}
+
+priv fn ed_test_ctx(base: str, mode: str) -> cave.runtime.CallContext {
+    let env = Map.new<str, str>()
+    env.insert("CAVE_TOOLS_MODE", mode.clone())
+    cave.runtime.CallContext { cwd: base.clone(), env: env, has_call: true }
+}
+
+priv fn ed_test_write(base: str, name: str, content: str) -> str needs { std.sys.Fs } {
+    let path = "${base}/${name}"
+    std.sys.Fs.write(path, std.bytes.of_str(content)) ?? ()
+    path
+}
+
+priv fn ed_test_write_raw(base: str, name: str, data: [u8]) -> str needs { std.sys.Fs } {
+    let path = "${base}/${name}"
+    let buf = Vec.new<u8>()
+    for b in data {
+        buf.push(b)
+    }
+    std.sys.Fs.write(path, buf) ?? ()
+    path
+}
+
+priv fn ed_test_list(vals: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..vals.len() {
+        std.buf.push(mut b, vals[i].clone())
+    }
+    std.json.Value.List { items: b }
+}
+
+test "edit string, fuzzy, crlf and bom behavior" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
+        let dir = std.r#test.TempDir.with_prefix("edit-string")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = ed_test_ctx(base, "enforce")
+        assert definition().name == "cave__edit"
+
+        let path = ed_test_write(base, "sample.txt", "alpha beta beta\n")
+        let obj = std.json.object()
+        obj.push("file_path", std.json.Value.Str { value: path.clone() })
+        obj.push("old_string", std.json.Value.Str { value: "alpha" })
+        obj.push("new_string", std.json.Value.Str { value: "omega" })
+        let r = handle(ctx, obj.finish())?
+        assert !r.is_error
+        assert ed_test_text(r).contains("(1 replacement)")
+        assert std.sys.Fs.read_text(path)? == "omega beta beta\n"
+
+        let nonuniq = std.json.object()
+        nonuniq.push("file_path", std.json.Value.Str { value: path.clone() })
+        nonuniq.push("old_string", std.json.Value.Str { value: "beta" })
+        nonuniq.push("new_string", std.json.Value.Str { value: "gamma" })
+        let r2 = handle(ctx, nonuniq.finish())?
+        assert r2.is_error
+        assert ed_test_text(r2).contains("not unique")
+
+        let crlf = ed_test_write(base, "crlf.txt", "line1\r\nline2\r\nline3\r\n")
+        let cobj = std.json.object()
+        cobj.push("file_path", std.json.Value.Str { value: crlf.clone() })
+        cobj.push("old_string", std.json.Value.Str { value: "line1\nline2" })
+        cobj.push("new_string", std.json.Value.Str { value: "changed1\nchanged2" })
+        let r3 = handle(ctx, cobj.finish())?
+        assert !r3.is_error
+        assert std.sys.Fs.read_text(crlf)? == "changed1\r\nchanged2\r\nline3\r\n"
+
+        let bom = ed_test_write(base, "bom.txt", "\u{feff}alpha\nbeta\n")
+        let bobj = std.json.object()
+        bobj.push("file_path", std.json.Value.Str { value: bom.clone() })
+        bobj.push("old_string", std.json.Value.Str { value: "beta" })
+        bobj.push("new_string", std.json.Value.Str { value: "BETA" })
+        let r4 = handle(ctx, bobj.finish())?
+        assert !r4.is_error
+        assert std.sys.Fs.read_text(bom)? == "\u{feff}alpha\nBETA\n"
+
+        let fuzzy = ed_test_write(base, "fuzzy.txt", "const   x   =   1;\n")
+        let fobj = std.json.object()
+        fobj.push("file_path", std.json.Value.Str { value: fuzzy.clone() })
+        fobj.push("old_string", std.json.Value.Str { value: "const x = 1;" })
+        fobj.push("new_string", std.json.Value.Str { value: "const x = 2;" })
+        let r5 = handle(ctx, fobj.finish())?
+        assert !r5.is_error
+        assert std.sys.Fs.read_text(fuzzy)?.contains("const x = 2;")
+
+        let bin = ed_test_write_raw(base, "bin.dat", [97u8, 98u8, 99u8, 0xffu8, 10u8])
+        let binobj = std.json.object()
+        binobj.push("file_path", std.json.Value.Str { value: bin.clone() })
+        binobj.push("old_string", std.json.Value.Str { value: "a" })
+        binobj.push("new_string", std.json.Value.Str { value: "b" })
+        let r6 = handle(ctx, binobj.finish())?
+        assert r6.is_error
+        assert ed_test_text(r6) == "Error: File is not valid UTF-8: ${bin}"
+    }
+}
+
+test "edit range, move, checksum, hash and strict proofs" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
+        let dir = std.r#test.TempDir.with_prefix("edit-range")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = ed_test_ctx(base, "enforce")
+
+        let range = ed_test_write(base, "range.txt", "one\ntwo\nthree\nfour\n")
+        let obj = std.json.object()
+        obj.push("file_path", std.json.Value.Str { value: range.clone() })
+        obj.push("start_line", std.json.Value.from_i64(2))
+        obj.push("end_line", std.json.Value.from_i64(3))
+        obj.push("content", std.json.Value.Str { value: "TWO\nTHREE" })
+        let r = handle(ctx, obj.finish())?
+        assert !r.is_error
+        assert ed_test_text(r).contains("(range lines 2-3)")
+        assert std.sys.Fs.read_text(range)? == "one\nTWO\nTHREE\nfour\n"
+
+        let del = ed_test_write(base, "del.txt", "1\n2\n3\n")
+        let dobj = std.json.object()
+        dobj.push("file_path", std.json.Value.Str { value: del.clone() })
+        dobj.push("start_line", std.json.Value.from_i64(2))
+        dobj.push("end_line", std.json.Value.from_i64(2))
+        dobj.push("delete", std.json.Value.Bool { value: true })
+        let rd = handle(ctx, dobj.finish())?
+        assert !rd.is_error
+        assert std.sys.Fs.read_text(del)? == "1\n3\n"
+
+        let mv = ed_test_write(base, "mv.txt", "a\nb\nc\nd\n")
+        let mobj = std.json.object()
+        mobj.push("file_path", std.json.Value.Str { value: mv.clone() })
+        mobj.push("start_line", std.json.Value.from_i64(2))
+        mobj.push("end_line", std.json.Value.from_i64(3))
+        mobj.push("insert_before", std.json.Value.from_i64(5))
+        let rm = handle(ctx, mobj.finish())?
+        assert !rm.is_error
+        assert ed_test_text(rm).contains("move lines 2-3 → before 5")
+        assert std.sys.Fs.read_text(mv)? == "a\nd\nb\nc\n"
+
+        let cs = ed_test_write(base, "cs.txt", "a\nb\nc\n")
+        let cs_val = cave.tools.range_checksum(["a", "b", "c", ""], 2, 2)
+        let cobj = std.json.object()
+        cobj.push("file_path", std.json.Value.Str { value: cs.clone() })
+        cobj.push("start_line", std.json.Value.from_i64(2))
+        cobj.push("end_line", std.json.Value.from_i64(2))
+        cobj.push("content", std.json.Value.Str { value: "B" })
+        cobj.push("expected_range_checksum", std.json.Value.Str { value: cs_val.clone() })
+        let rc = handle(ctx, cobj.finish())?
+        assert !rc.is_error
+        assert std.sys.Fs.read_text(cs)? == "a\nB\nc\n"
+
+        let badcs = ed_test_write(base, "badcs.txt", "a\nb\nc\n")
+        let bobj = std.json.object()
+        bobj.push("file_path", std.json.Value.Str { value: badcs.clone() })
+        bobj.push("start_line", std.json.Value.from_i64(2))
+        bobj.push("end_line", std.json.Value.from_i64(2))
+        bobj.push("content", std.json.Value.Str { value: "B" })
+        bobj.push("expected_range_checksum", std.json.Value.Str { value: "ffffffff" })
+        let rbc = handle(ctx, bobj.finish())?
+        assert rbc.is_error
+        assert ed_test_text(rbc).contains("window:")
+        assert std.sys.Fs.read_text(badcs)? == "a\nb\nc\n"
+
+        let hash = cave.compression.hash_content(std.bytes.of_str("hello\n").view_of())
+        let hf = ed_test_write(base, "hash.txt", "hello\n")
+        let hobj = std.json.object()
+        hobj.push("file_path", std.json.Value.Str { value: hf.clone() })
+        hobj.push("start_line", std.json.Value.from_i64(1))
+        hobj.push("end_line", std.json.Value.from_i64(1))
+        hobj.push("content", std.json.Value.Str { value: "bye" })
+        hobj.push("expected_hash", std.json.Value.Str { value: hash[0..12].clone() })
+        let rh = handle(ctx, hobj.finish())?
+        assert !rh.is_error
+        assert std.sys.Fs.read_text(hf)? == "bye\n"
+
+        let hm = ed_test_write(base, "hm.txt", "hello\n")
+        let hmobj = std.json.object()
+        hmobj.push("file_path", std.json.Value.Str { value: hm.clone() })
+        hmobj.push("start_line", std.json.Value.from_i64(1))
+        hmobj.push("end_line", std.json.Value.from_i64(1))
+        hmobj.push("content", std.json.Value.Str { value: "bye" })
+        hmobj.push("expected_hash", std.json.Value.Str { value: "deadbeef" })
+        let rhm = handle(ctx, hmobj.finish())?
+        assert rhm.is_error
+        assert ed_test_text(rhm).contains("expected_hash mismatch")
+
+        let strict_ctx = ed_test_ctx(base, "strict")
+        let sf = ed_test_write(base, "strict.txt", "alpha\nbeta\n")
+        let sobj = std.json.object()
+        sobj.push("file_path", std.json.Value.Str { value: sf.clone() })
+        sobj.push("start_line", std.json.Value.from_i64(1))
+        sobj.push("end_line", std.json.Value.from_i64(1))
+        sobj.push("content", std.json.Value.Str { value: "ALPHA" })
+        let rs = handle(strict_ctx, sobj.finish())?
+        assert rs.is_error
+        assert ed_test_text(rs).contains("STRICT")
+
+        let spos = std.json.object()
+        spos.push("file_path", std.json.Value.Str { value: sf.clone() })
+        spos.push("start_line", std.json.Value.from_i64(1))
+        spos.push("end_line", std.json.Value.from_i64(1))
+        spos.push("content", std.json.Value.Str { value: "ALPHA" })
+        spos.push("expected_range_checksum", std.json.Value.Str { value: cave.tools.range_checksum(["alpha", "beta", ""], 1, 1) })
+        let rsp = handle(strict_ctx, spos.finish())?
+        assert !rsp.is_error
+        assert std.sys.Fs.read_text(sf)? == "ALPHA\nbeta\n"
+    }
+}
+
+test "edit batch planning, overlap guards and multi-file" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
+        let dir = std.r#test.TempDir.with_prefix("edit-batch")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = ed_test_ctx(base, "enforce")
+        let a = ed_test_write(base, "a.txt", "alpha beta gamma\n")
+        let item1 = std.json.object()
+        item1.push("old_string", std.json.Value.Str { value: "alpha" })
+        item1.push("new_string", std.json.Value.Str { value: "one" })
+        let item2 = std.json.object()
+        item2.push("old_string", std.json.Value.Str { value: "gamma" })
+        item2.push("new_string", std.json.Value.Str { value: "three" })
+        let items = Vec.new<std.json.Value>()
+        items.push(item1.finish())
+        items.push(item2.finish())
+        let list = ed_test_list(items)
+        let obj = std.json.object()
+        obj.push("file_path", std.json.Value.Str { value: a.clone() })
+        obj.push("edits", list)
+        let r = handle(ctx, obj.finish())?
+        assert !r.is_error
+        assert std.sys.Fs.read_text(a)? == "one beta three\n"
+
+        let ov = ed_test_write(base, "ov.txt", "foo bar baz\n")
+        let o1 = std.json.object()
+        o1.push("old_string", std.json.Value.Str { value: "foo bar" })
+        o1.push("new_string", std.json.Value.Str { value: "x" })
+        let o2 = std.json.object()
+        o2.push("old_string", std.json.Value.Str { value: "bar baz" })
+        o2.push("new_string", std.json.Value.Str { value: "y" })
+        let oitems = Vec.new<std.json.Value>()
+        oitems.push(o1.finish())
+        oitems.push(o2.finish())
+        let olist = ed_test_list(oitems)
+        let oobj = std.json.object()
+        oobj.push("file_path", std.json.Value.Str { value: ov.clone() })
+        oobj.push("edits", olist)
+        let rov = handle(ctx, oobj.finish())?
+        assert rov.is_error
+        assert ed_test_text(rov).contains("overlap")
+        assert std.sys.Fs.read_text(ov)? == "foo bar baz\n"
+
+        let b1 = ed_test_write(base, "b1.txt", "x\n")
+        let b2 = ed_test_write(base, "b2.txt", "y\n")
+        let i1 = std.json.object()
+        i1.push("file_path", std.json.Value.Str { value: b1.clone() })
+        i1.push("old_string", std.json.Value.Str { value: "x" })
+        i1.push("new_string", std.json.Value.Str { value: "X" })
+        let i2 = std.json.object()
+        i2.push("file_path", std.json.Value.Str { value: b2.clone() })
+        i2.push("old_string", std.json.Value.Str { value: "y" })
+        i2.push("new_string", std.json.Value.Str { value: "Y" })
+        let bitems = Vec.new<std.json.Value>()
+        bitems.push(i1.finish())
+        bitems.push(i2.finish())
+        let blist = ed_test_list(bitems)
+        let bobj = std.json.object()
+        bobj.push("edits", blist)
+        let rb = handle(ctx, bobj.finish())?
+        assert !rb.is_error
+        assert ed_test_text(rb) == "Edited 2 files: ${b1} (1), ${b2} (1)"
+        assert std.sys.Fs.read_text(b1)? == "X\n"
+        assert std.sys.Fs.read_text(b2)? == "Y\n"
+    }
+}
+
+test "edit parallel calls on same file preserve every edit" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, std.tasks.PoolTasks, cave.compression.StatsState.Live } {
+        let dir = std.r#test.TempDir.with_prefix("edit-par")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let path = ed_test_write(base, "par.txt", "tok0\ntok1\ntok2\ntok3\ntok4\ntok5\ntok6\ntok7\n")
+        let items = Vec.new<str>()
+        for i in 0..8u64 {
+            items.push("${i}")
+        }
+        let env = Map.new<str, str>()
+        env.insert("CAVE_TOOLS_MODE", "enforce")
+        let results = std.tasks.par_map<str, bool>(items, { item: str => {
+            let task_ctx = cave.runtime.CallContext { cwd: base.clone(), env: env.clone(), has_call: true }
+            let obj = std.json.object()
+            obj.push("file_path", std.json.Value.Str { value: path.clone() })
+            obj.push("old_string", std.json.Value.Str { value: "tok${item}" })
+            obj.push("new_string", std.json.Value.Str { value: "TOK${item}" })
+            let r: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+                .Ok(handle(task_ctx, obj.finish())?)
+            } catch {
+                e => .Err(e),
+            }
+            match r {
+                .Ok(tr) => !tr.is_error,
+                .Err(_) => false,
+            }
+        } })
+        for ok in results {
+            assert ok
+        }
+        assert std.sys.Fs.read_text(path)? == "TOK0\nTOK1\nTOK2\nTOK3\nTOK4\nTOK5\nTOK6\nTOK7\n"
+        assert cave.runtime.file_lock_queue_size() == 0
+    }
+}

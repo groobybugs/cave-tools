@@ -1,0 +1,52 @@
+namespace cave.server
+
+test "filter_by_profile standard hides only standard tools and full is trimmed case-insensitive" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("CAVE_TOOLS_PROFILE")
+        let tools = ["cave__configure", "cave__compress", "cave__status", "cave__read", "cave__write", "custom"]
+        let full = filter_by_profile(tools, { s => s.clone() }, ["full"])
+        assert full.len() == 6u64
+        let fullTrim = filter_by_profile(tools, { s => s.clone() }, [" FULL\u{00a0}"])
+        assert fullTrim.len() == 6u64
+        let stdP = filter_by_profile(tools, { s => s.clone() }, ["standard"])
+        assert stdP.len() == 3u64
+        assert stdP[0] == "cave__read" && stdP[1] == "cave__write" && stdP[2] == "custom"
+        let bogus = filter_by_profile(tools, { s => s.clone() }, ["bogus"])
+        assert bogus.len() == 3u64
+        // JS trim strips FEFF but not NEL (U+0085).
+        assert filter_by_profile(tools, { s => s.clone() }, ["\u{FEFF}full\u{FEFF}"]).len() == 6u64
+        assert filter_by_profile(tools, { s => s.clone() }, ["\u{0085}full\u{0085}"]).len() == 3u64
+    }
+}
+
+test "filter_by_profile defaults to CAVE_TOOLS_PROFILE and explicit profile[0] wins" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CAVE_TOOLS_PROFILE", "full")
+        let tools = ["cave__configure", "cave__read"]
+        assert filter_by_profile(tools, { s => s.clone() }, []).len() == 2u64
+        assert filter_by_profile(tools, { s => s.clone() }, ["standard"]).len() == 1u64
+        assert filter_by_profile(tools, { s => s.clone() }, ["standard", "full"]).len() == 1u64
+        std.sys.Env.Test.set("CAVE_TOOLS_PROFILE", " Standard ")
+        assert filter_by_profile(tools, { s => s.clone() }, []).len() == 1u64
+        std.sys.Env.Test.unset("CAVE_TOOLS_PROFILE")
+        assert filter_by_profile(tools, { s => s.clone() }, []).len() == 1u64
+    }
+}
+
+test "filter_by_profile returns non-nil empty and filter_tools_by_profile works" {
+    provide { std.sys.Env.Test } {
+        let empty = Vec.new<str>()
+        let got = filter_by_profile(empty.view_of(), { s => s.clone() }, ["standard"])
+        assert got.len() == 0u64
+        let defs = [
+            cave.types.ToolDefinition { name: "cave__configure" },
+            cave.types.ToolDefinition { name: "cave__read" },
+            cave.types.ToolDefinition { name: "cave__status" },
+        ]
+        let out = filter_tools_by_profile(defs, ["standard"])
+        assert out.len() == 1u64
+        assert out[0].name == "cave__read"
+        let all = filter_tools_by_profile(defs, ["full"])
+        assert all.len() == 3u64
+    }
+}

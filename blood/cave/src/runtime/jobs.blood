@@ -1,0 +1,1103 @@
+namespace cave.runtime
+
+// Durable background jobs: start, stop, wait, list, prune and recover.
+// Port of go/internal/runtime/jobs.go (itself a port of jobs.ts).
+//
+// Every function that touches the database has a `*_with_db` form taking an
+// open connection, plus a wrapper that runs it on the process-wide shared
+// connection from cave.storage.StorageState. The probe and tests use the
+// `*_with_db` form; long-lived callers use the wrapper.
+
+pub const FORCE_KILL_GRACE_MS: i64 = 3000
+pub const DEFAULT_MAX_AGE_MS: i64 = 86400000
+pub const ADOPTED_JOB_POLL_MS: i64 = 100
+
+/// argv[1] that dispatches to run_job_worker: the durable worker re-executes
+/// the current binary, exactly like Go's JobWorkerCommand.
+pub const JOB_WORKER_COMMAND: str = "__job-worker"
+/// Internal prefix telling a worker process to spawn the detached job process
+/// and hand its pid back, so long-lived callers never own an unreaped child.
+pub const JOB_SUPERVISOR_PREFIX: str = "supervise:"
+
+/// startJob's argument object.
+pub struct StartJobInput {
+    pub command: str = "",
+    pub session_id: str = "",
+    /// Optional cwd; None means the worker inherits this process's.
+    pub workdir: Option<str> = .None,
+}
+
+/// One bounded, UTF-8-boundary-safe byte range of a file.
+pub struct FileByteChunk {
+    /// The bytes behind `text`. Cursors count these: `text` replaces invalid
+    /// UTF-8 and can have a different length.
+    pub raw: Vec<u8> = [],
+    pub text: str = "",
+    pub requested_cursor: i64 = 0,
+    pub start_cursor: i64 = 0,
+    pub next_cursor: i64 = 0,
+    pub file_size: i64 = 0,
+    pub truncated: bool = false,
+    pub cursor_reset: bool = false,
+}
+
+/// The worker's structured completion sidecar.
+pub struct DurableJobResult {
+    pub version: i64 = 0,
+    pub job_id: str = "",
+    pub ended_at: i64 = 0,
+    pub exit_code: Option<i64> = .None,
+    pub signal: Option<str> = .None,
+}
+
+/// The legacy exit marker's payload.
+pub struct RecoveredMarker {
+    pub exit_code: i64 = 0,
+    pub signal: Option<str> = .None,
+}
+
+/// Milliseconds since the Unix epoch for a wall-clock timestamp, like Go's
+/// time.Time.UnixMilli().
+pub fn timestamp_ms(t: std.time.Timestamp) -> i64 {
+    let dt = std.time.utc(t)
+    let days = std.time.days_from_civil(dt.date)
+    let nano = dt.time.nano.to_i64()
+    days * 86400000i64 + dt.time.hour.to_i64() * 3600000i64 + dt.time.minute.to_i64() * 60000i64 +
+        dt.time.second.to_i64() * 1000i64 + nano / 1000000i64
+}
+
+/// Milliseconds since the Unix epoch, like Go's time.Now().UnixMilli().
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    timestamp_ms(std.sys.Clock.wall())
+}
+
+/// port of jobs.ts:newJobId: "j" + base36 millis + 6 hex chars.
+pub fn new_job_id() -> str needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let suffix = std.sys.Random.bytes(3)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("j")
+    let stamp = ""
+    push_base36(mut stamp, now_ms())
+    out.push_str(stamp)
+    for i in 0..suffix.len() {
+        out.push_byte(job_hex_digit(suffix[i] / 16u8))
+        out.push_byte(job_hex_digit(suffix[i] % 16u8))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn job_hex_digit(b: u8) -> u8 {
+    if b < 10u8 { 48u8 + b } else { 87u8 + b }
+}
+
+// push_base36 is strconv.FormatInt(v, 36) for non-negative v.
+priv fn push_base36(mut out: str, v: i64) {
+    if v == 0 {
+        out.push("0")
+        return
+    }
+    let digits: Vec<u8> = []
+    let n = v
+    while n > 0 {
+        let d = (n % 36).to_u8()
+        digits.push(d)
+        n = n / 36
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        let d = digits[i - 1u64]
+        let ch: u32 = if d < 10u8 { 48u32 + d.to_u32() } else { 87u32 + d.to_u32() }
+        std.text.push_char(mut out, std.text.Char(ch))
+        i -= 1u64
+    }
+}
+
+/// Log file path for a job.
+pub fn log_path_for(job_id: str) -> str needs { std.sys.Env } {
+    cave.storage.filepath_join(cave.storage.jobs_dir(), "${job_id}.log")
+}
+
+/// Result sidecar path for a job.
+pub fn result_path_for(job_id: str) -> str needs { std.sys.Env } {
+    cave.storage.filepath_join(cave.storage.jobs_dir(), "${job_id}.result.json")
+}
+
+priv fn opt_i64_field(value: Option<i64>) -> cave.storage.OptionalI64 {
+    match value {
+        .Some(v) => cave.storage.some_i64(v),
+        .None => cave.storage.null_i64(),
+    }
+}
+
+priv fn opt_str_field(value: Option<str>) -> cave.storage.OptionalStr {
+    match value {
+        .Some(v) => cave.storage.some_str(v),
+        .None => cave.storage.null_str(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared-connection wrappers.
+
+pub fn start_job(ctx: CallContext, input: StartJobInput) -> cave.storage.JobRecord needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno } {
+    JobPids.reap()
+    let record = prepare_job(ctx, input)?
+    JobPids.register(record.pid.to_i32())
+    let outcome = cave.storage.with_shared_db { mut db =>
+        try {
+            insert_job_with_retry(mut db, record.clone())?
+            settle_job_from_result_best_effort(mut db, record.job_id.clone(), result_path_for(record.job_id.clone()))
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        }
+    }
+    match outcome {
+        .Ok(_) => record,
+        .Err(e) => {
+            remove_job_identity(record.job_id)
+            fail e
+        },
+    }
+}
+
+pub fn get_job_info(job_id: str) -> Option<cave.storage.JobRecord> needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { bsqlite.Error } {
+    JobPids.reap()
+    let out: Option<cave.storage.JobRecord> = .None
+    cave.storage.with_shared_db { mut db =>
+        try {
+            out = get_job_info_with_db(mut db, job_id)?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        }
+    }?
+    out
+}
+
+pub fn list_session_jobs(session_id: str) -> Vec<cave.storage.JobRecord> needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { bsqlite.Error } {
+    JobPids.reap()
+    let out: Vec<cave.storage.JobRecord> = []
+    cave.storage.with_shared_db { mut db =>
+        try {
+            out = list_session_jobs_with_db(mut db, session_id)?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        }
+    }?
+    out
+}
+
+pub fn stop_job(job_id: str, signal: Option<str>) -> Option<cave.storage.JobRecord> needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { bsqlite.Error } {
+    JobPids.reap()
+    let out: Option<cave.storage.JobRecord> = .None
+    cave.storage.with_shared_db { mut db =>
+        try {
+            out = stop_job_with_db(mut db, job_id, signal)?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        }
+    }?
+    out
+}
+
+// wait_for_job polls with the database mutex held only for each read; the
+// sleep between reads is outside it, so other tasks keep using storage.
+pub fn wait_for_job(job_id: str, wait_ms: i64) -> Option<cave.storage.JobRecord> needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { bsqlite.Error } {
+    let deadline = now_ms() + std.num.max(0i64, wait_ms)
+    let mut_job = get_job_info(job_id)?
+    loop {
+        if !job_is_running(mut_job) { break }
+        let remaining = deadline - now_ms()
+        if remaining <= 0 { break }
+        sleep_ms(if remaining > ADOPTED_JOB_POLL_MS { ADOPTED_JOB_POLL_MS } else { remaining })
+        mut_job = get_job_info(job_id)?
+    }
+    mut_job
+}
+
+pub fn prune_jobs(max_age_ms: Option<i64>) -> i64 needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    JobPids.reap()
+    let out: i64 = 0
+    cave.storage.with_shared_db { mut db =>
+        try {
+            out = prune_jobs_with_db(mut db, max_age_ms)?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        }
+    }?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Database-parameter forms.
+
+/// StartJob launches a detached worker for command and records the job row.
+pub fn start_job_with_db(mut db: bsqlite.Database, ctx: CallContext, input: StartJobInput) -> cave.storage.JobRecord needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno } {
+    let record = prepare_job(ctx, input)?
+    let _ = try { insert_job_with_retry(mut db, record.clone())?; true } catch {
+        e => {
+            remove_job_identity(record.job_id)
+            fail e
+        },
+    }
+    settle_job_from_result_best_effort(mut db, record.job_id.clone(), result_path_for(record.job_id.clone()))
+    record
+}
+
+// prepare_job starts the detached worker, writes the log header and identity,
+// and builds (but does not insert) the job row.
+pub fn prepare_job(ctx: CallContext, input: StartJobInput) -> cave.storage.JobRecord needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    cave.runtime.mkdir_all_mode(cave.storage.jobs_dir(), 0o700u32)?
+    let job_id = new_job_id()?
+    let log_path = log_path_for(job_id)
+    let result_path = result_path_for(job_id)
+    let started_ts = std.sys.Clock.wall()
+    let started_at = timestamp_ms(started_ts)
+    let header = "# cave-job ${job_id}\n# command: ${input.command}\n# started: ${format_iso_millis(started_ts)}\n\n"
+    write_file_mode(log_path.clone(), std.bytes.of_str(header), 0o600)?
+
+    let workdir = match input.workdir {
+        .Some(w) => w.clone(),
+        .None => "",
+    }
+    let launch_id = "${JOB_SUPERVISOR_PREFIX}${job_id}"
+    // In-process tests run inside the Blood test batch binary, which cannot
+    // dispatch the hidden worker command; they may point this seam at a fake
+    // supervisor. Production leaves it unset and re-execs the real binary.
+    let test_executable = match get_env_var(ctx, "CAVE_TOOLS_TEST_JOB_EXECUTABLE") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let handle = start_durable_background_command(ctx, input.command.clone(), StartDurableBackgroundOptions {
+        cwd: workdir,
+        shell: default_shell(ctx),
+        worker_path: JOB_WORKER_COMMAND.clone(),
+        job_id: launch_id,
+        log_path: log_path.clone(),
+        result_path: result_path.clone(),
+        executable: test_executable,
+    })
+    let (_supervisor_code, _supervisor_signal) = BackgroundHandle.wait(mut handle)
+    let worker_pid = read_launch_pid(result_path.clone())
+    if worker_pid <= 0 {
+        fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: launch_pid_path(result_path.clone()) }
+    }
+    persist_job_identity(job_id, worker_pid)
+
+    let record = cave.storage.JobRecord {
+        job_id: job_id.clone(),
+        pid: worker_pid,
+        session_id: input.session_id.clone(),
+        command: input.command.clone(),
+        workdir: input.workdir.clone(),
+        started_at: started_at,
+        state: cave.storage.JobRunning,
+        log_path: log_path,
+    }
+    record
+}
+
+/// Path where a supervisor hands its detached worker pid to prepare_job.
+pub fn launch_pid_path(result_path: str) -> str {
+    "${result_path}.launch"
+}
+
+priv fn read_launch_pid(result_path: str) -> i64 needs { std.sys.Fs } {
+    let path = launch_pid_path(result_path)
+    let text = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return 0,
+        std.Malformed { .. } => return 0,
+    }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 { return 0 }
+    match parse_digits_i64(trimmed) {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+}
+
+priv fn job_settled_state(mut db: bsqlite.Database, job_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    match cave.storage.get_job_with_db(mut db, job_id)? {
+        .Some(current) => if current.state == cave.storage.JobKilled { cave.storage.JobKilled } else { cave.storage.JobExited },
+        .None => cave.storage.JobExited,
+    }
+}
+
+priv fn job_busy_retry_budget_left(timer: std.time.Timer) -> bool needs { std.sys.Clock } {
+    if timer.elapsed_ns() >= 5000000000u64 { return false }
+    std.time.sleep(std.time.nanos(200000))
+    true
+}
+
+priv fn insert_job_with_retry(mut db: bsqlite.Database, record: cave.storage.JobRecord) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let timer = std.time.Timer.start()
+    loop {
+        let attempt = try { cave.storage.insert_job_with_db(mut db, record)?; true }
+        match attempt {
+            .Ok(_) => return (),
+            .Err(e) => {
+                if e == bsqlite.Error.Busy && job_busy_retry_budget_left(timer) {
+                    continue
+                }
+                fail e
+            },
+        }
+    }
+}
+
+/// Settles a job row from a completion sidecar if the worker already finished
+/// before start_job committed its row.
+pub fn settle_job_from_result_with_db(mut db: bsqlite.Database, job_id: str, result_path: str) -> () needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    match recover_from_result(job_id, result_path) {
+        .Some(durable) => {
+            let state = job_settled_state(mut db, job_id)?
+            cave.storage.update_job_state_with_db(mut db, job_id, cave.storage.JobUpdate {
+                state,
+                ended_at: cave.storage.some_i64(durable.ended_at),
+                exit_code: opt_i64_field(durable.exit_code),
+                signal: opt_str_field(durable.signal),
+            })?
+            remove_job_identity(job_id)
+        },
+        .None => (),
+    }
+}
+
+priv fn settle_job_from_result_best_effort(mut db: bsqlite.Database, job_id: str, result_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    loop {
+        let attempt = try { settle_job_from_result_with_db(mut db, job_id, result_path)?; true }
+        match attempt {
+            .Ok(_) => return (),
+            .Err(e) => {
+                if e == bsqlite.Error.Busy && job_busy_retry_budget_left(timer) {
+                    continue
+                }
+                return ()
+            },
+        }
+    }
+}
+
+priv fn settle_job_completion_with_db(mut db: bsqlite.Database, job_id: str, ended_at: i64, exit_code: Option<i64>, signal: Option<str>) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = job_settled_state(mut db, job_id)?
+    cave.storage.update_job_state_with_db(mut db, job_id, cave.storage.JobUpdate {
+        state,
+        ended_at: cave.storage.some_i64(ended_at),
+        exit_code: opt_i64_field(exit_code),
+        signal: opt_str_field(signal),
+    })?
+}
+
+// settle_job_completion is the worker-side completion callback: it updates the
+// job row in the background process itself, preserving a killed outcome, and
+// removes the identity sidecar. It touches no database when none exists so
+// direct worker invocations stay side-effect free.
+pub fn settle_job_completion(job_id: str, ended_at: i64, exit_code: Option<i64>, signal: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let db_path = cave.storage.db_path()
+    let has_db = try {
+        std.sys.Fs.stat(db_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !has_db {
+        return
+    }
+    let opened: std.Result<bsqlite.Database, bsqlite.Error> = try {
+        std.Result<bsqlite.Database, bsqlite.Error>.Ok(cave.storage.open_db()?)
+    } catch {
+        e => std.Result<bsqlite.Database, bsqlite.Error>.Err(e),
+    }
+    match opened {
+        .Ok(db) => {
+            let timer = std.time.Timer.start()
+            let settled_ok = false
+            loop {
+                let attempt = try { settle_job_completion_with_db(mut db, job_id, ended_at, exit_code, signal)?; true }
+                match attempt {
+                    .Ok(_) => {
+                        settled_ok = true
+                        break
+                    },
+                    .Err(e) => {
+                        if e == bsqlite.Error.Busy && job_busy_retry_budget_left(timer) {
+                            continue
+                        }
+                        break
+                    },
+                }
+            }
+            bsqlite.Database.close(move db)
+            if settled_ok {
+                remove_job_identity(job_id)
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Returns the freshest view of a job. Rows still marked "running" from a
+/// previous server process are reconciled against pid liveness and the durable
+/// result or the log's exit marker, and the db is updated as a side effect.
+pub fn get_job_info_with_db(mut db: bsqlite.Database, job_id: str) -> Option<cave.storage.JobRecord> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { bsqlite.Error } {
+    let job = cave.storage.get_job_with_db(mut db, job_id)?
+    let mut_job = match job {
+        .Some(j) => j,
+        .None => return .None,
+    }
+    if mut_job.state != cave.storage.JobRunning {
+        return .Some(mut_job)
+    }
+    let result_path = result_path_for(job_id)
+    match recover_from_result(job_id, result_path) {
+        .Some(durable) => {
+            let ended_at = durable.ended_at
+            let _ = cave.storage.update_job_state_with_db(mut db, job_id, cave.storage.JobUpdate {
+                    state: cave.storage.JobExited,
+                    ended_at: cave.storage.some_i64(ended_at),
+                    exit_code: opt_i64_field(durable.exit_code),
+                    signal: opt_str_field(durable.signal),
+                }) ?? ()
+            remove_job_identity(job_id)
+            mut_job.state = cave.storage.JobExited
+            mut_job.exit_code = durable.exit_code
+            mut_job.signal = durable.signal
+            mut_job.ended_at = .Some(ended_at)
+            return .Some(mut_job)
+        },
+        .None => {},
+    }
+    if job_process_alive(job_id, mut_job.pid) {
+        return .Some(mut_job)
+    }
+    match recover_from_marker(mut_job.log_path) {
+        .Some(recovered) => {
+            let ended_at = now_ms()
+            let _ = cave.storage.update_job_state_with_db(mut db, job_id, cave.storage.JobUpdate {
+                    state: cave.storage.JobExited,
+                    ended_at: cave.storage.some_i64(ended_at),
+                    exit_code: cave.storage.some_i64(recovered.exit_code),
+                    signal: opt_str_field(recovered.signal),
+                }) ?? ()
+            remove_job_identity(job_id)
+            mut_job.state = cave.storage.JobExited
+            mut_job.exit_code = .Some(recovered.exit_code)
+            mut_job.signal = recovered.signal
+            mut_job.ended_at = .Some(ended_at)
+            return .Some(mut_job)
+        },
+        .None => {},
+    }
+    let ended_at = now_ms()
+    // Only state/endedAt are written; a recorded exit code and signal survive.
+    let _ = cave.storage.update_job_state_with_db(mut db, job_id, cave.storage.JobUpdate {
+            state: cave.storage.JobLost,
+            ended_at: cave.storage.some_i64(ended_at),
+        }) ?? ()
+    remove_job_identity(job_id)
+    // Return the stored row so the result matches the db exactly.
+    match cave.storage.get_job_with_db(mut db, job_id)? {
+        .Some(stored) => .Some(stored),
+        .None => {
+            mut_job.state = cave.storage.JobLost
+            .Some(mut_job)
+        },
+    }
+}
+
+/// Returns a session's jobs newest first, reconciled.
+pub fn list_session_jobs_with_db(mut db: bsqlite.Database, session_id: str) -> Vec<cave.storage.JobRecord> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { bsqlite.Error } {
+    let jobs = cave.storage.list_jobs_with_db(mut db, .Some(session_id.clone()))?
+    let out: Vec<cave.storage.JobRecord> = []
+    for job in jobs {
+        match get_job_info_with_db(mut db, job.job_id.clone())? {
+            .Some(info) => out.push(info),
+            .None => out.push(job.clone()),
+        }
+    }
+    out
+}
+
+/// Marks the job killed and signals its process group after validating
+/// ownership. On Linux it escalates to SIGKILL after the grace period only if
+/// the same birth identity still owns the PID.
+///
+/// Known difference from Go: the escalation runs inline instead of in a
+/// goroutine, so stop_job can block up to FORCE_KILL_GRACE_MS when the target
+/// ignores the requested signal. The identity recheck and grace are the same.
+pub fn stop_job_with_db(mut db: bsqlite.Database, job_id: str, signal: Option<str>) -> Option<cave.storage.JobRecord> needs { JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { bsqlite.Error } {
+    let requested = (signal ?? "SIGTERM").clone()
+    let job = match get_job_info_with_db(mut db, job_id)? {
+        .Some(j) => j,
+        .None => return .None,
+    }
+    if job.state != cave.storage.JobRunning {
+        return .Some(job)
+    }
+    if !can_signal_job_process(job_id, job.pid) {
+        return .Some(job)
+    }
+    let ended_at = now_ms()
+    let _ = cave.storage.update_job_state_with_db(mut db, job_id, cave.storage.JobUpdate {
+            state: cave.storage.JobKilled,
+            ended_at: cave.storage.some_i64(ended_at),
+            signal: cave.storage.some_str(requested),
+        }) ?? ()
+    kill_process_group(job.pid, requested)
+    spawn_force_kill_helper(job_id, job.pid, FORCE_KILL_GRACE_MS)
+
+    let returned_at = now_ms()
+    let result = job.clone()
+    result.state = cave.storage.JobKilled
+    result.signal = .Some(requested)
+    result.ended_at = .Some(returned_at)
+    .Some(result)
+}
+
+/// Waits up to wait_ms for the job to finish. Jobs started by this process
+/// settle through the completion sidecar; adopted jobs fall back to polling.
+pub fn wait_for_job_with_db(mut db: bsqlite.Database, job_id: str, wait_ms: i64) -> Option<cave.storage.JobRecord> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { bsqlite.Error } {
+    let deadline = now_ms() + std.num.max(0i64, wait_ms)
+    let mut_job = get_job_info_with_db(mut db, job_id)?
+    loop {
+        if !job_is_running(mut_job) { break }
+        let remaining = deadline - now_ms()
+        if remaining <= 0 { break }
+        sleep_ms(if remaining > ADOPTED_JOB_POLL_MS { ADOPTED_JOB_POLL_MS } else { remaining })
+        mut_job = get_job_info_with_db(mut db, job_id)?
+    }
+    mut_job
+}
+
+/// Deletes job rows and logs older than max_age_ms (default 24h). Running jobs
+/// are never pruned; orphan log files with no row are removed by mtime.
+pub fn prune_jobs_with_db(mut db: bsqlite.Database, max_age_ms: Option<i64>) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let max_age = max_age_ms ?? DEFAULT_MAX_AGE_MS
+    let cutoff = now_ms() - max_age
+    let removed: i64 = 0
+    let ended = cave.storage.list_jobs_ended_before_with_db(mut db, cutoff)?
+    for job in ended {
+        remove_if_exists(job.log_path)
+        remove_if_exists(result_path_for(job.job_id))
+        remove_if_exists(identity_path_for(job.job_id))
+        cave.storage.delete_job_with_db(mut db, job.job_id)?
+        removed += 1
+    }
+
+    let referenced = Set.new<str>()
+    let jobs = cave.storage.list_jobs_with_db(mut db, .None)?
+    for job in jobs {
+        referenced.insert(job.log_path.clone())
+        referenced.insert(result_path_for(job.job_id))
+        referenced.insert(identity_path_for(job.job_id))
+    }
+    let entries = try { std.sys.Fs.list(cave.storage.jobs_dir())? } catch { std.sys.IoError { .. } => return removed }
+    for entry in entries {
+        let name = entry.name
+        if !name.ends_with(".log") && !name.ends_with(".result.json") && !name.ends_with(".identity.json") {
+            continue
+        }
+        let path = cave.storage.filepath_join(cave.storage.jobs_dir(), name)
+        if referenced.contains(path) { continue }
+        let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
+        if timestamp_ms(stat.modified) < cutoff {
+            remove_if_exists(path)
+        }
+    }
+    removed
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// ---------------------------------------------------------------------------
+// Worker-independent helpers.
+
+// write_file_mode creates or truncates path with exactly mode, like Go's
+// os.WriteFile(path, data, mode).
+pub fn write_file_mode(path: str, bytes: Vec<u8>, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+// format_iso_millis renders Go's "2006-01-02T15:04:05.000Z".
+pub fn format_iso_millis(t: std.time.Timestamp) -> str {
+    let dt = std.time.utc(t)
+    let out = ""
+    push_pad(mut out, dt.date.year.to_i64().to_u64(), 4u64)
+    out.push("-")
+    push_pad(mut out, dt.date.month.to_u64(), 2u64)
+    out.push("-")
+    push_pad(mut out, dt.date.day.to_u64(), 2u64)
+    out.push("T")
+    push_pad(mut out, dt.time.hour.to_u64(), 2u64)
+    out.push(":")
+    push_pad(mut out, dt.time.minute.to_u64(), 2u64)
+    out.push(":")
+    push_pad(mut out, dt.time.second.to_u64(), 2u64)
+    out.push(".")
+    push_pad(mut out, dt.time.nano.to_u64() / 1000000u64, 3u64)
+    out.push("Z")
+    out
+}
+
+priv fn push_pad(mut out: str, value: u64, width: u64) {
+    std.text.push_u64_pad_start(mut out, value, width, std.text.Char(48u32))
+}
+
+/// Pids of durable workers this process started, so reaping never collects a
+/// child another waiter owns.
+pub struct JobPidState {
+    pub pids: Vec<i32> = [],
+}
+
+/// The shareable registry of worker pids owned by this process.
+pub shareable service JobPids {
+    fn register(pid: i32)
+    fn reap()
+}
+
+// reap_pids waits (WNOHANG) on exactly the given pids and returns the ones
+// still running. It never calls wait(-1): that would steal the exit status of
+// any child, including one the process runner is waiting on in another task.
+// WNOHANG == 1 on Linux and macOS.
+pub fn reap_pids(mut pids: Vec<i32>) -> Vec<i32> needs { std.sys.ProcSys } {
+    let keep: Vec<i32> = []
+    for i in 0..pids.len() {
+        let pid = pids[i]
+        let status = std.sys.SpawnStatus { value: 0i32 }
+        let outcome = try { std.Result<i32, std.os.Errno>.Ok(std.sys.ProcSys.wait(pid, mut status, 1i32)?) } catch {
+            std.os.Errno { .. } => std.Result<i32, std.os.Errno>.Err(std.os.Errno { code: 0 }),
+        }
+        match outcome {
+            .Ok(reaped) => {
+                if reaped == 0 { keep.push(pid) }
+            },
+            // ECHILD: someone else already collected it; forget the pid.
+            .Err(_) => (),
+        }
+    }
+    keep
+}
+
+pub layer JobPids.Live: JobPids needs { std.sys.ProcSys } {
+    let cell: std.sync.Shared<std.sync.Mutex<JobPidState>> =
+        std.sync.Shared.new_mutex<JobPidState>(JobPidState {});
+    fn register(pid: i32) {
+        if pid <= 0 { return }
+        std.sync.Shared.with_mutex<JobPidState, ()>(cell, |mut st: JobPidState| {
+            st.pids.push(pid)
+        })
+    }
+    fn reap() {
+        std.sync.Shared.with_mutex<JobPidState, ()>(cell, |mut st: JobPidState| {
+            let taken = std.mem.replace(mut st.pids, Vec.new<i32>())
+            let keep = reap_pids(mut taken)
+            for pid in keep {
+                st.pids.push(pid)
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Completion sidecars and the legacy exit marker.
+
+/// Reads and validates the worker's structured completion sidecar.
+pub fn recover_from_result(job_id: str, result_path: str) -> Option<DurableJobResult> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(result_path)? } catch { std.sys.IoError { .. } => return .None }
+    let parsed = std.json.Value.parse_bytes(data) ?? std.json.Value.Null
+    if !parsed.is_object() { return .None }
+    if json_is_null(parsed.get_view("version")) { return .None }
+    let version = match json_number_field(parsed, "version") { .Some(v) => v, .None => return .None }
+    if version != 1.0 { return .None }
+    let parsed_job = match parsed.get_view("jobId") {
+        .Some(v) => match v.as_str() { .Some(s) => s, .None => return .None },
+        .None => return .None,
+    }
+    if parsed_job != job_id { return .None }
+    let ended_at = match json_number_field(parsed, "endedAt") { .Some(v) => v, .None => return .None }
+    let exit_raw = match parsed.get_view("exitCode") { .Some(v) => v, .None => return .None }
+    let exit_code: Option<i64> = if exit_raw.is_null() {
+        .None
+    } else {
+        match json_number_field(parsed, "exitCode") {
+            .Some(v) => .Some(cave.storage.go_f64_to_i64(v)),
+            .None => return .None,
+        }
+    }
+    let signal_raw = match parsed.get_view("signal") { .Some(v) => v, .None => return .None }
+    let signal: Option<str> = if signal_raw.is_null() {
+        .None
+    } else {
+        match signal_raw.as_str() { .Some(s) => .Some(s.clone()), .None => return .None }
+    }
+    .Some(DurableJobResult {
+        version: 1,
+        job_id: job_id.clone(),
+        ended_at: cave.storage.go_f64_to_i64(ended_at),
+        exit_code: exit_code,
+        signal: signal,
+    })
+}
+
+priv fn json_is_null(raw: Option<view std.json.Value>) -> bool {
+    match raw {
+        .Some(v) => v.is_null(),
+        .None => true,
+    }
+}
+
+priv fn json_number_field(obj: view std.json.Value, key: str) -> Option<f64> {
+    match obj.get_view(key) {
+        .Some(v) => {
+            if v.is_null() || !v.is_number() { .None } else { v.as_f64() }
+        },
+        .None => .None,
+    }
+}
+
+/// Encodes a completion sidecar exactly like Go's json.Encoder with HTML
+/// escaping off, plus its trailing newline.
+pub fn durable_result_json(result: DurableJobResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":")
+    push_i64(mut out, result.version)
+    out.push_str(",\"jobId\":")
+    json_quote_into(mut out, result.job_id)
+    out.push_str(",\"endedAt\":")
+    push_i64(mut out, result.ended_at)
+    out.push_str(",\"exitCode\":")
+    match result.exit_code {
+        .Some(code) => push_i64(mut out, code),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"signal\":")
+    match result.signal {
+        .Some(sig) => json_quote_into(mut out, sig),
+        .None => out.push_str("null"),
+    }
+    out.push_str("}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// json_quote_into is JSON.stringify for a UTF-8 string (no HTML escaping).
+pub fn json_quote_into(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(job_hex_digit(b / 16u8))
+            out.push_byte(job_hex_digit(b % 16u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+pub fn push_i64(mut out: std.bytes.Bytes, v: i64) {
+    let text = ""
+    std.text.push_i64(mut text, v)
+    out.push_str(text)
+}
+
+/// Reads the legacy exit marker from the tail of a log; retained for jobs
+/// launched by older versions.
+pub fn recover_from_marker(log_path: str) -> Option<RecoveredMarker> needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(log_path)? } catch { std.sys.IoError { .. } => return .None }
+    let size = stat.len.to_i64()
+    let start = if size - 256i64 < 0 { 0 } else { size - 256i64 }
+    let fd = try { std.sys.Fs.open(log_path, .Read)? } catch { std.sys.IoError { .. } => return .None }
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    let read = try { std.sys.Fs.read_at(fd, start.to_u64(), 256u64, mut buf)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    parse_exit_marker(std.text.from_utf8_lossy(buf.view_of()[0..read]))
+}
+
+/// Parses the exit marker with the same semantics as the Go regex
+/// `\[cave-job exit=(-?\d+)(?: signal=(\w+))?\]\s*$` on jsre (JavaScript `\s`
+/// and `\w` classes, leftmost match anchored at the end).
+pub fn parse_exit_marker(text: str) -> Option<RecoveredMarker> {
+    let bytes: [u8] = text
+    let prefix: [u8] = "[cave-job exit="
+    let at: u64 = 0
+    while at < bytes.len() {
+        let found = std.bytes.find(bytes, at, bytes.len(), prefix)
+        if found >= bytes.len() { return .None }
+        let after = found + prefix.len()
+        if after >= bytes.len() { return .None }
+        let mut_i = after
+        let negative = bytes[mut_i] == 45u8
+        if negative { mut_i += 1u64 }
+        let digits_start = mut_i
+        while mut_i < bytes.len() && bytes[mut_i] >= 48u8 && bytes[mut_i] <= 57u8 { mut_i += 1u64 }
+        if mut_i == digits_start {
+            at = found + 1u64
+            continue
+        }
+        let digits_end = mut_i
+        let mut_signal: Option<str> = .None
+        if mut_i + 8u64 <= bytes.len() && text[mut_i..mut_i + 8u64] == " signal=" {
+            mut_i += 8u64
+            let sig_start = mut_i
+            while mut_i < bytes.len() && is_word_byte(bytes[mut_i]) { mut_i += 1u64 }
+            if mut_i == sig_start {
+                at = found + 1u64
+                continue
+            }
+            mut_signal = .Some(text[sig_start..mut_i].clone())
+        }
+        if mut_i >= bytes.len() || bytes[mut_i] != 93u8 {
+            at = found + 1u64
+            continue
+        }
+        mut_i += 1u64
+        let ws_at = mut_i
+        let ws_only = true
+        while ws_at < text.len() {
+            let dec = std.text.decode_char(text, ws_at)
+            if !cave.jsre.is_space(dec.c) {
+                ws_only = false
+                break
+            }
+            ws_at += dec.len
+        }
+        if !ws_only {
+            at = found + 1u64
+            continue
+        }
+        let digits = text[digits_start..digits_end]
+        let magnitude = match parse_digits_i64(digits) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let code = if negative { -magnitude } else { magnitude }
+        return .Some(RecoveredMarker { exit_code: code, signal: mut_signal })
+    }
+    .None
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+// parse_digits_i64 is strconv.ParseInt's overflow behaviour: None on overflow.
+priv fn parse_digits_i64(digits: str) -> Option<i64> {
+    let value: i64 = 0
+    let bytes: [u8] = digits
+    for i in 0..bytes.len() {
+        let d = (bytes[i] - 48u8).to_i64()
+        if value > (9223372036854775807i64 - d) / 10i64 { return .None }
+        value = value * 10i64 + d
+    }
+    .Some(value)
+}
+
+
+// ---------------------------------------------------------------------------
+// Liveness helpers.
+
+/// Escalates a stuck Linux job to SIGKILL after grace_ms, revalidating the same
+/// birth identity immediately before signalling. The wait runs in a detached
+/// `/bin/sh` helper (the way __job-worker is detached), so the caller returns at
+/// once. Non-Linux and unverified/gone processes are skipped by the recheck.
+///
+/// Helper argv, for main: `/bin/sh -c <script>` where the script sleeps the
+/// grace, reads startTime from the identity sidecar, compares it with field 22
+/// of /proc/<pid>/stat and runs `kill -KILL -<pid>` only when they match.
+pub fn spawn_force_kill_helper(job_id: str, pid: i64, grace_ms: i64) needs { JobPids, std.sys.Fs, std.sys.Env, std.sys.ProcSys } {
+    if pid <= 0 || !process_identity_supported() { return }
+    let identity = identity_path_for(job_id)
+    let script = force_kill_script(identity, pid, grace_ms)
+    let log_fd = try { std.sys.Fs.open("/dev/null", .WriteOnly)? } catch { std.sys.IoError { .. } => return }
+    let raw_fd = std.os.into_raw(move log_fd)
+    let handle = start_background_command(background_context(), script, StartBackgroundOptions {
+        shell: "/bin/sh",
+        log_fd: raw_fd.to_i64(),
+    })
+    let parent_copy = std.os.from_raw(raw_fd)
+    std.sys.Fs.close_quiet(move parent_copy)
+    JobPids.register(handle.pid.to_i32())
+}
+
+priv fn shell_single_quote(s: str) -> str {
+    let out = "'"
+    let bytes: [u8] = s
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 39u8 {
+            out.push(s[start..i])
+            out.push("'\\''")
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..])
+    out.push("'")
+    out
+}
+
+priv fn force_kill_script(identity_path: str, pid: i64, grace_ms: i64) -> str {
+    let seconds = grace_ms / 1000i64
+    let millis = grace_ms % 1000i64
+    let fraction = ""
+    if millis < 10i64 {
+        fraction.push("00")
+    } else if millis < 100i64 {
+        fraction.push("0")
+    }
+    fraction.push("${millis}")
+    let quoted_id = shell_single_quote(identity_path)
+    let script = "sleep ${seconds}.${fraction}\n"
+    script.push("id=${quoted_id}\n")
+    script.push("want=$(sed -n 's/.*\"startTime\":\"\\([0-9][0-9]*\\)\".*/\\1/p' \"$$id\" 2>/dev/null)\n")
+    script.push("cur=$(sed 's/^.*) //' /proc/${pid}/stat 2>/dev/null | awk '{print $20}')\n")
+    script.push("if [ -n \"$$want\" ] && [ \"$$want\" = \"$$cur\" ]; then kill -KILL -${pid} 2>/dev/null; fi\n")
+    script.push("rm -f \"$$id\" 2>/dev/null\n")
+    script
+}
+
+priv fn job_is_running(job: Option<cave.storage.JobRecord>) -> bool {
+    match job {
+        .Some(j) => j.state == cave.storage.JobRunning,
+        .None => false,
+    }
+}
+
+/// Sleeps ms milliseconds.
+pub fn sleep_ms(ms: i64) needs { std.sys.Clock } {
+    if ms <= 0 { return }
+    std.time.sleep(std.time.millis(ms))
+}
+
+// ---------------------------------------------------------------------------
+// Bounded file reads.
+
+/// Reads a bounded, UTF-8-boundary-safe byte range starting at cursor. A
+/// missing or unreadable file yields an empty chunk.
+pub fn read_file_chunk(path: str, cursor: i64, max_bytes: i64) -> FileByteChunk needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return empty_chunk(cursor),
+    }
+    let chunk = try { read_file_chunk_at_size(path, cursor, max_bytes, stat.len.to_i64())? } catch {
+        std.sys.IoError { .. } => return empty_chunk(cursor),
+    }
+    chunk
+}
+
+priv fn empty_chunk(cursor: i64) -> FileByteChunk {
+    FileByteChunk {
+        text: "",
+        requested_cursor: cursor,
+        start_cursor: 0,
+        next_cursor: 0,
+        file_size: 0,
+        truncated: false,
+        cursor_reset: cursor > 0,
+    }
+}
+
+/// Reads at most the last max_bytes of a file as UTF-8 text.
+pub fn tail_file_bytes(path: str, max_bytes: i64) -> str needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return "" }
+    let size = stat.len.to_i64()
+    let start = if size - max_bytes < 0 { 0 } else { size - max_bytes }
+    let chunk = try { read_file_chunk_at_size(path, start, max_bytes, size)? } catch { std.sys.IoError { .. } => return "" }
+    chunk.text
+}
+
+/// Returns a file's size, or 0 when it is unreadable.
+pub fn file_byte_size(path: str) -> i64 needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return 0 }
+    stat.len.to_i64()
+}
+
+/// port of jobs.ts:readFileChunkAtSize.
+pub fn read_file_chunk_at_size(path: str, requested_cursor: i64, max_bytes: i64, file_size: i64) -> FileByteChunk needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cursor_reset = requested_cursor > file_size
+    let mut_cursor = requested_cursor
+    if cursor_reset || mut_cursor < 0 { mut_cursor = 0 }
+    let mut_length = max_bytes
+    if mut_length < 0 { mut_length = 0 }
+    if mut_length > file_size - mut_cursor { mut_length = file_size - mut_cursor }
+    if mut_length == 0 {
+        return FileByteChunk {
+            text: "",
+            requested_cursor: requested_cursor,
+            start_cursor: mut_cursor,
+            next_cursor: mut_cursor,
+            file_size: file_size,
+            truncated: mut_cursor < file_size,
+            cursor_reset: cursor_reset,
+        }
+    }
+
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(mut_length.to_u64())
+    let bytes_read = std.sys.Fs.read_at(fd, mut_cursor.to_u64(), mut_length.to_u64(), mut buf)?
+    let data = buf.view_of()[0..bytes_read]
+
+    let begin: u64 = 0
+    while begin < bytes_read && (data[begin] & 0xc0u8) == 0x80u8 {
+        begin += 1u64
+    }
+    let end: u64 = bytes_read
+    if end > begin {
+        let lead = end - 1u64
+        while lead >= begin && (data[lead] & 0xc0u8) == 0x80u8 {
+            if lead == 0u64 { break }
+            lead -= 1u64
+        }
+        if lead >= begin && end - lead < utf8_sequence_length(data[lead]).to_u64() {
+            end = lead
+        }
+    }
+    let start_cursor = mut_cursor + begin.to_i64()
+    let next_cursor = mut_cursor + end.to_i64()
+    FileByteChunk {
+        raw: data[begin..end].to_vec(),
+        text: std.text.from_utf8_lossy(data[begin..end]),
+        requested_cursor: requested_cursor,
+        start_cursor: start_cursor,
+        next_cursor: next_cursor,
+        file_size: file_size,
+        truncated: next_cursor < file_size,
+        cursor_reset: cursor_reset,
+    }
+}
+
+priv fn utf8_sequence_length(first: u8) -> i64 {
+    if (first & 0x80u8) == 0u8 { return 1 }
+    if (first & 0xe0u8) == 0xc0u8 { return 2 }
+    if (first & 0xf0u8) == 0xe0u8 { return 3 }
+    if (first & 0xf8u8) == 0xf0u8 { return 4 }
+    1
+}

@@ -1,0 +1,79 @@
+namespace serverpool
+
+pub fn main() -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    cave.mcp.JobTaskHost,
+    cave.mcp.ToolDispatch,
+    cave.runtime.CancelState,
+    cave.runtime.ProgressState,
+    cave.runtime.FileMutation,
+    cave.web.WebRx,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.server.CallMetrics,
+    cave.server.JobPiggybackTracker,
+    cave.server.StatsWriter,
+    cave.server.Housekeeper,
+    cave.statusline.EmitterState,
+    cave.storage.StorageState,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.mcp.PingResponder,
+} {
+    provide {
+        cave.runtime.Posix,
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Env.Snapshot,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        cave.runtime.CancelState.Live,
+        cave.runtime.ProgressState.Live,
+        cave.runtime.FileMutation.Live,
+        cave.web.WebRx.Live,
+        cave.compression.State.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.server.CallMetrics.Live,
+        cave.mcp.PingResponder.None,
+        cave.server.JobPiggybackTracker.Live,
+        cave.statusline.EmitterState.Live,
+        cave.storage.StorageState.Live,
+        cave.runtime.JobPids.Live,
+        cave.runtime.ToolErrorsState.Live,
+        cave.tools.bashstatus.Regexes.Live,
+        cave.daemon.DaemonClients.Live,
+    } {
+        let argv = std.os.args()
+        if argv.len() > 0u64 && argv[0] == "__bgrep" { return bgrep.hidden_main() }
+        if argv.len() > 0u64 && argv[0] == "__bfd" { return bfd.hidden_main() }
+        let env_snapshot = std.sys.Env.snapshot()
+        return provide {
+            cave.server.DeliveryEnv.Fixed(env_snapshot.clone()),
+            cave.mcp.ToolDispatch.Probe(env_snapshot.clone()),
+            cave.mcp.JobTaskHost.Live,
+            cave.server.StatsWriter.Live,
+            cave.server.Housekeeper.Live,
+            std.sys.Signals.Live,
+            std.sys.Poll.Live,
+            cave.mcp.PingResponder.Probe,
+        } {
+            cave.serverpool_probe.serverpool_probe_run()
+        }
+    }
+}

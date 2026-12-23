@@ -1,0 +1,609 @@
+namespace cave.storage
+
+@overflow(wrap)
+priv fn add_i64_wrap(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+// Bounded retry budget matching Go's busy_timeout(5000) for bsqlite's immediate
+// SQLITE_BUSY returns (deferred BEGIN upgrades and WAL write locks can bypass the
+// engine busy handler). 200us sleeps avoid 5ms-sleep lock starvation.
+priv fn busy_retry_budget_left(timer: std.time.Timer) -> bool needs { std.sys.Clock } {
+    if timer.elapsed_ns() >= 5000000000u64 { return false }
+    std.time.sleep(std.time.nanos(200000))
+    true
+}
+
+priv fn opt_i64_val(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(x) => bsqlite.OwnedVal.Int(x),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn opt_str_val(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(s) => bsqlite.OwnedVal.Text(std.bytes.of_str(s)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv struct SessionRow {
+    pid: i64,
+    session_start: i64,
+    updated_at: i64,
+    ended_at: Option<i64>,
+    cache_hits: i64,
+    cache_misses: i64,
+    files_tracked: i64,
+    total_calls: i64,
+    raw_chars: i64,
+    compressed_chars: i64,
+    compression_saved_chars: i64,
+    dedup_saved_chars: i64,
+    saved_chars: i64,
+    rtk_rewrites: i64,
+    rtk_already_wrapped: i64,
+    rtk_passthrough: i64,
+    total_bounces: i64,
+    total_wasted_chars: i64,
+    budgets_json: str,
+}
+
+priv fn scan_session_row(r: bsqlite.RowSet, i: u64) -> SessionRow fails { bsqlite.Error } {
+    SessionRow {
+        pid: row_i64(r, i, 0u64)?,
+        session_start: row_i64(r, i, 1u64)?,
+        updated_at: row_i64(r, i, 2u64)?,
+        ended_at: row_opt_i64(r, i, 3u64)?,
+        cache_hits: row_i64(r, i, 4u64)?,
+        cache_misses: row_i64(r, i, 5u64)?,
+        files_tracked: row_i64(r, i, 6u64)?,
+        total_calls: row_i64(r, i, 7u64)?,
+        raw_chars: row_i64(r, i, 8u64)?,
+        compressed_chars: row_i64(r, i, 9u64)?,
+        compression_saved_chars: row_i64(r, i, 10u64)?,
+        dedup_saved_chars: row_i64(r, i, 11u64)?,
+        saved_chars: row_i64(r, i, 12u64)?,
+        rtk_rewrites: row_i64(r, i, 13u64)?,
+        rtk_already_wrapped: row_i64(r, i, 14u64)?,
+        rtk_passthrough: row_i64(r, i, 15u64)?,
+        total_bounces: row_i64(r, i, 16u64)?,
+        total_wasted_chars: row_i64(r, i, 17u64)?,
+        budgets_json: row_str(r, i, 18u64)?,
+    }
+}
+
+pub fn upsert_session_with_db(mut db: bsqlite.Database, stats: PersistedStats, ended_at: Option<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: [bsqlite.OwnedVal] = [
+        .Int(stats.pid),
+        .Int(stats.session_start),
+        .Int(stats.updated_at),
+        opt_i64_val(ended_at),
+        .Int(stats.cache.hits),
+        .Int(stats.cache.misses),
+        .Int(stats.cache.files_tracked),
+        .Int(stats.savings.total_calls),
+        .Int(stats.savings.raw_chars),
+        .Int(stats.savings.compressed_chars),
+        .Int(stats.savings.compression_saved_chars),
+        .Int(stats.savings.dedup_saved_chars),
+        .Int(stats.savings.saved_chars),
+        .Int(stats.rtk.rewrites),
+        .Int(stats.rtk.already_wrapped),
+        .Int(stats.rtk.passthrough),
+        .Int(stats.bounces.total_bounces),
+        .Int(stats.bounces.total_wasted_chars),
+        .Text(std.bytes.of_str(marshal_budgets(stats.budgets))),
+    ]
+    let _ = db.exec_params(r#"
+    INSERT INTO sessions (
+      pid, session_start, updated_at, ended_at,
+      cache_hits, cache_misses, files_tracked,
+      total_calls, raw_chars, compressed_chars, compression_saved_chars,
+      dedup_saved_chars, saved_chars,
+      rtk_rewrites, rtk_already_wrapped, rtk_passthrough,
+      total_bounces, total_wasted_chars, budgets_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(pid) DO UPDATE SET
+      session_start = excluded.session_start,
+      updated_at = excluded.updated_at,
+      ended_at = COALESCE(sessions.ended_at, excluded.ended_at),
+      cache_hits = excluded.cache_hits,
+      cache_misses = excluded.cache_misses,
+      files_tracked = excluded.files_tracked,
+      total_calls = excluded.total_calls,
+      raw_chars = excluded.raw_chars,
+      compressed_chars = excluded.compressed_chars,
+      compression_saved_chars = excluded.compression_saved_chars,
+      dedup_saved_chars = excluded.dedup_saved_chars,
+      saved_chars = excluded.saved_chars,
+      rtk_rewrites = excluded.rtk_rewrites,
+      rtk_already_wrapped = excluded.rtk_already_wrapped,
+      rtk_passthrough = excluded.rtk_passthrough,
+      total_bounces = excluded.total_bounces,
+      total_wasted_chars = excluded.total_wasted_chars,
+      budgets_json = excluded.budgets_json
+  "#, params)?
+
+    let _ = db.exec_params("DELETE FROM tool_stats WHERE pid = ?", [.Int(stats.pid)])?
+    for name in stats.savings.by_tool.keys_view() {
+        let .Some(tool) = stats.savings.by_tool.get_view(name) else { continue }
+        let _ = db.exec_params(
+            "INSERT INTO tool_stats (pid, tool_name, calls, raw_chars, compressed_chars, saved_chars) VALUES (?, ?, ?, ?, ?, ?)",
+            [.Int(stats.pid), .Text(std.bytes.of_str(name)), .Int(tool.calls), .Int(tool.raw_chars), .Int(tool.compressed_chars), .Int(tool.saved_chars)],
+        )?
+    }
+
+    let _ = db.exec_params("DELETE FROM bounce_stats WHERE pid = ?", [.Int(stats.pid)])?
+    for ext in stats.bounces.by_extension.keys_view() {
+        let .Some(bounce) = stats.bounces.by_extension.get_view(ext) else { continue }
+        let _ = db.exec_params(
+            "INSERT INTO bounce_stats (pid, extension, total_reads, bounces, wasted_chars) VALUES (?, ?, ?, ?, ?)",
+            [.Int(stats.pid), .Text(std.bytes.of_str(ext)), .Int(bounce.total_reads), .Int(bounce.bounces), .Int(bounce.wasted_chars)],
+        )?
+    }
+}
+
+/// UpsertSessionStats on the shared DB (transactional).
+pub fn upsert_session_stats(stats: PersistedStats) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let timer = std.time.Timer.start()
+    loop {
+        let attempt = try {
+            let _ = db.transaction(|mut tx: bsqlite.Database| -> bool {
+                upsert_session_with_db(mut tx, stats, .None)?
+                true
+            })?
+            true
+        }
+        match attempt {
+            .Ok(_) => break,
+            .Err(e) => {
+                if e == bsqlite.Error.Busy && busy_retry_budget_left(timer) { continue }
+                fail e
+            }
+        }
+    }
+}
+
+pub fn list_session_stats_with_db(mut db: bsqlite.Database, include_ended: bool) -> Vec<SessionStatsRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let query = if include_ended {
+        "SELECT ${SESSION_COLUMNS} FROM sessions ORDER BY updated_at DESC, pid ASC"
+    } else {
+        "SELECT ${SESSION_COLUMNS} FROM sessions WHERE ended_at IS NULL ORDER BY updated_at DESC, pid ASC"
+    }
+    let srows = db.query_params(query, [])?
+    let rows: Vec<SessionRow> = []
+    for i in 0..srows.len() {
+        rows.push(scan_session_row(srows, i)?)
+    }
+
+    // Bulk-fetch child tables and group by pid in O(rows) via map buckets,
+    // never a per-session scan of all child rows.
+    let tool_rows = db.query_params("SELECT pid, tool_name, calls, raw_chars, compressed_chars, saved_chars FROM tool_stats", [])?
+    let tools_by_pid = Map.new<i64, Vec<(str, ToolSavings)>>()
+    for i in 0..tool_rows.len() {
+        let pid = row_i64(tool_rows, i, 0u64)?
+        let name = row_str(tool_rows, i, 1u64)?
+        let tool = ToolSavings {
+            calls: row_i64(tool_rows, i, 2u64)?,
+            raw_chars: row_i64(tool_rows, i, 3u64)?,
+            compressed_chars: row_i64(tool_rows, i, 4u64)?,
+            saved_chars: row_i64(tool_rows, i, 5u64)?,
+        }
+        tools_by_pid.push_entry(pid, (name, tool))
+    }
+
+    let bounce_rows = db.query_params("SELECT pid, extension, total_reads, bounces, wasted_chars FROM bounce_stats", [])?
+    let bounces_by_pid = Map.new<i64, Vec<(str, BounceStats)>>()
+    for i in 0..bounce_rows.len() {
+        let pid = row_i64(bounce_rows, i, 0u64)?
+        let ext = row_str(bounce_rows, i, 1u64)?
+        let bounce = BounceStats {
+            total_reads: row_i64(bounce_rows, i, 2u64)?,
+            bounces: row_i64(bounce_rows, i, 3u64)?,
+            wasted_chars: row_i64(bounce_rows, i, 4u64)?,
+        }
+        bounces_by_pid.push_entry(pid, (ext, bounce))
+    }
+
+    let result: Vec<SessionStatsRow> = []
+    for row in rows {
+        let by_tool = Map.new<str, ToolSavings>()
+        if tools_by_pid.get_view(row.pid) is .Some(tools) {
+            for t in tools.view_of() {
+                by_tool.insert(t.0.clone(), t.1)
+            }
+        }
+        let by_ext = Map.new<str, BounceStats>()
+        if bounces_by_pid.get_view(row.pid) is .Some(bounces) {
+            for b in bounces.view_of() {
+                by_ext.insert(b.0.clone(), b.1)
+            }
+        }
+        let hits = row.cache_hits
+        let misses = row.cache_misses
+        let cache_sum = add_i64_wrap(hits, misses)
+        let hit_rate = if cache_sum > 0 { hits.to_f64() / cache_sum.to_f64() } else { 0.0 }
+        let estimated = go_f64_to_i64(std.f64.round(row.saved_chars.to_f64() / 4.0))
+        let persisted = PersistedStats {
+            pid: row.pid,
+            session_start: row.session_start,
+            updated_at: row.updated_at,
+            cache: CacheStats {
+                hits: hits,
+                misses: misses,
+                total: cache_sum,
+                hit_rate: hit_rate,
+                files_tracked: row.files_tracked,
+            },
+            savings: SavingsStats {
+                total_calls: row.total_calls,
+                raw_chars: row.raw_chars,
+                compressed_chars: row.compressed_chars,
+                compression_saved_chars: row.compression_saved_chars,
+                dedup_saved_chars: row.dedup_saved_chars,
+                saved_chars: row.saved_chars,
+                estimated_tokens_saved: estimated,
+                by_tool: by_tool,
+            },
+            rtk: RtkStats {
+                rewrites: row.rtk_rewrites,
+                already_wrapped: row.rtk_already_wrapped,
+                passthrough: row.rtk_passthrough,
+            },
+            budgets: parse_budgets(row.budgets_json),
+            bounces: BounceSummary {
+                total_bounces: row.total_bounces,
+                total_wasted_chars: row.total_wasted_chars,
+                by_extension: by_ext,
+            },
+        }
+        result.push(SessionStatsRow { stats: persisted, ended_at: row.ended_at })
+    }
+    result
+}
+
+/// ListSessionStats(includeEnded) on the shared DB.
+pub fn list_session_stats(include_ended: bool) -> Vec<SessionStatsRow> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    list_session_stats_with_db(mut db, include_ended)?
+}
+
+pub fn mark_session_ended_at(mut db: bsqlite.Database, pid: i64, ended_at: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changes = db.exec_params("UPDATE sessions SET ended_at = ? WHERE pid = ? AND ended_at IS NULL", [.Int(ended_at), .Int(pid)])?
+    changes > 0
+}
+
+/// MarkSessionEnded on the shared DB; ended_at_millis .None uses current Unix ms
+/// (Go's variadic default), .Some(ms) uses ms (Go's first variadic element).
+pub fn mark_session_ended(pid: i64, ended_at_millis: Option<i64>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let ts = match ended_at_millis {
+        .Some(t) => t,
+        .None => std.time.wall_ns() / 1000000,
+    }
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let timer = std.time.Timer.start()
+    loop {
+        let attempt = try { mark_session_ended_at(mut db, pid, ts)? }
+        match attempt {
+            .Ok(v) => break v,
+            .Err(e) => {
+                if e == bsqlite.Error.Busy && busy_retry_budget_left(timer) { continue }
+                fail e
+            }
+        }
+    }
+}
+
+pub fn get_lifetime_stats_with_db(mut db: bsqlite.Database) -> LifetimeStats needs { std.sys.Fs } fails { bsqlite.Error } {
+    let total = LifetimeStats {}
+    let b = db.query_params("SELECT ${LIFETIME_COLUMNS} FROM lifetime_baseline WHERE id = 1", [])?
+    if b.len() > 0u64 {
+        total = LifetimeStats {
+            banked_sessions: row_i64(b, 0u64, 0u64)?,
+            calls: row_i64(b, 0u64, 1u64)?,
+            raw_chars: row_i64(b, 0u64, 2u64)?,
+            compressed_chars: row_i64(b, 0u64, 3u64)?,
+            compression_saved_chars: row_i64(b, 0u64, 4u64)?,
+            dedup_saved_chars: row_i64(b, 0u64, 5u64)?,
+            saved_chars: row_i64(b, 0u64, 6u64)?,
+            hits: row_i64(b, 0u64, 7u64)?,
+            misses: row_i64(b, 0u64, 8u64)?,
+            rtk_rewrites: row_i64(b, 0u64, 9u64)?,
+            rtk_already_wrapped: row_i64(b, 0u64, 10u64)?,
+            rtk_passthrough: row_i64(b, 0u64, 11u64)?,
+            updated_at: row_i64(b, 0u64, 12u64)?,
+            total_bounces: row_i64(b, 0u64, 13u64)?,
+            total_wasted_chars: row_i64(b, 0u64, 14u64)?,
+        }
+    }
+    let rows = db.query_params("SELECT ${SESSION_COLUMNS} FROM sessions WHERE ended_at IS NOT NULL", [])?
+    for i in 0..rows.len() {
+        let row = scan_session_row(rows, i)?
+        total.banked_sessions = add_i64_wrap(total.banked_sessions, 1)
+        total.calls = add_i64_wrap(total.calls, row.total_calls)
+        total.raw_chars = add_i64_wrap(total.raw_chars, row.raw_chars)
+        total.compressed_chars = add_i64_wrap(total.compressed_chars, row.compressed_chars)
+        total.compression_saved_chars = add_i64_wrap(total.compression_saved_chars, row.compression_saved_chars)
+        total.dedup_saved_chars = add_i64_wrap(total.dedup_saved_chars, row.dedup_saved_chars)
+        total.saved_chars = add_i64_wrap(total.saved_chars, row.saved_chars)
+        total.hits = add_i64_wrap(total.hits, row.cache_hits)
+        total.misses = add_i64_wrap(total.misses, row.cache_misses)
+        total.rtk_rewrites = add_i64_wrap(total.rtk_rewrites, row.rtk_rewrites)
+        total.rtk_already_wrapped = add_i64_wrap(total.rtk_already_wrapped, row.rtk_already_wrapped)
+        total.rtk_passthrough = add_i64_wrap(total.rtk_passthrough, row.rtk_passthrough)
+        total.total_bounces = add_i64_wrap(total.total_bounces, row.total_bounces)
+        total.total_wasted_chars = add_i64_wrap(total.total_wasted_chars, row.total_wasted_chars)
+        if row.updated_at > total.updated_at { total.updated_at = row.updated_at }
+    }
+    total
+}
+
+pub fn get_lifetime_stats() -> LifetimeStats needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    get_lifetime_stats_with_db(mut db)?
+}
+
+pub fn register_read_path_at(mut db: bsqlite.Database, path: str, hash: Option<str>, at_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT INTO read_registry (path, hash, last_read_at) VALUES (?, ?, ?) ON CONFLICT(path) DO UPDATE SET hash = COALESCE(excluded.hash, read_registry.hash), last_read_at = excluded.last_read_at",
+        [.Text(std.bytes.of_str(path)), opt_str_val(hash), .Int(at_ms)],
+    )?
+}
+
+/// Deterministic-timestamp variant of RegisterReadPath on the shared DB.
+pub fn register_read_path_at_ms(path: str, hash: Option<str>, at_ms: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    register_read_path_at(mut db, path, hash, at_ms)?
+}
+
+/// RegisterReadPath (advisory): records read path on shared DB and swallows all errors.
+pub fn register_read_path(path: str, hash: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let maybe = try {
+        let db = open_db()?
+        defer bsqlite.Database.close(move db)
+        let at_ms = std.time.wall_ns() / 1000000
+        register_read_path_at(mut db, path, hash, at_ms)?
+        true
+    }
+    let _ = maybe
+}
+
+pub fn record_archive_with_db(mut db: bsqlite.Database, entry: ArchiveEntry) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO archive_meta (id, command, size_chars, created_at, content_path) VALUES (?, ?, ?, ?, ?)",
+        [.Text(std.bytes.of_str(entry.id)), .Text(std.bytes.of_str(entry.command)), .Int(entry.size_chars), .Int(entry.created_at), .Text(std.bytes.of_str(entry.content_path))],
+    )?
+}
+
+pub fn record_archive(entry: ArchiveEntry) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let timer = std.time.Timer.start()
+    loop {
+        let attempt = try { record_archive_with_db(mut db, entry)?; true }
+        match attempt {
+            .Ok(_) => break,
+            .Err(e) => {
+                if e == bsqlite.Error.Busy && busy_retry_budget_left(timer) { continue }
+                fail e
+            }
+        }
+    }
+}
+
+pub fn list_archives_with_db(mut db: bsqlite.Database) -> Vec<ArchiveEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT id, command, size_chars, created_at, content_path FROM archive_meta ORDER BY created_at DESC, rowid DESC", [])?
+    let out: Vec<ArchiveEntry> = []
+    for i in 0..rows.len() {
+        out.push(ArchiveEntry {
+            id: row_str(rows, i, 0u64)?,
+            command: row_str(rows, i, 1u64)?,
+            size_chars: row_i64(rows, i, 2u64)?,
+            created_at: row_i64(rows, i, 3u64)?,
+            content_path: row_str(rows, i, 4u64)?,
+        })
+    }
+    out
+}
+
+pub fn list_archives() -> Vec<ArchiveEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    list_archives_with_db(mut db)?
+}
+
+pub fn archive_stats_with_db(mut db: bsqlite.Database) -> ArchiveTotals needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT COUNT(*) AS count, COALESCE(SUM(size_chars), 0) AS totalChars FROM archive_meta", [])?
+    if rows.len() == 0u64 { return ArchiveTotals { count: 0, total_chars: 0 } }
+    ArchiveTotals { count: row_i64(rows, 0u64, 0u64)?, total_chars: row_i64(rows, 0u64, 1u64)? }
+}
+
+pub fn archive_stats() -> ArchiveTotals needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    archive_stats_with_db(mut db)?
+}
+
+pub fn delete_archive_with_db(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM archive_meta WHERE id = ?", [.Text(std.bytes.of_str(id))])?
+}
+
+pub fn delete_archive(id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    delete_archive_with_db(mut db, id)?
+}
+
+pub fn insert_job_with_db(mut db: bsqlite.Database, job: JobRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(r#"
+       INSERT INTO jobs (job_id, pid, session_id, command, workdir, started_at, ended_at, exit_code, signal, state, log_path)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+        [
+            .Text(std.bytes.of_str(job.job_id)),
+            .Int(job.pid),
+            .Text(std.bytes.of_str(job.session_id)),
+            .Text(std.bytes.of_str(job.command)),
+            opt_str_val(job.workdir),
+            .Int(job.started_at),
+            opt_i64_val(job.ended_at),
+            opt_i64_val(job.exit_code),
+            opt_str_val(job.signal),
+            .Text(std.bytes.of_str(job.state)),
+            .Text(std.bytes.of_str(job.log_path)),
+        ],
+    )?
+}
+
+pub fn insert_job(job: JobRecord) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let timer = std.time.Timer.start()
+    loop {
+        let attempt = try { insert_job_with_db(mut db, job)?; true }
+        match attempt {
+            .Ok(_) => break,
+            .Err(e) => {
+                if e == bsqlite.Error.Busy && busy_retry_budget_left(timer) { continue }
+                fail e
+            }
+        }
+    }
+}
+
+priv fn opt_field_i64(field: OptionalI64) -> bsqlite.OwnedVal {
+    if field.value is .Some(x) { .Int(x) } else { .Null }
+}
+
+priv fn opt_field_str(field: OptionalStr) -> bsqlite.OwnedVal {
+    if field.value is .Some(s) { .Text(std.bytes.of_str(s)) } else { .Null }
+}
+
+pub fn update_job_state_with_db(mut db: bsqlite.Database, job_id: str, update: JobUpdate) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "UPDATE jobs SET state = ?"
+    let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(update.state))]
+    if update.ended_at.set {
+        sql.push(", ended_at = ?")
+        params.push(opt_field_i64(update.ended_at))
+    }
+    if update.exit_code.set {
+        sql.push(", exit_code = ?")
+        params.push(opt_field_i64(update.exit_code))
+    }
+    if update.signal.set {
+        sql.push(", signal = ?")
+        params.push(opt_field_str(update.signal))
+    }
+    sql.push(" WHERE job_id = ?")
+    params.push(.Text(std.bytes.of_str(job_id)))
+    let _ = db.exec_params(sql, params.view_of())?
+}
+
+pub fn update_job_state(job_id: str, update: JobUpdate) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let timer = std.time.Timer.start()
+    loop {
+        let attempt = try { update_job_state_with_db(mut db, job_id, update)?; true }
+        match attempt {
+            .Ok(_) => break,
+            .Err(e) => {
+                if e == bsqlite.Error.Busy && busy_retry_budget_left(timer) { continue }
+                fail e
+            }
+        }
+    }
+}
+
+priv fn scan_job(r: bsqlite.RowSet, i: u64) -> JobRecord fails { bsqlite.Error } {
+    JobRecord {
+        job_id: row_str(r, i, 0u64)?,
+        pid: row_i64(r, i, 1u64)?,
+        session_id: row_str(r, i, 2u64)?,
+        command: row_str(r, i, 3u64)?,
+        workdir: row_opt_str(r, i, 4u64)?,
+        started_at: row_i64(r, i, 5u64)?,
+        ended_at: row_opt_i64(r, i, 6u64)?,
+        exit_code: row_opt_i64(r, i, 7u64)?,
+        signal: row_opt_str(r, i, 8u64)?,
+        state: row_str(r, i, 9u64)?,
+        log_path: row_str(r, i, 10u64)?,
+    }
+}
+
+pub fn get_job_with_db(mut db: bsqlite.Database, job_id: str) -> Option<JobRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT ${JOB_COLUMNS} FROM jobs WHERE job_id = ?", [.Text(std.bytes.of_str(job_id))])?
+    if rows.len() == 0u64 { return .None }
+    .Some(scan_job(rows, 0u64)?)
+}
+
+pub fn get_job(job_id: str) -> Option<JobRecord> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    get_job_with_db(mut db, job_id)?
+}
+
+pub fn list_jobs_with_db(mut db: bsqlite.Database, session_id: Option<str>) -> Vec<JobRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = match session_id {
+        .Some(sid) => db.query_params("SELECT ${JOB_COLUMNS} FROM jobs WHERE session_id = ? ORDER BY started_at DESC, rowid DESC", [.Text(std.bytes.of_str(sid))])?,
+        .None => db.query_params("SELECT ${JOB_COLUMNS} FROM jobs ORDER BY started_at DESC, rowid DESC", [])?,
+    }
+    let out: Vec<JobRecord> = []
+    for i in 0..rows.len() {
+        out.push(scan_job(rows, i)?)
+    }
+    out
+}
+
+pub fn list_jobs(session_id: Option<str>) -> Vec<JobRecord> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    list_jobs_with_db(mut db, session_id)?
+}
+
+pub fn list_running_jobs_with_db(mut db: bsqlite.Database) -> Vec<JobRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT ${JOB_COLUMNS} FROM jobs WHERE state = 'running' ORDER BY started_at DESC, rowid DESC", [])?
+    let out: Vec<JobRecord> = []
+    for i in 0..rows.len() {
+        out.push(scan_job(rows, i)?)
+    }
+    out
+}
+
+pub fn list_running_jobs() -> Vec<JobRecord> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    list_running_jobs_with_db(mut db)?
+}
+
+pub fn delete_job_with_db(mut db: bsqlite.Database, job_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM jobs WHERE job_id = ?", [.Text(std.bytes.of_str(job_id))])?
+}
+
+pub fn delete_job(job_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    delete_job_with_db(mut db, job_id)?
+}
+
+pub fn list_jobs_ended_before_with_db(mut db: bsqlite.Database, cutoff_ms: i64) -> Vec<JobRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT ${JOB_COLUMNS} FROM jobs WHERE state != 'running' AND started_at < ? ORDER BY started_at DESC, rowid DESC", [.Int(cutoff_ms)])?
+    let out: Vec<JobRecord> = []
+    for i in 0..rows.len() {
+        out.push(scan_job(rows, i)?)
+    }
+    out
+}
+
+pub fn list_jobs_ended_before(cutoff_ms: i64) -> Vec<JobRecord> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    list_jobs_ended_before_with_db(mut db, cutoff_ms)?
+}

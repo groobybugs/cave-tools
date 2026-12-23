@@ -1,0 +1,663 @@
+namespace cave.http
+
+// One HTTP exchange over the system curl executable. Redirects are followed
+// here, one hop at a time, so each hop is checked the way Go's net/http (and
+// the fetch CheckRedirect policy the tools install) checks it.
+
+@derive(Copy)
+pub enum RedirectPolicy {
+    Fetch,
+    WebSearch,
+}
+pub enum HttpError {
+    /// The URL could not be parsed or has no host.
+    Parse { url: str },
+    /// A URL carried a non-empty username or password.
+    Credentials,
+    /// The request deadline expired.
+    Timeout { seconds: u64 },
+    /// The request was cancelled.
+    Aborted,
+    /// A response body read was interrupted by context cancellation.
+    Canceled,
+    /// A transport-level failure (Node's "fetch failed").
+    FetchFailed,
+    /// A redirect-policy failure with the caller's exact message.
+    Redirect { message: str },
+    /// The response body exceeded the configured cap.
+    TooLarge,
+    /// The body could not be read completely.
+    Body { message: str },
+    /// The curl executable is not on PATH.
+    CurlNotFound,
+}
+
+pub fn HttpError.message(move e: HttpError) -> str {
+    match e {
+        HttpError.Parse { url } => "Failed to parse URL from ${url}",
+        HttpError.Credentials => "URL must not include credentials",
+        HttpError.Timeout { seconds } => "Request timed out after ${seconds}s",
+        HttpError.Aborted => "This operation was aborted",
+        HttpError.Canceled => "context canceled",
+        HttpError.FetchFailed => "fetch failed",
+        HttpError.Redirect { message } => message,
+        HttpError.TooLarge => "Response too large",
+        HttpError.Body { message } => message,
+        HttpError.CurlNotFound => "fetch failed (curl executable not found)",
+    }
+}
+
+pub struct HttpResponse {
+    pub status: u16 = 0,
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+    pub body_partial: bool = false,
+    pub final_url: str = "",
+    pub redirects: u64 = 0,
+}
+
+pub fn HttpResponse.header_get(r: HttpResponse, name: str) -> str {
+    headers_get(r.headers.view_of(), name)
+}
+
+pub fn HttpResponse.header_values(r: HttpResponse, name: str) -> Vec<str> {
+    headers_values(r.headers.view_of(), name)
+}
+
+pub struct HttpRequest {
+    pub method: str = "GET",
+    pub url: str,
+    pub headers: Vec<(str, str)> = [],
+    pub body: Option<Vec<u8>> = .None,
+    pub timeout_seconds: u64 = 30,
+    pub max_redirects: u64 = 10,
+    pub policy: RedirectPolicy = .Fetch,
+    pub max_body_bytes: u64 = 5242880,
+}
+
+pub fn headers_get(headers: [(str, str)], name: str) -> str {
+    for i in 0..headers.len() {
+        if ascii_equal_fold(headers[i].0, name) {
+            return headers[i].1.clone()
+        }
+    }
+    ""
+}
+
+pub fn headers_values(headers: [(str, str)], name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..headers.len() {
+        if ascii_equal_fold(headers[i].0, name) {
+            out.push(headers[i].1.clone())
+        }
+    }
+    out
+}
+
+pub fn headers_set(mut headers: Vec<(str, str)>, name: str, value: str) {
+    headers_del(mut headers, name)
+    headers.push((name.clone(), value.clone()))
+}
+
+pub fn headers_del(mut headers: Vec<(str, str)>, name: str) {
+    let kept = Vec.new<(str, str)>()
+    for i in 0..headers.len() {
+        if !ascii_equal_fold(headers[i].0, name) {
+            kept.push((headers[i].0.clone(), headers[i].1.clone()))
+        }
+    }
+    headers.clear()
+    for i in 0..kept.len() {
+        headers.push((kept[i].0.clone(), kept[i].1.clone()))
+    }
+}
+
+fn valid_header_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 33u8
+            || (c >= 35u8 && c <= 39u8)
+            || c == 42u8
+            || c == 43u8
+            || c == 45u8
+            || c == 46u8
+            || c == 94u8
+            || c == 95u8
+            || c == 96u8
+            || c == 124u8
+            || c == 126u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_header_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c == 13u8 || c == 10u8 || c == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn curl_escape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn curl_config(request: HttpRequest, url: str, proxy: str) -> str fails { HttpError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("url = \"")
+    out.push_str(curl_escape(url))
+    out.push_str("\"\n")
+    out.push_str("proxy = \"")
+    out.push_str(curl_escape(proxy))
+    out.push_str("\"\n")
+    if request.method != "GET" {
+        out.push_str("request = \"")
+        out.push_str(curl_escape(request.method))
+        out.push_str("\"\n")
+    }
+    for i in 0..request.headers.len() {
+        let name = request.headers[i].0
+        let value = request.headers[i].1
+        if !valid_header_name(name) || !valid_header_value(value) {
+            fail HttpError.FetchFailed
+        }
+        out.push_str("header = \"")
+        out.push_str(curl_escape(name))
+        if value.is_empty() {
+            // curl drops "Name: " but sends "Name;" as an empty header.
+            out.push_str(";\"\n")
+        } else {
+            out.push_str(": ")
+            out.push_str(curl_escape(value))
+            out.push_str("\"\n")
+        }
+    }
+    // net/http's defaults, so the wire request matches the Go tool: a default
+    // User-Agent, no implicit Accept, and no content type on a body.
+    if headers_get(request.headers.view_of(), "User-Agent").is_empty() {
+        out.push_str("header = \"User-Agent: Go-http-client/1.1\"\n")
+    }
+    if headers_get(request.headers.view_of(), "Accept").is_empty() {
+        out.push_str("header = \"Accept:\"\n")
+    }
+    match request.body {
+        .Some(bytes) => {
+            let text: str = try {
+                std.text.from_utf8(bytes)?
+            } catch {
+                std.Malformed { .. } => fail HttpError.FetchFailed,
+            }
+            for i in 0..text.len() {
+                if text.byte(i) == 0u8 {
+                    fail HttpError.FetchFailed
+                }
+            }
+            // No Expect: 100-continue; Go's client does not send it.
+            out.push_str("header = \"Expect:\"\n")
+            if headers_get(request.headers.view_of(), "Content-Type").is_empty() {
+                out.push_str("header = \"Content-Type:\"\n")
+            }
+            // data-raw never interprets a leading @ as a file name.
+            out.push_str("data-raw = \"")
+            out.push_str(curl_escape(text))
+            out.push_str("\"\n")
+        },
+        .None => (),
+    }
+    out.to_str() ?? ""
+}
+
+fn parse_http_status(line: str) -> u16 {
+    let i: u64 = 0u64
+    while i < line.len() && line.byte(i) != 32u8 {
+        i += 1u64
+    }
+    while i < line.len() && line.byte(i) == 32u8 {
+        i += 1u64
+    }
+    let code: u64 = 0u64
+    let count: u64 = 0u64
+    while i < line.len() && count < 3u64 && line.byte(i) >= 48u8 && line.byte(i) <= 57u8 {
+        code = code * 10u64 + (line.byte(i) - 48u8).to_u64()
+        i += 1u64
+        count += 1u64
+    }
+    if count == 0u64 {
+        return 0u16
+    }
+    code.to_u16()
+}
+
+pub struct CurlStatus {
+    pub status: u16 = 0,
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// Parses the header dump curl writes to stderr (plus its write-out marker),
+/// keeping the last complete HTTP header block.
+pub fn parse_curl_status(stderr_text: str) -> CurlStatus {
+    let out = CurlStatus { headers: Vec.new<(str, str)>() }
+    let in_block = false
+    let lines = stderr_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("HTTP/") {
+            out.status = parse_http_status(line)
+            out.headers = Vec.new<(str, str)>()
+            in_block = true
+            continue
+        }
+        if !in_block {
+            continue
+        }
+        if line.is_empty() {
+            in_block = false
+            continue
+        }
+        if line.byte(0) == 32u8 || line.byte(0) == 9u8 {
+            // Continued header line: Go's textproto unfolds with a space.
+            if out.headers.len() > 0u64 {
+                let last = out.headers.len() - 1u64
+                out.headers[last].1 = "${out.headers[last].1} ${cave.jsre.trim(line)}"
+            }
+            continue
+        }
+        let colon = index_from(line, 0u64, 58u8)
+        if colon < 0 {
+            continue
+        }
+        let name: str = std.text.ascii_lower_str(line[0..colon.to_u64()].trim())
+        let value: str = line[colon.to_u64() + 1u64..line.len()].trim()
+        out.headers.push((name, value.clone()))
+    }
+    out
+}
+
+// Guarded is one bomb-guard stage.
+pub enum Guarded {
+    Data { bytes: Vec<u8> },
+    TooLarge,
+    Failed,
+}
+
+// guard_stage decodes one coding with a hard output cap. TooLarge means the
+// stage really produced more than the cap; Failed leaves the decision to
+// httpdecode (truncated or corrupt streams may still yield a prefix).
+fn guard_stage(coding: str, input: [u8], max: u64) -> Guarded {
+    if coding == "gzip" || coding == "x-gzip" {
+        let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max + 1u64 })
+        let out: Vec<u8> = Vec.new<u8>()
+        let pushed: std.Result<(u64, u64), std.compress.gzip.Error> = try {
+            std.Result<(u64, u64), std.compress.gzip.Error>.Ok(decoder.push_bounded(input, 0u64, mut out)?)
+        } catch {
+            e => std.Result<(u64, u64), std.compress.gzip.Error>.Err(e),
+        }
+        match pushed {
+            .Ok(_) => (),
+            .Err(e) => {
+                if e is std.compress.gzip.Error.OutputTooLarge {
+                    return Guarded.TooLarge
+                }
+                return Guarded.Failed
+            },
+        }
+        let finished: std.Result<u64, std.compress.gzip.Error> = try {
+            std.Result<u64, std.compress.gzip.Error>.Ok(decoder.finish(mut out)?)
+        } catch {
+            e => std.Result<u64, std.compress.gzip.Error>.Err(e),
+        }
+        match finished {
+            .Ok(_) => return Guarded.Data { bytes: out },
+            .Err(e) => {
+                if e is std.compress.gzip.Error.OutputTooLarge {
+                    return Guarded.TooLarge
+                }
+                return Guarded.Failed
+            },
+        }
+    }
+    if coding == "deflate" {
+        let options = std.compress.deflate.Options { max_out: max + 1u64 }
+        let zlib_out: Vec<u8> = Vec.new<u8>()
+        let zlib: Result<u64, std.compress.deflate.Error> = try {
+            .Ok(std.compress.deflate.inflate_zlib_into(input, options, mut zlib_out)?)
+        } catch {
+            e => .Err(e),
+        }
+        match zlib {
+            .Ok(_) => return Guarded.Data { bytes: zlib_out },
+            .Err(std.compress.deflate.Error.OutputTooLarge) => return Guarded.TooLarge,
+            .Err(_) => (),
+        }
+        let raw_out: Vec<u8> = Vec.new<u8>()
+        let raw: Result<u64, std.compress.deflate.Error> = try {
+            .Ok(std.compress.deflate.inflate_into(input, options, mut raw_out)?)
+        } catch {
+            e => .Err(e),
+        }
+        return match raw {
+            .Ok(_) => Guarded.Data { bytes: raw_out },
+            .Err(std.compress.deflate.Error.OutputTooLarge) => Guarded.TooLarge,
+            .Err(_) => Guarded.Failed,
+        }
+    }
+    if coding == "br" {
+        let decoded: Result<Vec<u8>, brotli.Error> = try {
+            .Ok(brotli.decompress(input, max + 1u64)?)
+        } catch {
+            e => .Err(e),
+        }
+        return match decoded {
+            .Ok(bytes) => Guarded.Data { bytes: bytes.clone() },
+            .Err(brotli.Error.OutputTooLarge) => Guarded.TooLarge,
+            .Err(_) => Guarded.Failed,
+        }
+    }
+    if coding == "zstd" {
+        let out: Vec<u8> = Vec.new<u8>()
+        let result: Result<u64, std.compress.zstd.Error> = try {
+            .Ok(std.compress.zstd.decompress_into(input, max + 1u64, mut out)?)
+        } catch {
+            e => .Err(e),
+        }
+        return match result {
+            .Ok(_) => Guarded.Data { bytes: out },
+            .Err(std.compress.zstd.Error.OutputTooLarge) => Guarded.TooLarge,
+            .Err(_) => Guarded.Failed,
+        }
+    }
+    Guarded.Data { bytes: input.to_vec() }
+}
+
+/// True when decoding `raw` with `codings` would exceed `max` output bytes.
+/// Every stage is decoded with a hard cap, so a bomb cannot allocate past it.
+pub fn bomb_guard(raw: [u8], codings: [str], max: u64) -> bool {
+    let data: Vec<u8> = raw.to_vec()
+    let i = codings.len()
+    while i > 0u64 {
+        i -= 1u64
+        match guard_stage(codings[i], data.view_of(), max) {
+            .Data { bytes } => data = bytes,
+            .TooLarge => return true,
+            .Failed => return false,
+        }
+    }
+    false
+}
+
+fn bytes_text_lossy(bytes: [u8]) -> str {
+    cave.web.decode_node_utf8(bytes)
+}
+
+fn remaining_ms(deadline: Option<u64>, now: u64) -> u64 {
+    match deadline {
+        .None => 0u64,
+        .Some(d) => {
+            if now >= d {
+                0u64
+            } else {
+                let ns = d - now
+                ((ns + 999999u64) / 1000000u64)
+            }
+        },
+    }
+}
+
+fn expired(deadline: Option<u64>, now: u64) -> bool {
+    match deadline {
+        .Some(d) => now >= d,
+        .None => false,
+    }
+}
+
+pub fn http_request(
+    ctx: cave.runtime.CallContext,
+    request: HttpRequest,
+) -> HttpResponse needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, cave.runtime.PosixFfi, std.os.Libc } fails { HttpError } {
+    let parsed = match parse_url(request.url) {
+        .Some(u) => u,
+        .None => fail HttpError.Parse { url: request.url.clone() },
+    }
+    if parsed.host.is_empty() {
+        fail HttpError.Parse { url: request.url.clone() }
+    }
+    if !Url.is_http(parsed) {
+        fail HttpError.FetchFailed
+    }
+    if Url.has_credentials(parsed) {
+        fail HttpError.Credentials
+    }
+    let current = if parsed.has_userinfo { Url.without_userinfo(parsed) } else { parsed }
+    let initial_url = current.clone()
+    let initial_headers = request.headers.clone()
+
+    let method = request.method.clone()
+    let body = request.body.clone()
+    let headers = initial_headers.clone()
+    let strip_sensitive = false
+    let include_body = true
+    let redirects: u64 = 0u64
+    let deadline: Option<u64> = if request.timeout_seconds > 0u64 {
+        .Some(std.sys.Clock.now() + request.timeout_seconds * 1000000000u64)
+    } else {
+        .None
+    }
+    let timeout_zero = request.timeout_seconds == 0u64
+    let raw_cap = request.max_body_bytes + 65536u64
+
+    loop {
+        let now = std.sys.Clock.now()
+        if timeout_zero || expired(deadline, now) {
+            fail HttpError.Timeout { seconds: request.timeout_seconds }
+        }
+        let hop = HttpRequest {
+            method: method.clone(),
+            url: Url.render(current),
+            headers: headers.clone(),
+            body: body.clone(),
+            timeout_seconds: request.timeout_seconds,
+            max_redirects: request.max_redirects,
+            policy: request.policy,
+            max_body_bytes: request.max_body_bytes,
+        }
+        let proxy = match proxy_for_process(current.scheme, current.host) {
+            .Proxy { url } => url,
+            .None => "",
+            .CgiRefused => fail HttpError.FetchFailed,
+        }
+        let config = curl_config(hop, Url.render(current), proxy)?
+        let run = run_curl(ctx, config, remaining_ms(deadline, now), raw_cap)
+        if run.spawn_not_found {
+            fail HttpError.CurlNotFound
+        }
+        if run.too_large {
+            fail HttpError.TooLarge
+        }
+        if run.timed_out || run.exit_code == 28i64 {
+            fail HttpError.Timeout { seconds: request.timeout_seconds }
+        }
+        let stderr_text = bytes_text_lossy(run.stderr.view_of())
+        let parsed_status = parse_curl_status(stderr_text)
+        if run.cancelled {
+            if parsed_status.status != 0u16 {
+                fail HttpError.Canceled
+            }
+            fail HttpError.FetchFailed
+        }
+        if parsed_status.status == 0u16 {
+            fail HttpError.FetchFailed
+        }
+        let response = HttpResponse {
+            status: parsed_status.status,
+            headers: parsed_status.headers,
+            body: run.stdout,
+            body_partial: run.exit_code != 0i64,
+            final_url: Url.render(current),
+            redirects,
+        }
+        let status = response.status
+        let is_redirect = status == 301u16
+            || status == 302u16
+            || status == 303u16
+            || status == 307u16
+            || status == 308u16
+        let location = response.header_get("location")
+        if is_redirect && !location.is_empty() {
+            if redirects >= request.max_redirects {
+                match request.policy {
+                    RedirectPolicy.Fetch => fail HttpError.Redirect {
+                        message: "Too many redirects (more than ${request.max_redirects})",
+                    },
+                    RedirectPolicy.WebSearch => fail HttpError.Redirect { message: "redirect count exceeded" },
+                }
+            }
+            let target = match resolve_url(current, location) {
+                .Some(t) => t,
+                .None => fail HttpError.FetchFailed,
+            }
+            match request.policy {
+                RedirectPolicy.Fetch => {
+                    if target.scheme != "http" && target.scheme != "https" {
+                        fail HttpError.Redirect { message: "URL must start with http:// or https://" }
+                    }
+                    if Url.has_credentials(target) {
+                        fail HttpError.Redirect { message: "URL must not include credentials" }
+                    }
+                },
+                RedirectPolicy.WebSearch => {
+                    if target.scheme != "http" && target.scheme != "https" {
+                        fail HttpError.FetchFailed
+                    }
+                },
+            }
+            let next = if target.has_userinfo && !Url.has_credentials(target) {
+                Url.without_userinfo(target)
+            } else {
+                target
+            }
+
+            // net/http copies the initial request's headers onto every hop,
+            // but drops sensitive ones when the host is not the same domain
+            // or a subdomain.
+            if !strip_sensitive && initial_url.host != next.host {
+                if !should_copy_header_on_redirect(initial_url, next) {
+                    strip_sensitive = true
+                }
+            }
+            let hop_headers = initial_headers.clone()
+            if strip_sensitive {
+                strip_redirect_sensitive(mut hop_headers)
+            }
+            let drops_body = status == 301u16 || status == 302u16 || status == 303u16
+            if !include_body || drops_body {
+                strip_redirect_body_headers(mut hop_headers)
+            }
+            let explicit_referer = headers_get(hop_headers.view_of(), "Referer")
+            let referer = if current.scheme == "https" && next.scheme == "http" {
+                ""
+            } else if !explicit_referer.is_empty() {
+                explicit_referer
+            } else {
+                Url.render(Url.without_userinfo(current))
+            }
+            if !referer.is_empty() {
+                headers_set(mut hop_headers, "Referer", referer)
+            }
+            // CheckRedirect in these tools drops Authorization when the
+            // origin (scheme, host and port) changes.
+            if !Url.origin_equal(current, next) {
+                headers_del(mut hop_headers, "Authorization")
+            }
+
+            let mut_method = method.clone()
+            if drops_body {
+                if mut_method != "GET" && mut_method != "HEAD" {
+                    mut_method = "GET"
+                }
+                include_body = false
+            }
+            let mut_body = if include_body { body.clone() } else { std.Option<Vec<u8>>.None }
+            method = mut_method
+            body = mut_body
+            headers = hop_headers
+            current = next
+            redirects += 1u64
+            continue
+        }
+        return response
+    }
+}
+
+fn redirect_hostname(host_field: str) -> str {
+    match split_host_port(host_field) {
+        .Some(pair) => pair.0.clone(),
+        .None => {
+            if host_field.starts_with("[") && host_field.ends_with("]") {
+                host_field[1..host_field.len() - 1u64].clone()
+            } else {
+                host_field.clone()
+            }
+        },
+    }
+}
+
+fn is_domain_or_subdomain(sub: str, parent: str) -> bool {
+    if sub == parent {
+        return true
+    }
+    if sub.contains(":") || sub.contains("%") {
+        return false
+    }
+    if !sub.ends_with(parent) {
+        return false
+    }
+    sub.len() > parent.len() && sub.byte(sub.len() - parent.len() - 1u64) == 46u8
+}
+
+fn should_copy_header_on_redirect(initial: Url, dest: Url) -> bool {
+    is_domain_or_subdomain(redirect_hostname(dest.host), redirect_hostname(initial.host))
+}
+
+fn strip_redirect_sensitive(mut headers: Vec<(str, str)>) {
+    headers_del(mut headers, "Authorization")
+    headers_del(mut headers, "Www-Authenticate")
+    headers_del(mut headers, "Cookie")
+    headers_del(mut headers, "Cookie2")
+    headers_del(mut headers, "Proxy-Authorization")
+    headers_del(mut headers, "Proxy-Authenticate")
+}
+
+fn strip_redirect_body_headers(mut headers: Vec<(str, str)>) {
+    headers_del(mut headers, "Content-Encoding")
+    headers_del(mut headers, "Content-Language")
+    headers_del(mut headers, "Content-Location")
+    headers_del(mut headers, "Content-Type")
+}

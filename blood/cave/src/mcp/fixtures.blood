@@ -1,0 +1,482 @@
+namespace cave.mcp
+
+// Fixture tools and in-memory job store used by the mcp probe and tests.
+// Mirrors go/parityblood/mcp/fixtures.go (not the real cave-tools tools).
+
+pub struct FixtureJobsState {
+    pub jobs: Map<str, JobTaskInfo>,
+    pub next_id: u64,
+}
+
+pub shareable service FixtureJobs {
+    fn start_job(job_id: str, session_id: str, state: str) -> JobTaskInfo;
+    fn set_job_state(job_id: str, state: str, end_ms: i64);
+    fn get_job(job_id: str) -> std.Option<JobTaskInfo>;
+    fn stop_job(job_id: str) -> bool;
+    fn job_status_result(job: JobTaskInfo) -> cave.types.ToolResult;
+}
+
+pub layer FixtureJobs.Live: FixtureJobs {
+    let cell: std.sync.Shared<std.sync.Mutex<FixtureJobsState>> = std.sync.Shared.new_mutex(FixtureJobsState {
+        jobs: Map.new<str, JobTaskInfo>(),
+        next_id: 0u64,
+    })
+
+    fn start_job(job_id: str, session_id: str, state: str) -> JobTaskInfo {
+        std.sync.Shared.with_mutex(cell) { mut st =>
+            st.next_id = st.next_id + 1u64
+            let actual = if job_id != "" { job_id.clone() } else { "job-${st.next_id}" }
+            let state_val = if state != "" { state.clone() } else { "running" }
+            let started = 1700000000000i64
+            let ended = state_val != "running"
+            let rec = JobTaskInfo {
+                job_id: actual.clone(),
+                session_id: session_id.clone(),
+                started_ms: started,
+                has_ended: ended,
+                ended_ms: if ended { started + 1500i64 } else { 0i64 },
+                state: state_val,
+            }
+            st.jobs.insert(actual, rec.clone_info())
+            rec.clone_info()
+        }
+    }
+
+    fn set_job_state(job_id: str, state: str, end_ms: i64) {
+        std.sync.Shared.with_mutex(cell) { mut st =>
+            match st.jobs.lookup(job_id) {
+                .Some(rec) => {
+                    let ended = state != "running"
+                    let em = if ended {
+                        if end_ms > 0i64 { end_ms } else { 1700000001500i64 }
+                    } else {
+                        0i64
+                    }
+                    let upd = JobTaskInfo {
+                        job_id: rec.job_id.clone(),
+                        session_id: rec.session_id.clone(),
+                        started_ms: rec.started_ms,
+                        has_ended: ended,
+                        ended_ms: em,
+                        state: state.clone(),
+                    }
+                    st.jobs.insert(job_id.clone(), upd)
+                },
+                .None => (),
+            }
+        }
+    }
+
+    fn get_job(job_id: str) -> std.Option<JobTaskInfo> {
+        std.sync.Shared.with_mutex(cell) { mut st =>
+            match st.jobs.lookup(job_id) {
+                .Some(rec) => std.Option.Some(rec.clone_info()),
+                .None => std.Option.None,
+            }
+        }
+    }
+
+    fn stop_job(job_id: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut st =>
+            match st.jobs.lookup(job_id) {
+                .Some(rec) => {
+                    if rec.state == "running" {
+                        let upd = JobTaskInfo {
+                            job_id: rec.job_id.clone(),
+                            session_id: rec.session_id.clone(),
+                            started_ms: rec.started_ms,
+                            has_ended: true,
+                            ended_ms: rec.started_ms + 2500i64,
+                            state: "killed",
+                        }
+                        st.jobs.insert(job_id.clone(), upd)
+                    }
+                    true
+                },
+                .None => false,
+            }
+        }
+    }
+
+    fn job_status_result(job: JobTaskInfo) -> cave.types.ToolResult {
+        cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text("status for ${job.job_id} state ${job.state}"))],
+            is_error: false,
+            meta: .Null,
+        }
+    }
+}
+
+pub layer JobTaskHost.Probe: JobTaskHost needs { FixtureJobs } {
+    fn get_job(job_id: str) -> std.Option<JobTaskInfo> fails { ToolError } {
+        FixtureJobs.get_job(job_id)
+    }
+    fn stop_job(job_id: str) -> bool fails { ToolError } {
+        FixtureJobs.stop_job(job_id)
+    }
+    fn job_status_result(job: JobTaskInfo) -> cave.types.ToolResult fails { ToolError } {
+        FixtureJobs.job_status_result(job)
+    }
+}
+
+pub layer ToolDispatch.Fixture: ToolDispatch needs { FixtureJobs, std.sys.Clock, cave.runtime.CancelState, cave.runtime.ProgressState } {
+    fn call(ctx: CallContext, tool_name: str, has_args: bool, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> {
+        let _ = tool_name
+        let _ = has_args
+        fixture_handler(ctx, args)
+    }
+}
+
+pub fn fixture_tools() -> Vec<cave.types.ToolDefinition> {
+    let tools = Vec.with_capacity<cave.types.ToolDefinition>(6u64)
+    tools.push(cave.types.ToolDefinition {
+        name: "cave__bash",
+        input_schema: r#"{"type":"object","properties":{"text":{"type":"string"},"delay_ms":{"type":"number"},"ignore_cancel":{"type":"boolean"},"mode":{"type":"string"},"progress_steps":{"type":"number"},"progress_ms":{"type":"number"},"meta":{"type":"object"}}}"#,
+        description: "Fixture shell-like task-eligible tool",
+        annotations: r#"{"readOnlyHint":true,"idempotentHint":false,"destructiveHint":false,"openWorldHint":false,"title":"Bash fixture"}"#,
+        meta: .Null,
+    })
+    tools.push(cave.types.ToolDefinition {
+        name: "cave__bash_start",
+        input_schema: r#"{"type":"object","properties":{"jobId":{"type":"string"},"state":{"type":"string"},"start_fail":{"type":"boolean"}}}"#,
+        description: "Fixture durable job start tool",
+        annotations: "",
+        meta: .Null,
+    })
+    tools.push(cave.types.ToolDefinition {
+        name: "fixture_media",
+        input_schema: r#"{"type":"object","properties":{"kind":{"type":"string"},"isError":{"type":"boolean"},"meta":{"type":"object"}}}"#,
+        description: "",
+        annotations: "",
+        meta: .Null,
+    })
+    tools.push(cave.types.ToolDefinition {
+        name: "fixture_slow",
+        input_schema: r#"{"type":"object","properties":{"delay_ms":{"type":"number"},"label":{"type":"string"},"ignore_cancel":{"type":"boolean"}}}"#,
+        description: "Non-eligible slow fixture",
+        annotations: "",
+        meta: .Null,
+    })
+    tools.push(cave.types.ToolDefinition {
+        name: "fixture_job_set",
+        input_schema: r#"{"type":"object","properties":{"jobId":{"type":"string"},"state":{"type":"string"},"end_ms":{"type":"number"}}}"#,
+        description: "Set fixture job state",
+        annotations: "",
+        meta: .Null,
+    })
+    tools.push(cave.types.ToolDefinition {
+        name: "z_fixture_last",
+        input_schema: r#"{"type":"object"}"#,
+        description: "Order fixture <&> with _meta",
+        annotations: "",
+        meta: std.json.Value.parse(r#"{"z":"last","a":1}"#) ?? .Null,
+    })
+    tools
+}
+
+pub fn fixture_arg_str(args: std.json.Value, key: str) -> str {
+    match args.get_view(key) {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+pub fn fixture_arg_f64(args: std.json.Value, key: str) -> f64 {
+    match args.get_view(key) {
+        .Some(v) => match v {
+            .Number { value } => parse_json_number_f64(value.text),
+            _ => 0.0,
+        },
+        .None => 0.0,
+    }
+}
+
+pub fn fixture_arg_bool(args: std.json.Value, key: str) -> bool {
+    match args.get_view(key) {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn fixture_value_copy(v: view std.json.Value) -> std.json.Value {
+    let text = v.encode()
+    std.json.Value.parse(text) ?? .Null
+}
+
+pub fn fixture_arg_meta(args: std.json.Value) -> std.json.Value {
+    match args.get_view("meta") {
+        .Some(v) => match v {
+            .Object { .. } => fixture_value_copy(v),
+            _ => .Null,
+        },
+        .None => .Null,
+    }
+}
+
+pub fn fixture_meta_with_server_info(meta: std.json.Value, name: str, version: str) -> std.json.Value {
+    let ob = std.json.object()
+    match meta {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                ob.push(keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => (),
+    }
+    let si = std.json.object()
+    si.push("name", std.json.Value.Str { value: name.clone() })
+    si.push("version", std.json.Value.Str { value: version.clone() })
+    ob.push("io.modelcontextprotocol/serverInfo", si.finish())
+    ob.finish()
+}
+
+pub fn fixture_cancelled() -> ToolError {
+    ToolError { message: "context canceled", code: -32603i64, data_json: "" }
+}
+
+pub fn f64_duration_ns(ms: f64) -> u64 {
+    if !(ms > 0.0) { return 0u64 }
+    let ns = ms * 1000000.0
+    // Go converts out-of-range/non-finite floats to a negative int64 duration,
+    // which makes time.NewTimer fire immediately. Mirror that as zero wait.
+    if !(ns > -9223372036854775808.0) || !(ns < 9223372036854775808.0) { return 0u64 }
+    ns.to_i64().to_u64()
+}
+
+pub fn fixture_sleep_ms(ctx: CallContext, ms: f64, ignore_cancel: bool) -> bool needs { std.sys.Clock, cave.runtime.CancelState } {
+    if ms <= 0.0 { return false }
+    let ns = f64_duration_ns(ms)
+    if ns == 0u64 { return false }
+    if ignore_cancel {
+        std.time.sleep(std.time.nanos(ns))
+        return false
+    }
+    ctx.sleep_ns(ns)
+}
+
+pub fn fixture_bash(ctx: CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> needs { std.sys.Clock, cave.runtime.CancelState, cave.runtime.ProgressState } {
+    let steps_f = fixture_arg_f64(args, "progress_steps")
+    let steps: i64 = if steps_f > 0.0 && steps_f < 1000000000.0 { steps_f.to_i64() } else { 0i64 }
+    let step_ms = fixture_arg_f64(args, "progress_ms")
+    let ignore_cancel = fixture_arg_bool(args, "ignore_cancel")
+    let i = 1i64
+    while i <= steps {
+        if !ignore_cancel && ctx.is_cancelled() {
+            return .Err(fixture_cancelled())
+        }
+        ctx.report_progress(i.to_f64(), steps.to_f64(), "step ${i}")
+        if fixture_sleep_ms(ctx, step_ms, ignore_cancel) {
+            return .Err(fixture_cancelled())
+        }
+        i = i + 1i64
+    }
+    if fixture_sleep_ms(ctx, fixture_arg_f64(args, "delay_ms"), ignore_cancel) {
+        return .Err(fixture_cancelled())
+    }
+    let fail = fixture_arg_str(args, "fail_protocol")
+    if fail != "" {
+        return .Err(ToolError { message: fail, code: -32603i64, data_json: "" })
+    }
+    let meta_base = fixture_arg_meta(args)
+    let meta = if fixture_arg_bool(args, "server_info_in_meta") {
+        fixture_meta_with_server_info(meta_base, "custom", "9")
+    } else {
+        meta_base
+    }
+    let is_err = fixture_arg_bool(args, "isError")
+    let mode = fixture_arg_str(args, "mode")
+    if mode == "media" {
+        let content = Vec.with_capacity<cave.types.Content>(3u64)
+        content.push(cave.types.Content.Image(cave.types.image("aGk=", "image/png")))
+        content.push(cave.types.Content.Resource(cave.types.resource_block("file:///x.pdf", "application/pdf", "aGk=")))
+        content.push(cave.types.Content.Text(cave.types.text("tail <&>")))
+        return .Ok(cave.types.ToolResult { content, is_error: is_err, meta })
+    }
+    if mode == "empty" || mode == "nil_content" {
+        return .Ok(cave.types.ToolResult { content: Vec.new<cave.types.Content>(), is_error: is_err, meta })
+    }
+    if mode == "echo" {
+        let bad = cave.types.nonfinite_go_json_error(args)
+        if bad != "" {
+            return .Err(ToolError { message: bad, code: -32603i64, data_json: "" })
+        }
+        let args_json = cave.types.value_go_json(args, false)
+        return .Ok(cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text("{\"args\":${args_json}}"))],
+            is_error: is_err,
+            meta,
+        })
+    }
+    let text = if !ctx.has_args { "<absent>" } else { fixture_arg_str(args, "text") }
+    .Ok(cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+        is_error: is_err,
+        meta,
+    })
+}
+
+pub fn fixture_media(args: std.json.Value) -> cave.types.ToolResult {
+    let content = Vec.with_capacity<cave.types.Content>(2u64)
+    content.push(cave.types.Content.Image(cave.types.image("iVBORw0KGgo=", "image/png")))
+    content.push(cave.types.Content.Resource(cave.types.resource_block("file:///tmp/doc.pdf", "application/pdf", "JVBERi0=")))
+    cave.types.ToolResult {
+        content,
+        is_error: fixture_arg_bool(args, "isError"),
+        meta: fixture_arg_meta(args),
+    }
+}
+
+pub fn fixture_slow(ctx: CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> needs { std.sys.Clock, cave.runtime.CancelState } {
+    if fixture_sleep_ms(ctx, fixture_arg_f64(args, "delay_ms"), fixture_arg_bool(args, "ignore_cancel")) {
+        return .Err(fixture_cancelled())
+    }
+    let raw_label = fixture_arg_str(args, "label")
+    let label = if raw_label != "" { raw_label } else { "slow-done" }
+    .Ok(cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(label))],
+        is_error: false,
+        meta: .Null,
+    })
+}
+
+pub fn fixture_bash_start(ctx: CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> needs { FixtureJobs } {
+    if fixture_arg_bool(args, "start_fail") {
+        return .Ok(cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text("start failed"))],
+            is_error: true,
+            meta: .Null,
+        })
+    }
+    let job_id_arg = fixture_arg_str(args, "jobId")
+    let state_arg = fixture_arg_str(args, "state")
+    let job = FixtureJobs.start_job(job_id_arg, ctx.session_id, state_arg)
+    .Ok(cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text("Background job started\njobId: ${job.job_id}"))],
+        is_error: false,
+        meta: .Null,
+    })
+}
+
+pub fn fixture_job_set(args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> needs { FixtureJobs } {
+    let job_id = fixture_arg_str(args, "jobId")
+    let state = fixture_arg_str(args, "state")
+    let end_f = fixture_arg_f64(args, "end_ms")
+    let end_ms = if end_f > 0.0 && end_f < 9000000000000000.0 { end_f.to_i64() } else { 0i64 }
+    FixtureJobs.set_job_state(job_id, state, end_ms)
+    .Ok(cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text("state set"))],
+        is_error: false,
+        meta: .Null,
+    })
+}
+
+pub fn fixture_handler(ctx: CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> needs { FixtureJobs, std.sys.Clock, cave.runtime.CancelState, cave.runtime.ProgressState } {
+    let name = ctx.tool_name.clone()
+    if name == "cave__bash" { return fixture_bash(ctx, args) }
+    if name == "fixture_media" { return .Ok(fixture_media(args)) }
+    if name == "fixture_slow" { return fixture_slow(ctx, args) }
+    if name == "cave__bash_start" { return fixture_bash_start(ctx, args) }
+    if name == "fixture_job_set" { return fixture_job_set(args) }
+    .Err(ToolError { message: "unhandled fixture: $name", code: -32603i64, data_json: "" })
+}
+
+pub fn probe_i64_env(name: str) -> std.Option<i64> needs { std.sys.Env } {
+    let raw = std.sys.Env.var(name) ?? ""
+    if raw == "" { return .None }
+    let parsed: std.Option<i64> = try {
+        std.Option.Some(std.num.parse_i64(raw)?)
+    } catch {
+        std.Malformed { .. } => std.Option.None,
+        std.Overflow { .. } => std.Option.None,
+    }
+    parsed
+}
+
+pub fn probe_options() -> ServerOptions needs { std.sys.Env } {
+    let base = default_options()
+    let instr = std.sys.Env.var("CAVE_MCP_INSTRUCTIONS") ?? ""
+    let caps = std.sys.Env.var("CAVE_MCP_CAPABILITIES") ?? ""
+    let fixed = probe_i64_env("CAVE_MCP_FIXED_TIME_NS")
+    let det = (std.sys.Env.var("CAVE_MCP_DETERMINISTIC_IDS") ?? "") == "1"
+    match fixed {
+        .Some(ns) => ServerOptions {
+            instructions: instr,
+            capabilities_json: caps,
+            server_name: base.server_name.clone(),
+            tasks_enabled: base.tasks_enabled,
+            task_after_ms: base.task_after_ms,
+            task_eligible_cave_bash: base.task_eligible_cave_bash,
+            max_line_length: base.max_line_length,
+            fixed_wall_ns: ns,
+            has_fixed_wall: true,
+            deterministic_ids: det,
+        },
+        .None => ServerOptions {
+            instructions: instr,
+            capabilities_json: caps,
+            server_name: base.server_name.clone(),
+            tasks_enabled: base.tasks_enabled,
+            task_after_ms: base.task_after_ms,
+            task_eligible_cave_bash: base.task_eligible_cave_bash,
+            max_line_length: base.max_line_length,
+            fixed_wall_ns: 0i64,
+            has_fixed_wall: false,
+            deterministic_ids: det,
+        },
+    }
+}
+
+pub fn probe_setup_preset_key() needs { std.sys.Env, std.sys.Fs } {
+    let hex = std.sys.Env.var("CAVE_MCP_PRESET_KEY_HEX") ?? ""
+    if hex == "" { return }
+    let key_opt = hex_decode_bytes(hex)
+    let key = match key_opt {
+        .Some(k) => k,
+        .None => return,
+    }
+    let jobs_dir = jobs_dir_from_env()
+    let mk = try {
+        fs_mkdir_all(jobs_dir, 0o700u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !mk { return }
+    let path = std.path.join(jobs_dir, JOB_TASK_KEY_FILE_NAME)
+    let fd_opt: std.Option<std.os.Fd> = try {
+        std.Option.Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateTrunc, 0o600u32)?)
+    } catch {
+        std.sys.IoError { .. } => std.Option.None,
+    }
+    match fd_opt {
+        .Some(fd) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = try {
+                std.sys.set_file_mode(fd, 0o600u32)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = try {
+                std.sys.Fs.write_all(fd, key.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn fixture_probe_run() -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, FixtureJobs, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder, cave.daemon.DaemonClients } {
+    probe_setup_preset_key()
+    let opts = probe_options()
+    let version = std.sys.Env.var("CAVE_MCP_VERSION") ?? "1.2.3"
+    run_stdio(fixture_tools(), version, opts)
+}

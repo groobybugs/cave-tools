@@ -1,0 +1,346 @@
+namespace cave.http
+
+// A small URL parser and reference resolver matching the parts of Go's
+// net/url the web lane depends on: authority splitting, userinfo, origin
+// comparison and redirect Location resolution with dot-segment removal.
+
+pub struct Url {
+    pub scheme: str = "",
+    pub username: str = "",
+    pub password: str = "",
+    pub has_userinfo: bool = false,
+    pub host: str = "",
+    pub path: str = "",
+    pub query: str = "",
+    pub has_query: bool = false,
+    pub fragment: str = "",
+    pub has_fragment: bool = false,
+}
+
+pub fn Url.has_credentials(u: Url) -> bool {
+    u.has_userinfo && (!u.username.is_empty() || !u.password.is_empty())
+}
+
+pub fn Url.origin_equal(a: Url, b: Url) -> bool {
+    ascii_equal_fold(a.scheme, b.scheme) && ascii_equal_fold(a.host, b.host)
+}
+
+pub fn Url.is_http(u: Url) -> bool {
+    u.scheme == "http" || u.scheme == "https"
+}
+
+pub fn Url.without_userinfo(u: Url) -> Url {
+    Url {
+        scheme: u.scheme.clone(),
+        username: "",
+        password: "",
+        has_userinfo: false,
+        host: u.host.clone(),
+        path: u.path.clone(),
+        query: u.query.clone(),
+        has_query: u.has_query,
+        fragment: u.fragment.clone(),
+        has_fragment: u.has_fragment,
+    }
+}
+
+pub fn Url.render(u: Url) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(u.scheme)
+    out.push_str(":")
+    if !u.host.is_empty() || u.path.starts_with("/") {
+        out.push_str("//")
+    }
+    if u.has_userinfo {
+        out.push_str(u.username)
+        if !u.password.is_empty() {
+            out.push_byte(58u8)
+            out.push_str(u.password)
+        }
+        out.push_byte(64u8)
+    }
+    out.push_str(u.host)
+    out.push_str(u.path)
+    if u.has_query {
+        out.push_byte(63u8)
+        out.push_str(u.query)
+    }
+    if u.has_fragment {
+        out.push_byte(35u8)
+        out.push_str(u.fragment)
+    }
+    out.to_str() ?? ""
+}
+
+fn ascii_equal_fold(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let ly = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if lx != ly {
+            return false
+        }
+    }
+    true
+}
+
+fn last_index(s: str, needle: u8) -> i64 {
+    let found: i64 = -1
+    for i in 0..s.len() {
+        if s.byte(i) == needle {
+            found = i.to_i64()
+        }
+    }
+    found
+}
+
+fn index_from(s: str, start: u64, needle: u8) -> i64 {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1
+}
+
+fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+fn valid_scheme(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0)
+    if !((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)) {
+        return false
+    }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 43u8
+            || c == 45u8
+            || c == 46u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses an absolute or relative URL; None on control characters or a
+/// malformed scheme.
+pub fn parse_url(raw: str) -> Option<Url> {
+    if has_control(raw) {
+        return .None
+    }
+    let scheme = ""
+    let rest_start: u64 = 0u64
+    let colon = index_from(raw, 0u64, 58u8)
+    let slash = index_from(raw, 0u64, 47u8)
+    if colon > 0 && (slash < 0 || colon < slash) {
+        let candidate: str = raw[0..colon.to_u64()]
+        if valid_scheme(candidate) {
+            scheme = candidate.clone()
+            rest_start = colon.to_u64() + 1u64
+        }
+    }
+    let out = Url { scheme: scheme }
+    if starts_with_from(raw, rest_start, "//") {
+        let authority_start = rest_start + 2u64
+        let mut_end = raw.len()
+        let q = index_from(raw, authority_start, 63u8)
+        let h = index_from(raw, authority_start, 35u8)
+        let p = index_from(raw, authority_start, 47u8)
+        if p >= 0 && p.to_u64() < mut_end {
+            mut_end = p.to_u64()
+        }
+        if q >= 0 && q.to_u64() < mut_end {
+            mut_end = q.to_u64()
+        }
+        if h >= 0 && h.to_u64() < mut_end {
+            mut_end = h.to_u64()
+        }
+        let authority: str = raw[authority_start..mut_end]
+        let at = last_index(authority, 64u8)
+        let host_part: str = if at >= 0 {
+            out.has_userinfo = true
+            let userinfo: str = authority[0..at.to_u64()]
+            let pc = index_from(userinfo, 0u64, 58u8)
+            if pc >= 0 {
+                out.username = userinfo[0..pc.to_u64()].clone()
+                out.password = userinfo[pc.to_u64() + 1u64..userinfo.len()].clone()
+            } else {
+                out.username = userinfo.clone()
+            }
+            authority[at.to_u64() + 1u64..authority.len()]
+        } else {
+            authority
+        }
+        for i in 0..host_part.len() {
+            let c = host_part.byte(i)
+            if c <= 32u8 || c == 127u8 || c == 34u8 || c == 60u8 || c == 62u8 || c == 96u8 {
+                return .None
+            }
+        }
+        out.host = host_part.clone()
+        rest_start = mut_end
+    }
+    let frag = index_from(raw, rest_start, 35u8)
+    let query_end: u64 = if frag >= 0 { frag.to_u64() } else { raw.len() }
+    let qmark = index_from(raw, rest_start, 63u8)
+    let path_end: u64 = if qmark >= 0 && qmark.to_u64() < query_end { qmark.to_u64() } else { query_end }
+    out.path = raw[rest_start..path_end].clone()
+    if qmark >= 0 && qmark.to_u64() < query_end {
+        out.has_query = true
+        out.query = raw[qmark.to_u64() + 1u64..query_end].clone()
+    }
+    if frag >= 0 {
+        out.has_fragment = true
+        out.fragment = raw[frag.to_u64() + 1u64..raw.len()].clone()
+    }
+    .Some(out)
+}
+
+fn starts_with_from(s: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(at + i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn remove_dot_segments(path: str) -> str {
+    let out: Vec<u8> = Vec.new<u8>()
+    let input = path
+    let i: u64 = 0u64
+    while i < input.len() {
+        if starts_with_from(input, i, "../") {
+            i += 3u64
+        } else if starts_with_from(input, i, "./") {
+            i += 2u64
+        } else if input.byte(i) == 47u8 && starts_with_from(input, i, "/./") {
+            i += 2u64
+        } else if starts_with_from(input, i, "/.") && i + 2u64 == input.len() {
+            out.push(47u8)
+            i += 2u64
+        } else if starts_with_from(input, i, "/../") {
+            i += 3u64
+            while out.len() > 0 && out[out.len() - 1u64] != 47u8 {
+                let _ = out.pop() ?? 0u8
+            }
+            if out.len() > 0 {
+                let _ = out.pop() ?? 0u8
+            }
+        } else if starts_with_from(input, i, "/..") && i + 3u64 == input.len() {
+            i += 3u64
+            while out.len() > 0 && out[out.len() - 1u64] != 47u8 {
+                let _ = out.pop() ?? 0u8
+            }
+            if out.len() > 0 {
+                let _ = out.pop() ?? 0u8
+            }
+            out.push(47u8)
+        } else if starts_with_from(input, i, ".") && i + 1u64 == input.len() {
+            i += 1u64
+        } else if starts_with_from(input, i, "..") && i + 2u64 == input.len() {
+            i += 2u64
+        } else {
+            if input.byte(i) == 47u8 {
+                out.push(47u8)
+                i += 1u64
+            }
+            let next_slash = index_from(input, i, 47u8)
+            let end: u64 = if next_slash < 0 { input.len() } else { next_slash.to_u64() }
+            for j in i..end {
+                out.push(input.byte(j))
+            }
+            i = end
+        }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn merge_paths(base: Url, ref_path: str) -> str {
+    if base.host != "" && base.path.is_empty() {
+        return "/${ref_path}"
+    }
+    let slash = last_index(base.path, 47u8)
+    if slash < 0 {
+        return ref_path.clone()
+    }
+    let prefix: str = base.path[0..slash.to_u64() + 1u64]
+    "${prefix}${ref_path}"
+}
+
+/// Resolves a redirect Location the way Go's url.URL.ResolveReference does.
+pub fn resolve_url(base: Url, reference: str) -> Option<Url> {
+    let ref = parse_url(reference)?
+    if !ref.scheme.is_empty() {
+        return .Some(ref)
+    }
+    if !ref.host.is_empty() || ref.has_userinfo {
+        return .Some(Url {
+            scheme: base.scheme.clone(),
+            username: ref.username.clone(),
+            password: ref.password.clone(),
+            has_userinfo: ref.has_userinfo,
+            host: ref.host.clone(),
+            path: remove_dot_segments(ref.path),
+            query: ref.query.clone(),
+            has_query: ref.has_query,
+            fragment: ref.fragment.clone(),
+            has_fragment: ref.has_fragment,
+        })
+    }
+    if ref.path.is_empty() {
+        let query = if ref.has_query { ref.query.clone() } else { base.query.clone() }
+        return .Some(Url {
+            scheme: base.scheme.clone(),
+            username: base.username.clone(),
+            password: base.password.clone(),
+            has_userinfo: base.has_userinfo,
+            host: base.host.clone(),
+            path: base.path.clone(),
+            query,
+            has_query: ref.has_query || base.has_query,
+            fragment: ref.fragment.clone(),
+            has_fragment: ref.has_fragment,
+        })
+    }
+    let merged = if ref.path.byte(0) == 47u8 {
+        ref.path.clone()
+    } else {
+        merge_paths(base, ref.path)
+    }
+    .Some(Url {
+        scheme: base.scheme.clone(),
+        username: base.username.clone(),
+        password: base.password.clone(),
+        has_userinfo: base.has_userinfo,
+        host: base.host.clone(),
+        path: remove_dot_segments(merged),
+        query: ref.query.clone(),
+        has_query: ref.has_query,
+        fragment: ref.fragment.clone(),
+        has_fragment: ref.has_fragment,
+    })
+}

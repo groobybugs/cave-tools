@@ -1,0 +1,82 @@
+namespace cave.cli
+
+// 5 MB stdout tests for write_stdout.
+
+// ── 5 MB stdout ─────────────────────────────────────────────────
+
+@derive(Copy)
+pub struct SlowSinkState {
+    pub total: u64 = 0u64,
+    pub chunks: u64 = 0u64,
+}
+
+// SlowSink counts what a slow consumer accepted, one 4 KiB chunk at a time.
+pub shareable service SlowSink {
+    fn record(n: u64)
+    fn total() -> u64
+    fn chunks() -> u64
+}
+
+pub layer SlowSink.Live: SlowSink {
+    let cell: std.sync.Shared<std.sync.Mutex<SlowSinkState>> = std.sync.Shared.new_mutex<SlowSinkState>(SlowSinkState {})
+    fn record(n: u64) {
+        std.sync.Shared.with_mutex<SlowSinkState, ()>(cell, |mut s: SlowSinkState| {
+            s.total += n
+            s.chunks += 1u64
+        })
+    }
+    fn total() -> u64 {
+        std.sync.Shared.with_mutex<SlowSinkState, u64>(cell, |mut s: SlowSinkState| s.total)
+    }
+    fn chunks() -> u64 {
+        std.sync.Shared.with_mutex<SlowSinkState, u64>(cell, |mut s: SlowSinkState| s.chunks)
+    }
+}
+
+// SlowStdio accepts stdout in 4 KiB pieces, like a pipe whose reader drains
+// slowly, and keeps nothing but the counts.
+pub layer SlowStdio: std.sys.Stdio needs { SlowSink } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        0u64
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let at = 0u64
+        while at < bytes.len() {
+            let n = std.num.min<u64>(4096u64, bytes.len() - at)
+            SlowSink.record(n)
+            at += n
+        }
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        let at = 0u64
+        while at < bytes.len() {
+            let n = std.num.min<u64>(4096u64, bytes.len() - at)
+            SlowSink.record(n)
+            at += n
+        }
+    }
+    fn eprintln(s: str) {}
+    fn is_tty(fd: i32) -> bool {
+        false
+    }
+}
+
+test "write_stdout writes all 5 MB to a slow consumer" {
+    provide { SlowStdio, SlowSink.Live } {
+        let text = std.text.repeat("0123456789abcdef", 327680u64) // 5 MiB
+        assert text.len() == 5242880u64
+        write_stdout(text)
+        assert SlowSink.total() == 5242880u64
+        assert SlowSink.chunks() == 1280u64
+    }
+}
+
+test "write_stdout keeps going after a broken pipe" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.BrokenPipe } {
+            write_stdout("ignored")
+            write_stderr("ignored")
+            assert true
+        }
+    }
+}

@@ -1,0 +1,272 @@
+namespace cave.storage
+
+priv fn ok_response(raw_result: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"result\":")
+    out.push_str(raw_result)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn err_response(msg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn json_string_result(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn a_str(a: view std.json.Value, key: str, def: str) -> str {
+    match a.get_view(key) {
+        .Some(v) => (v.as_str() ?? def.clone()),
+        .None => def.clone(),
+    }
+}
+
+priv fn budget_f64_arg(v: view std.json.Value) -> f64 {
+    if v.is_number() { return v.as_f64() ?? 0.0 }
+    if v.is_str() {
+        let s = v.as_str() ?? ""
+        if s == "NaN" { return std.f64.NAN }
+        if s == "Inf" || s == "+Inf" { return std.f64.INFINITY }
+        if s == "-Inf" { return -std.f64.INFINITY }
+    }
+    0.0
+}
+
+priv fn obj_budget_f64(o: view std.json.Value, key: str) -> f64 {
+    match o.get_view(key) {
+        .Some(v) => budget_f64_arg(v),
+        .None => 0.0,
+    }
+}
+
+@derive(Copy)
+priv struct BudgetConfigArg {
+    max_lines: f64,
+    head_lines: f64,
+    tail_lines: f64,
+    max_chars: Option<f64>,
+}
+
+priv fn parse_budget_arg(v: view std.json.Value) -> BudgetConfigArg {
+    let max_chars: Option<f64> = .None
+    match v.get_view("maxChars") {
+        .Some(mc) => {
+            if !mc.is_null() { max_chars = .Some(budget_f64_arg(mc)) }
+        }
+        .None => {},
+    }
+    BudgetConfigArg {
+        max_lines: obj_budget_f64(v, "maxLines"),
+        head_lines: obj_budget_f64(v, "headLines"),
+        tail_lines: obj_budget_f64(v, "tailLines"),
+        max_chars: max_chars,
+    }
+}
+
+priv fn budget_arg_to_config(a: BudgetConfigArg) -> BudgetConfig {
+    BudgetConfig {
+        max_lines: a.max_lines,
+        head_lines: a.head_lines,
+        tail_lines: a.tail_lines,
+        max_chars: a.max_chars,
+    }
+}
+
+priv fn budget_json_from(v: view std.json.Value) -> str {
+    budget_config_json(budget_arg_to_config(parse_budget_arg(v)))
+}
+
+priv fn dispatch(fn_name: str, args: view std.json.Value) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if fn_name == "cave_tools_data_dir" {
+        return json_string_result(cave_tools_data_dir())
+    }
+    if fn_name == "cave_tools_data_dir_of" {
+        return json_string_result(cave_tools_data_dir_of(a_str(args, "override", ""), a_str(args, "home", "")))
+    }
+    if fn_name == "derived_paths" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"dataDir\":")
+        std.json.push_str(mut out, cave_tools_data_dir())
+        out.push_str(",\"db\":")
+        std.json.push_str(mut out, db_path())
+        out.push_str(",\"sessions\":")
+        std.json.push_str(mut out, sessions_dir())
+        out.push_str(",\"lifetime\":")
+        std.json.push_str(mut out, lifetime_file())
+        out.push_str(",\"archives\":")
+        std.json.push_str(mut out, archive_dir())
+        out.push_str(",\"jobs\":")
+        std.json.push_str(mut out, jobs_dir())
+        out.push_str(",\"readRegistry\":")
+        std.json.push_str(mut out, read_registry_file())
+        out.push_str("}")
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    if fn_name == "js_trim" {
+        return json_string_result(js_trim(a_str(args, "s", "")))
+    }
+    if fn_name == "filepath_join" {
+        return json_string_result(filepath_join(a_str(args, "a", ""), a_str(args, "b", "")))
+    }
+    if fn_name == "budget_config_json" {
+        if args.get_view("cfg") is .Some(cv) { return json_string_result(budget_json_from(cv)) }
+        return json_string_result(budget_json_from(args))
+    }
+    if fn_name == "budget_marshal_method" {
+        let bcfg = budget_arg_to_config(parse_budget_arg(args))
+        return json_string_result(bcfg.marshal_json())
+    }
+    if fn_name == "go_json_float" {
+        let v: f64 = match args.get_view("v") {
+            .Some(x) => budget_f64_arg(x),
+            .None => 0.0,
+        }
+        return json_string_result(go_json_float(v))
+    }
+    if fn_name == "marshal_budgets" {
+        return json_string_result(marshal_budgets(pd_budget_map_in(args)))
+    }
+    match probe_db_dispatch(fn_name, args)? {
+        .Some(r) => return r,
+        .None => {},
+    }
+    fail bsqlite.Error.NotFound
+}
+
+priv fn run_dispatch_opt(fn_name: str, req: view std.json.Value, empty_obj: view std.json.Value) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    match req.get_view("args") {
+        .Some(av) => dispatch(fn_name, av)?,
+        .None => dispatch(fn_name, empty_obj)?,
+    }
+}
+
+priv fn handle_request(line: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let req = std.json.Value.parse_bytes(std.bytes.of_str(line)) ?? std.json.Value.Null
+    if !req.is_object() { return err_response("invalid JSON request") }
+    let fn_name = a_str(req, "fn", "")
+    let empty_obj = std.json.Value.Null
+    let outer_home = std.sys.Env.var("HOME") ?? ""
+    let outer_data = std.sys.Env.var("CAVE_TOOLS_DATA_DIR") ?? ""
+    let outer_claude = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    let home = match req.get_view("args") {
+        .Some(av) => a_str(av, "home", outer_home),
+        .None => outer_home,
+    }
+    let data_dir = match req.get_view("args") {
+        .Some(av) => {
+            if av.get_view("dataDir") is .Some(_) {
+                a_str(av, "dataDir", outer_data)
+            } else {
+                a_str(av, "override", outer_data)
+            }
+        }
+        .None => outer_data,
+    }
+    let claude_dir = match req.get_view("args") {
+        .Some(av) => a_str(av, "claudeDir", outer_claude),
+        .None => outer_claude,
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data_dir)
+        std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude_dir)
+        std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+        let ran = try { run_dispatch_opt(fn_name, req, empty_obj)? }
+        match ran {
+            .Ok(raw) => ok_response(raw),
+            .Err(e) => err_response(bsqlite.error_text(e)),
+        }
+    }
+}
+
+priv fn find_newline(bytes: [u8], start: u64) -> (bool, u64) {
+    let n = bytes.len
+    let i = start
+    while i < n {
+        if bytes[i] == 10u8 { return (true, i) }
+        i += 1
+    }
+    (false, n)
+}
+
+priv fn stdio_read(mut b: std.bytes.Bytes) -> u64 needs { std.sys.Stdio } fails { bsqlite.Error } {
+    let r = try { std.sys.Stdio.read_in(mut b)? }
+    match r {
+        .Ok(n) => n,
+        .Err(_) => fail bsqlite.Error.Io,
+    }
+}
+
+priv fn write_all_bytes(bytes: [u8]) -> () needs { std.sys.Stdio } fails { bsqlite.Error } {
+    let r = try { std.sys.Stdio.write_out(bytes)? }
+    match r {
+        .Ok(_) => (),
+        .Err(_) => fail bsqlite.Error.Io,
+    }
+}
+
+// Incremental JSON-lines reader: scans each byte for newline at most once (pos is
+// unprocessed start, scanned is high-water search cursor), compacting only the
+// partial tail before refilling. O(bytes) time even for multi-megabyte lines.
+priv fn run_json_loop() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { bsqlite.Error } {
+    let inbuf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let scanned: u64 = 0
+    loop {
+        let meta = find_newline(inbuf.view_of(), scanned)
+        if meta.0 {
+            let line = std.text.from_utf8_lossy(inbuf.view_of()[pos..meta.1])
+            pos = meta.1 + 1u64
+            scanned = pos
+            if line.trim().len() > 0u64 {
+                let out_line = handle_request(line)
+                out_line.push("\n")
+                write_all_bytes(std.bytes.of_str(out_line))?
+            }
+            continue
+        }
+        let n = inbuf.len()
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(inbuf.view_of()[pos..n])
+        let rem = n - pos
+        pos = 0
+        scanned = rem
+        let got = stdio_read(mut next)?
+        if got == 0u64 {
+            if next.len() > 0u64 {
+                let line = std.text.from_utf8_lossy(next.view_of())
+                if line.trim().len() > 0u64 {
+                    let out_line = handle_request(line)
+                    out_line.push("\n")
+                    write_all_bytes(std.bytes.of_str(out_line))?
+                }
+            }
+            break
+        }
+        inbuf = next
+    }
+}
+
+pub fn probe_main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let ran: Result<(), bsqlite.Error> = if args.len() > 0u64 && args[0] != "json" {
+        try { run_probe_cli(args)? }
+    } else {
+        try { run_json_loop()? }
+    }
+    match ran {
+        .Ok(_) => 0,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(bsqlite.error_text(e))
+            1
+        }
+    }
+}

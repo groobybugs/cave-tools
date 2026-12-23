@@ -1,0 +1,508 @@
+namespace cave.tools.bash
+
+// Port of go/internal/tools/bash: the cave__bash tool plus the shell helpers
+// the CLI reuses (cli_shell, shell_exit_code, filter_shell_output).
+
+pub const DEFAULT_TIMEOUT: i64 = 120000
+pub const MAX_TIMEOUT: i64 = 600000
+
+pub const TOOL_NAME: str = "cave__bash"
+
+pub const TOOL_DESCRIPTION: str = "Shell with RTK pre-rewrite, secret redaction, output budget, and failure compression. Prefer native shell when auto-filtered or interactive; use this for RTK or guaranteed failure compression. Long jobs: cave__bash_start. Never prefix rtk yourself."
+
+pub const TOOL_INPUT_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run\"},\"description\":{\"type\":\"string\",\"description\":\"5-10 word summary\"},\"workdir\":{\"type\":\"string\",\"description\":\"Use instead of cd\"},\"timeout\":{\"type\":\"number\",\"description\":\"ms; 0 disables, max 600000\",\"default\":120000},\"allowFailure\":{\"type\":\"boolean\",\"description\":\"Return non-zero exits as text, not errors\",\"default\":false},\"redact_secrets\":{\"type\":\"boolean\",\"default\":true}},\"required\":[\"command\",\"description\"]}"
+
+// cliShellRE is the /\/(bash|zsh)$/ test in cliShell. Go keeps it in a
+// package variable; Blood caches the compiled regex once in a shareable
+// service so fork/par_for workers share it.
+pub shareable service BashRegex {
+    fn cli_shell_matches(shell: str) -> bool
+}
+
+pub layer BashRegex.Live(): BashRegex {
+    let cell: std.sync.Shared<std.sync.Mutex<Option<cave.jsre.Regexp>>> = std.sync.Shared.new_mutex<Option<cave.jsre.Regexp>>(.None)
+    fn cli_shell_matches(shell: str) -> bool {
+        // The pattern ends in /(bash|zsh); without that literal /name it
+        // cannot match, so skip compiling and matching.
+        if !shell.contains("/bash") && !shell.contains("/zsh") {
+            return false
+        }
+        let re = std.sync.Shared.with_mutex<Option<cave.jsre.Regexp>, cave.jsre.Regexp>(cell, |mut slot: Option<cave.jsre.Regexp>| {
+            match slot {
+                .Some(compiled) => compiled.clone(),
+                .None => {
+                    let compiled = cave.jsre.must_compile(r#"\/(bash|zsh)$"#, "")
+                    slot = .Some(compiled.clone())
+                    compiled
+                },
+            }
+        })
+        cave.jsre.is_match(re, shell)
+    }
+}
+
+// Tool is the cave__bash MCP definition.
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: TOOL_NAME,
+        description: TOOL_DESCRIPTION,
+        input_schema: TOOL_INPUT_SCHEMA,
+    }
+}
+
+// ShellOutput is the post-run pipeline input. exit_code is accepted for
+// callers' completeness; the pipeline does not branch on it yet.
+pub struct ShellOutput {
+    pub command: str = "",
+    pub stdout: str = "",
+    pub stderr: str = "",
+    pub exit_code: Option<i64> = .None,
+    // rewritten_command is the command actually run (after rtk rewrite); it
+    // drives structured extraction. None means command.
+    pub rewritten_command: Option<str> = .None,
+    // redact defaults to true when None, like TS's `input.redact !== false`.
+    pub redact: Option<bool> = .None,
+}
+
+// FilteredShellOutput is filter_shell_output's result.
+pub struct FilteredShellOutput {
+    pub stdout: str = "",
+    pub stderr: str = "",
+}
+
+// cli_shell wraps an agent's native shell call, so run it in the same kind of
+// shell the agent used (bash/zsh), not /bin/sh, which may be dash.
+pub fn cli_shell(ctx: cave.runtime.CallContext) -> str needs { BashRegex, std.sys.Env } {
+    let shell = cave.runtime.get_env(ctx).get_cloned_str("SHELL") ?? ""
+    if shell != "" && BashRegex.cli_shell_matches(shell) {
+        return shell
+    }
+    cave.runtime.default_shell(ctx)
+}
+
+// signal_number mirrors Go's signalNumbers[name] ?? 0. run_command emits
+// SIG names, but a hand-built result can carry "" or an unknown name.
+priv fn signal_number(name: str) -> i64 {
+    if name == "" {
+        return 0i64
+    }
+    match cave.runtime.signal_from_name(name) {
+        .Some(number) => number.to_i64(),
+        .None => 0i64,
+    }
+}
+
+// shell_exit_code renders a shell-style exit status: real code, 124 on
+// timeout, 128+n on signal.
+pub fn shell_exit_code(result: cave.runtime.RunCommandResult) -> i64 {
+    if result.timed_out {
+        return 124
+    }
+    match result.signal {
+        .Some(name) => return 128i64 + signal_number(name),
+        .None => (),
+    }
+    match result.exit_code {
+        .Some(code) => code,
+        .None => 1i64,
+    }
+}
+
+// verbatim_truncate is Go's strings.Split-based head+tail trim for the
+// verbatim policy, done without materialising every line: only more than 500
+// lines are trimmed, keeping 250 head and 250 tail lines.
+priv fn verbatim_truncate(text: str) -> str {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let newline_count: u64 = 0
+    for i in 0..n {
+        if bytes[i] == 10u8 {
+            newline_count += 1
+        }
+    }
+    let lines = newline_count + 1
+    if lines <= 500u64 {
+        return text.clone()
+    }
+    // Position of the 250th newline (the separator after head line 249).
+    let mut_count: u64 = 0
+    let head_end = 0u64
+    let mut_i: u64 = 0
+    while mut_i < n {
+        if bytes[mut_i] == 10u8 {
+            mut_count += 1
+            if mut_count == 250u64 {
+                head_end = mut_i
+                break
+            }
+        }
+        mut_i += 1
+    }
+    // Position right after the newline that starts the final 250 lines.
+    let skip_newlines = lines - 250u64
+    let mut_count2: u64 = 0
+    let tail_start: u64 = if skip_newlines == 0u64 {
+        0u64
+    } else {
+        let mut_j: u64 = 0
+        let mut_start = n
+        while mut_j < n {
+            if bytes[mut_j] == 10u8 {
+                mut_count2 += 1
+                if mut_count2 == skip_newlines {
+                    mut_start = mut_j + 1u64
+                    break
+                }
+            }
+            mut_j += 1
+        }
+        mut_start
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(bytes[0..head_end])
+    out.push_str("\n\n... (")
+    out.push_u64(lines - 500u64)
+    out.push_str(" lines truncated) ...\n\n")
+    out.push_bytes(bytes[tail_start..n])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// filter_shell_output is the post-run pipeline shared by cave__bash, its CLI
+// mode and `cave-tools filter`: classify by command, redact, structured
+// extraction, repetition collapse, budget, archive. stdout comes back
+// compressed (plus an archive handle when trimmed); stderr only redacted and
+// budgeted.
+pub fn filter_shell_output(ctx: cave.runtime.CallContext, input: ShellOutput) -> FilteredShellOutput
+    needs {
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.compression.State,
+        cave.compression.StructuredState,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Env,
+        std.sys.Clock,
+    } {
+    let command = input.command
+    let should_redact = match input.redact {
+        .Some(value) => value,
+        .None => true,
+    }
+    let rewritten = match input.rewritten_command {
+        .Some(value) => value,
+        .None => command.clone(),
+    }
+    let stderr = if input.stderr != "" {
+        let redacted_stderr = if should_redact {
+            cave.compression.redact_secrets(input.stderr)
+        } else {
+            input.stderr.clone()
+        }
+        cave.compression.apply_budget(ctx, redacted_stderr, "bash")
+    } else {
+        ""
+    }
+    let policy = cave.compression.classify_command(command)
+    let processed = if should_redact {
+        cave.compression.redact_secrets(input.stdout)
+    } else {
+        input.stdout.clone()
+    }
+
+    if policy == cave.compression.PolicyPassthrough {
+        return FilteredShellOutput { stdout: processed, stderr }
+    }
+
+    // Full (already redacted) output, archived behind a handle if trimmed.
+    let full = processed.clone()
+
+    if policy == cave.compression.PolicyVerbatim {
+        let shown = verbatim_truncate(processed)
+        let handle = cave.compression.archive_handle(full, shown, command)
+        return FilteredShellOutput {
+            stdout: std.text.concat(shown, handle),
+            stderr,
+        }
+    }
+
+    // Try semantic structured compression first; fall back to the
+    // whitespace-only extractor when input is non-structured or the semantic
+    // pass returned null (compression didn't help / toggle off).
+    let (semantic, compressed) = cave.compression.compress_structured_semantic(ctx, processed, rewritten)
+    let extracted = if compressed {
+        semantic
+    } else {
+        cave.compression.extract_structured_data(processed, rewritten)
+    }
+    // Collapse runs of identical lines before the line budget, so the budget
+    // sees compacted content. Exact-match only (digit-mask opt-in lives on
+    // collapse_repetition; off here to avoid eating request IDs).
+    let collapsed = cave.compression.collapse_repetition(extracted)
+    // Apply budget compression
+    let budgeted = cave.compression.apply_budget(ctx, collapsed, "bash")
+    let handle = cave.compression.archive_handle(full, budgeted, command)
+    FilteredShellOutput {
+        stdout: std.text.concat(budgeted, handle),
+        stderr,
+    }
+}
+
+// path_error_message renders fs.stat/fs.realpath failures the way Node does
+// (`ENOENT: no such file or directory, stat '<path>'`), so the catch-block
+// text matches the TS reference. cave.runtime reports Go-style
+// "stat <path>: <errno>" RuntimeErrors; map the errno classes Node formats.
+priv fn path_error_message(message: str) -> str {
+    let pairs: [([str; 2]); 4] = [
+        ["no such file or directory", "ENOENT"],
+        ["permission denied", "EACCES"],
+        ["not a directory", "ENOTDIR"],
+        ["too many levels of symbolic links", "ELOOP"],
+    ]
+    let descriptions: [str; 4] = [
+        "no such file or directory",
+        "permission denied",
+        "not a directory",
+        "too many symbolic links encountered",
+    ]
+    for i in 0..4u64 {
+        let reason = pairs[i][0]
+        let suffix = std.text.concat(": ", reason)
+        if std.text.ends_with(message, suffix) {
+            let code = pairs[i][1]
+            let prefix_len = message.len() - suffix.len()
+            let prefix = message[0..prefix_len]
+            // Split "<op> <path>" at the first space.
+            let b: [u8] = prefix
+            let space = std.bytes.find_byte(b, 0u64, b.len(), 32u8)
+            if space < b.len() {
+                let op = prefix[0..space]
+                let path = prefix[space + 1u64..prefix_len]
+                return "${code}: ${descriptions[i]}, ${op} '${path}'"
+            }
+        }
+    }
+    message.clone()
+}
+
+// launch_failure builds the catch-block result.
+priv fn launch_failure(
+    ctx: cave.runtime.CallContext,
+    command: str,
+    rewritten_command: str,
+    message: str,
+    should_redact: bool,
+    allow_failure: bool,
+) -> cave.types.ToolResult
+    needs { cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State } {
+    let mut_message = std.text.join(
+        [
+            "Command failed to launch",
+            "Original command: ${command}",
+            "Executed command: ${rewritten_command}",
+            "Message: ${message}",
+        ],
+        "\n",
+    )
+    if should_redact {
+        mut_message = cave.compression.redact_secrets(mut_message)
+    }
+    mut_message = cave.compression.apply_budget(ctx, mut_message, "bash")
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(mut_message))],
+        is_error: !allow_failure,
+    }
+}
+
+// error_result builds a text-only error result.
+priv fn error_result(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+        is_error: true,
+    }
+}
+
+// cli_meta builds _meta.caveCli with Go's field order (exitCode, stderr).
+priv fn cli_meta(exit_code: i64, stderr_text: str) -> std.json.Value {
+    let inner_keys: buf<str> = std.buf.new<str>()
+    inner_keys.push("exitCode")
+    inner_keys.push("stderr")
+    let inner_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    inner_values.push(std.json.Value.from_i64(exit_code))
+    inner_values.push(std.json.Value.Str { value: stderr_text.clone() })
+    let inner = std.json.Value.Object { keys: inner_keys, values: inner_values }
+    let outer_keys: buf<str> = std.buf.new<str>()
+    outer_keys.push("caveCli")
+    let outer_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    outer_values.push(inner)
+    std.json.Value.Object { keys: outer_keys, values: outer_values }
+}
+
+// handle is the cave__bash handler.
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs {
+        BashRegex,
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.compression.State,
+        cave.compression.StructuredState,
+        cave.runtime.CancelState,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Process,
+        std.sys.ProcSys,
+        std.sys.Stdio,
+        cave.runtime.PosixFfi,
+        std.os.Libc,
+    } fails { cave.runtime.RuntimeError } {
+    if arg(args, "command") is .None {
+        if arg(args, "cmd") is .Some(_) {
+            return error_result("Missing required key \"command\". Use \"command\", not \"cmd\"; aliases are not accepted.")
+        }
+    }
+    let command = js_arg_string(args, "command")
+    let workdir = match arg(args, "workdir") {
+        .Some(raw) => if js_truthy(raw) { js_string(raw) } else { "" },
+        .None => "",
+    }
+    let allow_failure = match arg(args, "allowFailure") {
+        .Some(raw) => is_true(raw),
+        .None => false,
+    }
+    let should_redact = match arg(args, "redact_secrets") {
+        .Some(raw) => !is_false(raw),
+        .None => true,
+    }
+    // Set by the CLI only: stdout alone is compressed into the text, stderr
+    // and the exit code travel in _meta.caveCli so the CLI can mirror the
+    // child.
+    let cli_mode = match arg(args, "__cli") {
+        .Some(raw) => is_true(raw),
+        .None => false,
+    }
+
+    // Validate timeout: reject negative/NaN, fall back to default when
+    // missing. 0 disables the timeout entirely (matches opencode shell).
+    let timeout: f64 = DEFAULT_TIMEOUT.to_f64()
+    let raw_timeout = arg(args, "timeout")
+    match raw_timeout {
+        .Some(raw) => timeout = js_number(raw),
+        .None => (),
+    }
+    let raw_timeout_text = match raw_timeout {
+        .Some(raw) => js_string(raw),
+        .None => "undefined",
+    }
+    if std.f64.is_nan(timeout) || std.f64.is_infinite(timeout) || timeout < 0.0 {
+        return error_result("Invalid timeout value: ${raw_timeout_text}. Timeout must be a non-negative number.")
+    }
+    if timeout > MAX_TIMEOUT.to_f64() {
+        return error_result("Invalid timeout value: ${raw_timeout_text}. Timeout must be <= ${MAX_TIMEOUT}ms.")
+    }
+
+    let mut_rewritten_command = command.clone()
+
+    let cwd_result: Result<str, cave.runtime.RuntimeError> = try {
+        .Ok(cave.runtime.resolve_existing_directory(ctx, workdir)?)
+    } catch {
+        e => .Err(e),
+    }
+    let cwd = match cwd_result {
+        .Ok(value) => value,
+        .Err(e) => return launch_failure(ctx, command, mut_rewritten_command, path_error_message(e.message), should_redact, allow_failure),
+    }
+    let (peeled_command, stripped) = cave.compression.strip_leading_rtk(command)
+    mut_rewritten_command = cave.compression.rewrite_command_with_rtk(ctx, peeled_command, stripped)
+    let shell = if cli_mode {
+        cli_shell(ctx)
+    } else {
+        cave.runtime.default_shell(ctx)
+    }
+    // Node clamps a timer below 1ms to 1ms and truncates the rest
+    // (setTimeout(1.5) fires after 1); a plain i64 cast would turn 0.5 into
+    // "no timeout at all".
+    let mut_timeout_millis = std.f64.floor(timeout).to_i64()
+    if timeout > 0.0 && mut_timeout_millis < 1i64 {
+        mut_timeout_millis = 1i64
+    }
+    let run_result: Result<cave.runtime.RunCommandResult, cave.runtime.RuntimeError> = try {
+        .Ok(cave.runtime.run_command(ctx, mut_rewritten_command, cave.runtime.RunCommandOptions {
+            timeout: mut_timeout_millis,
+            cwd,
+            shell,
+            max_bytes: 100i64 * 1024i64,
+            max_lines: 2000i64,
+        })?)
+    } catch {
+        e => .Err(e),
+    }
+    let result = match run_result {
+        .Ok(value) => value,
+        .Err(e) => return launch_failure(ctx, command, mut_rewritten_command, e.message, should_redact, allow_failure),
+    }
+
+    // Exit code as data: non-zero (and timeout/signal) are reported inline
+    // rather than thrown, so partial output is never lost.
+    let exit_code = shell_exit_code(result)
+    let exit_failed = result.timed_out ||
+        (match result.exit_code { .Some(code) => code != 0i64, .None => false }) ||
+        (match result.signal { .Some(_) => true, .None => false })
+    let capture_note = match cave.runtime.capture_notice(result.stdout_truncated, result.stderr_truncated) {
+        .Some(note) => std.text.concat("\n\n", note),
+        .None => "",
+    }
+    let exit_note: str = if result.timed_out {
+        "\n\n[timed out after ${js_number_string(timeout)}ms - process group killed]"
+    } else if result.signal is .Some(_) {
+        match result.signal {
+            .Some(name) => "\n\n[killed by signal ${name}]",
+            .None => "",
+        }
+    } else if result.exit_code is .Some(_) {
+        match result.exit_code {
+            .Some(code) => if code != 0i64 { "\n\n[exit: ${code}]" } else { "" },
+            .None => "",
+        }
+    } else {
+        ""
+    }
+
+    let stdout_input = if cli_mode { result.stdout.clone() } else { result.output.clone() }
+    let stderr_input = if cli_mode { result.stderr.clone() } else { "" }
+    let filtered = filter_shell_output(ctx, ShellOutput {
+        command,
+        rewritten_command: .Some(mut_rewritten_command.clone()),
+        stdout: stdout_input,
+        stderr: stderr_input,
+        exit_code: .Some(exit_code),
+        redact: .Some(should_redact),
+    })
+    let mark_error = exit_failed && !allow_failure
+    if !cli_mode {
+        // MCP folds stderr into the text; CLI keeps it apart for fd 2.
+        return cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text(std.text.concat(filtered.stdout, std.text.concat(capture_note, exit_note))))],
+            is_error: mark_error,
+        }
+    }
+    // CLI: notes go to stderr, never into stdout.
+    let mut_notes = capture_note.clone()
+    if result.timed_out || result.signal is .Some(_) {
+        mut_notes = std.text.concat(mut_notes, exit_note)
+    }
+    mut_notes = cave.jsre.trim(mut_notes)
+    let parts = Vec.new<str>()
+    if filtered.stderr != "" {
+        parts.push(filtered.stderr.clone())
+    }
+    if mut_notes != "" {
+        parts.push(mut_notes)
+    }
+    let separator = if std.text.ends_with(filtered.stderr, "\n") { "" } else { "\n" }
+    return cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(filtered.stdout))],
+        is_error: mark_error,
+        meta: cli_meta(exit_code, std.text.join(parts, separator)),
+    }
+}

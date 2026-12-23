@@ -1,0 +1,549 @@
+namespace cave.runtime
+
+// Error type for runtime helpers whose Go signature returns error.
+// Error text is part of the port contract; `message` carries err.Error().
+pub struct RuntimeError {
+    pub message: str,
+}
+
+// MutationTarget mirrors path.go MutationTarget.
+pub struct MutationTarget {
+    pub canonical: str = "",
+    pub existed: bool = false,
+}
+
+priv fn rt_lowercase_first(s: str) -> str {
+    if s.len() == 0 {
+        return s.clone()
+    }
+    let b0 = s.byte(0)
+    if b0 >= 65u8 && b0 <= 90u8 {
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        out.push_byte(b0 + 32u8)
+        out.push_bytes(s[1..s.len()])
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    s.clone()
+}
+
+priv fn rt_path_kind_errno_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => "no such file or directory",
+        std.sys.IoKind.NotDir => "not a directory",
+        std.sys.IoKind.Denied => "permission denied",
+        std.sys.IoKind.Exists => "file exists",
+        std.sys.IoKind.IsDir => "is a directory",
+        std.sys.IoKind.NotEmpty => "directory not empty",
+        std.sys.IoKind.Invalid => "invalid argument",
+        std.sys.IoKind.Other { code } => rt_linux_errno_text(code),
+        _ => rt_lowercase_first(kind.message()),
+    }
+}
+
+priv fn rt_path_io_error_text(op: str, path: str, err: std.sys.IoError) -> str {
+    let msg = match err {
+        std.sys.IoError { kind, path: _ } => rt_path_kind_errno_text(kind),
+    }
+    "$op $path: $msg"
+}
+
+priv fn rt_path_is_sep(b: u8) -> bool {
+    b == 47u8
+}
+
+// Go Unix filepath.Clean (filepathlite.Clean with empty VolumeName).
+priv fn rt_path_clean(p: str) -> str {
+    if p.len() == 0 {
+        return "."
+    }
+    let n = p.len()
+    let rooted = rt_path_is_sep(p.byte(0))
+    let parts: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let r: u64 = 0
+    while r < n {
+        if rt_path_is_sep(p.byte(r)) {
+            r += 1
+            continue
+        }
+        let start = r
+        while r < n && !rt_path_is_sep(p.byte(r)) {
+            r += 1
+        }
+        let plen = r - start
+        if plen == 1 && p.byte(start) == 46u8 {
+            continue
+        }
+        if plen == 2 && p.byte(start) == 46u8 && p.byte(start + 1) == 46u8 {
+            if parts.len() > 0 {
+                let last = parts[parts.len() - 1]
+                let is_dotdot = (last.1 - last.0) == 2 && p.byte(last.0) == 46u8
+                if !is_dotdot {
+                    parts.truncate(parts.len() - 1)
+                    continue
+                }
+            }
+            if !rooted {
+                parts.push((start, r))
+            }
+            continue
+        }
+        parts.push((start, r))
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if rooted {
+        out.push_byte(47u8)
+    }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if out.len() > 0 && out.view_of()[out.len() - 1] != 47u8 {
+            out.push_byte(47u8)
+        }
+        out.push_bytes(p[part.0..part.1])
+    }
+    if out.len() == 0 {
+        out.push_byte(46u8)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rt_path_is_abs(p: str) -> bool {
+    p.len() > 0 && p.byte(0) == 47u8
+}
+
+// Go filepath.Join(a, b) on Unix (skips leading empty elements, then Clean).
+priv fn rt_path_join2(a: str, b: str) -> str {
+    if a == "" && b == "" {
+        return ""
+    }
+    let joined: str = if a == "" {
+        b.clone()
+    } else if b == "" {
+        a.clone()
+    } else {
+        let buf = std.bytes.Bytes.with_capacity(a.len() + b.len() + 1)
+        buf.push_bytes(a)
+        buf.push_byte(47u8)
+        buf.push_bytes(b)
+        std.text.from_utf8_lossy(buf.view_of())
+    }
+    rt_path_clean(joined)
+}
+
+priv fn rt_path_dir(p: str) -> str {
+    let n = p.len()
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if p.byte(i) == 47u8 {
+            cut = i + 1
+        }
+        i += 1
+    }
+    rt_path_clean(p[0..cut])
+}
+
+priv fn rt_path_base(p: str) -> str {
+    if p.len() == 0 {
+        return "."
+    }
+    let mut_end = p.len()
+    while mut_end > 0 && rt_path_is_sep(p.byte(mut_end - 1)) {
+        mut_end -= 1
+    }
+    let mut_start = mut_end
+    while mut_start > 0 && !rt_path_is_sep(p.byte(mut_start - 1)) {
+        mut_start -= 1
+    }
+    let sub = p[mut_start..mut_end]
+    if sub.len() == 0 {
+        return "/"
+    }
+    sub.clone()
+}
+
+priv fn rt_slice_eq(a: str, ai: u64, ae: u64, b: str, bi: u64, be: u64) -> bool {
+    let alen = ae - ai
+    if alen != be - bi {
+        return false
+    }
+    if alen == 0 {
+        return true
+    }
+    std.bytes.eq(a[ai..ae], b[bi..be])
+}
+
+// Go filepath.Rel on Unix: returns (relative, ok); ok=false matches Rel's error.
+priv fn rt_path_rel(base_path: str, targ_path: str) -> (str, bool) {
+    let base_c = rt_path_clean(base_path)
+    let targ_c = rt_path_clean(targ_path)
+    if base_c == targ_c {
+        return (".", true)
+    }
+    let base_slash = base_c.len() > 0 && base_c.byte(0) == 47u8
+    let targ_slash = targ_c.len() > 0 && targ_c.byte(0) == 47u8
+    if base_slash != targ_slash {
+        return ("", false)
+    }
+    let base_use = if base_c == "." { "" } else { base_c }
+    let bl = base_use.len()
+    let tl = targ_c.len()
+    let b0: u64 = 0
+    let bi: u64 = 0
+    let t0: u64 = 0
+    let ti: u64 = 0
+    loop {
+        while bi < bl && base_use.byte(bi) != 47u8 {
+            bi += 1
+        }
+        while ti < tl && targ_c.byte(ti) != 47u8 {
+            ti += 1
+        }
+        if !rt_slice_eq(base_use, b0, bi, targ_c, t0, ti) {
+            break
+        }
+        if bi < bl {
+            bi += 1
+        }
+        if ti < tl {
+            ti += 1
+        }
+        b0 = bi
+        t0 = ti
+    }
+    if (bi - b0) == 2 && base_use.byte(b0) == 46u8 && base_use.byte(b0 + 1) == 46u8 {
+        return ("", false)
+    }
+    if b0 != bl {
+        let sep_count: u64 = 0
+        for j in bi..bl {
+            if base_use.byte(j) == 47u8 {
+                sep_count += 1
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(2 + sep_count * 3 + tl)
+        out.push_str("..")
+        let k: u64 = 0
+        while k < sep_count {
+            out.push_byte(47u8)
+            out.push_str("..")
+            k += 1
+        }
+        if t0 != tl {
+            out.push_byte(47u8)
+            out.push_bytes(targ_c[t0..tl])
+        }
+        let raw = std.text.from_utf8_lossy(out.view_of())
+        return (rt_path_clean(raw), true)
+    }
+    (targ_c[t0..tl].clone(), true)
+}
+
+// resolvePath from path.go: absolute values win, else Join(cwd, value).
+priv fn rt_resolve_path_impl(cwd: str, value: str) -> str {
+    if rt_path_is_abs(value) {
+        return rt_path_clean(value)
+    }
+    rt_path_join2(cwd, value)
+}
+
+// Go filepath.EvalSymlinks on Unix (path/filepath walkSymlinks), returning Go
+// error text for lstat/readlink/ENOTDIR/ELOOP failures.
+priv fn rt_walk_symlinks(path_in: str) -> str needs { std.sys.Fs } fails { RuntimeError } {
+    let path = path_in.clone()
+    let vol_len: u64 = if path.len() > 0 && rt_path_is_sep(path.byte(0)) { 1 } else { 0 }
+    let vol = path[0..vol_len].clone()
+    let dest = vol.clone()
+    let links_walked: u64 = 0
+    let start: u64 = vol_len
+    while start < path.len() {
+        while start < path.len() && rt_path_is_sep(path.byte(start)) {
+            start += 1
+        }
+        let end = start
+        while end < path.len() && !rt_path_is_sep(path.byte(end)) {
+            end += 1
+        }
+        if end == start {
+            break
+        }
+        if (end - start) == 1 && path.byte(start) == 46u8 {
+            start = end
+            continue
+        }
+        if (end - start) == 2 && path.byte(start) == 46u8 && path.byte(start + 1) == 46u8 {
+            let dlen = dest.len()
+            let mut_r: i64 = dlen.to_i64() - 1
+            while mut_r >= vol_len.to_i64() {
+                if rt_path_is_sep(dest.byte(mut_r.to_u64())) {
+                    break
+                }
+                mut_r -= 1
+            }
+            let tail_is_dotdot = mut_r >= 0 && (dlen - (mut_r.to_u64() + 1)) == 2 && dest.byte(mut_r.to_u64() + 1) == 46u8 && dest.byte(mut_r.to_u64() + 2) == 46u8
+            if mut_r < vol_len.to_i64() || tail_is_dotdot {
+                if dlen > vol_len {
+                    dest.push("/")
+                }
+                dest.push("..")
+            } else {
+                dest = dest[0..mut_r.to_u64()].clone()
+            }
+            start = end
+            continue
+        }
+        if dest.len() > vol_len && !rt_path_is_sep(dest.byte(dest.len() - 1)) {
+            dest.push("/")
+        }
+        dest.push(path[start..end])
+        let st = try {
+            std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(dest)?)
+        } catch {
+            e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e),
+        }
+        let info = match st {
+            .Ok(v) => v,
+            .Err(e) => fail RuntimeError { message: rt_path_io_error_text("lstat", dest, e) },
+        }
+        if info.kind != std.sys.FileKind.Symlink {
+            if info.kind != std.sys.FileKind.Dir && end < path.len() {
+                fail RuntimeError { message: "not a directory" }
+            }
+            start = end
+            continue
+        }
+        links_walked += 1
+        if links_walked > 255 {
+            fail RuntimeError { message: "EvalSymlinks: too many links" }
+        }
+        let lr = try {
+            std.Result<str, std.sys.IoError>.Ok(std.sys.Fs.read_link(dest)?)
+        } catch {
+            e => std.Result<str, std.sys.IoError>.Err(e),
+        }
+        let link = match lr {
+            .Ok(v) => v,
+            .Err(e) => fail RuntimeError { message: rt_path_io_error_text("readlink", dest, e) },
+        }
+        let rest = path[end..path.len()].clone()
+        path = std.text.concat(link, rest)
+        let end_next: u64 = if link.len() > 0 && rt_path_is_sep(link.byte(0)) {
+            dest = "/"
+            1
+        } else {
+            let dlen = dest.len()
+            let mut_r: i64 = dlen.to_i64() - 1
+            while mut_r >= vol_len.to_i64() {
+                if rt_path_is_sep(dest.byte(mut_r.to_u64())) {
+                    break
+                }
+                mut_r -= 1
+            }
+            if mut_r < vol_len.to_i64() {
+                dest = vol.clone()
+            } else {
+                dest = dest[0..mut_r.to_u64()].clone()
+            }
+            0
+        }
+        let vol_len_next: u64 = if link.len() > 0 && rt_path_is_sep(link.byte(0)) { 1 } else { vol_len }
+        vol_len = vol_len_next
+        start = end_next
+    }
+    rt_path_clean(dest)
+}
+
+priv fn rt_realpath(value: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
+    let absolute = if rt_path_is_abs(value) {
+        value.clone()
+    } else {
+        let wd = std.sys.cwd() ?? ""
+        rt_path_join2(wd, value)
+    }
+    rt_walk_symlinks(absolute)?
+}
+
+priv fn rt_msg_is_enoent(msg: str) -> bool {
+    std.text.ends_with(msg, ": no such file or directory")
+}
+
+// RealPathSafe (path.go): resolves symlinks against call cwd; on ErrNotExist
+// returns the lexical resolvePath against call cwd.
+priv fn rt_real_path_safe_impl(ctx: CallContext, value: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
+    let cwd = get_cwd(ctx)
+    let target = resolve_path(cwd, value)
+    let resolved = try {
+        std.Result<str, RuntimeError>.Ok(rt_realpath(target)?)
+    } catch {
+        e => std.Result<str, RuntimeError>.Err(e),
+    }
+    match resolved {
+        .Ok(r) => r,
+        .Err(e) => {
+            if rt_msg_is_enoent(e.message) {
+                return target
+            }
+            fail e
+        },
+    }
+}
+
+// ContainsPath (path.go).
+priv fn rt_contains_path_impl(parent: str, child: str) -> bool {
+    let (rel, ok) = rt_path_rel(parent, child)
+    if !ok {
+        return false
+    }
+    if rel == "" {
+        return true
+    }
+    if rt_path_is_abs(rel) {
+        return false
+    }
+    if rel == ".." {
+        return false
+    }
+    !std.text.starts_with(rel, "../")
+}
+
+// ToPosixPath (path.go).
+priv fn rt_to_posix_path_impl(value: str) -> str {
+    std.text.replace_ascii_byte(value, 92u8, 47u8)
+}
+
+// ResolveExistingDirectory (path.go).
+priv fn rt_resolve_existing_dir_impl(ctx: CallContext, value: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
+    let v = if value == "" { "." } else { value }
+    let cwd = get_cwd(ctx)
+    let resolved = resolve_path(cwd, v)
+    let st = try {
+        std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))?)
+    } catch {
+        e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e),
+    }
+    let info = match st {
+        .Ok(s) => s,
+        .Err(e) => fail RuntimeError { message: rt_path_io_error_text("stat", resolved, e) },
+    }
+    if info.kind != std.sys.FileKind.Dir {
+        fail RuntimeError { message: "Not a directory: $resolved" }
+    }
+    rt_realpath(resolved)?
+}
+
+// Exact port of os.MkdirAll(path, 0o777) on Unix (os/path.go).
+priv fn rt_mkdir_all_go(path: str) -> () needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
+    // Fast path: Stat(path) (follows symlinks).
+    let st = try {
+        std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e),
+    }
+    match st {
+        .Ok(info) => {
+            if info.kind == std.sys.FileKind.Dir {
+                return ()
+            }
+            fail RuntimeError { message: "mkdir $path: not a directory" }
+        },
+        .Err(_) => (),
+    }
+
+    // Extract parent index (os/path.go).
+    let n = path.len()
+    let i: i64 = n.to_i64() - 1
+    while i >= 0 && path.byte(i.to_u64()) == 47u8 {
+        i -= 1
+    }
+    while i >= 0 && path.byte(i.to_u64()) != 47u8 {
+        i -= 1
+    }
+    let pi: u64 = if i < 0 { 0u64 } else { i.to_u64() }
+    let parent: str = path[0..pi].clone()
+    if parent.len() > 0 {
+        rt_mkdir_all_go(parent)?
+    }
+
+    // mkdir(2) with mode 0o777 via FsSys (raw Errno code on failure).
+    let mr = try {
+        std.Result<i32, std.os.Errno>.Ok(std.sys.FsSys.mkdir(path, 0o777u32)?)
+    } catch {
+        std.os.Errno { code } => std.Result<i32, std.os.Errno>.Err(std.os.Errno { code }),
+    }
+    match mr {
+        .Ok(_) => return (),
+        .Err(e) => {
+            // Double-check Lstat for arguments like "foo/.".
+            let ls = try {
+                std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(path)?)
+            } catch {
+                er => std.Result<std.sys.Stat, std.sys.IoError>.Err(er),
+            }
+            match ls {
+                .Ok(info) => {
+                    if info.kind == std.sys.FileKind.Dir {
+                        return ()
+                    }
+                },
+                .Err(_) => (),
+            }
+            let msg = rt_linux_errno_text(e.code)
+            fail RuntimeError { message: "mkdir $path: $msg" }
+        },
+    }
+}
+
+priv fn rt_ensure_parent_dir_impl(file_path: str) -> () needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
+    let dir = rt_path_dir(file_path)
+    rt_mkdir_all_go(dir)?
+}
+
+// ResolveMutationTarget (path.go).
+priv fn rt_resolve_mutation_target_impl(ctx: CallContext, file_path: str) -> MutationTarget needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
+    let cwd = get_cwd(ctx)
+    let absolute = resolve_path(cwd, file_path)
+    let resolved = try {
+        std.Result<str, RuntimeError>.Ok(rt_realpath(absolute)?)
+    } catch {
+        e => std.Result<str, RuntimeError>.Err(e),
+    }
+    match resolved {
+        .Ok(canonical) => MutationTarget { canonical, existed: true },
+        .Err(e) => {
+            if !rt_msg_is_enoent(e.message) {
+                fail e
+            }
+            let parent_in = rt_path_dir(absolute)
+            let parent = rt_real_path_safe_impl(ctx, parent_in)?
+            let base = rt_path_base(absolute)
+            MutationTarget { canonical: rt_path_join2(parent, base), existed: false }
+        },
+    }
+}
+
+pub fn resolve_path(cwd: str, value: str) -> str {
+    rt_resolve_path_impl(cwd, value)
+}
+
+pub fn contains_path(parent: str, child: str) -> bool {
+    rt_contains_path_impl(parent, child)
+}
+
+pub fn to_posix_path(value: str) -> str {
+    rt_to_posix_path_impl(value)
+}
+
+pub fn real_path_safe(ctx: CallContext, value: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
+    rt_real_path_safe_impl(ctx, value)?
+}
+
+pub fn resolve_existing_directory(ctx: CallContext, value: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
+    rt_resolve_existing_dir_impl(ctx, value)?
+}
+
+pub fn ensure_parent_directory(file_path: str) -> () needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
+    rt_ensure_parent_dir_impl(file_path)?
+}
+
+pub fn resolve_mutation_target(ctx: CallContext, file_path: str) -> MutationTarget needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
+    rt_resolve_mutation_target_impl(ctx, file_path)?
+}

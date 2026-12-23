@@ -1,0 +1,152 @@
+namespace cave.runtime
+
+// Probe backend for blood/cave/probes/posix.blood: JSON lines
+// {"fn": ..., "args": ...} in, one JSON result per line out. The Go parity
+// harness in go/parityblood/posix/ calls the real POSIX functions and compares.
+
+priv fn ppx_json_string(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ppx_ok(raw: str) -> str {
+    "{\"ok\":true,\"result\":${raw}}"
+}
+
+priv fn ppx_a_str(a: view std.json.Value, key: str, def: str) -> str {
+    match a.get_view(key) {
+        .Some(v) => (v.as_str() ?? def.clone()),
+        .None => def.clone(),
+    }
+}
+
+priv fn ppx_a_i64(a: view std.json.Value, key: str, def: i64) -> i64 {
+    match a.get_view(key) {
+        .Some(v) => (v.as_i64() ?? def),
+        .None => def,
+    }
+}
+
+priv fn ppx_opt_uid(v: Option<u32>) -> str {
+    match v {
+        .Some(uid) => std.text.show(uid),
+        .None => "null",
+    }
+}
+
+priv fn ppx_path(args: view std.json.Value) -> std.path.OsPath {
+    std.path.OsPath.from_str(ppx_a_str(args, "path", ""))
+}
+
+priv fn ppx_dispatch(fn_name: str, args: view std.json.Value) -> str needs { std.sys.Fs, cave.runtime.Posix } {
+    if fn_name == "current_uid" {
+        return std.text.show(cave.runtime.current_uid())
+    }
+    if fn_name == "owner_uid" {
+        return ppx_opt_uid(cave.runtime.owner_uid(ppx_path(args)))
+    }
+    if fn_name == "owner_uid_nofollow" {
+        return ppx_opt_uid(cave.runtime.owner_uid_nofollow(ppx_path(args)))
+    }
+    if fn_name == "fd_owner_uid" {
+        let fd = try {
+            std.sys.Fs.open(ppx_a_str(args, "path", ""), std.sys.OpenHow.Read)?
+        } catch {
+            std.sys.IoError { .. } => return ppx_opt_uid(.None),
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        return ppx_opt_uid(cave.runtime.fd_owner_uid(fd))
+    }
+    if fn_name == "access" {
+        let mode = ppx_a_i64(args, "mode", 0i64).to_i32()
+        if cave.runtime.can_access(ppx_path(args), mode) {
+            return "true"
+        }
+        return "false"
+    }
+    if fn_name == "mkdir_all" {
+        let mode = ppx_a_i64(args, "mode", 0i64).to_u32()
+        let ok = try {
+            cave.runtime.mkdir_all_mode(ppx_a_str(args, "path", ""), mode)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            return "true"
+        }
+        return "false"
+    }
+    if fn_name == "path_mode" {
+        let st = try {
+            std.sys.Fs.stat_follow_os(ppx_path(args))?
+        } catch {
+            std.sys.IoError { .. } => return "null",
+        }
+        return std.text.show((st.mode & 0o777u16).to_u64())
+    }
+    ppx_json_string("unknown fn")
+}
+
+priv fn ppx_handle(line: str) -> str needs { std.sys.Fs, cave.runtime.Posix } {
+    let req = std.json.Value.parse_bytes(std.bytes.of_str(line)) ?? std.json.Value.Null
+    if !req.is_object() {
+        return "{\"ok\":false,\"error\":\"invalid request\"}"
+    }
+    let fn_name = ppx_a_str(req, "fn", "")
+    let empty = std.json.Value.Null
+    let raw = match req.get_view("args") {
+        .Some(args) => ppx_dispatch(fn_name, args),
+        .None => ppx_dispatch(fn_name, empty),
+    }
+    ppx_ok(raw)
+}
+
+priv fn ppx_find_newline(bytes: [u8], start: u64) -> (bool, u64) {
+    let i = start
+    while i < bytes.len {
+        if bytes[i] == 10u8 {
+            return (true, i)
+        }
+        i += 1u64
+    }
+    (false, bytes.len)
+}
+
+pub fn posix_probe_main() -> u8 needs { std.sys.Fs, std.sys.Stdio, cave.runtime.Posix } {
+    let inbuf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let scanned: u64 = 0
+    loop {
+        let meta = ppx_find_newline(inbuf.view_of(), scanned)
+        if meta.0 {
+            let line = std.text.from_utf8_lossy(inbuf.view_of()[pos..meta.1])
+            pos = meta.1 + 1u64
+            scanned = pos
+            if line.trim().len() > 0u64 {
+                let out = "${ppx_handle(line)}\n"
+                try { std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())? } catch { std.sys.IoError { .. } => return 1u8 }
+            }
+            continue
+        }
+        let n = inbuf.len()
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(inbuf.view_of()[pos..n])
+        pos = 0
+        scanned = next.len()
+        let got = try { std.sys.Stdio.read_in(mut next)? } catch { std.sys.IoError { .. } => return 1u8 }
+        if got == 0u64 {
+            if next.len() > 0u64 {
+                let line = std.text.from_utf8_lossy(next.view_of())
+                if line.trim().len() > 0u64 {
+                    let out = "${ppx_handle(line)}\n"
+                    try { std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())? } catch { std.sys.IoError { .. } => return 1u8 }
+                }
+            }
+            break
+        }
+        inbuf = next
+    }
+    0u8
+}

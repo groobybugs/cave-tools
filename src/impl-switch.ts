@@ -1,4 +1,4 @@
-// Opt-in Go implementation switch for the TypeScript entry point.
+// Opt-in Go/Blood implementation switch for the TypeScript entry point.
 //
 // The switch deliberately lives at the CLI boundary instead of every command:
 // once `CAVE_TOOLS_IMPL=go` is selected, the Go binary receives the original
@@ -13,16 +13,31 @@
 //   - `webfetch`/`websearch`: they depend on Node fetch/undici behaviour
 //     (Brotli, stacked Content-Encoding, zstd), which the Go port documents as
 //     gaps.
+//
+// `CAVE_TOOLS_IMPL=blood` works the same way, but Blood also serves MCP and the
+// web tools; only BLOOD_TS_ROUTED_COMMANDS stay here.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { accessSync, constants, statSync, writeSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { TS_ROUTED_COMMANDS, TS_ROUTED_TOOLS } from "../scripts/impl-routes.mjs";
+import { BLOOD_TS_ROUTED_COMMANDS, TS_ROUTED_COMMANDS, TS_ROUTED_TOOLS } from "../scripts/impl-routes.mjs";
 
 export const IMPL_ENV = "CAVE_TOOLS_IMPL";
 export const GO_BIN_ENV = "CAVE_TOOLS_GO_BIN";
+export const BLOOD_BIN_ENV = "CAVE_TOOLS_BLOOD_BIN";
+
+export type NativeImpl = "go" | "blood";
+
+const NATIVE = {
+  go: {
+    label: "Go",
+    binEnv: GO_BIN_ENV,
+    build: "cd go && go build -o bin/cave-tools-go ./cmd/cave-tools-go",
+  },
+  blood: { label: "Blood", binEnv: BLOOD_BIN_ENV, build: "scripts/build-blood.sh" },
+} as const;
 
 /** Commands that keep running in TypeScript under `CAVE_TOOLS_IMPL=go`. */
 export { TS_ROUTED_COMMANDS, TS_ROUTED_TOOLS };
@@ -54,6 +69,8 @@ export interface ResolveGoBinaryOptions {
   platform?: NodeJS.Platform;
   /** Package root; defaults to the parent of the compiled module directory. */
   packageRoot?: string;
+  /** Native runtime; defaults to Go. */
+  impl?: NativeImpl;
 }
 
 export interface RunGoOptions extends ResolveGoBinaryOptions {
@@ -71,22 +88,24 @@ export function packageRootFromModule(): string {
 }
 
 /**
- * Resolve the Go binary path. `CAVE_TOOLS_GO_BIN` wins when non-empty; a
+ * Resolve the native binary path. `CAVE_TOOLS_GO_BIN` wins when non-empty; a
  * relative override is resolved against the caller's cwd, matching how the
  * process would be spawned. The fallback is `<package>/go/bin/cave-tools-go`
- * (`.exe` on Windows).
+ * (`.exe` on Windows). Blood uses `CAVE_TOOLS_BLOOD_BIN` and
+ * `<package>/blood/bin/cave-tools-blood`.
  */
 export function resolveGoBinary(options: ResolveGoBinaryOptions = {}): GoBinaryResolution {
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
   const platform = options.platform ?? process.platform;
-  const override = env[GO_BIN_ENV];
+  const impl = options.impl ?? "go";
+  const override = env[NATIVE[impl].binEnv];
   if (typeof override === "string" && override.length > 0) {
     return { path: resolve(cwd, override), source: "env" };
   }
   const root = options.packageRoot ?? packageRootFromModule();
-  const name = platform === "win32" ? "cave-tools-go.exe" : "cave-tools-go";
-  return { path: join(root, "go", "bin", name), source: "default" };
+  const name = `cave-tools-${impl}${platform === "win32" ? ".exe" : ""}`;
+  return { path: join(root, impl, "bin", name), source: "default" };
 }
 
 /** Returns the reason a path cannot be executed, or null when it can. */
@@ -118,19 +137,21 @@ function writeStderr(message: string): void {
   }
 }
 
-function failMissing(binaryPath: string): never {
+function failMissing(binaryPath: string, impl: NativeImpl): never {
+  const native = NATIVE[impl];
   writeStderr(
-    `cave-tools: ${IMPL_ENV}=go but the Go binary was not found: ${binaryPath}\n` +
-      "Build it with `cd go && go build -o bin/cave-tools-go ./cmd/cave-tools-go`, " +
-      `or set ${GO_BIN_ENV} to an existing binary.\n`,
+    `cave-tools: ${IMPL_ENV}=${impl} but the ${native.label} binary was not found: ${binaryPath}\n` +
+      `Build it with \`${native.build}\`, ` +
+      `or set ${native.binEnv} to an existing binary.\n`,
   );
   process.exit(127);
 }
 
-function failNotExecutable(binaryPath: string): never {
+function failNotExecutable(binaryPath: string, impl: NativeImpl): never {
+  const native = NATIVE[impl];
   writeStderr(
-    `cave-tools: ${IMPL_ENV}=go but the Go binary is not executable: ${binaryPath}\n` +
-      `Set ${GO_BIN_ENV} to an executable file.\n`,
+    `cave-tools: ${IMPL_ENV}=${impl} but the ${native.label} binary is not executable: ${binaryPath}\n` +
+      `Set ${native.binEnv} to an executable file.\n`,
   );
   process.exit(126);
 }
@@ -148,10 +169,12 @@ function signalExitCode(signal: NodeJS.Signals): number {
  * falls back to TypeScript: a selected-but-broken Go binary is a hard error.
  */
 export function runGoImplementation(options: RunGoOptions): Promise<never> {
+  const impl = options.impl ?? "go";
+  const label = NATIVE[impl].label;
   const resolution = resolveGoBinary(options);
   const problem = goBinaryProblem(resolution.path, options.platform ?? process.platform);
-  if (problem === "missing") failMissing(resolution.path);
-  if (problem === "not-executable") failNotExecutable(resolution.path);
+  if (problem === "missing") failMissing(resolution.path, impl);
+  if (problem === "not-executable") failNotExecutable(resolution.path, impl);
 
   return new Promise<never>((_, reject) => {
     let child: ChildProcess;
@@ -164,7 +187,7 @@ export function runGoImplementation(options: RunGoOptions): Promise<never> {
       });
     } catch (error) {
       writeStderr(
-        `cave-tools: failed to start the Go implementation (${resolution.path}): ${
+        `cave-tools: failed to start the ${label} implementation (${resolution.path}): ${
           error instanceof Error ? error.message : String(error)
         }\n`,
       );
@@ -198,7 +221,7 @@ export function runGoImplementation(options: RunGoOptions): Promise<never> {
       cleanup();
       const code = (error as NodeJS.ErrnoException).code;
       writeStderr(
-        `cave-tools: failed to start the Go implementation (${resolution.path}): ${error.message}\n`,
+        `cave-tools: failed to start the ${label} implementation (${resolution.path}): ${error.message}\n`,
       );
       reject(error);
       process.exit(code === "ENOENT" ? 127 : 126);
@@ -234,6 +257,10 @@ export async function maybeRunGoImplementation(
   argv: string[] = process.argv.slice(2),
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
+  if (env[IMPL_ENV] === "blood") {
+    if (BLOOD_TS_ROUTED_COMMANDS.includes(argv[0] ?? "")) return;
+    await runGoImplementation({ argv, env, cwd: process.cwd(), impl: "blood" });
+  }
   if (!shouldUseGo(env)) return;
   if (routesToTypeScript(argv)) return;
   await runGoImplementation({ argv, env, cwd: process.cwd() });

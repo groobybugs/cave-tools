@@ -1,0 +1,160 @@
+namespace cave.tools.find
+
+test "handle missing directory" {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+        let ctx = cave.runtime.CallContext { cwd: "/tmp", has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"*\",\"path\":\"nope\"}") ?? std.json.Value.Null
+        let result = handle(ctx, args)?
+        assert result.is_error
+        assert cave.tools.find.content_text(result) == "Path not found or not a directory: /tmp/nope"
+    }
+}
+
+test "handle path is a file" {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+        let dir = std.r#test.TempDir.with_prefix("find-file")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "a.txt"), "a\n")?
+        let ctx = cave.runtime.CallContext { cwd: base, has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"*\",\"path\":\"a.txt\"}") ?? std.json.Value.Null
+        let result = handle(ctx, args)?
+        assert result.is_error
+        assert std.text.contains(cave.tools.find.content_text(result), "Path not found or not a directory:")
+    }
+}
+
+test "handle lists files and honors hidden" {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+        let dir = std.r#test.TempDir.with_prefix("find-run")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "a.txt"), "a\n")?
+        std.sys.write_text(std.path.join(base, "b.md"), "b\n")?
+        std.sys.write_text(std.path.join(base, ".hidden"), "h\n")?
+        std.sys.Fs.make_dir_all(std.path.join(base, "sub"))?
+        std.sys.write_text(std.path.join(base, "sub/c.ts"), "c\n")?
+        let env = Map.new<str, str>()
+        env.insert("CAVE_TOOLS_SEARCH", "external")
+        env.insert("PATH", std.sys.Env.var("PATH") ?? "")
+        env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
+        env.insert("HOME", std.path.join(base, "home"))
+        let ctx = cave.runtime.CallContext { cwd: base, env, has_call: true }
+
+        let all = std.json.Value.parse("{\"pattern\":\"*\",\"path\":\".\"}") ?? std.json.Value.Null
+        let text = cave.tools.find.content_text(handle(ctx, all)?)
+        assert std.text.contains(text, ".hidden")
+        assert std.text.contains(text, "sub/c.ts")
+
+        let no_hidden = std.json.Value.parse("{\"pattern\":\"*\",\"path\":\".\",\"hidden\":false}") ?? std.json.Value.Null
+        let text2 = cave.tools.find.content_text(handle(ctx, no_hidden)?)
+        assert !std.text.contains(text2, ".hidden")
+        assert std.text.contains(text2, "a.txt")
+    }
+}
+
+test "handle limit notice" {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+        let dir = std.r#test.TempDir.with_prefix("find-limit")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "only.txt"), "x\n")?
+        let env = Map.new<str, str>()
+        env.insert("CAVE_TOOLS_SEARCH", "external")
+        env.insert("PATH", std.sys.Env.var("PATH") ?? "")
+        env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
+        env.insert("HOME", std.path.join(base, "home"))
+        let ctx = cave.runtime.CallContext { cwd: base, env, has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"*\",\"path\":\".\",\"limit\":1}") ?? std.json.Value.Null
+        let text = cave.tools.find.content_text(handle(ctx, args)?)
+        assert std.text.contains(text, "[1 results limit reached. Use limit=2 for more]")
+    }
+}
+
+test "handle no files" {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live } {
+        let dir = std.r#test.TempDir.with_prefix("find-none")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "a.txt"), "a\n")?
+        let env = Map.new<str, str>()
+        env.insert("CAVE_TOOLS_SEARCH", "external")
+        env.insert("PATH", std.sys.Env.var("PATH") ?? "")
+        env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
+        env.insert("HOME", std.path.join(base, "home"))
+        let ctx = cave.runtime.CallContext { cwd: base, env, has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"*.nope\",\"path\":\".\"}") ?? std.json.Value.Null
+        let text = cave.tools.find.content_text(handle(ctx, args)?)
+        assert text == "No files found matching pattern"
+    }
+}
+
+// content_text returns the first text block of a result.
+pub fn content_text(result: cave.types.ToolResult) -> str {
+    match result.content[0] {
+        cave.types.Content.Text(block) => block.text.clone(),
+        _ => "",
+    }
+}
+
+test "locale name sort matches Go for unicode names" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([
+        ("LC_ALL", "C.UTF-8"),
+        ("LANG", "C.UTF-8"),
+    ]) ?? std.sys.EnvMap.empty()) } {
+        let names = Vec.new<str>()
+        for name in [
+            "_underscore.txt", "-dash.txt", "apple.txt", "Apple.txt", "APPLE.txt",
+            "arger.txt", "\u{00c4}rger.txt", "cafe\u{0301}.txt", "caf\u{00e9}.txt",
+            "emoji\u{1f600}.txt", "file1.txt", "file10.txt", "file2.txt",
+            "istanbul.txt", "\u{0130}stanbul.txt", "\u{0131}stanbul.txt",
+            "nandu.txt", "\u{00f1}and\u{00fa}.txt", "oeuvre.txt", "\u{0153}uvre.txt",
+            "strasse.txt", "stra\u{00df}e.txt", "zebra.txt", "Zebra.txt",
+            "\u{d55c}\u{ad6d}\u{c5b4}.txt", "\u{4e2d}\u{6587}.txt",
+        ] {
+            names.push(name.clone())
+        }
+        cave.runtime.sort_strings_locale(mut names)
+        let expected = "_underscore.txt\n-dash.txt\napple.txt\nApple.txt\nAPPLE.txt\narger.txt\n\u{00c4}rger.txt\ncafe\u{0301}.txt\ncaf\u{00e9}.txt\nemoji\u{1f600}.txt\nfile1.txt\nfile10.txt\nfile2.txt\nistanbul.txt\n\u{0130}stanbul.txt\n\u{0131}stanbul.txt\nnandu.txt\n\u{00f1}and\u{00fa}.txt\noeuvre.txt\n\u{0153}uvre.txt\nstrasse.txt\nstra\u{00df}e.txt\nzebra.txt\nZebra.txt\n\u{d55c}\u{ad6d}\u{c5b4}.txt\n\u{4e2d}\u{6587}.txt"
+        assert std.text.join(names, "\n") == expected
+    }
+}
+
+// fp131 is the polynomial fingerprint the Go measurement also computes.
+priv fn fp131(text: str) -> u64 {
+    let h: u64 = 0u64
+    for i in 0..text.len() {
+        h = (h * 131u64 + text.byte(i).to_u64()) % 1000000007u64
+    }
+    h
+}
+
+test "locale sort of 10,000 names matches Go" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([
+        ("LC_ALL", "C.UTF-8"),
+        ("LANG", "C.UTF-8"),
+    ]) ?? std.sys.EnvMap.empty()) } {
+        let bases = Vec.new<str>()
+        for base in [
+            "arger", "\u{00c4}rger", "cafe", "caf\u{00e9}", "nandu", "\u{00f1}and\u{00fa}",
+            "oeuvre", "\u{0153}uvre", "istanbul", "\u{0130}stanbul", "\u{0131}stanbul",
+            "strasse", "stra\u{00df}e", "zebra", "Zebra", "\u{d55c}\u{ad6d}\u{c5b4}",
+            "\u{4e2d}\u{6587}", "emoji\u{1f600}", "_underscore", "-dash", "apple",
+            "Apple", "APPLE",
+        ] {
+            bases.push(base.clone())
+        }
+        let names = Vec.new<str>()
+        for i in 0..10000u64 {
+            let name = bases[i % bases.len()].clone()
+            std.text.push_u64(mut name, i)
+            names.push(std.text.concat(name, ".txt"))
+        }
+        cave.runtime.sort_strings_locale(mut names)
+        // Measured against go/internal/runtime.SortStringsLocale for the same
+        // generated names (5.6 ms there).
+        assert fp131(std.text.join(names, "\n")) == 924698513u64
+        assert names[0] == "_underscore1007.txt"
+        assert names[9999] == "\u{4e2d}\u{6587}9998.txt"
+    }
+}

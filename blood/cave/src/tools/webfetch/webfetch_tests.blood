@@ -1,0 +1,118 @@
+namespace cave.tools.webfetch
+
+const PAGE_HTML: str = "<!DOCTYPE html><html><head><script>var x=1;</script><style>body{}</style></head><body><h1>Title</h1><p>Hello <a href=\"/x\">link</a> world</p><p>Second paragraph.</p></body></html>"
+const META_HTML: str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><link rel=\"stylesheet\" href=\"/x.css\"><title>Test</title></head><body><h1>Body Title</h1><p>Body text survives.</p><p>alpha<br>beta</p><hr><pre><code>code line 1\nline 2</code></pre></body></html>"
+
+fn json_args(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+test "webfetch accept headers" {
+    assert accept_for("markdown") == "text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1"
+    assert accept_for("text") == "text/plain;q=1.0, text/markdown;q=0.9, text/html;q=0.8, */*;q=0.1"
+    assert accept_for("html") == "text/html;q=1.0, application/xhtml+xml;q=0.9, text/plain;q=0.8, text/markdown;q=0.7, */*;q=0.1"
+    assert accept_for("pdf") == ""
+}
+
+test "webfetch textual mime" {
+    assert is_textual_mime("")
+    assert is_textual_mime("text/plain")
+    assert is_textual_mime("application/json")
+    assert is_textual_mime("application/ld+json")
+    assert is_textual_mime("image/svg+xml")
+    assert !is_textual_mime("image/png")
+    assert !is_textual_mime("application/octet-stream")
+}
+
+test "webfetch parse input" {
+    provide { cave.web.WebRx.Live } {
+        let defaults = parse_input(json_args("{\"url\":\"  https://example.com/x  \"}"))
+        assert defaults.url == "https://example.com/x"
+        assert defaults.format == "markdown"
+        assert defaults.timeout == 30u64
+        assert defaults.redact_secrets
+
+        let explicit = parse_input(json_args("{\"url\":\"http://x\",\"format\":\"html\",\"timeout\":5,\"redact_secrets\":false}"))
+        assert explicit.format == "html"
+        assert explicit.timeout == 5u64
+        assert !explicit.redact_secrets
+
+        assert parse_input(json_args("{\"url\":\"http://x\",\"timeout\":9999}")).timeout == 120u64
+        assert parse_input(json_args("{\"url\":\"http://x\",\"timeout\":2.9}")).timeout == 2u64
+        assert parse_input(json_args("{\"url\":\"http://x\",\"timeout\":-5}")).timeout == 30u64
+        assert parse_input(json_args("{\"url\":\"http://x\",\"timeout\":\"7\"}")).timeout == 7u64
+        assert parse_input(json_args("{\"url\":\"http://x\",\"format\":\"pdf\"}")).format == "markdown"
+        assert parse_input(json_args("{\"url\":\"http://x\",\"format\":{\"a\":1}}")).format == "markdown"
+        assert parse_input(json_args("{\"url\":\"http://x\",\"redact_secrets\":{}}")).redact_secrets
+        let odd = parse_input(json_args("{\"url\":true,\"format\":\"TEXT\",\"timeout\":[1,2],\"redact_secrets\":0}"))
+        assert odd.url == "true"
+        assert odd.format == "markdown"
+        assert odd.timeout == 30u64
+        assert odd.redact_secrets
+        assert parse_input(json_args("{\"url\":\"x\",\"timeout\":true}")).timeout == 1u64
+        assert parse_input(json_args("{\"url\":\"x\",\"timeout\":\"0x10\"}")).timeout == 16u64
+        assert parse_input(json_args("{\"url\":\"x\",\"timeout\":[]}")).timeout == 30u64
+    }
+}
+
+test "webfetch cap utf8 bytes" {
+    assert cap_utf8_bytes("abc", 10u64) == "abc"
+    assert cap_utf8_bytes("abcd", 2u64) == "ab"
+    assert cap_utf8_bytes("é", 1u64) == ""
+    assert cap_utf8_bytes("aé", 2u64) == "a"
+    assert cap_utf8_bytes("aé", 3u64) == "aé"
+}
+
+test "webfetch url credentials" {
+    assert !has_url_credentials("http://host/x")
+    assert !has_url_credentials("http://@host/x")
+    assert has_url_credentials("http://user@host/x")
+    assert has_url_credentials("http://:pass@host/x")
+    assert !has_url_credentials("not a url")
+}
+
+test "webfetch html to markdown fixture" {
+    provide { cave.web.WebRx.Live } {
+        assert convert_html_to_markdown(PAGE_HTML) == "# Title\nHello [link](/x) world\nSecond paragraph."
+        assert convert_html_to_markdown(META_HTML) == "Test\n\n# Body Title\nBody text survives.\nalpha\nbeta\n\n---\n\n```\ncode line 1\nline 2\n```"
+        assert extract_text_from_html(PAGE_HTML) == "Title\nHello link world\nSecond paragraph."
+    }
+}
+
+test "webfetch html to markdown features" {
+    provide { cave.web.WebRx.Live } {
+        assert convert_html_to_markdown("<p>a <em>b</em> <strong>c</strong> <b>d</b> <i>e</i></p>") == "a *b* **c** **d** *e*"
+        assert convert_html_to_markdown("<ul><li>one</li><li>two</li></ul>") == "- one\n\n- two"
+        assert convert_html_to_markdown("<ol><li>one</li><li>two</li></ol>") == "1. one\n\n2. two"
+        assert convert_html_to_markdown("<ul><li>a<ul><li>b</li></ul></li></ul>") == "- a\n\n - b"
+        assert convert_html_to_markdown("<blockquote>q</blockquote>") == "> q"
+        assert convert_html_to_markdown("<constructor>Alpha</constructor><toString>Beta</toString><h2>Real</h2>") == "AlphaBeta\n\n## Real"
+        assert convert_html_to_markdown("<p>run <code>x</code></p>") == "run `x`"
+        assert convert_html_to_markdown("<p><a href=\"/a\">a</a> and <a href=\"/b\">b</a></p>") == "[a](/a) and [b](/b)"
+        assert convert_html_to_markdown("<noscript><style>x</style>hidden</noscript><p>shown</p>") == "shown"
+        assert convert_html_to_markdown("<custom>kept</custom>") == "kept"
+    }
+}
+
+test "webfetch list markers and inherited tag names" {
+    provide { cave.web.WebRx.Live } {
+        let html = "<ul><li>one</li><li>two</li></ul><ol><li>first</li><li>second</li></ol><blockquote>quoted</blockquote>"
+        assert convert_html_to_markdown(html) == "- one\n\n- two\n\n1. first\n\n2. second\n\n> quoted"
+        assert extract_text_from_html(html) == "one\ntwo\nfirst\nsecond\nquoted"
+        let prototype = "<constructor>Alpha</constructor><toString>Beta</toString><h2>Real</h2>"
+        assert convert_html_to_markdown(prototype) == "AlphaBeta\n\n## Real"
+        assert extract_text_from_html(prototype) == "AlphaBetaReal"
+    }
+}
+
+test "webfetch handler validates arguments" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.web.WebRx.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.CancelState.Live, cave.runtime.Posix, std.os.Libc } {
+        let ctx = cave.runtime.CallContext {}
+        let missing = handle(ctx, json_args("{\"format\":\"markdown\"}"))?
+        assert missing.is_error
+        let bad_scheme = handle(ctx, json_args("{\"url\":\"ftp://example.com\"}"))?
+        assert bad_scheme.is_error
+        let credentials = handle(ctx, json_args("{\"url\":\"http://user:pass@example.com\"}"))?
+        assert credentials.is_error
+    }
+}

@@ -1,0 +1,349 @@
+namespace cave.compression
+
+// CommentConfig describes how one language marks comments.
+// port of go/internal/compression/aggressive.go:CommentConfig
+pub struct CommentConfig {
+    pub line: Vec<str> = []
+    pub block_start: str = ""
+    pub block_end: str = ""
+    pub preserve_doc: bool = false
+}
+
+priv fn aggressive_config(ext: str) -> Option<CommentConfig> {
+    let lower = std.text.lower(ext)
+    if lower == ".ts" || lower == ".tsx" || lower == ".js" || lower == ".jsx" ||
+        lower == ".rs" || lower == ".go" || lower == ".c" || lower == ".cpp" ||
+        lower == ".cc" || lower == ".h" || lower == ".hpp" {
+        return .Some(CommentConfig {
+            line: ["//"],
+            block_start: "/*",
+            block_end: "*/",
+            preserve_doc: true,
+        })
+    }
+    if lower == ".py" || lower == ".sh" || lower == ".bash" || lower == ".zsh" ||
+        lower == ".yml" || lower == ".yaml" || lower == ".toml" || lower == ".rb" {
+        return .Some(CommentConfig {
+            line: ["#"],
+            block_start: "",
+            block_end: "",
+            preserve_doc: false,
+        })
+    }
+    if lower == ".html" || lower == ".htm" || lower == ".xml" ||
+        lower == ".svg" || lower == ".vue" {
+        return .Some(CommentConfig {
+            line: Vec.new<str>(),
+            block_start: "<!--",
+            block_end: "-->",
+            preserve_doc: false,
+        })
+    }
+    if lower == ".sql" {
+        return .Some(CommentConfig {
+            line: ["--"],
+            block_start: "/*",
+            block_end: "*/",
+            preserve_doc: false,
+        })
+    }
+    .None
+}
+
+// ag_space_width returns the UTF-8 width of the JavaScript whitespace scalar
+// at pos, or 0 when src[pos] is not whitespace. Matches cave.jsre.is_space.
+priv fn ag_space_width(src: [u8], pos: u64, end: u64) -> u64 {
+    let b0 = src[pos]
+    if b0 < 128u8 {
+        if b0 == 32u8 || (b0 >= 9u8 && b0 <= 13u8) {
+            return 1u64
+        }
+        return 0u64
+    }
+    if b0 == 0xC2u8 && pos + 1u64 < end && src[pos + 1u64] == 0xA0u8 {
+        return 2u64
+    }
+    if b0 == 0xE1u8 && pos + 2u64 < end && src[pos + 1u64] == 0x9Au8 && src[pos + 2u64] == 0x80u8 {
+        return 3u64
+    }
+    if b0 == 0xE2u8 && pos + 2u64 < end {
+        let b1 = src[pos + 1u64]
+        let b2 = src[pos + 2u64]
+        if b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8Au8) || b2 == 0xA8u8 || b2 == 0xA9u8 || b2 == 0xAFu8) {
+            return 3u64
+        }
+        if b1 == 0x81u8 && b2 == 0x9Fu8 {
+            return 3u64
+        }
+    }
+    if b0 == 0xE3u8 && pos + 2u64 < end && src[pos + 1u64] == 0x80u8 && src[pos + 2u64] == 0x80u8 {
+        return 3u64
+    }
+    if b0 == 0xEFu8 && pos + 2u64 < end && src[pos + 1u64] == 0xBBu8 && src[pos + 2u64] == 0xBFu8 {
+        return 3u64
+    }
+    0u64
+}
+
+priv fn ag_char_width(c: u8) -> u64 {
+    if c < 0x80u8 {
+        return 1u64
+    }
+    if c < 0xE0u8 {
+        return 2u64
+    }
+    if c < 0xF0u8 {
+        return 3u64
+    }
+    4u64
+}
+
+priv fn ag_trim_start_pos(src: [u8], start: u64, end: u64) -> u64 {
+    let p = start
+    while p < end {
+        let w = ag_space_width(src, p, end)
+        if w == 0u64 {
+            break
+        }
+        p += w
+    }
+    p
+}
+
+priv fn ag_trim_end_pos(src: [u8], start: u64, end: u64) -> u64 {
+    let p = start
+    let last = start
+    while p < end {
+        let w = ag_space_width(src, p, end)
+        if w == 0u64 {
+            let cw = ag_char_width(src[p])
+            let next = p + cw
+            if next > end {
+                return last
+            }
+            p = next
+            last = p
+        } else {
+            p += w
+        }
+    }
+    last
+}
+
+priv fn ag_all_space(src: [u8], start: u64, end: u64) -> bool {
+    let p = start
+    while p < end {
+        let w = ag_space_width(src, p, end)
+        if w == 0u64 {
+            return false
+        }
+        p += w
+    }
+    true
+}
+
+priv fn ag_is_doc_comment_at(src: [u8], start: u64, end: u64, preserve_doc: bool) -> bool {
+    if !preserve_doc {
+        return false
+    }
+    let p = ag_trim_start_pos(src, start, end)
+    if end - p < 3u64 {
+        return false
+    }
+    let a = src[p]
+    let b = src[p + 1u64]
+    let c = src[p + 2u64]
+    if a == 47u8 && b == 47u8 && (c == 47u8 || c == 33u8) {
+        return true
+    }
+    if a == 47u8 && b == 42u8 && c == 42u8 {
+        return true
+    }
+    false
+}
+
+priv fn ag_contains(src: [u8], start: u64, end: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.len() == 0u64 {
+        return true
+    }
+    std.bytes.find(src, start, end, nb) < end
+}
+
+priv fn ag_find(src: [u8], start: u64, end: u64, needle: str) -> i64 {
+    let nb: [u8] = needle
+    if nb.len() == 0u64 {
+        return start.to_i64()
+    }
+    let at = std.bytes.find(src, start, end, nb)
+    if at >= end {
+        return -1i64
+    }
+    at.to_i64()
+}
+
+// ag_find_line_marker returns the first marker at or after start that is
+// outside a quoted string and not a preserved doc comment. It scans the line
+// once while tracking string state.
+priv fn ag_find_line_marker(src: [u8], start: u64, end: u64, marker: str, preserve_doc: bool) -> i64 {
+    let mb: [u8] = marker
+    let mlen = mb.len()
+    if mlen == 0u64 || end - start < mlen {
+        return -1i64
+    }
+    let m0 = mb[0]
+    let in_string: u8 = 0
+    let escaped: bool = false
+    let p = start
+    while p < end {
+        if in_string == 0u8 && src[p] == m0 && p + mlen <= end {
+            let matched = true
+            let k: u64 = 1u64
+            while k < mlen {
+                if src[p + k] != mb[k] {
+                    matched = false
+                    break
+                }
+                k += 1u64
+            }
+            if matched && !ag_is_doc_comment_at(src, p, end, preserve_doc) {
+                return p.to_i64()
+            }
+        }
+        let c = src[p]
+        if in_string != 0u8 {
+            if escaped {
+                escaped = false
+            } else if c == 92u8 {
+                escaped = true
+            } else if c == in_string {
+                in_string = 0u8
+            }
+        } else if c == 34u8 || c == 39u8 || c == 96u8 {
+            in_string = c
+        }
+        p += 1u64
+    }
+    -1i64
+}
+
+priv fn ag_emit_line(
+    mut out: std.bytes.Bytes,
+    src: [u8],
+    start: u64,
+    end: u64,
+    have_any: bool,
+    pending_blank: bool,
+) -> (bool, bool) {
+    if have_any {
+        out.push_byte(10u8)
+        if pending_blank {
+            out.push_byte(10u8)
+        }
+    }
+    out.push_bytes(src[start..end])
+    (true, false)
+}
+
+priv fn ag_emit_blank(have_any: bool, pending_blank: bool) -> (bool, bool) {
+    if have_any {
+        (have_any, true)
+    } else {
+        (have_any, pending_blank)
+    }
+}
+
+// aggressiveCompress strips comments and blank lines for ext. It returns the
+// original content when compression does not make it shorter.
+// port of go/internal/compression/aggressive.go:aggressiveCompress
+pub fn aggressive_compress(content: str, ext: str) -> str {
+    let .Some(config) = aggressive_config(ext) else {
+        return content.clone()
+    }
+    let src: [u8] = content
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let have_any: bool = false
+    let pending_blank: bool = false
+    let in_block_comment: bool = false
+    let block_nesting: i64 = 0
+
+    let line_index: u64 = 0
+    let pos: u64 = 0
+    while true {
+        let nl = std.bytes.find_byte(src, pos, n, 10u8)
+        let line_start = pos
+        let line_end = if nl < n { nl } else { n }
+        let is_last = nl >= n
+
+        let line_empty = line_start == line_end
+        if line_empty {
+            let (nh, np) = ag_emit_blank(have_any, pending_blank)
+            have_any = nh
+            pending_blank = np
+        } else if line_index == 0u64 && ag_trim_start_pos(src, line_start, line_end) + 1u64 < line_end &&
+            src[ag_trim_start_pos(src, line_start, line_end)] == 35u8 &&
+            src[ag_trim_start_pos(src, line_start, line_end) + 1u64] == 33u8 {
+            // Preserve shebang: trim_start(line) starts with "#!".
+            let (nh, np) = ag_emit_line(mut out, src, line_start, line_end, have_any, pending_blank)
+            have_any = nh
+            pending_blank = np
+        } else if in_block_comment {
+            if config.block_end != "" && ag_contains(src, line_start, line_end, config.block_end) {
+                block_nesting -= 1i64
+                if block_nesting <= 0i64 {
+                    in_block_comment = false
+                    block_nesting = 0i64
+                }
+            } else if config.block_start != "" && ag_contains(src, line_start, line_end, config.block_start) {
+                block_nesting += 1i64
+            }
+        } else if config.block_start != "" && ag_contains(src, line_start, line_end, config.block_start) &&
+            !ag_is_doc_comment_at(src, line_start, line_end, config.preserve_doc) {
+            let bs_len = config.block_start.len()
+            let start_idx = ag_find(src, line_start, line_end, config.block_start)
+            let after_start = start_idx.to_u64() + bs_len
+            let end_idx = ag_find(src, after_start, line_end, config.block_end)
+            if end_idx == -1i64 {
+                in_block_comment = true
+                block_nesting = 1i64
+            }
+            let before_end = ag_trim_end_pos(src, line_start, start_idx.to_u64())
+            if before_end > line_start {
+                let (nh, np) = ag_emit_line(mut out, src, line_start, before_end, have_any, pending_blank)
+                have_any = nh
+                pending_blank = np
+            }
+        } else {
+            let cur_start = line_start
+            let mut_cur_end = line_end
+            for marker in config.line {
+                let found = ag_find_line_marker(src, cur_start, mut_cur_end, marker, config.preserve_doc)
+                if found >= 0i64 {
+                    mut_cur_end = ag_trim_end_pos(src, cur_start, found.to_u64())
+                }
+            }
+            if ag_all_space(src, cur_start, mut_cur_end) {
+                let (nh, np) = ag_emit_blank(have_any, pending_blank)
+                have_any = nh
+                pending_blank = np
+            } else {
+                let (nh, np) = ag_emit_line(mut out, src, cur_start, mut_cur_end, have_any, pending_blank)
+                have_any = nh
+                pending_blank = np
+            }
+        }
+
+        if is_last {
+            break
+        }
+        line_index += 1u64
+        pos = nl + 1u64
+    }
+
+    let output = out.into_str_lossy()
+    if output.len() < content.len() {
+        return output
+    }
+    content.clone()
+}

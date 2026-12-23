@@ -1,0 +1,599 @@
+namespace cave.webprobe
+
+// Probe support for the web lane: reads JSON lines {"fn": ..., "args": ...}
+// and writes one JSON reply per line. probes/web.blood holds only main.
+
+fn arg_field(root: std.json.Value, key: str) -> std.json.Value {
+    match std.json.Value.get_view(root, key) {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn arg_str(root: std.json.Value, key: str) -> str {
+    match std.json.Value.get_view(root, key) {
+        .Some(v) => std.json.Value.as_str(v) ?? "",
+        .None => "",
+    }
+}
+
+fn arg_u64(root: std.json.Value, key: str, fallback: u64) -> u64 {
+    match std.json.Value.get_view(root, key) {
+        .Some(v) => std.json.Value.as_u64(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+fn arg_bool(root: std.json.Value, key: str, fallback: bool) -> bool {
+    match std.json.Value.get_view(root, key) {
+        .Some(v) => std.json.Value.as_bool(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+fn arg_f64(root: std.json.Value, key: str, fallback: f64) -> f64 {
+    match std.json.Value.get_view(root, key) {
+        .Some(v) => std.json.Value.as_f64(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+fn arg_strings(root: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match std.json.Value.get_view(root, key) {
+        .Some(arr) => {
+            for i in 0..std.json.Value.len(arr) {
+                match std.json.Value.at_view(arr, i) {
+                    .Some(n) => out.push(std.json.Value.as_str(n) ?? ""),
+                    .None => out.push(""),
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn arg_env(root: std.json.Value) -> Map<str, str> {
+    let env = Map.new<str, str>()
+    let value = arg_field(root, "env")
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let text: str = match values[i] {
+                    .Str { value: v } => v.clone(),
+                    .Null => "",
+                    other => std.json.Value.encode(other),
+                }
+                env.insert(keys[i].clone(), text)
+            }
+        },
+        _ => (),
+    }
+    env
+}
+
+fn context_for(root: std.json.Value) -> cave.runtime.CallContext {
+    cave.runtime.CallContext { env: arg_env(root), has_call: true }
+}
+
+fn hex_bytes(text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(text) ?? Vec.new<u8>()
+}
+
+fn push_hex(mut out: std.bytes.Bytes, data: [u8]) {
+    let digits = "0123456789abcdef"
+    for i in 0..data.len() {
+        let b = data[i]
+        out.push_byte(digits.byte((b >> 4u8).to_u64()))
+        out.push_byte(digits.byte((b & 0x0Fu8).to_u64()))
+    }
+}
+
+fn tool_definition_json(d: cave.types.ToolDefinition) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, d.name)
+    out.push_str(",\"annotations\":")
+    std.json.push_str(mut out, d.annotations)
+    out.push_str(",\"description\":")
+    std.json.push_str(mut out, d.description)
+    out.push_str(",\"schema\":")
+    std.json.push_str(mut out, d.input_schema)
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+fn quote_json(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 2u64)
+    std.json.push_str(mut out, value)
+    out.to_str() ?? ""
+}
+
+fn ok_str(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    std.json.push_str(mut out, value)
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+fn ok_u64(value: u64) -> str {
+    "{\"ok\":true,\"value\":${value}}"
+}
+
+fn ok_bool(value: bool) -> str {
+    if value {
+        return "{\"ok\":true,\"value\":true}"
+    }
+    "{\"ok\":true,\"value\":false}"
+}
+
+fn float_json(x: f64) -> str {
+    if x != x {
+        return "{\"nan\":true}"
+    }
+    "{\"bits\":${std.f64.to_bits(x)}}"
+}
+
+fn ok_float(x: f64) -> str {
+    "{\"ok\":true,\"value\":${float_json(x)}}"
+}
+
+fn ok_option_str(value: Option<str>) -> str {
+    match value {
+        .Some(text) => ok_str(text),
+        .None => "{\"ok\":true,\"value\":null}",
+    }
+}
+
+fn ok_option_u64(value: Option<u64>) -> str {
+    match value {
+        .Some(n) => "{\"ok\":true,\"value\":${n}}",
+        .None => "{\"ok\":true,\"value\":null}",
+    }
+}
+
+fn tool_result_json(result: cave.types.ToolResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"content\":[")
+    for i in 0..result.content.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        match result.content[i] {
+            .Text(block) => {
+                out.push_str("{\"type\":\"text\",\"text\":")
+                std.json.push_str(mut out, block.text)
+                out.push_byte(125u8)
+            },
+            .Image(block) => {
+                out.push_str("{\"type\":\"image\",\"data\":")
+                std.json.push_str(mut out, block.data)
+                out.push_str(",\"mimeType\":")
+                std.json.push_str(mut out, block.mime_type)
+                out.push_byte(125u8)
+            },
+            .Resource(_) => out.push_str("{\"type\":\"resource\"}"),
+        }
+    }
+    out.push_str("],\"isError\":")
+    out.push_str(if result.is_error { "true" } else { "false" })
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+fn ok_result(result: cave.types.ToolResult) -> str {
+    "{\"ok\":true,\"result\":${tool_result_json(result)}}"
+}
+
+fn parse_input_json(input: cave.tools.webfetch.WebFetchInput) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"url\":")
+    std.json.push_str(mut out, input.url)
+    out.push_str(",\"format\":")
+    std.json.push_str(mut out, input.format)
+    out.push_str(",\"timeout\":${input.timeout},\"redact\":")
+    out.push_str(if input.redact_secrets { "true" } else { "false" })
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+fn parse_input_websearch_json(input: cave.tools.websearch.WebSearchInput) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"query\":")
+    std.json.push_str(mut out, input.query)
+    out.push_str(",\"provider\":")
+    std.json.push_str(mut out, input.provider)
+    out.push_str(",\"numResults\":${input.num_results},\"livecrawl\":")
+    std.json.push_str(mut out, input.livecrawl)
+    out.push_str(",\"type\":")
+    out.push_str("\"")
+    out.push_str(input.typ)
+    out.push_str("\",\"contextMaxCharacters\":")
+    match input.context_max_characters {
+        .Some(n) => out.push_u64(n),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"timeout\":${input.timeout},\"redact\":")
+    out.push_str(if input.redact_secrets { "true" } else { "false" })
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+fn handle_http_fetch(root: std.json.Value) -> str needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, cave.runtime.PosixFfi, std.os.Libc } {
+    let ctx = context_for(root)
+    let policy_name = arg_str(root, "policy")
+    let policy = if policy_name == "websearch" { cave.http.RedirectPolicy.WebSearch } else { cave.http.RedirectPolicy.Fetch }
+    let headers = Vec.new<(str, str)>()
+    let headers_value = arg_field(root, "headers")
+    match headers_value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let text: str = match values[i] {
+                    .Str { value: v } => v.clone(),
+                    _ => std.json.Value.encode(values[i]),
+                }
+                headers.push((keys[i].clone(), text))
+            }
+        },
+        _ => (),
+    }
+    let body_text = arg_str(root, "body")
+    let body = if arg_bool(root, "has_body", !body_text.is_empty()) {
+        std.Option<Vec<u8>>.Some(std.bytes.of_str(body_text))
+    } else {
+        std.Option<Vec<u8>>.None
+    }
+    let max_body = arg_u64(root, "max_body", if policy_name == "websearch" { cave.tools.websearch.MAX_RESPONSE_BYTES } else { cave.tools.webfetch.MAX_RESPONSE_BYTES })
+    let request = cave.http.HttpRequest {
+        method: if arg_str(root, "method").is_empty() { "GET" } else { arg_str(root, "method") },
+        url: arg_str(root, "url"),
+        headers,
+        body,
+        timeout_seconds: arg_u64(root, "timeout", 30u64),
+        max_redirects: arg_u64(root, "max_redirects", if policy_name == "websearch" { 20u64 } else { 10u64 }),
+        policy,
+        max_body_bytes: max_body,
+    }
+    let response = try {
+        cave.http.http_request(ctx, request)?
+    } catch {
+        e => return "{\"ok\":true,\"value\":{\"error\":${quote_json(cave.http.HttpError.message(move e))}}}",
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":{\"status\":${response.status},\"body_hex\":\"")
+    push_hex(mut out, response.body.view_of())
+    out.push_str("\",\"body_partial\":")
+    out.push_str(if response.body_partial { "true" } else { "false" })
+    out.push_str(",\"final_url\":")
+    std.json.push_str(mut out, response.final_url)
+    out.push_str(",\"redirects\":${response.redirects},\"headers\":[")
+    for i in 0..response.headers.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(91u8)
+        std.json.push_str(mut out, response.headers[i].0)
+        out.push_byte(44u8)
+        std.json.push_str(mut out, response.headers[i].1)
+        out.push_byte(93u8)
+    }
+    out.push_str("]}}")
+    out.to_str() ?? ""
+}
+
+fn handle_webfetch_handler(root: std.json.Value) -> str needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys, std.tasks.Tasks, cave.runtime.PosixFfi, std.os.Libc } {
+    let args = arg_field(root, "args")
+    let ctx = context_for(root)
+    let live_cancel_ms = arg_u64(root, "live_cancel_ms", 0u64)
+    if live_cancel_ms > 0u64 {
+        let h = cave.runtime.new_cancel()
+        ctx.cancel_key = h.key.clone()
+        let outcome: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = scope {
+            let watcher = fork {
+                std.sys.Clock.sleep(std.time.nanos(live_cancel_ms * 1000000u64))
+                let _ = h.cancel()
+            }
+            let r: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+                std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.webfetch.handle(ctx, args)?)
+            } catch {
+                e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+            }
+            let _ = std.tasks.Task.join_ok(move watcher)
+            r
+        }
+        let _ = h.close()
+        return match outcome {
+            .Ok(result) => ok_result(result),
+            .Err(e) => "{\"ok\":false,\"error\":${quote_json(e.message)}}",
+        }
+    }
+    let result: cave.types.ToolResult = try {
+        cave.tools.webfetch.handle(ctx, args)?
+    } catch {
+        cave.runtime.RuntimeError { message } => return "{\"ok\":false,\"error\":${quote_json(message)}}",
+    }
+    ok_result(result)
+}
+
+fn handle_websearch_handler(root: std.json.Value) -> str needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys, cave.runtime.PosixFfi, std.os.Libc } {
+    let args = arg_field(root, "args")
+    let ctx = context_for(root)
+    let result: cave.types.ToolResult = try {
+        cave.tools.websearch.handle(ctx, args)?
+    } catch {
+        cave.runtime.RuntimeError { message } => return "{\"ok\":false,\"error\":${quote_json(message)}}",
+    }
+    ok_result(result)
+}
+
+fn build_sized(chunk: str, size: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(size + chunk.len())
+    while out.len() < size {
+        out.push_str(chunk)
+    }
+    let text = out.to_str() ?? ""
+    text[0..text.floor_char_boundary(size)].clone()
+}
+
+fn handle_bench(root: std.json.Value) -> str needs { cave.web.WebRx, std.sys.Clock, std.sys.Env } {
+    let which = arg_str(root, "fn")
+    let size = arg_u64(root, "size", 1024u64)
+    let iters = arg_u64(root, "iters", 1u64)
+    let html = build_sized("<p>word <a href=\"/x\">link</a> &amp; more</p>", size)
+    let query = build_sized("abc hello é ", size)
+    let text_body = build_sized("x", size)
+    let payload = "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\""
+    let payload_tail = "\"}]}}"
+    let response_body = "${payload}${text_body}${payload_tail}"
+    let utf8_bytes: Vec<u8> = Vec.with_capacity(size)
+    while utf8_bytes.len() < size {
+        utf8_bytes.push(0x61u8)
+        utf8_bytes.push(0xC3u8)
+        utf8_bytes.push(0xA9u8)
+        utf8_bytes.push(0x80u8)
+        utf8_bytes.push(0xF0u8)
+        utf8_bytes.push(0x9Fu8)
+        utf8_bytes.push(0x92u8)
+        utf8_bytes.push(0xA9u8)
+    }
+
+    let acc: u64 = 0u64
+    let warm: u64 = 0u64
+    if which == "html_markdown" {
+        warm = cave.tools.webfetch.convert_html_to_markdown(html).len()
+    } else if which == "html_text" {
+        warm = cave.tools.webfetch.extract_text_from_html(html).len()
+    } else if which == "select_provider" {
+        warm = cave.tools.websearch.select_provider(cave.runtime.CallContext {}, query, "").len()
+    } else if which == "parse_response" {
+        warm = match cave.tools.websearch.parse_websearch_response(response_body) {
+            .Some(value) => value.len(),
+            .None => 0u64,
+        }
+    } else if which == "decode_utf8" {
+        warm = cave.web.decode_text_decoder(utf8_bytes.view_of()).len()
+    }
+    acc = acc.wrapping_add(warm)
+
+    let start = std.sys.Clock.now()
+    for _ in 0..iters {
+        let value: u64 = if which == "html_markdown" {
+            cave.tools.webfetch.convert_html_to_markdown(html).len()
+        } else if which == "html_text" {
+            cave.tools.webfetch.extract_text_from_html(html).len()
+        } else if which == "select_provider" {
+            cave.tools.websearch.select_provider(cave.runtime.CallContext {}, query, "").len()
+        } else if which == "parse_response" {
+            match cave.tools.websearch.parse_websearch_response(response_body) {
+                .Some(text) => text.len(),
+                .None => 0u64,
+            }
+        } else if which == "decode_utf8" {
+            cave.web.decode_text_decoder(utf8_bytes.view_of()).len()
+        } else {
+            0u64
+        }
+        acc = acc.wrapping_add(value)
+    }
+    let elapsed = std.sys.Clock.now() - start
+    "{\"ok\":true,\"value\":{\"ns\":${elapsed},\"iters\":${iters},\"checksum\":${acc}}}"
+}
+
+fn dispatch(line: [u8]) -> str needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys, std.tasks.Tasks, cave.runtime.PosixFfi, std.os.Libc } {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse_bytes(line)?
+    } catch {
+        std.json.Bad { .. } => return "{\"ok\":false,\"error\":\"bad request json\"}",
+    }
+    let fn_name = arg_str(parsed, "fn")
+    let args = arg_field(parsed, "args")
+
+    if fn_name == "accept_for" {
+        return ok_str(cave.tools.webfetch.accept_for(arg_str(args, "format")))
+    }
+    if fn_name == "parse_input" {
+        return "{\"ok\":true,\"value\":${parse_input_json(cave.tools.webfetch.parse_input(args))}}"
+    }
+    if fn_name == "is_textual_mime" {
+        return ok_bool(cave.tools.webfetch.is_textual_mime(arg_str(args, "mime")))
+    }
+    if fn_name == "has_url_credentials" {
+        return ok_bool(cave.tools.webfetch.has_url_credentials(arg_str(args, "url")))
+    }
+    if fn_name == "cap_utf8_bytes" {
+        return ok_str(cave.tools.webfetch.cap_utf8_bytes(arg_str(args, "text"), arg_u64(args, "max", 0u64)))
+    }
+    if fn_name == "decode_text_decoder" {
+        return ok_str(cave.web.decode_text_decoder(hex_bytes(arg_str(args, "hex")).view_of()))
+    }
+    if fn_name == "decode_node_utf8" {
+        return ok_str(cave.web.decode_node_utf8(hex_bytes(arg_str(args, "hex")).view_of()))
+    }
+    if fn_name == "number_from_string" {
+        return ok_float(cave.web.number_from_string(arg_str(args, "value")))
+    }
+    if fn_name == "js_number_to_string" {
+        let bits = arg_u64(args, "bits", 0u64)
+        return ok_str(cave.web.js_number_to_string(std.f64.from_bits(bits)))
+    }
+    if fn_name == "parse_decimal_prefix" {
+        let (number, ok) = cave.web.parse_decimal_prefix(arg_str(args, "value"))
+        return "{\"ok\":true,\"value\":{\"number\":${float_json(number)},\"parsed\":${if ok { "true" } else { "false" }}}}"
+    }
+    if fn_name == "is_safe_integer" {
+        let bits = arg_u64(args, "bits", 0u64)
+        return ok_bool(cave.web.is_safe_integer(std.f64.from_bits(bits)))
+    }
+    if fn_name == "quote_json_string" {
+        return ok_str(cave.tools.websearch.quote_json_string(arg_str(args, "value")))
+    }
+    if fn_name == "search_params_encode" {
+        return ok_str(cave.tools.websearch.search_params_encode(arg_str(args, "value")))
+    }
+    if fn_name == "exa_url" {
+        return ok_str(cave.tools.websearch.exa_url(arg_str(args, "key")))
+    }
+    if fn_name == "checksum" {
+        return ok_str(cave.tools.websearch.checksum(arg_str(args, "value")))
+    }
+    if fn_name == "positive_int" {
+        let value = arg_field(args, "value")
+        return ok_u64(cave.tools.websearch.positive_int(value, arg_u64(args, "fallback", 8u64), arg_u64(args, "max", 20u64)))
+    }
+    if fn_name == "parse_input_websearch" {
+        return "{\"ok\":true,\"value\":${parse_input_websearch_json(cave.tools.websearch.parse_input(args))}}"
+    }
+    if fn_name == "select_provider" {
+        let ctx = context_for(args)
+        return ok_str(cave.tools.websearch.select_provider(ctx, arg_str(args, "query"), arg_str(args, "override")))
+    }
+    if fn_name == "parse_websearch_response" {
+        return ok_option_str(cave.tools.websearch.parse_websearch_response(arg_str(args, "body")))
+    }
+    if fn_name == "convert_html_to_markdown" {
+        return ok_str(cave.tools.webfetch.convert_html_to_markdown(arg_str(args, "html")))
+    }
+    if fn_name == "extract_text_from_html" {
+        return ok_str(cave.tools.webfetch.extract_text_from_html(arg_str(args, "html")))
+    }
+    if fn_name == "exa_arguments_json" {
+        return ok_str(cave.tools.websearch.exa_arguments_json(cave.tools.websearch.parse_input(args)))
+    }
+    if fn_name == "parallel_arguments_json" {
+        return ok_str(cave.tools.websearch.parallel_arguments_json(cave.tools.websearch.parse_input(args)))
+    }
+    if fn_name == "webfetch_metadata" {
+        return "{\"ok\":true,\"value\":${tool_definition_json(cave.tools.webfetch.definition())}}"
+    }
+    if fn_name == "websearch_metadata" {
+        return "{\"ok\":true,\"value\":${tool_definition_json(cave.tools.websearch.definition())}}"
+    }
+    if fn_name == "websearch_constants" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"exa_url\":")
+        std.json.push_str(mut out, cave.tools.websearch.EXA_URL)
+        out.push_str(",\"parallel_url\":")
+        std.json.push_str(mut out, cave.tools.websearch.PARALLEL_URL)
+        out.push_str(",\"no_results\":")
+        std.json.push_str(mut out, cave.tools.websearch.NO_RESULTS)
+        out.push_str(",\"max_num_results\":${cave.tools.websearch.MAX_NUM_RESULTS}")
+        out.push_str(",\"max_context_characters\":${cave.tools.websearch.MAX_CONTEXT_CHARACTERS}")
+        out.push_str(",\"max_response_bytes\":${cave.tools.websearch.MAX_RESPONSE_BYTES}")
+        out.push_str(",\"default_timeout_seconds\":${cave.tools.websearch.DEFAULT_TIMEOUT_SECONDS}")
+        out.push_str(",\"max_timeout_seconds\":${cave.tools.websearch.MAX_TIMEOUT_SECONDS}")
+        out.push_byte(125u8)
+        return "{\"ok\":true,\"value\":${out.to_str() ?? ""}}"
+    }
+    if fn_name == "proxy_for_url" {
+        let raw = arg_str(args, "url")
+        let parsed = match cave.http.parse_url(raw) {
+            .Some(u) => u,
+            .None => return ok_str("parse-error"),
+        }
+        return ok_str(cave.http.ProxyDecision.text(cave.http.proxy_for_process(parsed.scheme, parsed.host)))
+    }
+    if fn_name == "bench" {
+        return handle_bench(args)
+    }
+    if fn_name == "archive_handle" {
+        let handle = cave.compression.archive_handle(arg_str(args, "full"), arg_str(args, "shown"), arg_str(args, "command"))
+        return ok_str(handle)
+    }
+    if fn_name == "http_fetch" {
+        return handle_http_fetch(args)
+    }
+    if fn_name == "webfetch_handler" {
+        return handle_webfetch_handler(args)
+    }
+    if fn_name == "webfetch_handler_batch" {
+        let cases = arg_field(args, "cases")
+        let out = std.bytes.Bytes.new()
+        out.push_byte(91u8)
+        for i in 0..std.json.Value.len(cases) {
+            let entry = match std.json.Value.at_view(cases, i) {
+                .Some(v) => v.to_owned(),
+                .None => std.json.Value.Null,
+            }
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            let ctx = context_for(entry)
+            let case_args = arg_field(entry, "args")
+            let result: cave.types.ToolResult = try {
+                cave.tools.webfetch.handle(ctx, case_args)?
+            } catch {
+                cave.runtime.RuntimeError { .. } => cave.types.ToolResult { content: Vec.new<cave.types.Content>(), is_error: true },
+            }
+            out.push_str(tool_result_json(result))
+        }
+        out.push_byte(93u8)
+        return "{\"ok\":true,\"value\":${out.to_str() ?? ""}}"
+    }
+    if fn_name == "websearch_handler" {
+        return handle_websearch_handler(args)
+    }
+    if fn_name == "set_budget" {
+        let ctx = context_for(args)
+        let max_chars = match std.json.Value.get_view(args, "max_chars") {
+            .Some(v) => std.Option<f64>.Some(std.json.Value.as_f64(v) ?? 0.0),
+            .None => std.Option<f64>.None,
+        }
+        cave.compression.set_budget(
+            ctx,
+            arg_str(args, "tool"),
+            arg_f64(args, "max_lines", 100.0),
+            arg_f64(args, "head_lines", 50.0),
+            arg_f64(args, "tail_lines", 50.0),
+            max_chars,
+        )
+        return ok_bool(true)
+    }
+    "{\"ok\":false,\"error\":\"unknown fn\"}"
+}
+
+pub fn run_probe() -> u8 needs { std.sys.Stdio, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys, std.tasks.Tasks, cave.runtime.PosixFfi, std.os.Libc } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? return 1u8
+    let data: [u8] = input.view_of()
+    let n = data.len()
+    let start: u64 = 0u64
+    while start < n {
+        let pos = start
+        while pos < n && data[pos] != 10u8 {
+            pos += 1u64
+        }
+        if pos > start {
+            let response = dispatch(data[start..pos])
+            let bytes = std.bytes.Bytes.with_capacity(response.len() + 1u64)
+            bytes.push_str(response)
+            bytes.push_byte(10u8)
+            std.sys.Stdio.write_out(bytes.view_of()) ?? return 1u8
+        }
+        if pos >= n {
+            break
+        }
+        start = pos + 1u64
+    }
+    0u8
+}

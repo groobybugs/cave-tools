@@ -1,0 +1,119 @@
+namespace cave.web
+
+// Shared JavaScript-value semantics for the web lane: the helpers both
+// webfetch and websearch use to read dynamic JSON tool arguments the way the
+// Go reference does (Go mirrors JavaScript coercion here), plus the two
+// Node-compatible UTF-8 decoders.
+
+pub const JS_MAX_SAFE_INTEGER: f64 = 9007199254740991.0
+
+// ---------------------------------------------------------------------------
+// JavaScript value coercions
+// ---------------------------------------------------------------------------
+
+/// String(value) for the JSON value shapes handlers receive. A missing
+/// argument and an explicit null both arrive as Null, like Go's nil.
+pub fn js_string(value: std.json.Value) -> str needs { WebRx } {
+    cave.jsval.js_string_undefined(value)
+}
+
+/// JavaScript truthiness for the JSON value shapes handlers receive.
+pub fn js_truthy(value: std.json.Value) -> bool needs { WebRx } {
+    cave.jsval.js_truthy(value)
+}
+
+/// `value === false`.
+pub fn js_is_false(value: std.json.Value) -> bool {
+    if std.json.Value.as_bool(value) is .Some(flag) {
+        return !flag
+    }
+    false
+}
+
+/// `value === want` for a string operand.
+pub fn js_string_equals(value: std.json.Value, want: str) -> bool {
+    match std.json.Value.as_str(value) {
+        .Some(text) => text == want,
+        .None => false,
+    }
+}
+
+/// JavaScript's `value || fallback`.
+pub fn js_or(value: std.json.Value, fallback: std.json.Value) -> std.json.Value needs { WebRx } {
+    if js_truthy(value) {
+        return value.clone()
+    }
+    fallback.clone()
+}
+
+/// Number(value): NaN when the value is not numeric. Null is Number(null) = 0;
+/// callers that need Number(undefined) check key presence before calling.
+pub fn js_number(value: std.json.Value) -> f64 needs { WebRx } {
+    cave.jsval.js_number_u64(value)
+}
+
+/// ToNumber for strings, including 0x/0o/0b prefixes and Infinity.
+/// The web Go helpers use strconv.ParseUint(..., 64) for radix literals.
+pub fn number_from_string(value: str) -> f64 needs { WebRx } {
+    cave.jsval.number_from_string_u64(value)
+}
+
+/// Number.parseInt(value, 10): leading whitespace and sign accepted, parsing
+/// stops at the first non-digit.
+pub fn parse_decimal_prefix(value: str) -> (f64, bool) {
+    let i: u64 = 0u64
+    while i < value.len() {
+        let dec = std.text.decode_char(value, i)
+        if !cave.jsre.is_space(dec.c) {
+            break
+        }
+        i += dec.len
+    }
+    let start = i
+    if i < value.len() && (value.byte(i) == 43u8 || value.byte(i) == 45u8) {
+        i += 1u64
+    }
+    let digits = i
+    while i < value.len() && value.byte(i) >= 48u8 && value.byte(i) <= 57u8 {
+        i += 1u64
+    }
+    if i == digits {
+        return (0.0, false)
+    }
+    try {
+        (std.num.parse_f64(value[start..i])?, true)
+    } catch {
+        std.Malformed { .. } => (0.0, false),
+    }
+}
+
+/// Number.isSafeInteger.
+pub fn is_safe_integer(value: f64) -> bool {
+    !std.f64.is_nan(value)
+        && !std.f64.is_infinite(value)
+        && value == std.f64.trunc(value)
+        && std.f64.abs(value) <= JS_MAX_SAFE_INTEGER
+}
+
+/// ECMAScript Number::toString(10).
+pub fn js_number_to_string(value: f64) -> str {
+    cave.jsval.js_number_to_string(value)
+}
+
+// ---------------------------------------------------------------------------
+// Node-compatible UTF-8 decoding
+// ---------------------------------------------------------------------------
+
+/// Node's `new TextDecoder()`: a leading BOM is dropped.
+pub fn decode_text_decoder(data: [u8]) -> str {
+    if data.len() >= 3u64 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+        return cave.runtime.decode_utf8_replace(data[3..data.len()])
+    }
+    cave.runtime.decode_utf8_replace(data)
+}
+
+/// Node's `Buffer.toString("utf-8")`: a leading BOM is kept.
+pub fn decode_node_utf8(data: [u8]) -> str {
+    cave.runtime.decode_utf8_replace(data)
+}
+

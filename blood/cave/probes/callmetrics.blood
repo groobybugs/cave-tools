@@ -1,0 +1,7 @@
+namespace callmetrics_probe
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, cave.server.CallMetrics } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.PoolTasks, cave.server.CallMetrics.Live } {
+        return cave.server.callmetrics_probe_main()
+    }
+}

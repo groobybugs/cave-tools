@@ -1,0 +1,65 @@
+namespace cave.tools.bashstatus
+
+// JS value coercions for MCP tool arguments, port of
+// go/internal/tools/bashstatus/args.go. Shared semantics live in cave.jsval.
+
+priv fn json_get(args: view std.json.Value, key: str) -> Option<std.json.Value> {
+    match args {
+        .Object { keys, values } => {
+            let found: Option<std.json.Value> = .None
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    found = .Some(values[i].clone())
+                }
+            }
+            found
+        },
+        _ => .None,
+    }
+}
+
+priv fn js_string_value(value: view std.json.Value) -> str {
+    cave.jsval.js_string(value)
+}
+
+priv fn js_arg_string(args: view std.json.Value, key: str) -> str {
+    match json_get(args, key) {
+        .Some(v) => js_string_value(v),
+        .None => "undefined",
+    }
+}
+
+priv fn js_truthy(value: view std.json.Value) -> bool {
+    cave.jsval.js_truthy(value)
+}
+
+// The Go bashstatus helper parses radix literals with strconv.ParseUint(..., 64)
+// and nil as Number(null) = 0.
+priv fn string_to_number(value: str) -> f64 {
+    cave.jsval.string_to_number_u64(value)
+}
+
+priv fn js_number(value: view std.json.Value) -> f64 {
+    cave.jsval.js_number_u64(value)
+}
+
+priv fn is_false_value(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(.Bool { value: b }) => !b,
+        _ => false,
+    }
+}
+
+priv fn nonnegative_integer(value: Option<std.json.Value>, fallback: f64) -> (f64, bool) {
+    match value {
+        .None => (fallback, true),
+        .Some(v) => {
+            let parsed = js_number(v)
+            if std.f64.is_nan(parsed) || std.f64.is_infinite(parsed) || parsed < 0.0 {
+                (0.0, false)
+            } else {
+                (std.f64.floor(parsed), true)
+            }
+        },
+    }
+}

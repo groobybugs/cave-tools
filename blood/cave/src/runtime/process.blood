@@ -1,0 +1,1433 @@
+namespace cave.runtime
+
+pub const DEFAULT_MAX_BYTES: i64 = 102400
+pub const DEFAULT_MAX_LINES: i64 = 2000
+pub const DEFAULT_FORCE_KILL_MS: i64 = 3000
+pub const ERR_EMPTY_COMMAND: str = "The argument 'file' cannot be empty. Received ''"
+
+/// How a caller needs the running executable's path.
+@derive(Copy)
+pub enum SelfExeMode {
+    /// Re-exec the same running image (hidden search commands, job worker/supervisor).
+    Reexec,
+    /// The original path at process start (dist discovery; never /proc/self/exe).
+    Original,
+    /// Start a daemon from the replacement at the original path when present.
+    Daemon,
+}
+
+/// Shared self-executable path helper. Linux `readlink("/proc/self/exe")` appends
+/// " (deleted)" after an upgrade replaces or removes the file, so every caller
+/// goes through here: re-exec uses `/proc/self/exe` (same running image),
+/// daemon/original use the original path with the marker stripped, and daemon
+/// prefers a newly installed file at that path, falling back to the running
+/// image if the path was removed. On macOS the path saved at process start is
+/// used for all modes.
+pub fn self_exe_path(mode: SelfExeMode) -> std.Result<str, std.sys.IoError> needs { std.sys.Process, std.sys.Fs } {
+    let is_linux: bool = std.os.target() is std.os.Os.Linux
+    if is_linux && (mode is SelfExeMode.Reexec) {
+        return std.Result<str, std.sys.IoError>.Ok("/proc/self/exe")
+    }
+    let raw_res: std.Result<str, std.sys.IoError> = try {
+        std.Result<str, std.sys.IoError>.Ok(std.sys.Process.self_path()?)
+    } catch {
+        e => std.Result<str, std.sys.IoError>.Err(e),
+    }
+    let raw = match raw_res {
+        .Ok(p) => p,
+        .Err(e) => return std.Result<str, std.sys.IoError>.Err(e.clone()),
+    }
+    let original = raw
+    if is_linux && std.text.ends_with(original, " (deleted)") {
+        original = original[0..original.len - 10u64].clone()
+    }
+    if is_linux && (mode is SelfExeMode.Daemon) {
+        let exists_res: std.Result<bool, std.sys.IoError> = try {
+            std.Result<bool, std.sys.IoError>.Ok(std.sys.Fs.exists(original.clone())?)
+        } catch {
+            e => std.Result<bool, std.sys.IoError>.Err(e),
+        }
+        match exists_res {
+            .Ok(true) => return std.Result<str, std.sys.IoError>.Ok(original),
+            .Ok(false) => return std.Result<str, std.sys.IoError>.Ok("/proc/self/exe"),
+            .Err(e) => return std.Result<str, std.sys.IoError>.Err(e.clone()),
+        }
+    }
+    std.Result<str, std.sys.IoError>.Ok(original)
+}
+
+priv const PROC_BACKOFF_INITIAL_NS: u64 = 50000
+priv const PROC_BACKOFF_MAX_NS: u64 = 10000000
+priv const PROC_CAPTURE_CHUNK_BYTES: u64 = 32768
+
+// RunCommandOptions mirrors go/internal/runtime/process.go RunCommandOptions.
+pub struct RunCommandOptions {
+    pub cwd: str = "",
+    pub timeout: i64 = 0,
+    pub shell: str = "",
+    pub max_bytes: i64 = 0,
+    pub max_lines: i64 = 0,
+    pub force_kill_after_ms: i64 = 0,
+}
+
+pub struct RunCommandResult {
+    pub stdout: str = "",
+    pub stderr: str = "",
+    pub output: str = "",
+    pub exit_code: Option<i64> = .None,
+    pub signal: Option<str> = .None,
+    pub timed_out: bool = false,
+    pub stdout_truncated: bool = false,
+    pub stderr_truncated: bool = false,
+}
+
+// DefaultShell (process.go:DefaultShell): "/bin/sh" on POSIX.
+priv fn rt_default_shell_impl(ctx: CallContext) -> str {
+    "/bin/sh"
+}
+
+priv fn rt_compact_output_impl(stdout: str, stderr: str) -> str {
+    if stdout != "" && stderr != "" {
+        return "$stdout\n\nstderr:\n$stderr"
+    }
+    if stderr != "" {
+        return "stderr:\n$stderr"
+    }
+    if stdout != "" {
+        return stdout.clone()
+    }
+    "(no output)"
+}
+
+priv fn rt_capture_notice_impl(stdout_truncated: bool, stderr_truncated: bool) -> Option<str> {
+    if stdout_truncated && stderr_truncated {
+        return .Some("[stdout and stderr capture truncated at the in-memory safety limit]")
+    }
+    if stdout_truncated {
+        return .Some("[stdout capture truncated at the in-memory safety limit]")
+    }
+    if stderr_truncated {
+        return .Some("[stderr capture truncated at the in-memory safety limit]")
+    }
+    .None
+}
+
+pub fn compact_output(stdout: str, stderr: str) -> str {
+    rt_compact_output_impl(stdout, stderr)
+}
+
+pub fn capture_notice(stdout_truncated: bool, stderr_truncated: bool) -> Option<str> {
+    rt_capture_notice_impl(stdout_truncated, stderr_truncated)
+}
+
+// tailUTF8Safe (process.go): keeps the last max_lines lines (when max_lines > 0),
+// capped at max_bytes bytes, walking forward to a UTF-8 char boundary.
+priv fn rt_tail_utf8_safe_impl(raw: str, max_lines: i64, max_bytes: i64) -> str {
+    let rb: [u8] = raw
+    let n = rb.len()
+    let line_start: u64 = 0
+    if max_lines > 0 {
+        let seen: i64 = 0
+        let pos: i64 = n.to_i64() - 1
+        while pos >= 0 {
+            if rb[pos.to_u64()] == 10u8 {
+                seen += 1
+                if seen == max_lines {
+                    line_start = pos.to_u64() + 1
+                    break
+                }
+            }
+            pos -= 1
+        }
+    }
+    let span = n - line_start
+    if max_bytes >= 0 && span <= max_bytes.to_u64() {
+        return raw[line_start..n].clone()
+    }
+    if max_bytes <= 0 {
+        return ""
+    }
+    let mut_start = n - max_bytes.to_u64()
+    while mut_start < n && (rb[mut_start] & 0xc0u8) == 0x80u8 {
+        mut_start += 1
+    }
+    raw[mut_start..n].clone()
+}
+
+pub fn tail_utf8_safe(raw: str, max_lines: i64, max_bytes: i64) -> str {
+    rt_tail_utf8_safe_impl(raw, max_lines, max_bytes)
+}
+
+priv fn rt_bounded_capture_test(max_bytes: i64, max_lines: i64, chunks: Vec<Vec<u8>>) -> (str, bool) {
+    let c = rt_new_capture(max_bytes, max_lines)
+    for i in 0..chunks.len() {
+        rt_capture_push(mut c, chunks[i].view_of())
+    }
+    rt_capture_finalize(c)
+}
+
+priv struct RtCapture {
+    max_bytes: i64,
+    max_lines: i64,
+    keep: u64,
+    chunks: Vec<Vec<u8>>,
+    head: u64,
+    used: u64,
+    cut: bool,
+}
+
+priv fn rt_new_capture(max_bytes: i64, max_lines: i64) -> RtCapture {
+    let keep: u64 = if max_bytes <= 0 {
+        0u64
+    } else if max_bytes > 4611686018427387903i64 {
+        18446744073709551615u64
+    } else {
+        max_bytes.to_u64() * 2u64
+    }
+    RtCapture {
+        max_bytes,
+        max_lines,
+        keep,
+        chunks: Vec.new<Vec<u8>>(),
+        head: 0,
+        used: 0,
+        cut: false,
+    }
+}
+
+priv fn rt_capture_push_piece(mut c: RtCapture, chunk: [u8]) {
+    let data = chunk
+    if data.len() > c.keep {
+        data = data[data.len() - c.keep..data.len()]
+        c.cut = true
+    }
+    c.chunks.push(data.to_vec())
+    c.used += data.len()
+    while c.used > c.keep && c.head < c.chunks.len() {
+        c.used -= c.chunks[c.head].len()
+        c.chunks[c.head] = Vec.new<u8>()
+        c.head += 1
+        c.cut = true
+    }
+    if c.head == c.chunks.len() && c.head > 0 {
+        c.chunks.clear()
+        c.head = 0
+    }
+}
+
+priv fn rt_capture_push(mut c: RtCapture, chunk: [u8]) {
+    let at: u64 = 0
+    let total = chunk.len()
+    while at < total {
+        let next = if total - at > PROC_CAPTURE_CHUNK_BYTES { at + PROC_CAPTURE_CHUNK_BYTES } else { total }
+        rt_capture_push_piece(mut c, chunk[at..next])
+        at = next
+    }
+}
+
+priv fn rt_capture_finalize(c: RtCapture) -> (str, bool) {
+    let raw = std.bytes.Bytes.with_capacity(c.used)
+    for i in c.head..c.chunks.len() {
+        raw.push_bytes(c.chunks[i].view_of())
+    }
+    let decoded = decode_utf8_replace(raw.view_of())
+    (tail_utf8_safe(decoded, c.max_lines, c.max_bytes), c.cut)
+}
+
+priv fn rt_proc_signal_number_name_mac(signal: u8) -> str {
+    match signal {
+            1 => "SIGHUP",
+            2 => "SIGINT",
+            3 => "SIGQUIT",
+            4 => "SIGILL",
+            5 => "SIGTRAP",
+            6 => "SIGABRT",
+            8 => "SIGFPE",
+            9 => "SIGKILL",
+            10 => "SIGBUS",
+            11 => "SIGSEGV",
+            12 => "SIGSYS",
+            13 => "SIGPIPE",
+            14 => "SIGALRM",
+            15 => "SIGTERM",
+            16 => "SIGURG",
+            17 => "SIGSTOP",
+            18 => "SIGTSTP",
+            19 => "SIGCONT",
+            20 => "SIGCHLD",
+            21 => "SIGTTIN",
+            22 => "SIGTTOU",
+            23 => "SIGIO",
+            24 => "SIGXCPU",
+            25 => "SIGXFSZ",
+            26 => "SIGVTALRM",
+            27 => "SIGPROF",
+            28 => "SIGWINCH",
+            30 => "SIGUSR1",
+            31 => "SIGUSR2",
+            _ => {
+                let out = "SIG"
+                out.push_u64(signal.to_u64())
+                out
+            },
+        }
+    }
+
+priv fn rt_proc_signal_number_name(signal: u8) -> str {
+    if std.os.target() is std.os.Os.MacOs {
+        return rt_proc_signal_number_name_mac(signal)
+    }
+    match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        10 => "SIGUSR1",
+        11 => "SIGSEGV",
+        12 => "SIGUSR2",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        17 => "SIGCHLD",
+        18 => "SIGCONT",
+        19 => "SIGSTOP",
+        20 => "SIGTSTP",
+        21 => "SIGTTIN",
+        22 => "SIGTTOU",
+        23 => "SIGURG",
+        24 => "SIGXCPU",
+        25 => "SIGXFSZ",
+        26 => "SIGVTALRM",
+        27 => "SIGPROF",
+        28 => "SIGWINCH",
+        29 => "SIGIO",
+        31 => "SIGSYS",
+        _ => {
+            let out = "SIG"
+            out.push_u64(signal.to_u64())
+            out
+        },
+    }
+}
+
+// signalFromName (process_unix.go): exact os.constants.signals names; "" -> SIGTERM.
+priv fn rt_signal_from_name_impl(name: str) -> Option<i32> {
+    if name == "" {
+        return .Some(15)
+    }
+    if std.os.target() is std.os.Os.MacOs {
+        return match name {
+            "SIGHUP" => .Some(1),
+            "SIGINT" => .Some(2),
+            "SIGQUIT" => .Some(3),
+            "SIGILL" => .Some(4),
+            "SIGTRAP" => .Some(5),
+            "SIGABRT" => .Some(6),
+            "SIGFPE" => .Some(8),
+            "SIGKILL" => .Some(9),
+            "SIGBUS" => .Some(10),
+            "SIGSEGV" => .Some(11),
+            "SIGSYS" => .Some(12),
+            "SIGPIPE" => .Some(13),
+            "SIGALRM" => .Some(14),
+            "SIGTERM" => .Some(15),
+            "SIGURG" => .Some(16),
+            "SIGSTOP" => .Some(17),
+            "SIGTSTP" => .Some(18),
+            "SIGCONT" => .Some(19),
+            "SIGCHLD" => .Some(20),
+            "SIGTTIN" => .Some(21),
+            "SIGTTOU" => .Some(22),
+            "SIGIO" => .Some(23),
+            "SIGXCPU" => .Some(24),
+            "SIGXFSZ" => .Some(25),
+            "SIGVTALRM" => .Some(26),
+            "SIGPROF" => .Some(27),
+            "SIGWINCH" => .Some(28),
+            "SIGUSR1" => .Some(30),
+            "SIGUSR2" => .Some(31),
+            _ => .None,
+        }
+    }
+    match name {
+        "SIGHUP" => .Some(1),
+        "SIGINT" => .Some(2),
+        "SIGQUIT" => .Some(3),
+        "SIGILL" => .Some(4),
+        "SIGTRAP" => .Some(5),
+        "SIGABRT" => .Some(6),
+        "SIGBUS" => .Some(7),
+        "SIGFPE" => .Some(8),
+        "SIGKILL" => .Some(9),
+        "SIGUSR1" => .Some(10),
+        "SIGSEGV" => .Some(11),
+        "SIGUSR2" => .Some(12),
+        "SIGPIPE" => .Some(13),
+        "SIGALRM" => .Some(14),
+        "SIGTERM" => .Some(15),
+        "SIGCHLD" => .Some(17),
+        "SIGCONT" => .Some(18),
+        "SIGSTOP" => .Some(19),
+        "SIGTSTP" => .Some(20),
+        "SIGTTIN" => .Some(21),
+        "SIGTTOU" => .Some(22),
+        "SIGURG" => .Some(23),
+        "SIGXCPU" => .Some(24),
+        "SIGXFSZ" => .Some(25),
+        "SIGVTALRM" => .Some(26),
+        "SIGPROF" => .Some(27),
+        "SIGWINCH" => .Some(28),
+        "SIGIO" => .Some(29),
+        "SIGSYS" => .Some(31),
+        _ => .None,
+    }
+}
+
+priv fn rt_signal_name_impl(number: i32) -> str {
+    if number < 0 || number > 255 {
+        let out = "SIG"
+        out.push_i64(number.to_i64())
+        return out
+    }
+    rt_proc_signal_number_name(number.to_u8())
+}
+
+// IsProcessAlive (process_unix.go): syscall.Kill(pid, 0) == nil.
+priv fn rt_is_process_alive_impl(pid: i64) -> bool needs { std.sys.ProcSys } {
+    if pid < -2147483648i64 || pid > 2147483647i64 {
+        return false
+    }
+    std.sys.ProcSys.kill(pid.to_i32(), 0i32) == 0
+}
+
+// KillProcessGroup (process_unix.go): kill(-pid, sig) == nil.
+priv fn rt_kill_process_group_impl(pid: i64, signal: str) -> bool needs { std.sys.ProcSys } {
+    if pid <= 0 || pid > 2147483647i64 {
+        return false
+    }
+    let sig = rt_signal_from_name_impl(signal)
+    match sig {
+        .Some(s) => std.sys.ProcSys.kill(-pid.to_i32(), s) == 0,
+        .None => false,
+    }
+}
+
+priv fn rt_proc_send_group_signal(pid: u32, sig: i32) needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.kill(-pid.to_i32(), sig)
+}
+
+priv fn rt_proc_effective_env(ctx: CallContext) -> Map<str, str> needs { std.sys.Env } {
+    if ctx.has_call {
+        return ctx.env.clone()
+    }
+    let env = Map.new<str, str>()
+    let vars = std.sys.Env.vars()
+    for i in 0..vars.len() {
+        env.insert(vars[i].0.clone(), vars[i].1.clone())
+    }
+    env
+}
+
+// envSlice (process.go): sorted "KEY=VALUE" entries.
+pub fn env_slice(env: Map<str, str>) -> Vec<str> {
+    let keys = env.keys()
+    keys.sort()
+    let out = Vec.new<str>()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let mut_s = k.clone()
+        if env.get_view(k) is .Some(val) {
+            mut_s.push("=")
+            mut_s.push(val)
+        }
+        out.push(mut_s)
+    }
+    out
+}
+
+priv fn rt_proc_spawn_error_text(shell: str, kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => "spawn $shell ENOENT",
+        std.sys.IoKind.Denied => "spawn $shell EACCES",
+        _ => kind.message(),
+    }
+}
+
+priv fn rt_proc_poll_stdout(mut child: std.sys.IoChild, mut cap: RtCapture, mut chunk: std.bytes.Bytes) -> i32 {
+    chunk.clear()
+    let got: Option<u64> = try {
+        std.Option<u64>.Some(child.read_stdout_within(mut chunk, 0u64)?)
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .TimedOut { std.Option<u64>.None } else { std.Option<u64>.Some(0u64) }
+        },
+    }
+    match got {
+        .None => 0,
+        .Some(0) => 2,
+        .Some(_) => {
+            rt_capture_push(mut cap, chunk.view_of())
+            1
+        },
+    }
+}
+
+priv fn rt_proc_poll_stderr(mut child: std.sys.IoChild, mut cap: RtCapture, mut chunk: std.bytes.Bytes) -> i32 {
+    chunk.clear()
+    let got: Option<u64> = try {
+        std.Option<u64>.Some(child.read_stderr_within(mut chunk, 0u64)?)
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .TimedOut { std.Option<u64>.None } else { std.Option<u64>.Some(0u64) }
+        },
+    }
+    match got {
+        .None => 0,
+        .Some(0) => 2,
+        .Some(_) => {
+            rt_capture_push(mut cap, chunk.view_of())
+            1
+        },
+    }
+}
+
+priv fn rt_proc_deadline_after(now: u64, ms: i64) -> u64 {
+    if ms <= 0 {
+        return now
+    }
+    let add_ns = if ms > 9223372036854775807i64 / 1000000i64 { 9223372036854775807u64 } else { ms.to_u64() * 1000000u64 }
+    if now > 18446744073709551615u64 - add_ns { 18446744073709551615u64 } else { now + add_ns }
+}
+
+priv fn rt_proc_min_deadline(current: u64, candidate: Option<u64>) -> u64 {
+    match candidate {
+        .Some(d) => if d < current { d } else { current },
+        .None => current,
+    }
+}
+
+priv fn rt_proc_capture_fd(
+    fd: i32,
+    mut buf: std.bytes.Bytes,
+    mut cap: RtCapture,
+) -> (bool, u64) needs { std.os.Libc } {
+    let eof = false
+    let got: u64 = 0u64
+    loop {
+        let r = fd_read_once(fd, mut buf)
+        if r > 0i64 {
+            let n = r.to_u64()
+            rt_capture_push(mut cap, buf.view_of()[0..n])
+            got += n
+            continue()
+        }
+        if r == -2i64 {
+            break
+        }
+        eof = true
+        break
+    }
+    (eof, got)
+}
+
+// rt_run_command_event_impl waits in poll(2) over both capture pipes and the
+// child's pidfd, handling timeout, cancellation and force-kill deadlines with
+// bounded poll timeouts so an idle wait consumes no CPU.
+priv fn rt_run_command_event_impl(
+    ctx: CallContext,
+    command: str,
+    options: RunCommandOptions,
+    env_map: Map<str, str>,
+) -> RunCommandResult needs { std.sys.ProcSys, std.sys.Clock, CancelState, PosixFfi, std.os.Libc } fails { RuntimeError } {
+    if command == "" {
+        fail RuntimeError { message: ERR_EMPTY_COMMAND }
+    }
+    let shell = if options.shell == "" { rt_default_shell_impl(ctx) } else { options.shell.clone() }
+    let max_bytes = if options.max_bytes == 0 { DEFAULT_MAX_BYTES } else { options.max_bytes }
+    let max_lines = if options.max_lines == 0 { DEFAULT_MAX_LINES } else { options.max_lines }
+    let grace_ms = if options.force_kill_after_ms == 0 { DEFAULT_FORCE_KILL_MS } else { options.force_kill_after_ms }
+
+    let args = Vec.new<str>()
+    args.push("-c")
+    args.push(command.clone())
+    let spawned = try {
+        std.Result<SpawnPipes, std.sys.IoError>.Ok(spawn_pipes(shell.clone(), args, options.cwd.clone(), env_slice(env_map), false)?)
+    } catch {
+        e => std.Result<SpawnPipes, std.sys.IoError>.Err(e),
+    }
+    let child = match spawned {
+        .Ok(value) => value,
+        .Err(error) => {
+            let kind = match error {
+                std.sys.IoError { kind, path: _ } => kind,
+            }
+            fail RuntimeError { message: rt_proc_spawn_error_text(shell, kind) }
+        },
+    }
+
+    let pid = child.pid
+    let pidfd: i32 = match pidfd_open_child(pid) {
+        .Some(fd) => fd,
+        .None => -1i32,
+    }
+    let stdout_fd = child.stdout_fd
+    let stderr_fd = child.stderr_fd
+
+    let stdout_cap = rt_new_capture(max_bytes, max_lines)
+    let stderr_cap = rt_new_capture(max_bytes, max_lines)
+    let out_buf = std.bytes.Bytes.zeroed(65536u64)
+    let err_buf = std.bytes.Bytes.zeroed(65536u64)
+
+    let start_ns = std.sys.Clock.now()
+    let timeout_deadline: Option<u64> = if options.timeout > 0 {
+        .Some(rt_proc_deadline_after(start_ns, options.timeout))
+    } else {
+        .None
+    }
+    let cancel_deadline: Option<u64> = if ctx.kill_on_cancel && ctx.cancel_after_ms >= 0 {
+        .Some(rt_proc_deadline_after(start_ns, ctx.cancel_after_ms))
+    } else {
+        .None
+    }
+    let cancel_immediate = ctx.kill_on_cancel && rt_is_cancelled_impl(ctx)
+
+    let timed_out = false
+    let term_sent = false
+    let kill_sent = false
+    let term_deadline: Option<u64> = .None
+    let stdout_eof = false
+    let stderr_eof = false
+    let exited = false
+    let exit_value: std.sys.Exit = std.sys.Exit.Unknown
+    let backoff_ns = PROC_BACKOFF_INITIAL_NS
+    let out_open = stdout_fd
+    let err_open = stderr_fd
+
+    while !(exited && stdout_eof && stderr_eof) {
+        let now = std.sys.Clock.now()
+        if !term_sent && !kill_sent {
+            if timeout_deadline is .Some(deadline) {
+                if now >= deadline {
+                    timed_out = true
+                    rt_proc_send_group_signal(pid, 15i32)
+                    term_sent = true
+                    term_deadline = .Some(rt_proc_deadline_after(now, grace_ms))
+                }
+            }
+            if !term_sent && ctx.kill_on_cancel {
+                if cancel_immediate || rt_is_cancelled_impl(ctx) || (cancel_deadline is .Some(deadline) && now >= deadline) {
+                    rt_proc_send_group_signal(pid, 15i32)
+                    term_sent = true
+                    term_deadline = .Some(rt_proc_deadline_after(now, grace_ms))
+                }
+            }
+        }
+        if term_sent && !kill_sent && term_deadline is .Some(deadline) {
+            if now >= deadline {
+                rt_proc_send_group_signal(pid, 9i32)
+                kill_sent = true
+            }
+        }
+
+        let mut_wait: u64 = 18446744073709551615u64
+        if !term_sent && !kill_sent {
+            mut_wait = rt_proc_min_deadline(mut_wait, match timeout_deadline {
+                .Some(d) => if d > now { .Some(d - now) } else { .Some(0u64) },
+                .None => .None,
+            })
+            if ctx.kill_on_cancel {
+                if CANCEL_POLL_NS < mut_wait {
+                    mut_wait = CANCEL_POLL_NS
+                }
+                mut_wait = rt_proc_min_deadline(mut_wait, match cancel_deadline {
+                    .Some(d) => if d > now { .Some(d - now) } else { .Some(0u64) },
+                    .None => .None,
+                })
+            }
+        }
+        if term_sent && !kill_sent && term_deadline is .Some(deadline) {
+            let rem = if deadline > now { deadline - now } else { 0u64 }
+            if rem < mut_wait {
+                mut_wait = rem
+            }
+        }
+        if pidfd < 0 {
+            let cap = if backoff_ns > PROC_BACKOFF_MAX_NS { PROC_BACKOFF_MAX_NS } else { backoff_ns }
+            if cap < mut_wait {
+                mut_wait = cap
+            }
+        }
+        let timeout_ms: i32 = if mut_wait == 18446744073709551615u64 {
+            -1i32
+        } else if mut_wait == 0u64 {
+            0i32
+        } else {
+            let ms = (mut_wait + 999999u64) / 1000000u64
+            if ms > 2147483647u64 { 2147483647i32 } else { ms.to_i32() }
+        }
+
+        let fds: [PollFdRaw; 3] = [
+            PollFdRaw { fd: if !stdout_eof { out_open } else { -1i32 }, events: POLLIN, revents: 0i16 },
+            PollFdRaw { fd: if !stderr_eof { err_open } else { -1i32 }, events: POLLIN, revents: 0i16 },
+            PollFdRaw { fd: if !exited { pidfd } else { -1i32 }, events: POLLIN, revents: 0i16 },
+        ]
+        let polled = try {
+            std.Result<i32, std.os.Errno>.Ok(PosixFfi.poll(mut fds, timeout_ms)?)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { std.Result<i32, std.os.Errno>.Ok(0i32) } else { std.Result<i32, std.os.Errno>.Ok(0i32) },
+        }
+        let ready: i32 = match polled {
+            .Ok(n) => if n > 0 { n } else { 0i32 },
+            .Err(_) => 0i32,
+        }
+        let progress = false
+
+        if ready > 0i32 {
+            if !stdout_eof && fds[0].revents != 0i16 {
+                let (eof, got) = rt_proc_capture_fd(out_open, mut out_buf, mut stdout_cap)
+                if got > 0u64 {
+                    progress = true
+                }
+                if eof {
+                    fd_close(out_open)
+                    out_open = -1i32
+                    stdout_eof = true
+                    progress = true
+                }
+            }
+            if !stderr_eof && fds[1].revents != 0i16 {
+                let (eof, got) = rt_proc_capture_fd(err_open, mut err_buf, mut stderr_cap)
+                if got > 0u64 {
+                    progress = true
+                }
+                if eof {
+                    fd_close(err_open)
+                    err_open = -1i32
+                    stderr_eof = true
+                    progress = true
+                }
+            }
+            if !exited && pidfd >= 0 && fds[2].revents != 0i16 {
+                match proc_try_reap(pid.to_i32()) {
+                    .Some(value) => {
+                        exited = true
+                        exit_value = value
+                        progress = true
+                    },
+                    .None => (),
+                }
+            }
+        }
+        if !exited && pidfd < 0 {
+            match proc_try_reap(pid.to_i32()) {
+                .Some(value) => {
+                    exited = true
+                    exit_value = value
+                    progress = true
+                },
+                .None => (),
+            }
+        }
+
+        if progress {
+            backoff_ns = PROC_BACKOFF_INITIAL_NS
+        } else if pidfd < 0 {
+            backoff_ns = backoff_ns * 2u64
+            if backoff_ns > PROC_BACKOFF_MAX_NS {
+                backoff_ns = PROC_BACKOFF_MAX_NS
+            }
+        }
+        // pidfd is closed only after reaping; loop ends once pipes reach EOF.
+        if exited && pidfd >= 0 {
+            fd_close(pidfd)
+            pidfd = -1i32
+        }
+    }
+
+    if pidfd >= 0 {
+        fd_close(pidfd)
+    }
+    if out_open >= 0 {
+        fd_close(out_open)
+    }
+    if err_open >= 0 {
+        fd_close(err_open)
+    }
+    if !exited {
+        exit_value = proc_reap_blocking(pid.to_i32())
+    }
+    let exit_code: Option<i64> = match exit_value {
+        std.sys.Exit.Code { code } => .Some(code.to_i64()),
+        _ => .None,
+    }
+    let signal: Option<str> = match exit_value {
+        std.sys.Exit.Signal { number } => .Some(rt_proc_signal_number_name(number)),
+        _ => .None,
+    }
+    let (out_str, out_cut) = rt_capture_finalize(stdout_cap)
+    let (err_str, err_cut) = rt_capture_finalize(stderr_cap)
+    RunCommandResult {
+        stdout: out_str.clone(),
+        stderr: err_str.clone(),
+        output: rt_compact_output_impl(out_str, err_str),
+        exit_code,
+        signal,
+        timed_out,
+        stdout_truncated: out_cut,
+        stderr_truncated: err_cut,
+    }
+}
+
+// SimpleCommandResult is the compact completion result of run_simple_command.
+pub struct SimpleCommandResult {
+    pub stdout: str = "",
+    pub exit_code: Option<i64> = .None,
+    pub timed_out: bool = false,
+}
+
+// run_simple_command runs a program with event-driven pipe/pidfd waiting for
+// callers that only need its exit status and optionally its stdout.
+pub fn run_simple_command(
+    program: str,
+    args: Vec<str>,
+    envp: Vec<str>,
+    timeout_ns: u64,
+    capture_stdout: bool,
+) -> SimpleCommandResult needs { std.sys.ProcSys, std.sys.Clock, PosixFfi, std.os.Libc } fails { std.sys.IoError } {
+    let child = spawn_pipes(program.clone(), args, "", envp, false)?
+    let pid = child.pid
+    let pidfd: i32 = match pidfd_open_child(pid) {
+        .Some(fd) => fd,
+        .None => -1i32,
+    }
+    let out_open = child.stdout_fd
+    let err_open = child.stderr_fd
+    let out_buf = std.bytes.Bytes.zeroed(65536u64)
+    let err_buf = std.bytes.Bytes.zeroed(65536u64)
+    let out_bytes = std.bytes.Bytes.new()
+    let start_ns = std.sys.Clock.now()
+    let deadline: Option<u64> = if timeout_ns > 0u64 {
+        .Some(if start_ns > 18446744073709551615u64 - timeout_ns { 18446744073709551615u64 } else { start_ns + timeout_ns })
+    } else {
+        .None
+    }
+    let timed_out = false
+    let too_big = false
+    let stdout_eof = false
+    let stderr_eof = false
+    let exited = false
+    let exit_value: std.sys.Exit = std.sys.Exit.Unknown
+
+    while !(exited && stdout_eof && stderr_eof) {
+        let now = std.sys.Clock.now()
+        if deadline is .Some(d) && now >= d {
+            timed_out = true
+            rt_proc_send_group_signal(pid, 9i32)
+            break
+        }
+        let mut_wait: u64 = 18446744073709551615u64
+        match deadline {
+            .Some(d) => {
+                let rem = if d > now { d - now } else { 0u64 }
+                if rem < mut_wait {
+                    mut_wait = rem
+                }
+            },
+            .None => (),
+        }
+        let timeout_ms: i32 = if mut_wait == 18446744073709551615u64 {
+            -1i32
+        } else if mut_wait == 0u64 {
+            0i32
+        } else {
+            let ms = (mut_wait + 999999u64) / 1000000u64
+            if ms > 2147483647u64 { 2147483647i32 } else { ms.to_i32() }
+        }
+        let fds: [PollFdRaw; 3] = [
+            PollFdRaw { fd: if !stdout_eof { out_open } else { -1i32 }, events: POLLIN, revents: 0i16 },
+            PollFdRaw { fd: if !stderr_eof { err_open } else { -1i32 }, events: POLLIN, revents: 0i16 },
+            PollFdRaw { fd: if !exited { pidfd } else { -1i32 }, events: POLLIN, revents: 0i16 },
+        ]
+        let polled = try {
+            std.Result<i32, std.os.Errno>.Ok(PosixFfi.poll(mut fds, timeout_ms)?)
+        } catch {
+            std.os.Errno { code } => std.Result<i32, std.os.Errno>.Ok(0i32),
+        }
+        let ready: i32 = match polled {
+            .Ok(n) => if n > 0 { n } else { 0i32 },
+            .Err(_) => 0i32,
+        }
+        if ready > 0i32 {
+            if !stdout_eof && fds[0].revents != 0i16 {
+                loop {
+                    let r = fd_read_once(out_open, mut out_buf)
+                    if r > 0i64 {
+                        let n = r.to_u64()
+                        if capture_stdout {
+                            if out_bytes.len() + n > std.sys.MAX_CAPTURE_BYTES {
+                                too_big = true
+                            } else {
+                                out_bytes.push_bytes(out_buf.view_of()[0..n])
+                            }
+                        }
+                        continue()
+                    }
+                    if r == -2i64 {
+                        break
+                    }
+                    fd_close(out_open)
+                    stdout_eof = true
+                    break
+                }
+            }
+            if !stderr_eof && fds[1].revents != 0i16 {
+                loop {
+                    let r = fd_read_once(err_open, mut err_buf)
+                    if r > 0i64 {
+                        continue()
+                    }
+                    if r == -2i64 {
+                        break
+                    }
+                    fd_close(err_open)
+                    stderr_eof = true
+                    break
+                }
+            }
+            if !exited && pidfd >= 0 && fds[2].revents != 0i16 {
+                match proc_try_reap(pid.to_i32()) {
+                    .Some(value) => {
+                        exited = true
+                        exit_value = value
+                    },
+                    .None => (),
+                }
+            }
+        }
+        if !exited && pidfd < 0 {
+            match proc_try_reap(pid.to_i32()) {
+                .Some(value) => {
+                    exited = true
+                    exit_value = value
+                },
+                .None => (),
+            }
+        }
+        if too_big {
+            rt_proc_send_group_signal(pid, 9i32)
+            break
+        }
+        if exited && pidfd >= 0 {
+            fd_close(pidfd)
+            pidfd = -1i32
+        }
+    }
+
+    if pidfd >= 0 {
+        fd_close(pidfd)
+    }
+    if !stdout_eof && out_open >= 0 {
+        fd_close(out_open)
+    }
+    if !stderr_eof && err_open >= 0 {
+        fd_close(err_open)
+    }
+    if !exited {
+        let _ = proc_reap_blocking(pid.to_i32())
+    }
+    if timed_out || too_big {
+        return SimpleCommandResult { stdout: "", exit_code: .None, timed_out }
+    }
+    let exit_code: Option<i64> = match exit_value {
+        std.sys.Exit.Code { code } => .Some(code.to_i64()),
+        _ => .None,
+    }
+    let stdout: str = if capture_stdout {
+        std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out_bytes))
+    } else {
+        ""
+    }
+    SimpleCommandResult { stdout, exit_code, timed_out: false }
+}
+
+priv fn rt_run_command_with_env_impl(
+    ctx: CallContext,
+    command: str,
+    options: RunCommandOptions,
+    env_map: Map<str, str>,
+) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, CancelState, PosixFfi, std.os.Libc } fails { RuntimeError } {
+    if command == "" {
+        fail RuntimeError { message: ERR_EMPTY_COMMAND }
+    }
+    if pidfd_supported() {
+        return rt_run_command_event_impl(ctx, command, options, env_map)?
+    }
+    let shell = if options.shell == "" { rt_default_shell_impl(ctx) } else { options.shell.clone() }
+    let max_bytes = if options.max_bytes == 0 { DEFAULT_MAX_BYTES } else { options.max_bytes }
+    let max_lines = if options.max_lines == 0 { DEFAULT_MAX_LINES } else { options.max_lines }
+    let grace_ms = if options.force_kill_after_ms == 0 { DEFAULT_FORCE_KILL_MS } else { options.force_kill_after_ms }
+
+    let cmd = std.sys.command(shell)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    if options.cwd != "" {
+        std.sys.in_dir(mut cmd, options.cwd)
+    }
+    cmd.env = .Some(env_slice(env_map))
+
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawned = try {
+        std.Result<std.sys.IoChild, std.sys.IoError>.Ok(std.sys.spawn_io(cmd, spawn_opts)?)
+    } catch {
+        e => std.Result<std.sys.IoChild, std.sys.IoError>.Err(e),
+    }
+    let child = match spawned {
+        .Ok(value) => value,
+        .Err(error) => {
+            let msg = match error {
+                std.sys.IoError { kind, path: _ } => rt_proc_spawn_error_text(shell, kind),
+            }
+            fail RuntimeError { message: msg }
+        },
+    }
+    child.close_stdin()
+
+    let stdout_cap = rt_new_capture(max_bytes, max_lines)
+    let stderr_cap = rt_new_capture(max_bytes, max_lines)
+    let out_chunk = std.bytes.Bytes.with_capacity(65536)
+    let err_chunk = std.bytes.Bytes.with_capacity(65536)
+
+    let pid = child.pid()
+    let start_ns = std.sys.Clock.now()
+    let timeout_deadline: Option<u64> = if options.timeout > 0 {
+        .Some(rt_proc_deadline_after(start_ns, options.timeout))
+    } else {
+        .None
+    }
+    let cancel_deadline: Option<u64> = if ctx.kill_on_cancel && ctx.cancel_after_ms >= 0 {
+        .Some(rt_proc_deadline_after(start_ns, ctx.cancel_after_ms))
+    } else {
+        .None
+    }
+    let cancel_immediate = ctx.kill_on_cancel && rt_is_cancelled_impl(ctx)
+
+    let timed_out = false
+    let term_sent = false
+    let kill_sent = false
+    let term_deadline: Option<u64> = .None
+    let stdout_eof = false
+    let stderr_eof = false
+    let exited = false
+    let backoff_ns = PROC_BACKOFF_INITIAL_NS
+
+    while !(exited && stdout_eof && stderr_eof) {
+        let now = std.sys.Clock.now()
+        if !term_sent && !kill_sent {
+            if timeout_deadline is .Some(deadline) {
+                if now >= deadline {
+                    timed_out = true
+                    rt_proc_send_group_signal(pid, 15i32)
+                    term_sent = true
+                    term_deadline = .Some(rt_proc_deadline_after(now, grace_ms))
+                }
+            }
+            if !term_sent && ctx.kill_on_cancel {
+                if cancel_immediate || rt_is_cancelled_impl(ctx) || (cancel_deadline is .Some(deadline) && now >= deadline) {
+                    rt_proc_send_group_signal(pid, 15i32)
+                    term_sent = true
+                    term_deadline = .Some(rt_proc_deadline_after(now, grace_ms))
+                }
+            }
+        }
+        if term_sent && !kill_sent && term_deadline is .Some(deadline) {
+            if now >= deadline {
+                rt_proc_send_group_signal(pid, 9i32)
+                kill_sent = true
+            }
+        }
+
+        let progress = false
+        if !stdout_eof {
+            let read_state = rt_proc_poll_stdout(mut child, mut stdout_cap, mut out_chunk)
+            if read_state == 1 {
+                progress = true
+            } else if read_state == 2 {
+                stdout_eof = true
+                progress = true
+            }
+        }
+        if !stderr_eof {
+            let read_state = rt_proc_poll_stderr(mut child, mut stderr_cap, mut err_chunk)
+            if read_state == 1 {
+                progress = true
+            } else if read_state == 2 {
+                stderr_eof = true
+                progress = true
+            }
+        }
+        if !exited {
+            let waited = try {
+                std.Result<std.Option<std.sys.Exit>, std.sys.IoError>.Ok(child.try_wait()?)
+            } catch {
+                e => std.Result<std.Option<std.sys.Exit>, std.sys.IoError>.Err(e),
+            }
+            match waited {
+                .Ok(state) => {
+                    if state is .Some(_) {
+                        exited = true
+                        progress = true
+                    }
+                },
+                .Err(_) => {
+                    exited = true
+                    progress = true
+                },
+            }
+        }
+
+        if progress {
+            backoff_ns = PROC_BACKOFF_INITIAL_NS
+        } else {
+            let mut_sleep = backoff_ns
+            if mut_sleep > PROC_BACKOFF_MAX_NS { mut_sleep = PROC_BACKOFF_MAX_NS }
+            if !term_sent && !kill_sent {
+                mut_sleep = rt_proc_min_deadline(mut_sleep, match timeout_deadline {
+                    .Some(d) => if d > now { .Some(d - now) } else { .Some(0u64) },
+                    .None => .None,
+                })
+                if !term_sent && ctx.kill_on_cancel {
+                    if CANCEL_POLL_NS < mut_sleep {
+                        mut_sleep = CANCEL_POLL_NS
+                    }
+                    mut_sleep = rt_proc_min_deadline(mut_sleep, match cancel_deadline {
+                        .Some(d) => if d > now { .Some(d - now) } else { .Some(0u64) },
+                        .None => .None,
+                    })
+                }
+            }
+            if term_sent && !kill_sent && term_deadline is .Some(deadline) {
+                let rem = if deadline > now { deadline - now } else { 0u64 }
+                if rem < mut_sleep { mut_sleep = rem }
+            }
+            if mut_sleep > 0 {
+                std.time.sleep(std.time.nanos(mut_sleep))
+            }
+            backoff_ns = backoff_ns * 2u64
+            if backoff_ns > PROC_BACKOFF_MAX_NS { backoff_ns = PROC_BACKOFF_MAX_NS }
+        }
+    }
+
+    let exit: std.sys.Exit = try {
+        child.close_exit()?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown,
+    }
+    let exit_code: Option<i64> = match exit {
+        std.sys.Exit.Code { code } => .Some(code.to_i64()),
+        _ => .None,
+    }
+    let signal: Option<str> = match exit {
+        std.sys.Exit.Signal { number } => .Some(rt_proc_signal_number_name(number)),
+        _ => .None,
+    }
+    let (out_str, out_cut) = rt_capture_finalize(stdout_cap)
+    let (err_str, err_cut) = rt_capture_finalize(stderr_cap)
+    RunCommandResult {
+        stdout: out_str.clone(),
+        stderr: err_str.clone(),
+        output: rt_compact_output_impl(out_str, err_str),
+        exit_code,
+        signal,
+        timed_out,
+        stdout_truncated: out_cut,
+        stderr_truncated: err_cut,
+    }
+}
+
+priv fn rt_run_command_impl(
+    ctx: CallContext,
+    command: str,
+    options: RunCommandOptions,
+) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, CancelState, PosixFfi, std.os.Libc } fails { RuntimeError } {
+    let env_map = rt_proc_effective_env(ctx)
+    rt_run_command_with_env_impl(ctx, command, options, env_map)?
+}
+
+pub fn run_command(
+    ctx: CallContext,
+    command: str,
+    options: RunCommandOptions,
+) -> RunCommandResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, CancelState, PosixFfi, std.os.Libc } fails { RuntimeError } {
+    rt_run_command_impl(ctx, command, options)?
+}
+
+pub fn default_shell(ctx: CallContext) -> str {
+    rt_default_shell_impl(ctx)
+}
+
+pub fn signal_from_name(name: str) -> Option<i32> {
+    rt_signal_from_name_impl(name)
+}
+
+pub fn signal_name(number: i32) -> str {
+    rt_signal_name_impl(number)
+}
+
+pub fn is_process_alive(pid: i64) -> bool needs { std.sys.ProcSys } {
+    rt_is_process_alive_impl(pid)
+}
+
+pub fn kill_process_group(pid: i64, signal: str) -> bool needs { std.sys.ProcSys } {
+    rt_kill_process_group_impl(pid, signal)
+}
+
+// StartBackgroundOptions mirrors process.go StartBackgroundOptions.
+pub struct StartBackgroundOptions {
+    pub cwd: str = "",
+    pub shell: str = "",
+    pub log_fd: i64 = 0,
+}
+
+// StartDurableBackgroundOptions mirrors process.go StartDurableBackgroundOptions.
+// `executable` optionally overrides process self_path (Go's durableExecutable seam).
+pub struct StartDurableBackgroundOptions {
+    pub cwd: str = "",
+    pub shell: str = "",
+    pub worker_path: str = "",
+    pub job_id: str = "",
+    pub log_path: str = "",
+    pub result_path: str = "",
+    pub executable: str = "",
+}
+
+pub struct BackgroundHandle {
+    pub pid: i64 = 0,
+    pub child_pid: i32 = 0,
+    pub settled: bool = false,
+    pub result_code: Option<i64> = .None,
+    pub result_signal: Option<str> = .None,
+}
+
+priv fn rt_bg_wait_impl(mut h: BackgroundHandle) -> (Option<i64>, Option<str>) needs { std.sys.ProcSys } {
+    if !h.settled && h.child_pid > 0 {
+        let status = std.sys.SpawnStatus { value: 0i32 }
+        let wrc = loop {
+            let r = try {
+                std.Result<i32, std.os.Errno>.Ok(std.sys.ProcSys.wait(h.child_pid, mut status, 0i32)?)
+            } catch {
+                std.os.Errno { code } => std.Result<i32, std.os.Errno>.Err(std.os.Errno { code }),
+            }
+            match r {
+                .Ok(v) => break v,
+                .Err(e) => {
+                    if e.code == std.os.EINTR {
+                        continue()
+                    }
+                    break -1i32
+                },
+            }
+        }
+        if wrc == h.child_pid {
+            let v = status.value
+            let term = v & 0x7f
+            if term != 0 && term != 0x7f {
+                h.result_signal = .Some(rt_proc_signal_number_name(term.to_u8()))
+                h.result_code = .None
+            } else if term == 0 {
+                h.result_code = .Some(((v >> 8) & 0xff).to_i64())
+                h.result_signal = .None
+            } else {
+                h.result_code = .None
+                h.result_signal = .None
+            }
+        } else {
+            h.result_code = .None
+            h.result_signal = .None
+        }
+        h.settled = true
+    }
+    (h.result_code, h.result_signal.clone())
+}
+
+// BackgroundHandle.on_close runs cb(code, signal). When already settled (including
+// spawn failure or an earlier on_close/wait), replays immediately with the settled
+// result. Returns () once cb has run.
+priv fn rt_bg_on_close_impl(mut h: BackgroundHandle, cb: (Option<i64>, Option<str>) -> () from { cb }) needs { std.sys.ProcSys } {
+    let (code, signal) = rt_bg_wait_impl(mut h)
+    cb(code, signal)
+}
+
+pub fn BackgroundHandle.wait(mut h: BackgroundHandle) -> (Option<i64>, Option<str>) needs { std.sys.ProcSys } {
+    rt_bg_wait_impl(mut h)
+}
+
+pub fn BackgroundHandle.on_close(mut h: BackgroundHandle, cb: (Option<i64>, Option<str>) -> () from { cb }) needs { std.sys.ProcSys } {
+    rt_bg_on_close_impl(mut h, cb)
+}
+
+// posix_spawn helper shared by StartBackgroundCommand and StartDurableBackgroundCommand.
+// Returns child pid on success, or None on any spawn failure.
+priv fn rt_proc_posix_spawn(
+    argv: Vec<str>,
+    program: str,
+    cwd: str,
+    envp: Vec<str>,
+    log_fd: Option<i32>,
+) -> Option<i32> needs { std.sys.ProcSys } {
+    let outcome: std.Result<i32, i32> = {
+        let actions = std.sys.SpawnActions { words: [0u64; 12] }
+        std.sys.ProcSys.actions_init(mut actions)
+        // stdin <- /dev/null (O_RDONLY), matching Go cmd.Stdin == nil.
+        let _ = std.sys.ProcSys.actions_open(mut actions, 0i32, "/dev/null", 0i32, 0u16)
+        match log_fd {
+            .Some(src) => {
+                if src == 1i32 {
+                    let _ = std.sys.ProcSys.actions_dup(mut actions, 1i32, 2i32)
+                } else if src == 2i32 {
+                    let _ = std.sys.ProcSys.actions_dup(mut actions, 2i32, 1i32)
+                } else {
+                    let _ = std.sys.ProcSys.actions_dup(mut actions, src, 1i32)
+                    let _ = std.sys.ProcSys.actions_dup(mut actions, src, 2i32)
+                }
+            },
+            .None => {
+                // durable stdio "ignore": /dev/null O_RDWR on stdout and stderr.
+                let _ = std.sys.ProcSys.actions_open(mut actions, 1i32, "/dev/null", 2i32, 0u16)
+                let _ = std.sys.ProcSys.actions_open(mut actions, 2i32, "/dev/null", 2i32, 0u16)
+            },
+        }
+        let dir_err: i32 = 0
+        if cwd != "" {
+            let dr = try {
+                std.Result<i32, std.os.Errno>.Ok(std.sys.ProcSys.actions_dir(mut actions, cwd)?)
+            } catch {
+                std.os.Errno { code } => std.Result<i32, std.os.Errno>.Err(std.os.Errno { code }),
+            }
+            match dr {
+                .Ok(v) => { if v != 0 { dir_err = v } },
+                .Err(e) => { dir_err = e.code },
+            }
+        }
+
+        let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+        std.sys.ProcSys.attrs_init(mut attrs)
+        let flags: i16 = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+        let _ = std.sys.ProcSys.attrs_flags(mut attrs, flags)
+        let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32)
+        let sigpipe_set = std.sys.SigSet { words: [4096u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+        let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut sigpipe_set)
+        let empty_set = std.sys.SigSet { words: [0u64; 16] }
+        let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut empty_set)
+
+        let sp = std.sys.SpawnPid { value: 0i32 }
+        let rc: std.Result<i32, i32> = if dir_err != 0 {
+            std.Result<i32, i32>.Err(dir_err)
+        } else {
+            try {
+                std.Result<i32, i32>.Ok(std.sys.ProcSys.spawn_attrs(mut sp, program, .Some(actions), .Some(attrs), argv, envp)?)
+            } catch {
+                std.os.Errno { code } => std.Result<i32, i32>.Err(code),
+            }
+        }
+        std.sys.ProcSys.actions_destroy(mut actions)
+        std.sys.ProcSys.attrs_destroy(mut attrs)
+        match rc {
+            .Ok(v) => {
+                if v == 0 && sp.value > 0 {
+                    std.Result<i32, i32>.Ok(sp.value)
+                } else {
+                    std.Result<i32, i32>.Err(if v > 0 { v } else { 1i32 })
+                }
+            },
+            .Err(code) => std.Result<i32, i32>.Err(code),
+        }
+    }
+    match outcome {
+        .Ok(pid) => .Some(pid),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rt_proc_start_background_inner(
+    ctx: CallContext,
+    program: str,
+    argv: Vec<str>,
+    cwd: str,
+    log_fd: Option<i32>,
+) -> BackgroundHandle needs { std.sys.ProcSys, std.sys.Env } {
+    let envp = env_slice(rt_proc_effective_env(ctx))
+    let spawned = rt_proc_posix_spawn(argv, program, cwd, envp, log_fd)
+    match spawned {
+        .Some(pid) => BackgroundHandle { pid: pid.to_i64(), child_pid: pid, settled: false },
+        .None => BackgroundHandle { pid: 0, child_pid: 0, settled: true, result_code: .None, result_signal: .None },
+    }
+}
+
+// StartBackgroundCommand (process.go:startBackgroundCommand).
+priv fn rt_start_background_impl(
+    ctx: CallContext,
+    command: str,
+    options: StartBackgroundOptions,
+) -> BackgroundHandle needs { std.sys.ProcSys, std.sys.Env } {
+    if command == "" {
+        return BackgroundHandle { pid: 0, child_pid: 0, settled: true, result_code: .None, result_signal: .None }
+    }
+    let shell = if options.shell == "" { rt_default_shell_impl(ctx) } else { options.shell.clone() }
+    let argv = Vec.new<str>()
+    argv.push(shell.clone())
+    argv.push("-c")
+    argv.push(command.clone())
+    rt_proc_start_background_inner(ctx, shell, argv, options.cwd, .Some(options.log_fd.to_i32()))
+}
+
+pub fn start_background_command(
+    ctx: CallContext,
+    command: str,
+    options: StartBackgroundOptions,
+) -> BackgroundHandle needs { std.sys.ProcSys, std.sys.Env } {
+    rt_start_background_impl(ctx, command, options)
+}
+
+priv fn rt_start_durable_impl(
+    ctx: CallContext,
+    command: str,
+    options: StartDurableBackgroundOptions,
+) -> BackgroundHandle needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs } {
+    let executable = if options.executable != "" {
+        options.executable.clone()
+    } else {
+        match self_exe_path(SelfExeMode.Reexec) {
+            .Ok(p) => p,
+            .Err(_) => return BackgroundHandle { pid: 0, child_pid: 0, settled: true, result_code: .None, result_signal: .None },
+        }
+    }
+    let argv = Vec.new<str>()
+    argv.push(executable.clone())
+    argv.push(options.worker_path.clone())
+    argv.push(options.job_id.clone())
+    argv.push(options.log_path.clone())
+    argv.push(options.result_path.clone())
+    argv.push(options.shell.clone())
+    argv.push(command.clone())
+    rt_proc_start_background_inner(ctx, executable, argv, options.cwd, .None)
+}
+
+pub fn start_durable_background_command(
+    ctx: CallContext,
+    command: str,
+    options: StartDurableBackgroundOptions,
+) -> BackgroundHandle needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs } {
+    rt_start_durable_impl(ctx, command, options)
+}

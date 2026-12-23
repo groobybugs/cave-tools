@@ -1,0 +1,19 @@
+namespace process_probe
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, cave.runtime.CancelState, cave.runtime.Posix, std.os.Libc, std.tasks.Tasks } {
+    provide {
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.Clock.Live,
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.Env.Snapshot,
+        std.sys.SystemStdio,
+        cave.runtime.CancelState.Live,
+        cave.runtime.Posix,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+    } {
+        return cave.runtime.probe_main()
+    }
+}

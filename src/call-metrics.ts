@@ -22,7 +22,7 @@ import { join } from "path";
 export const FALLBACK_METRIC_VERSION = "0.7.0";
 
 export type MetricsHost = "codex" | "opencode" | "cursor" | "claude" | "unknown";
-export type MetricsRuntime = "ts" | "go" | "hook";
+export type MetricsRuntime = "ts" | "go" | "blood" | "hook";
 export type MetricsEvent = "call" | "register" | "drain" | "notify";
 
 export interface RecordMetricInput {
@@ -51,7 +51,7 @@ interface MetricRecord {
 }
 
 const HOSTS = new Set<string>(["codex", "opencode", "cursor", "claude", "unknown"]);
-const RUNTIMES = new Set<string>(["ts", "go", "hook"]);
+const RUNTIMES = new Set<string>(["ts", "go", "blood", "hook"]);
 const EVENTS = new Set<string>(["call", "register", "drain", "notify"]);
 
 // The fixed dispatch allowlist (mirrors src/dispatch.ts TOOL_NAMES). Raw

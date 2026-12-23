@@ -1,0 +1,801 @@
+namespace cave.server
+
+// Port of go/internal/server/dispatch.go (dispatch loader table, sessionTools,
+// pathParams, nilArgsProperty, argsState, CallTool / callTool and pure helpers).
+//
+// SERVICES NEEDED BY call_tool (one documented list shared by MCP server, daemon
+// and CLI roots — provide every layer below plus std.sys.Env.Snapshot at roots
+// that fork parallel workers; never std.sys.SystemEnv for fork roots):
+//   cave.tools.bash.BashRegex            -> cave.tools.bash.BashRegex.Live
+//   cave.tools.bashstatus.Regexes        -> cave.tools.bashstatus.Regexes.Live
+//   cave.compression.StatsState          -> cave.compression.StatsState.Live (layer needs std.sys.Process, std.sys.Clock)
+//   cave.compression.StatsRegex          -> cave.compression.StatsRegex.Live
+//   cave.compression.State               -> cave.compression.State.Live
+//   cave.compression.StructuredState     -> cave.compression.StructuredState.Live
+//   cave.compression.Snapshots           -> cave.compression.Snapshots.Live
+//   cave.runtime.CancelState             -> cave.runtime.CancelState.Live
+//   cave.runtime.FileMutation            -> cave.runtime.FileMutation.Live
+//   cave.runtime.ReadRegistry            -> cave.runtime.ReadRegistry.Live
+//   cave.runtime.JobPids                 -> cave.runtime.JobPids.Live (layer needs std.sys.ProcSys)
+//   cave.runtime.ToolErrorsState         -> cave.runtime.ToolErrorsState.Live (ObserveToolCall, set_known_tool_names, set_subagent_detector)
+//   cave.storage.StorageState            -> cave.storage.StorageState.Live (layer needs std.sys.Fs, std.sys.Clock)
+//   cave.web.WebRx                       -> cave.web.WebRx.Live
+//   std.sys.Env                          -> std.sys.Env.Snapshot at fork roots (Env.Test / Env.Fixed in single-threaded tests)
+//   std.sys.Clock                        -> std.sys.Clock.Live (started_at ms and Clock-dependent tools/layers)
+//   std.sys.Fs                           -> std.sys.SystemFs
+//   std.sys.FsSys                        -> std.sys.FsSys (process cwd and filesystem syscalls)
+//   std.sys.Process                      -> std.sys.SystemProcess
+//   std.sys.ProcSys                      -> std.sys.ProcSys
+//   std.sys.Stdio                        -> std.sys.SystemStdio (is_subagent_context warning channel and tools)
+//   std.sys.Random                       -> std.sys.Random.Live (ObserveToolCall uuid generation)
+// Also call cave.server.init_dispatch() once at process startup (Go init()).
+
+pub struct CallError {
+    pub name: str,      // Go thrownName(err): "TypeError" for nil-args TypeError, else "Error"
+    pub message: str,   // Go err.Error()
+}
+
+fn is_session_tool(name: str) -> bool {
+    name == "cave__read" || name == "cave__bash_start" || name == "cave__bash_status" || name == "cave__bash_stop"
+}
+
+fn nil_args_property(name: str) -> Option<str> {
+    match name {
+        "cave__bash" => std.Option.Some("command"),
+        "cave__write" => std.Option.Some("file_path"),
+        "cave__invalidate" => std.Option.Some("file_paths"),
+        "cave__apply_patch" => std.Option.Some("patchText"),
+        "cave__grep" => std.Option.Some("pattern"),
+        "cave__find" => std.Option.Some("pattern"),
+        "cave__ls" => std.Option.Some("path"),
+        "cave__websearch" => std.Option.Some("query"),
+        "cave__webfetch" => std.Option.Some("url"),
+        "cave__compress" => std.Option.Some("action"),
+        "cave__configure" => std.Option.Some("action"),
+        _ => std.Option.None,
+    }
+}
+
+// init_dispatch ports dispatch.go's init(): SetKnownToolNames(ToolNames) and
+// SetSubagentDetector(compression.IsSubagentContext). Blood's ToolErrorsState
+// detector hook is a boolean gate rather than a fn pointer, so call_tool also
+// refreshes it from compression.is_subagent_context(run_ctx) immediately before
+// every recording observe_tool_call (never for non-recorded calls, matching Go).
+pub fn init_dispatch() needs { cave.runtime.ToolErrorsState } {
+    let names = tool_names()
+    cave.runtime.set_known_tool_names(names.view_of())
+    cave.runtime.set_subagent_detector(false)
+}
+
+// is_tool_name reports whether name is one of the 17 registered tools
+// (own property lookup only: "toString" and "__proto__" are false).
+pub fn is_tool_name(name: str) -> bool {
+    name == "cave__read" ||
+        name == "cave__bash" ||
+        name == "cave__bash_start" ||
+        name == "cave__bash_status" ||
+        name == "cave__bash_stop" ||
+        name == "cave__grep" ||
+        name == "cave__find" ||
+        name == "cave__ls" ||
+        name == "cave__write" ||
+        name == "cave__invalidate" ||
+        name == "cave__edit" ||
+        name == "cave__apply_patch" ||
+        name == "cave__websearch" ||
+        name == "cave__webfetch" ||
+        name == "cave__compress" ||
+        name == "cave__status" ||
+        name == "cave__configure"
+}
+
+// load_tool is Go's LoadTool: returns the tool definition or fails with
+// CallError { name: "Error", message: "Unknown tool: <name>" }.
+pub fn load_tool(name: str) -> cave.types.ToolDefinition needs { std.sys.Clock } fails { CallError } {
+    if !is_tool_name(name) {
+        fail CallError { name: "Error", message: "Unknown tool: ${name}" }
+    }
+    match tool_definition_for(name) {
+        .Some(t) => t,
+        .None => fail CallError { name: "Error", message: "Unknown tool: ${name}" },
+    }
+}
+
+// js_number_string mirrors ECMAScript Number::toString(10) (dispatch.go jsNumberString).
+// Reuses cave.types.js_number_string (same 1e-6 / 1e21 cutoffs, exponent sign kept,
+// leading exponent zeros stripped, -0 -> "0").
+pub fn js_number_string(value: f64) -> str {
+    cave.types.js_number_string(value)
+}
+
+// js_string mirrors dispatch.go's jsString (ECMAScript ToString for JSON values).
+pub fn js_string(value: std.json.Value) -> str {
+    disp_js_string_view(value)
+}
+
+fn disp_js_string_view(value: view std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Str { value: text } => text.clone(),
+        .Bool { value: b } => if b { "true" } else { "false" },
+        .Number { value: num } => js_number_string(cave.tools.find.json_number_f64(num)),
+        .List { items } => {
+            let parts = Vec.new<str>()
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .Null => parts.push(""),
+                    _ => parts.push(disp_js_string_view(items[i])),
+                }
+            }
+            std.text.join(parts, ",")
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+// absolutize mirrors path.isAbsolute(value) ? value : path.resolve(cwd, value)
+// as written in Go's absolutize (filepath.Join(cwd, value) on Linux). Non-strings
+// and the empty string pass through untouched.
+pub fn absolutize(value: std.json.Value, cwd: str) -> std.json.Value {
+    disp_absolutize_view(value, cwd)
+}
+
+fn disp_absolutize_view(value: view std.json.Value, cwd: str) -> std.json.Value {
+    match value {
+        .Str { value: text } => {
+            if text.len() > 0u64 && text.byte(0) != 47u8 {
+                return std.json.Value.Str { value: cave.tools.read.filepath_join(cwd, text) }
+            }
+        },
+        _ => (),
+    }
+    value.to_owned()
+}
+
+fn is_dispatch_path_param(name: str, key: str) -> bool {
+    if name == "cave__read" {
+        return key == "file_path" || key == "path"
+    }
+    if name == "cave__write" || name == "cave__edit" {
+        return key == "file_path"
+    }
+    if name == "cave__grep" || name == "cave__find" || name == "cave__ls" {
+        return key == "path"
+    }
+    false
+}
+
+fn disp_norm_edit_item(item: view std.json.Value, cwd: str) -> std.json.Value {
+    if !item.is_object() || item.get_view("file_path").is_none() {
+        return item.to_owned()
+    }
+    match item {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let out_k = std.buf.new<str>()
+            let out_v = std.buf.new<std.json.Value>()
+            for i in 0u64..n {
+                let k = keys[i]
+                out_k.push(k.clone())
+                if k == "file_path" {
+                    out_v.push(disp_absolutize_view(values[i], cwd))
+                } else {
+                    out_v.push(values[i].clone())
+                }
+            }
+            std.json.Value.Object { keys: out_k, values: out_v }
+        },
+        _ => item.to_owned(),
+    }
+}
+
+fn disp_norm_value(name: str, key: str, v: view std.json.Value, cwd: str) -> std.json.Value {
+    if is_dispatch_path_param(name, key) {
+        return disp_absolutize_view(v, cwd)
+    }
+    if name == "cave__edit" && key == "edits" {
+        match v {
+            .List { items } => {
+                let out = std.buf.new<std.json.Value>()
+                for i in 0u64..items.len() {
+                    out.push(disp_norm_edit_item(items[i], cwd))
+                }
+                return std.json.Value.List { items: out }
+            },
+            _ => (),
+        }
+    }
+    if name == "cave__invalidate" && key == "file_paths" {
+        match v {
+            .List { items } => {
+                let out = std.buf.new<std.json.Value>()
+                for i in 0u64..items.len() {
+                    out.push(disp_absolutize_view(items[i], cwd))
+                }
+                return std.json.Value.List { items: out }
+            },
+            _ => (),
+        }
+    }
+    v.to_owned()
+}
+
+// normalize_paths returns a shallow copy of args with cwd-relative path params
+// made absolute. The caller's value is never mutated. O(n) in JSON nodes, with
+// O(1) key checks per member (no nested scans over keys or edits).
+pub fn normalize_paths(name: str, args: std.json.Value, cwd: str) -> std.json.Value {
+    match args {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let out_k = std.buf.new<str>()
+            let out_v = std.buf.new<std.json.Value>()
+            for i in 0u64..n {
+                let k = keys[i]
+                out_k.push(k.clone())
+                out_v.push(disp_norm_value(name, k, values[i], cwd))
+            }
+            std.json.Value.Object { keys: out_k, values: out_v }
+        },
+        _ => args.clone(),
+    }
+}
+
+// clone_map is Go's cloneMap (make(map[string]any, len(source)) + key loop):
+// shallow copy of .Object; nil map (.Null) produces a NON-NIL empty map (.Object {}).
+pub fn clone_map(source: std.json.Value) -> std.json.Value {
+    match source {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let out_k = std.buf.new<str>()
+            let out_v = std.buf.new<std.json.Value>()
+            for i in 0u64..n {
+                out_k.push(keys[i].clone())
+                out_v.push(values[i].clone())
+            }
+            std.json.Value.Object { keys: out_k, values: out_v }
+        },
+        .Null => std.json.object().finish(),
+        _ => source.clone(),
+    }
+}
+
+// schema_property_names lists inputSchema.properties keys in declaration order
+// (std.json.Value.parse keeps member order and duplicates; last duplicate "properties"
+// wins like Go map unmarshal, and non-object/null/absent properties gives empty Vec).
+pub fn schema_property_names(schema: str) -> Vec<str> {
+    if schema.len() == 0u64 {
+        return Vec.new<str>()
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        std.Option.Some(std.json.Value.parse(schema)?)
+    } catch {
+        std.json.Bad { .. } => std.Option.None,
+    }
+    match parsed_opt {
+        .Some(root) => {
+            if !root.is_object() {
+                return Vec.new<str>()
+            }
+            match root.get_view("properties") {
+                .Some(p) => match p {
+                    .Object { keys, values } => {
+                        let n = std.num.min<u64>(keys.len(), values.len())
+                        let out = Vec.with_capacity<str>(n)
+                        for i in 0u64..n {
+                            out.push(keys[i].clone())
+                        }
+                        out
+                    },
+                    _ => Vec.new<str>(),
+                },
+                .None => Vec.new<str>(),
+            }
+        },
+        .None => Vec.new<str>(),
+    }
+}
+
+// process_cwd mirrors process.cwd() fallback ("" when process cwd is unavailable).
+pub fn process_cwd() -> str needs { std.sys.FsSys } {
+    std.sys.cwd() ?? ""
+}
+
+fn disp_process_env_map() -> Map<str, str> needs { std.sys.Env } {
+    let env = Map.new<str, str>()
+    let vars = std.sys.Env.vars()
+    for i in 0u64..vars.len() {
+        env.insert(vars[i].0.clone(), vars[i].1.clone())
+    }
+    env
+}
+
+// resolve_call_context applies Go resolveCallContext defaults.
+// partial.has_call == false models Go partial == nil (all defaults).
+// When partial.has_call is true, env_omitted models Go partial.Env == nil
+// (true -> environment from std.sys.Env; false -> partial.env used verbatim,
+// so an explicit empty map stays empty like Go's map[string]string{}).
+pub fn resolve_call_context(partial: cave.runtime.CallContext, env_omitted: bool) -> cave.runtime.CallContext needs { std.sys.Env, std.sys.FsSys } {
+    // Start from the clone so new context fields (cancellation, progress) survive.
+    let call = partial.clone()
+    if call.cwd == "" {
+        call.cwd = process_cwd()
+    }
+    if env_omitted || !partial.has_call {
+        call.env = disp_process_env_map()
+    }
+    if call.client_id == "" {
+        call.client_id = "local"
+    }
+    call.has_call = true
+    call
+}
+
+fn run_tool_handle(
+    name: str,
+    ctx: cave.runtime.CallContext,
+    args: std.json.Value,
+) -> cave.types.ToolResult needs { cave.runtime.Posix, cave.runtime.ProgressState,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Random,
+    std.os.Libc,
+    std.sys.Stdio,
+} fails { cave.runtime.RuntimeError } {
+    match name {
+        "cave__read" => cave.tools.read.handle(ctx, args)?,
+        "cave__bash" => cave.tools.bash.handle(ctx, args)?,
+        "cave__bash_start" => cave.tools.bashstart.handle(ctx, args)?,
+        "cave__bash_status" => cave.tools.bashstatus.handle(ctx, args)?,
+        "cave__bash_stop" => cave.tools.bashstop.handle(ctx, args)?,
+        "cave__grep" => cave.tools.grep.handle(ctx, args)?,
+        "cave__find" => cave.tools.find.handle(ctx, args)?,
+        "cave__ls" => cave.tools.ls.handle(ctx, args)?,
+        "cave__write" => cave.tools.write.handle(ctx, args)?,
+        "cave__invalidate" => cave.tools.invalidate.handle(ctx, args)?,
+        "cave__edit" => cave.tools.edit.handle(ctx, args)?,
+        "cave__apply_patch" => cave.tools.applypatch.handle(ctx, args)?,
+        "cave__websearch" => cave.tools.websearch.handle(ctx, args)?,
+        "cave__webfetch" => cave.tools.webfetch.handle(ctx, args)?,
+        "cave__compress" => cave.tools.compress.handle(ctx, args)?,
+        "cave__status" => cave.tools.status.handle(ctx, args)?,
+        "cave__configure" => cave.tools.configure.handle(ctx, args)?,
+        _ => fail cave.runtime.RuntimeError { message: "Unknown tool: ${name}" },
+    }
+}
+
+fn disp_tool_result_json(r: cave.types.ToolResult) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for i in 0u64..r.content.len() {
+        let ob = std.json.object()
+        match r.content[i] {
+            .Text(t) => {
+                ob.push("type", std.json.Value.Str { value: "text" })
+                ob.push("text", std.json.Value.Str { value: t.text.clone() })
+            },
+            .Image(im) => {
+                ob.push("type", std.json.Value.Str { value: "image" })
+            },
+            .Resource(rc) => {
+                ob.push("type", std.json.Value.Str { value: "resource" })
+            },
+        }
+        items.push(ob.finish())
+    }
+    let top = std.json.object()
+    top.push("content", std.json.Value.List { items: items })
+    top.push("isError", std.json.Value.Bool { value: r.is_error })
+    top.finish()
+}
+
+fn disp_observe(
+    run_ctx: cave.runtime.CallContext,
+    tool_name: str,
+    obs_args: std.json.Value,
+    schema_props: Vec<str>,
+    session_id: str,
+    started_at: i64,
+    env: Map<str, str>,
+    thrown: Option<cave.runtime.ThrownError>,
+    result_json: std.json.Value,
+) needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.runtime.ToolErrorsState,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.os.Libc,
+    std.sys.Stdio,
+} {
+    // Exact early exits of Go's ObserveToolCall before any work or allocation.
+    if !cave.runtime.is_tool_error_logging_enabled(env) {
+        return
+    }
+    let has_thrown = thrown is .Some(_)
+    if !has_thrown && !cave.runtime.tool_result_is_error(result_json) {
+        return
+    }
+    let sub = cave.compression.is_subagent_context(run_ctx)
+    cave.runtime.set_subagent_detector(sub)
+    cave.runtime.observe_tool_call(run_ctx, cave.runtime.ObserveToolCallOptions {
+        tool: tool_name.clone(),
+        args: obs_args.clone(),
+        schema_props: schema_props.clone(),
+        session_id: session_id.clone(),
+        started_at: started_at,
+        env: env.clone(),
+        batch_index: std.Option.None,
+        result: result_json.clone(),
+        thrown: thrown.clone(),
+    })
+}
+
+// call_tool does everything Go's private callTool does, in the same order:
+// resolveCallContext -> session namespace/id -> startedAt -> LoadTool (+ unknown
+// ObserveToolCall + fail) -> normalizePaths -> nilArgsProperty TypeError (+ observe
+// + fail) -> sessionTools __sessionId injection -> schemaPropertyNames ->
+// RunWithContext(runCtx -> handle + ObserveToolCall on soft/thrown) -> result.
+// Parameter order: ctx (Go context.Context), then prompt's name, args, state, partial.
+// partial.has_call == false models Go partial == nil; on partial.has_call == true,
+// partial.env is used as non-nil Env (use call_tool_with_env_state for Env == nil).
+//
+// Statistics persistence: `call_tool_with_env_state` defers
+// `cave.compression.save_pending_stats()` at its entry, so it runs on EVERY
+// exit path of dispatch — normal result, early return, unknown-tool fail,
+// nil-args TypeError fail, handler fail (RuntimeError -> CallError) and
+// handler soft-error result. `call_tool_server` (the MCP server path) omits
+// that defer so pending stats are merged and flushed by the server-owned
+// background StatsWriter instead.
+pub fn call_tool(
+    ctx: cave.runtime.CallContext,
+    name: str,
+    args: std.json.Value,
+    state: ArgsState,
+    partial: cave.runtime.CallContext,
+) -> cave.types.ToolResult needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} fails { CallError } {
+    call_tool_with_env_state(ctx, name, args, state, partial, !partial.has_call)?
+}
+
+// call_tool_with_env_state is call_tool plus explicit Go partial.Env == nil control
+// (env_omitted: true models partial.Env == nil on a non-nil partial).
+pub fn call_tool_with_env_state(
+    ctx: cave.runtime.CallContext,
+    name: str,
+    args: std.json.Value,
+    state: ArgsState,
+    partial: cave.runtime.CallContext,
+    env_omitted: bool,
+) -> cave.types.ToolResult needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} fails { CallError } {
+    defer cave.compression.save_pending_stats()
+    call_tool_inner(ctx, name, args, partial, state, env_omitted)?
+}
+
+// call_tool_server is call_tool_with_env_state for the MCP server: it leaves
+// pending statistics for the server-owned background StatsWriter to flush.
+pub fn call_tool_server(
+    ctx: cave.runtime.CallContext,
+    name: str,
+    args: std.json.Value,
+    state: ArgsState,
+    partial: cave.runtime.CallContext,
+    env_omitted: bool,
+) -> cave.types.ToolResult needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} fails { CallError } {
+    call_tool_inner(ctx, name, args, partial, state, env_omitted)?
+}
+
+// call_tool_go has Go's exact callTool parameter order (ctx, name, args, partial, state).
+pub fn call_tool_go(
+    ctx: cave.runtime.CallContext,
+    name: str,
+    args: std.json.Value,
+    partial: cave.runtime.CallContext,
+    state: ArgsState,
+) -> cave.types.ToolResult needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} fails { CallError } {
+    call_tool_with_env_state(ctx, name, args, state, partial, !partial.has_call)?
+}
+
+// call_tool_default mirrors exported Go CallTool(ctx, name, args, partial):
+// state is argsUndefined when args is null (nil map), else argsPresent.
+pub fn call_tool_default(
+    ctx: cave.runtime.CallContext,
+    name: str,
+    args: std.json.Value,
+    partial: cave.runtime.CallContext,
+) -> cave.types.ToolResult needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} fails { CallError } {
+    let state = if args.is_null() { ArgsState.Undefined } else { ArgsState.Present }
+    call_tool_with_env_state(ctx, name, args, state, partial, !partial.has_call)?
+}
+
+fn call_tool_inner(
+    ctx: cave.runtime.CallContext,
+    name: str,
+    args: std.json.Value,
+    partial: cave.runtime.CallContext,
+    state: ArgsState,
+    env_omitted: bool,
+) -> cave.types.ToolResult needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} fails { CallError } {
+    let call = resolve_call_context(partial, env_omitted)
+    let ns = if call.session_namespace != "" { call.session_namespace.clone() } else { call.client_id.clone() }
+    let session_id = if ns != "local" {
+        "${ns}:${call.session_id}"
+    } else {
+        call.session_id.clone()
+    }
+    let started_at: i64 = std.time.wall_ns() / 1000000i64
+
+    if !is_tool_name(name) {
+        let unknown_call = call.clone()
+        unknown_call.session_id = session_id.clone()
+        let msg = "Unknown tool: ${name}"
+        let _ = cave.runtime.run_with_context(ctx, unknown_call, { run_c =>
+            disp_observe(
+                run_c,
+                name,
+                args,
+                Vec.new<str>(),
+                session_id,
+                started_at,
+                call.env,
+                std.Option.Some(cave.runtime.ThrownError { name: "Error", message: msg.clone() }),
+                std.json.Value.Null,
+            )
+        })
+        fail CallError { name: "Error", message: msg }
+    }
+
+    let tool = load_tool(name)?
+    let normalized = normalize_paths(name, args, call.cwd)
+    if state != ArgsState.Present {
+        match nil_args_property(name) {
+            .Some(property) => {
+                let kind = if state == ArgsState.Null { "null" } else { "undefined" }
+                let msg = "Cannot read properties of ${kind} (reading '${property}')"
+                let call_ctx = call.clone()
+                call_ctx.session_id = session_id.clone()
+                let props = schema_property_names(tool.input_schema)
+                let _ = cave.runtime.run_with_context(ctx, call_ctx, { run_c =>
+                    disp_observe(
+                        run_c,
+                        name,
+                        args,
+                        props,
+                        session_id,
+                        started_at,
+                        call.env,
+                        std.Option.Some(cave.runtime.ThrownError { name: "TypeError", message: msg.clone() }),
+                        std.json.Value.Null,
+                    )
+                })
+                fail CallError { name: "TypeError", message: msg }
+            },
+            .None => (),
+        }
+    }
+
+    let tool_args = if is_session_tool(name) {
+        match move normalized {
+            .Object { keys, values } => {
+                let ks = keys
+                let vs = values
+                ks.push("__sessionId")
+                vs.push(std.json.Value.Str { value: session_id.clone() })
+                std.json.Value.Object { keys: ks, values: vs }
+            },
+            _ => {
+                let ob = std.json.object()
+                ob.push("__sessionId", std.json.Value.Str { value: session_id.clone() })
+                ob.finish()
+            },
+        }
+    } else {
+        normalized
+    }
+    let schema_props = schema_property_names(tool.input_schema)
+    let call_ctx = call.clone()
+    call_ctx.session_id = session_id.clone()
+    let outcome: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = cave.runtime.run_with_context(ctx, call_ctx, { run_c =>
+        let inner: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(run_tool_handle(name, run_c, tool_args)?)
+        } catch {
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+        match inner {
+            .Ok(r) => {
+                if r.is_error {
+                    disp_observe(
+                        run_c,
+                        name,
+                        tool_args,
+                        schema_props,
+                        session_id,
+                        started_at,
+                        call.env,
+                        std.Option.None,
+                        disp_tool_result_json(r),
+                    )
+                }
+            },
+            .Err(e) => {
+                disp_observe(
+                    run_c,
+                    name,
+                    tool_args,
+                    schema_props,
+                    session_id,
+                    started_at,
+                    call.env,
+                    std.Option.Some(cave.runtime.ThrownError { name: "Error", message: e.message.clone() }),
+                    std.json.Value.Null,
+                )
+            },
+        }
+        inner
+    })
+
+    match outcome {
+        .Ok(r) => r,
+        .Err(e) => fail CallError { name: "Error", message: e.message },
+    }
+}

@@ -1,0 +1,58 @@
+namespace cave.daemon
+
+// Port of go/internal/daemon/transport_unix.go plus socket fd helpers.
+
+fn raw_fd_of(fd: std.os.Fd) -> i32 {
+    fd.borrow().raw_fd()
+}
+
+// listen_daemon starts listening on the unix socket (non-inheritable fd).
+fn listen_daemon(path: str) -> std.os.Fd needs { std.os.Libc } fails { DaemonError } {
+    let r = try std.os.unix_listen(path, 128)
+    match r {
+        .Ok(fd) => fd,
+        .Err(e) => fail DaemonError { message: "listen unix ${path}: ${errno_lower(e)}" },
+    }
+}
+
+// dial_daemon connects to the unix socket. Returns .None on dial failure (all Go callers
+// of dialDaemon treat a dial error as nil/unreachable).
+fn dial_daemon(path: str, timeout_ms: i64) -> Option<std.os.Fd> needs { std.os.Libc } {
+    let _ = timeout_ms
+    // Unix-domain connect completes immediately for local listeners; socket fd then set non-blocking.
+    let r = try std.os.unix_connect(path)
+    match r {
+        .Ok(fd) => {
+            set_socket_nosigpipe_raw(raw_fd_of(fd))
+            std.os.set_nonblocking(fd) ?? ()
+            .Some(fd)
+        },
+        .Err(_) => .None,
+    }
+}
+
+// is_daemon_alive probes an existing socket file (transport_unix.go isDaemonAlive).
+fn is_daemon_alive(path: str) -> bool needs { std.os.Libc } {
+    let c = dial_daemon(path, 1000i64)
+    match c {
+        .Some(fd) => {
+            std.os.close_quiet(move fd)
+            true
+        },
+        .None => false,
+    }
+}
+
+// remove_daemon_socket unlinks the socket file.
+fn remove_daemon_socket(path: str) needs { std.os.Libc } {
+    std.os.unlink_quiet(path)
+}
+
+// chmod_daemon_socket tightens the socket to 0600 via chmod(2) on path, like Go os.Chmod(path, 0600).
+// Uses cave.runtime.chmod_path (Posix service) after unix_listen, never spawning a subprocess.
+fn chmod_daemon_socket(path: str) needs { cave.runtime.Posix } fails { DaemonError } {
+    match (try cave.runtime.chmod_path(path, 0o600u32)) {
+        .Ok(_) => (),
+        .Err(e) => fail DaemonError { message: path_err_msg("chmod", path, e) },
+    }
+}

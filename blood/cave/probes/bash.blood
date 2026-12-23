@@ -1,0 +1,41 @@
+namespace bash_probe
+
+pub fn main() -> u8 needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    cave.runtime.CancelState,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
+} {
+    provide {
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.Clock.Live,
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.Env.Snapshot,
+        std.sys.SystemStdio,
+        std.tasks.PoolTasks,
+        cave.runtime.CancelState.Live,
+        cave.compression.State.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.StructuredState.Live,
+        cave.tools.bash.BashRegex.Live,
+        cave.runtime.Posix,
+        std.os.Libc,
+    } {
+        return cave.tools.bash_probe.bash_probe_main()
+    }
+}

@@ -1,0 +1,76 @@
+namespace cave.mcp
+
+// Production tools/call middleware helpers (Go index.go order): call metrics
+// state, job piggyback, metrics recording (not for pending in-memory tasks),
+// statusline scheduling.
+
+pub fn production_metric_state(
+    lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
+    params_raw: str,
+) -> Option<cave.server.CallMetricState> needs { cave.server.CallMetrics, std.sys.Env } {
+    let (production, version, client_name) = Shared.with_mutex(lock) { s =>
+        (s.real_dispatch, s.version.clone(), s.client_name.clone())
+    }
+    if !production { return .None }
+    let meta = params_meta_value(params_raw)
+    let tool = tool_name_of_params(params_raw)
+    let mctx = cave.server.new_call_metric_state(
+        cave.runtime.background_context(),
+        version,
+        meta,
+        tool,
+        client_name,
+    )
+    cave.server.call_metric_state_from_context(mctx)
+}
+
+pub fn production_record_metric(
+    state: Option<cave.server.CallMetricState>,
+    result: Option<cave.types.ToolResult>,
+    has_error: bool,
+) needs { cave.server.CallMetrics, std.sys.Clock, std.os.Libc } {
+    cave.server.call_metric_state_record(state, result, has_error)
+}
+
+pub fn production_apply_piggyback(
+    lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
+    outcome: CallOutcomeData,
+    params_raw: str,
+) -> CallOutcomeData needs {
+    cave.server.JobPiggybackTracker,
+    cave.storage.StorageState,
+    cave.runtime.JobPids,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.FsSys,
+    cave.compression.State,
+} {
+    if outcome.is_err { return outcome.clone() }
+    let client_name = Shared.with_mutex(lock) { s => s.client_name.clone() }
+    let updated = cave.server.apply_job_piggyback(.Some(outcome.result.clone()), params_raw, client_name)
+    let new_result = match updated {
+        .Some(r) => r,
+        .None => outcome.result.clone(),
+    }
+    CallOutcomeData {
+        is_err: outcome.is_err,
+        code: outcome.code,
+        message: outcome.message.clone(),
+        data_json: outcome.data_json.clone(),
+        result: new_result,
+    }
+}
+
+pub fn production_schedule_statusline(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>) needs { cave.statusline.EmitterState, std.sys.Env, std.sys.Clock } {
+    cave.statusline.schedule()
+    if cave.statusline.EmitterState.pending() {
+        let deadline = std.sys.Clock.now() + cave.statusline.EmitterState.delay()
+        Shared.with_mutex(lock) { mut s => s.statusline_deadline_ns = deadline }
+    }
+}
+
+pub fn production_notify_stats() needs { cave.server.StatsWriter } {
+    cave.server.StatsWriter.notify()
+}

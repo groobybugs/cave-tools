@@ -1,0 +1,268 @@
+namespace cave.server
+
+// Benchmark helper for probes/callmetrics.blood ("fn": "bench"). Not library API.
+// Pure ops run a timed in-process loop (no pipe round trips inside the loop).
+// prune_old_call_metric_logs does untimed fixture setup per iteration and times only the prune call.
+
+priv fn cm_bench_out(elapsed_ns: u64, sink: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("{\"ns\":")
+    b.push_u64(elapsed_ns)
+    b.push_str(",\"sink\":")
+    b.push_u64(sink)
+    b.push_byte(125u8)
+    p_ok_raw(std.bytes.to_str(b.view_of()) ?? "{\"ns\":0,\"sink\":0}")
+}
+
+priv fn cm_bench_old_line(ts: i64) -> Vec<u8> {
+    // Valid line (matching ts's UTC date) padded with spaces to 1024 bytes + '\n'.
+    let out = std.bytes.Bytes.with_capacity(1100u64)
+    out.push_str("{\"ts\":")
+    out.push_i64(ts)
+    out.push_str(",\"version\":\"0.7.0\",\"host\":\"unknown\",\"runtime\":\"go\",\"event\":\"call\",\"ok\":true,\"ms\":1.5,\"tool\":\"cave__bash\"}")
+    let cur = out.len()
+    if cur < 1024u64 {
+        for _p in cur..1024u64 {
+            out.push_byte(32u8)
+        }
+    }
+    out.push_byte(10u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn cm_bench_write_bytes(path: str, data: Vec<u8>) -> () needs { std.sys.Fs } {
+    std.sys.Fs.write(path, data) ?? ()
+}
+
+priv fn cm_bench_path_join2(a: str, b: str) -> str {
+    cave.storage.filepath_join(a, b)
+}
+
+priv fn cm_bench_day_name(days: i64) -> str {
+    cm_format_date_ms(days * 86400000i64)
+}
+
+priv fn cm_bench_day_jsonl_name(days: i64) -> str {
+    let d = cm_bench_day_name(days)
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_str(d)
+    b.push_str(".jsonl")
+    std.bytes.to_str(b.view_of()) ?? "0.jsonl"
+}
+
+priv fn cm_bench_probe(a: std.json.Value) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, CallMetrics } {
+    let op = p_str(a, "op", "")
+    let iters = p_u64(a, "iters", 10u64)
+    if iters == 0u64 { return p_err("iters must be > 0") }
+
+    if op == "prune_old_call_metric_logs" {
+        let size_bytes = p_u64(a, "size_bytes", 1024u64)
+        let now_ms = p_i64(a, "now_unix_ms", 1767315845000i64)
+        let base_dir = p_str(a, "dir", "")
+        let today_days = cm_floor_div_i64(now_ms, 86400000i64)
+        let total_ns: u64 = 0u64
+        let sink: u64 = 0u64
+        for k in 0u64..iters {
+            let dpath = cm_bench_path_join2(base_dir, std.text.show(k))
+            std.sys.Fs.remove_tree(dpath) ?? ()
+            std.sys.Fs.make_dir_all(dpath) ?? ()
+            let file_count = (size_bytes + 1023u64) / 1024u64
+            let fc = if file_count == 0u64 { 1u64 } else { file_count }
+            for f in 0u64..fc {
+                let day = today_days - 40i64 - f.to_i64()
+                let fname = cm_bench_path_join2(dpath, cm_bench_day_jsonl_name(day))
+                let line_bytes = cm_bench_old_line(day * 86400000i64)
+                cm_bench_write_bytes(fname, line_bytes)
+            }
+            let t0 = std.perf.now_ns()
+            prune_old_call_metric_logs(dpath, now_ms)
+            let t1 = std.perf.now_ns()
+            if t1 > t0 { total_ns = total_ns + (t1 - t0) }
+            sink = sink + 1u64
+        }
+        return cm_bench_out(total_ns, sink)
+    }
+
+    if op == "root_first_line_is_valid_metric" {
+        let dir = p_str(a, "dir", "")
+        let name = p_str(a, "name", "bench.jsonl")
+        let date_str = p_str(a, "date_str", "")
+        let line_bytes = match p_hex_decode(p_str(a, "line_hex", "")) {
+            .Some(b) => b,
+            .None => return p_err("bad line_hex"),
+        }
+        std.sys.Fs.make_dir_all(dir) ?? ()
+        cm_bench_write_bytes(cm_bench_path_join2(dir, name), line_bytes)
+        let t0 = std.perf.now_ns()
+        let sink: u64 = 0u64
+        for _i in 0u64..iters {
+            if root_first_line_is_valid_metric(dir, name, date_str) { sink = sink + 1u64 }
+        }
+        let t1 = std.perf.now_ns()
+        let ns = if t1 > t0 { t1 - t0 } else { 0u64 }
+        return cm_bench_out(ns, sink)
+    }
+
+    // Pure / single-loop ops: prebuild inputs outside timer.
+    let s1 = p_str(a, "tool", "")
+    let s2 = p_str(a, "version", "")
+    let s3 = p_str(a, "name", "")
+    let s4 = p_str(a, "per_request", "")
+    let s5 = p_str(a, "init", "")
+    let s6 = p_str(a, "client_name", "")
+    let mdir = p_str(a, "metrics_dir", "")
+    let ddir = p_str(a, "data_dir", "")
+    let home = p_str(a, "home", "")
+    let date_str = p_str(a, "date_str", "")
+    let now_ms = p_i64(a, "now_unix_ms", 0i64)
+    let dir = p_str(a, "dir", "")
+
+    let env_m = p_env_map(a, "env")
+    let keys = p_strs(a, "keys")
+    let meta_v = p_meta(a, "meta")
+    let inp = p_input(a)
+    let rec = p_record(a)
+    let base_ctx = CallContextFromParts(p_env_map(a, "ctx_env"))
+    let ver_s = p_str(a, "version", "")
+    let tool_s = p_str(a, "tool", "")
+    let tools = p_strs(a, "tools")
+    let profiles = p_strs(a, "profiles")
+    let tds = p_tool_def_list(a)
+
+    let params_meta: Option<std.json.Value> = if p_bool(a, "has_params", false) { .Some(p_meta(a, "meta")) } else { .None }
+    let params_tool: Option<str> = if p_bool(a, "has_params", false) { .Some(p_str(a, "tool", "")) } else { .None }
+
+    let line_bytes: Vec<u8> = match p_hex_decode(p_str(a, "line_hex", "")) {
+        .Some(b) => b,
+        .None => Vec.new<u8>(),
+    }
+
+    // Array workload for call_outcome_ok: N triples encoded as parallel arrays in calls.
+    let trs = Vec.new<Option<cave.types.ToolResult>>()
+    let errs = Vec.new<bool>()
+    match a.get_view("calls") {
+        .Some(list_v) => {
+            match list_v {
+                .List { items } => {
+                    for idx in 0u64..items.len() {
+                        trs.push(p_tool_result_opt(items[idx]))
+                        errs.push(p_bool(items[idx], "has_error", false))
+                    }
+                },
+                _ => (),
+            }
+        },
+        _ => (),
+    }
+
+    let record_handles: Vec<CallMetricState> = Vec.new<CallMetricState>()
+    if op == "call_metric_state_record_ok" || op == "call_metric_state_record" {
+        for i in 0u64..iters {
+            let mc = new_call_metric_state(cave.runtime.CallContext { has_call: false }, ver_s, meta_v, tool_s, s6)
+            if mc.state is .Some(sv) {
+                record_handles.push(sv.clone())
+            }
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    let sink: u64 = 0u64
+
+    if op == "canonical_call_tool_name" {
+        for _i in 0u64..iters { sink = sink ^ canonical_call_tool_name(s1).len() }
+    } else if op == "sanitize_call_metric_version" {
+        for _i in 0u64..iters { sink = sink ^ sanitize_call_metric_version(s2).len() }
+    } else if op == "env_has_any" {
+        for _i in 0u64..iters { if env_has_any(env_m, keys) { sink = sink ^ 1u64 } }
+    } else if op == "call_host_from_client_name" {
+        for _i in 0u64..iters { sink = sink ^ call_host_from_client_name(s3).len() }
+    } else if op == "call_host_client_name" {
+        for _i in 0u64..iters { sink = sink ^ call_host_client_name(s4, s5).len() }
+    } else if op == "detect_call_host" {
+        for _i in 0u64..iters { sink = sink ^ detect_call_host(meta_v, env_m).len() }
+    } else if op == "detect_call_host_with_client_name" {
+        for _i in 0u64..iters { sink = sink ^ detect_call_host_with_client_name(meta_v, env_m, s6).len() }
+    } else if op == "call_metrics_disabled" {
+        for _i in 0u64..iters { if call_metrics_disabled() { sink = sink ^ 1u64 } }
+    } else if op == "call_metrics_dir" {
+        for _i in 0u64..iters { sink = sink ^ call_metrics_dir().len() }
+    } else if op == "call_metrics_dir_of" {
+        for _i in 0u64..iters { sink = sink ^ call_metrics_dir_of(mdir, ddir, home).len() }
+    } else if op == "build_call_metric_record" {
+        for _i in 0u64..iters {
+            let r = build_call_metric_record(inp, now_ms)
+            sink = sink ^ r.version.len() ^ r.tool.len()
+        }
+    } else if op == "call_metric_record_json" {
+        for _i in 0u64..iters { sink = sink ^ call_metric_record_json(rec).len() }
+    } else if op == "call_metric_record_line" {
+        for _i in 0u64..iters { sink = sink ^ call_metric_record_line(rec).len() }
+    } else if op == "is_valid_call_metric_line" {
+        for _i in 0u64..iters { if is_valid_call_metric_line(line_bytes.view_of(), date_str) { sink = sink + 1u64 } }
+    } else if op == "meta_from_call_params" {
+        for _i in 0u64..iters {
+            let m = meta_from_call_params(params_meta)
+            sink = sink ^ m.len()
+        }
+    } else if op == "tool_name_from_call_params" {
+        for _i in 0u64..iters { sink = sink ^ tool_name_from_call_params(params_tool).len() }
+    } else if op == "filter_by_profile" {
+        for _i in 0u64..iters {
+            let r = filter_by_profile(tools.view_of(), { s => s.clone() }, profiles.view_of())
+            sink = sink ^ r.len()
+        }
+    } else if op == "filter_tools_by_profile" {
+        for _i in 0u64..iters {
+            let r = filter_tools_by_profile(tds.view_of(), profiles.view_of())
+            sink = sink ^ r.len()
+        }
+    } else if op == "background_metric_context" {
+        for _i in 0u64..iters {
+            let c = background_metric_context(base_ctx.clone())
+            sink = sink ^ c.ctx.env.len()
+        }
+    } else if op == "call_metric_state_from_context" {
+        let mctx = new_call_metric_state(cave.runtime.CallContext { has_call: false }, ver_s, meta_v, tool_s, s6)
+        for _i in 0u64..iters {
+            let st = call_metric_state_from_context(mctx)
+            if st.is_some() { sink = sink + 1u64 }
+        }
+    } else if op == "call_outcome_ok" {
+        for _i in 0u64..iters {
+            let n = if trs.len() < errs.len() { trs.len() } else { errs.len() }
+            for j in 0u64..n {
+                if call_outcome_ok(trs[j], errs[j]) { sink = sink ^ 1u64 }
+            }
+        }
+    } else if op == "new_call_metric_state" {
+        for _i in 0u64..iters {
+            let mc = new_call_metric_state(cave.runtime.CallContext { has_call: false }, ver_s, meta_v, tool_s, s6)
+            if mc.state.is_some() { sink = sink + 1u64 }
+        }
+    } else if op == "call_metric_state_record_ok" {
+        for k in 0u64..iters {
+            if k < record_handles.len() {
+                call_metric_state_record_ok(.Some(record_handles[k].clone()), true, 1000000i64)
+                sink = sink + 1u64
+            }
+        }
+    } else if op == "call_metric_state_record" {
+        for k in 0u64..iters {
+            if k < record_handles.len() {
+                let tr: Option<cave.types.ToolResult> = .Some(cave.types.ToolResult { content: Vec.new<cave.types.Content>(), is_error: false })
+                call_metric_state_record(.Some(record_handles[k].clone()), tr, false)
+                sink = sink + 1u64
+            }
+        }
+    } else if op == "write_call_metric" {
+        for _i in 0u64..iters { if write_call_metric(inp) { sink = sink + 1u64 } }
+    } else if op == "write_call_metric_at" {
+        for _i in 0u64..iters { if write_call_metric_at(inp, dir, now_ms) { sink = sink + 1u64 } }
+    } else {
+        return p_err("unknown bench op")
+    }
+
+    let t1 = std.perf.now_ns()
+    let ns = if t1 > t0 { t1 - t0 } else { 0u64 }
+    cm_bench_out(ns, sink)
+}

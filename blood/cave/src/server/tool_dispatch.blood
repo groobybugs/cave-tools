@@ -1,0 +1,49 @@
+namespace cave.server
+
+// Production ToolDispatch layer: statically calls the real dispatcher for all
+// 17 merged tools. The layer carries an environment snapshot because a
+// shareable layer cannot need std.sys.Env; each call provides Env.Fixed.
+
+pub layer cave.mcp.ToolDispatch.Real(move env_map: std.sys.EnvMap): cave.mcp.ToolDispatch needs {
+    cave.runtime.ProgressState,
+    cave.runtime.Posix,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} {
+    fn call(ctx: cave.mcp.CallContext, tool_name: str, has_args: bool, args: std.json.Value) -> std.Result<cave.types.ToolResult, cave.mcp.ToolError> {
+        provide { std.sys.Env.Fixed(env_map.clone()) } {
+            let partial = ctx.runtime.clone()
+            partial.has_call = true
+            let state = if has_args { ArgsState.Present } else { ArgsState.Undefined }
+            let inner: std.Result<cave.types.ToolResult, CallError> = try {
+                std.Result<cave.types.ToolResult, CallError>.Ok(call_tool_server(ctx.runtime.clone(), tool_name, args, state, partial, false)?)
+            } catch {
+                e => std.Result<cave.types.ToolResult, CallError>.Err(e),
+            }
+            match inner {
+                .Ok(r) => .Ok(r),
+                .Err(e) => .Err(cave.mcp.ToolError { message: e.message, code: -32603i64, data_json: "" }),
+            }
+        }
+    }
+}

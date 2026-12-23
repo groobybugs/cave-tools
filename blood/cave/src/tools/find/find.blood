@@ -1,0 +1,74 @@
+namespace cave.tools.find
+
+// Port of go/internal/tools/find: the cave__find tool.
+
+pub const DEFAULT_LIMIT: f64 = 1000.0
+
+// definition is the cave__find MCP definition.
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__find",
+        annotations: "{\"readOnlyHint\":true}",
+        description: "Use instead of Glob/find (fd or Node fallback). Returns paths relative to path, trimmed to a budget.",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"e.g. '**/*.ts'\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\",\"description\":\"Max results (default 1000)\"},\"hidden\":{\"type\":\"boolean\",\"description\":\"Include dotfiles; false matches opencode glob\",\"default\":true}},\"required\":[\"pattern\"]}",
+    }
+}
+
+// handle is the cave__find handler.
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, cave.compression.StatsState, cave.compression.StatsRegex } fails { cave.runtime.RuntimeError } {
+    let pattern = js_arg_string(args, "pattern")
+    let limit = DEFAULT_LIMIT
+    match arg(args, "limit") {
+        .Some(raw) => {
+            let number = js_number(raw)
+            if !std.f64.is_nan(number) && number != 0.0 {
+                limit = number
+            }
+        },
+        .None => (),
+    }
+    limit = js_max1(limit)
+    let hidden = match arg(args, "hidden") {
+        .Some(raw) => !is_false(raw),
+        .None => true,
+    }
+
+    let path_arg = match arg(args, "path") {
+        .Some(raw) => if js_truthy(raw) { js_string(raw) } else { "." },
+        .None => ".",
+    }
+
+    let search_path = try {
+        cave.runtime.resolve_existing_directory(ctx, path_arg)?
+    } catch {
+        cave.runtime.RuntimeError { .. } => return error_result("Path not found or not a directory: ${cave.runtime.resolve_path(cave.runtime.get_cwd(ctx), path_arg)}"),
+    }
+
+    let lines = try {
+        cave.runtime.rg_files(ctx, search_path, pattern, limit, hidden)?
+    } catch {
+        e => return error_result("Error: ${e.message}"),
+    }
+
+    if lines.len() == 0 {
+        return text_result("No files found matching pattern")
+    }
+
+    let mut_output = std.text.join(lines, "\n")
+    if lines.len().to_f64() >= limit {
+        mut_output = std.text.concat(mut_output, "\n\n[${cave.jsval.js_number_to_string(limit)} results limit reached. Use limit=${cave.jsval.js_number_to_string(limit * 2.0)} for more]")
+    }
+    text_result(cave.compression.apply_budget(ctx, mut_output, "find"))
+}
+
+pub fn text_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content }
+}
+
+pub fn error_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content, is_error: true }
+}

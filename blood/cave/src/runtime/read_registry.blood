@@ -1,0 +1,643 @@
+namespace cave.runtime
+
+// Port of go/internal/runtime/read_registry.go.
+// Compatibility writer for the flat text read registry consumed by the
+// strict-mode built-in guards (OpenCode plugin, Claude hook, Hermes plugin).
+
+priv const RR_MAX_KNOWN_PATHS: u64 = 20_000u64
+priv const RR_MAX_SEED_BYTES: u64 = 1_048_576u64
+priv const RR_MAX_PATH_CHARS: i64 = 4096
+priv const RR_MAX_STATES: u64 = 16u64
+
+priv struct RrOrderEntry {
+    key: str = "",
+    gen: u64 = 0,
+}
+
+priv struct RrRegState {
+    known: Map<str, u64> = Map.new<str, u64>(),
+    order: Vec<RrOrderEntry> = Vec.new<RrOrderEntry>(),
+    order_head: u64 = 0,
+    next_gen: u64 = 1,
+    next_job: u64 = 1,
+    pending: Map<str, u64> = Map.new<str, u64>(),
+    seeded: bool = false,
+    seeding: bool = false,
+    refs: u64 = 0,
+}
+
+priv struct RrTable {
+    states: Map<str, RrRegState> = Map.new<str, RrRegState>(),
+    order: Vec<str> = Vec.new<str>(),
+}
+
+priv fn rr_evict_oldest(mut st: RrRegState) {
+    while st.order_head < st.order.len() {
+        let idx = st.order_head
+        st.order_head += 1
+        let key = st.order[idx].key.clone()
+        let gen = st.order[idx].gen
+        match st.known.get_cloned_str(key) {
+            .Some(current) => {
+                if current == gen {
+                    let _ = st.known.remove(key)
+                    break
+                }
+            },
+            .None => (),
+        }
+    }
+    if st.order_head > 1024u64 && st.order_head * 2u64 > st.order.len() {
+        let fresh = Vec.new<RrOrderEntry>()
+        for i in st.order_head..st.order.len() {
+            fresh.push(RrOrderEntry { key: st.order[i].key.clone(), gen: st.order[i].gen })
+        }
+        st.order = fresh
+        st.order_head = 0
+    }
+}
+
+priv fn rr_remember_in(mut st: RrRegState, path: str) -> bool {
+    let added = !st.known.contains(path)
+    if added {
+        let gen = st.next_gen
+        st.next_gen += 1
+        st.known.insert(path.clone(), gen)
+        st.order.push(RrOrderEntry { key: path.clone(), gen })
+    }
+    if st.known.len() > RR_MAX_KNOWN_PATHS {
+        rr_evict_oldest(mut st)
+    }
+    added
+}
+
+priv fn rr_ensure_state(mut t: RrTable, registry: str) {
+    if t.states.contains(registry) {
+        return
+    }
+    t.states.insert(registry.clone(), RrRegState {})
+    t.order.push(registry.clone())
+    if t.states.len() <= RR_MAX_STATES {
+        return
+    }
+    let idx: u64 = 0
+    while idx < t.order.len() {
+        let key = t.order[idx].clone()
+        if key != registry {
+            let empty = match t.states.get_view(key) {
+                .Some(st) => st.refs == 0u64,
+                .None => false,
+            }
+            if empty {
+                let _ = t.states.remove(key)
+                let _ = std.Vec.remove(mut t.order, idx) ?? ""
+                return
+            }
+        }
+        idx += 1
+    }
+}
+
+priv fn rr_take_state(mut t: RrTable, registry: str) -> RrRegState {
+    rr_ensure_state(mut t, registry)
+    match t.states.remove(registry.clone()) {
+        .Some(st) => st,
+        .None => RrRegState {},
+    }
+}
+
+pub shareable service ReadRegistry {
+    fn begin(registry: str, file_path: str) -> i64
+    fn pending_has(registry: str, file_path: str, id: i64) -> bool
+    fn finish(registry: str, file_path: str, id: i64)
+    fn seed_claim(registry: str) -> i64
+    fn seed_done(registry: str)
+    fn seed_add(registry: str, path: str) -> bool
+    fn known_has(registry: str, path: str) -> bool
+    fn remember(registry: str, path: str) -> bool
+    fn forget(registry: str, path: str)
+    fn state_count() -> i64
+    fn known_count(registry: str) -> i64
+}
+
+pub layer ReadRegistry.Live(): ReadRegistry {
+    let cell: std.sync.Shared<std.sync.Mutex<RrTable>> = std.sync.Shared.new_mutex<RrTable>(RrTable {})
+    fn begin(registry: str, file_path: str) -> i64 {
+        std.sync.Shared.with_mutex<RrTable, i64>(cell, |mut t: RrTable| {
+            let mut_state = rr_take_state(mut t, registry)
+            let ret = match mut_state.pending.get_cloned_str(file_path) {
+                .Some(id) => -(id.to_i64()),
+                .None => {
+                    if mut_state.known.contains(file_path) {
+                        0i64
+                    } else {
+                        let id = mut_state.next_job
+                        mut_state.next_job += 1
+                        mut_state.pending.insert(file_path.clone(), id)
+                        mut_state.refs += 1
+                        id.to_i64()
+                    }
+                },
+            }
+            t.states.insert(registry.clone(), mut_state)
+            ret
+        })
+    }
+    fn pending_has(registry: str, file_path: str, id: i64) -> bool {
+        std.sync.Shared.with_mutex<RrTable, bool>(cell, |mut t: RrTable| {
+            let want = id.to_u64()
+            match t.states.get_view(registry) {
+                .Some(st) => match st.pending.get_cloned_str(file_path) {
+                    .Some(v) => v == want,
+                    .None => false,
+                },
+                .None => false,
+            }
+        })
+    }
+    fn finish(registry: str, file_path: str, id: i64) {
+        let _ = id
+        std.sync.Shared.with_mutex<RrTable, ()>(cell, |mut t: RrTable| {
+            let mut_state = rr_take_state(mut t, registry)
+            let _ = mut_state.pending.remove(file_path)
+            if mut_state.refs > 0u64 {
+                mut_state.refs -= 1u64
+            }
+            t.states.insert(registry.clone(), mut_state)
+        })
+    }
+    fn seed_claim(registry: str) -> i64 {
+        std.sync.Shared.with_mutex<RrTable, i64>(cell, |mut t: RrTable| {
+            let mut_state = rr_take_state(mut t, registry)
+            let ret = if mut_state.seeded {
+                0i64
+            } else if mut_state.seeding {
+                -1i64
+            } else {
+                mut_state.seeding = true
+                1i64
+            }
+            t.states.insert(registry.clone(), mut_state)
+            ret
+        })
+    }
+    fn seed_done(registry: str) {
+        std.sync.Shared.with_mutex<RrTable, ()>(cell, |mut t: RrTable| {
+            let mut_state = rr_take_state(mut t, registry)
+            mut_state.seeding = false
+            mut_state.seeded = true
+            t.states.insert(registry.clone(), mut_state)
+        })
+    }
+    fn seed_add(registry: str, path: str) -> bool {
+        std.sync.Shared.with_mutex<RrTable, bool>(cell, |mut t: RrTable| {
+            let mut_state = rr_take_state(mut t, registry)
+            let stop = if mut_state.known.contains(path) {
+                false
+            } else {
+                let gen = mut_state.next_gen
+                mut_state.next_gen += 1
+                mut_state.known.insert(path.clone(), gen)
+                mut_state.order.push(RrOrderEntry { key: path.clone(), gen })
+                mut_state.known.len() >= RR_MAX_KNOWN_PATHS
+            }
+            t.states.insert(registry.clone(), mut_state)
+            stop
+        })
+    }
+    fn known_has(registry: str, path: str) -> bool {
+        std.sync.Shared.with_mutex<RrTable, bool>(cell, |mut t: RrTable| {
+            match t.states.get_view(registry) {
+                .Some(st) => st.known.contains(path),
+                .None => false,
+            }
+        })
+    }
+    fn remember(registry: str, path: str) -> bool {
+        std.sync.Shared.with_mutex<RrTable, bool>(cell, |mut t: RrTable| {
+            let mut_state = rr_take_state(mut t, registry)
+            let added = rr_remember_in(mut mut_state, path)
+            t.states.insert(registry.clone(), mut_state)
+            added
+        })
+    }
+    fn forget(registry: str, path: str) {
+        std.sync.Shared.with_mutex<RrTable, ()>(cell, |mut t: RrTable| {
+            let mut_state = rr_take_state(mut t, registry)
+            let _ = mut_state.known.remove(path)
+            t.states.insert(registry.clone(), mut_state)
+        })
+    }
+    fn state_count() -> i64 {
+        std.sync.Shared.with_mutex<RrTable, i64>(cell, |mut t: RrTable| { t.states.len().to_i64() })
+    }
+    fn known_count(registry: str) -> i64 {
+        std.sync.Shared.with_mutex<RrTable, i64>(cell, |mut t: RrTable| {
+            match t.states.get_view(registry) {
+                .Some(st) => st.known.len().to_i64(),
+                .None => 0i64,
+            }
+        })
+    }
+}
+
+priv fn rr_io_kind(err: std.sys.IoError) -> std.sys.IoKind {
+    match err {
+        std.sys.IoError { kind, path: _ } => kind,
+    }
+}
+
+priv fn rr_same_stat(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    match std.sys.Stat.file_id(a) {
+        .Some(left) => match std.sys.Stat.file_id(b) {
+            .Some(right) => left == right,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn is_registrable_path(file_path: str) -> bool {
+    if file_path == "" || utf16_length(file_path) > RR_MAX_PATH_CHARS {
+        return false
+    }
+    let b: [u8] = file_path
+    for i in 0..b.len() {
+        if b[i] == 13u8 || b[i] == 10u8 || b[i] == 0u8 {
+            return false
+        }
+    }
+    if cave.jsre.trim(file_path) != file_path {
+        return false
+    }
+    std.text.starts_with(file_path, "/")
+}
+
+priv fn rr_registry_file(ctx: CallContext) -> str needs { std.sys.Env } {
+    let env = get_env(ctx)
+    let configured = env.get_cloned_str("CLAUDE_CONFIG_DIR") ?? ""
+    let base = if configured != "" {
+        configured
+    } else {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home == "" { ".claude" } else { rt_path_join2(home, ".claude") }
+    }
+    rt_path_join2(rt_path_join2(base, "cave-tools"), "read-registry.txt")
+}
+
+priv fn rr_mkdir_all_mode(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        e => .Err(e),
+    }
+    match stat_res {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Dir {
+                return true
+            }
+            return false
+        },
+        .Err(e) => {
+            if !(rr_io_kind(e) is std.sys.IoKind.NotFound) {
+                return false
+            }
+        },
+    }
+    let parent = rt_path_dir(path)
+    if parent != path {
+        if !rr_mkdir_all_mode(parent, mode) {
+            return false
+        }
+    }
+    let created = try {
+        std.sys.Fs.create_dir_mode(path, mode)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if created {
+        return true
+    }
+    let st2 = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st2.kind == std.sys.FileKind.Dir
+}
+
+priv fn rr_ensure_registry_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if !rr_mkdir_all_mode(dir, 0o700u32) {
+        return false
+    }
+    let info_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(dir)?)
+    } catch {
+        e => .Err(e),
+    }
+    let info = match info_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if info.kind is std.sys.FileKind.Symlink {
+        return false
+    }
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(dir, .Read)?)
+    } catch {
+        e => .Err(e),
+    }
+    let fd = match open_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        e => .Err(e),
+    }
+    let st = match stat_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        return false
+    }
+    if !rr_same_stat(info, st) {
+        return false
+    }
+    let _ = try {
+        std.sys.set_file_mode(fd, 0o700u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    true
+}
+
+priv fn rr_registry_needs_newline(registry: str, size: u64) -> bool needs { std.sys.Fs } {
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(registry, .Read)?)
+    } catch {
+        e => .Err(e),
+    }
+    let rfd = match open_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    defer std.sys.Fs.close_quiet(move rfd)
+    let buf = std.bytes.Bytes.with_capacity(1u64)
+    let n: u64 = try {
+        std.sys.Fs.read_at(rfd, size - 1u64, 1u64, mut buf)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if n != 1u64 {
+        return false
+    }
+    let v = buf.view_of()
+    v.len() == 1u64 && v[0] != 10u8
+}
+
+priv fn rr_append_registry_line(registry: str, file_path: str) -> bool needs { std.sys.Fs } {
+    let dir = rt_path_dir(registry)
+    if !rr_ensure_registry_dir(dir) {
+        return false
+    }
+
+    let prev_res: Result<std.Option<std.sys.Stat>, std.sys.IoError> = try {
+        .Ok(.Some(std.sys.Fs.lstat(registry)?))
+    } catch {
+        e => {
+            if rr_io_kind(e) is std.sys.IoKind.NotFound {
+                .Ok(.None)
+            } else {
+                .Err(e)
+            }
+        },
+    }
+    let previous = match prev_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    match previous {
+        .Some(info) => {
+            if info.kind == std.sys.FileKind.Symlink || info.kind != std.sys.FileKind.File {
+                return false
+            }
+        },
+        .None => (),
+    }
+
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(registry), .Append, 0o600u32)?)
+    } catch {
+        e => .Err(e),
+    }
+    let fd = match open_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        e => .Err(e),
+    }
+    let st = match stat_res {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if st.kind != std.sys.FileKind.File {
+        return false
+    }
+    match previous {
+        .Some(info) => {
+            if !rr_same_stat(info, st) {
+                return false
+            }
+        },
+        .None => (),
+    }
+    let _ = try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    let prefix = if st.len > 0u64 && rr_registry_needs_newline(registry, st.len) {
+        "\n"
+    } else {
+        ""
+    }
+    let payload = "${prefix}${file_path}\n"
+    let bytes = std.bytes.of_str(payload)
+    try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn rr_seed_known(registry: str) needs { ReadRegistry, std.sys.Fs } {
+    if !rr_ensure_registry_dir(rt_path_dir(registry)) {
+        return
+    }
+
+    let info_res: Result<std.Option<std.sys.Stat>, std.sys.IoError> = try {
+        .Ok(.Some(std.sys.Fs.lstat(registry)?))
+    } catch {
+        e => {
+            if rr_io_kind(e) is std.sys.IoKind.NotFound {
+                .Ok(.None)
+            } else {
+                .Err(e)
+            }
+        },
+    }
+    let info_opt = match info_res {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    match info_opt {
+        .Some(info) => {
+            if info.kind == std.sys.FileKind.Symlink || info.kind != std.sys.FileKind.File {
+                return
+            }
+        },
+        .None => (),
+    }
+
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(registry, .Read)?)
+    } catch {
+        e => .Err(e),
+    }
+    let fd = match open_res {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        e => .Err(e),
+    }
+    let st = match stat_res {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    if st.kind != std.sys.FileKind.File {
+        return
+    }
+    match info_opt {
+        .Some(info) => {
+            if !rr_same_stat(info, st) {
+                return
+            }
+        },
+        .None => (),
+    }
+    let _ = try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    let cap = if st.len > RR_MAX_SEED_BYTES { RR_MAX_SEED_BYTES } else { st.len }
+    if cap == 0u64 {
+        return
+    }
+    let buffer = std.bytes.Bytes.with_capacity(cap)
+    let total: u64 = 0
+    while total < cap {
+        let want = cap - total
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, total, want, mut buffer)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        total += n
+    }
+    let raw = decode_utf8_replace(buffer.view_of())
+    for line in raw.split("\n") {
+        let path = cave.jsre.trim(line)
+        if path == "" {
+            continue
+        }
+        if ReadRegistry.seed_add(registry, path) {
+            return
+        }
+    }
+}
+
+priv fn rr_ensure_seeded(registry: str) needs { ReadRegistry, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let claim = ReadRegistry.seed_claim(registry)
+        if claim == 0 {
+            return
+        }
+        if claim > 0 {
+            rr_seed_known(registry)
+            ReadRegistry.seed_done(registry)
+            return
+        }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+priv fn rr_register_job(registry: str, file_path: str) needs { ReadRegistry, std.sys.Fs, std.sys.Clock } {
+    rr_ensure_seeded(registry)
+    if ReadRegistry.known_has(registry, file_path) {
+        return
+    }
+    let _ = ReadRegistry.remember(registry, file_path)
+    if !rr_append_registry_line(registry, file_path) {
+        ReadRegistry.forget(registry, file_path)
+        return
+    }
+    let _ = ReadRegistry.remember(registry, file_path)
+}
+
+priv fn rr_register_at(registry: str, file_path: str) needs { ReadRegistry, std.sys.Fs, std.sys.Clock } {
+    if !is_registrable_path(file_path) {
+        return
+    }
+    let claim = ReadRegistry.begin(registry, file_path)
+    if claim == 0 {
+        return
+    }
+    if claim < 0 {
+        let id = -claim
+        while ReadRegistry.pending_has(registry, file_path, id) {
+            std.time.sleep(std.time.millis(1))
+        }
+        return
+    }
+    rr_register_job(registry, file_path)
+    ReadRegistry.finish(registry, file_path, claim)
+}
+
+// RegisterReadPathCompat appends one absolute path to the legacy flat read
+// registry. It resolves only after the append attempt is complete, and never
+// fails: the registry is advisory and must not fail a read.
+pub fn register_read_path_compat(ctx: CallContext, file_path: str) needs { ReadRegistry, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let registry = rr_registry_file(ctx)
+    rr_register_at(registry, file_path)
+}
+
+// RegisterReadPathCompatAt is the registry-path form used by storage lanes
+// that already know the flat registry file location.
+pub fn register_read_path_compat_at(registry: str, file_path: str) needs { ReadRegistry, std.sys.Fs, std.sys.Clock } {
+    rr_register_at(registry, file_path)
+}

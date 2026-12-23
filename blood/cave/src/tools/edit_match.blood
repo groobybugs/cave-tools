@@ -1,0 +1,619 @@
+namespace cave.tools
+
+// Port of go/internal/tools/edit_match.go.
+
+@derive(Copy, Eq)
+pub struct EditSpan {
+    pub start: i64 = 0
+    pub end: i64 = 0
+}
+
+@derive(Eq)
+pub struct EditApplied {
+    pub start: i64 = 0
+    pub end: i64 = 0
+    pub replacement: str = ""
+}
+
+@derive(Eq)
+pub struct EditResult {
+    pub ok: bool = false
+    pub matches: Vec<EditSpan> = []
+    pub applied: Vec<EditApplied> = []
+    pub replacements: i64 = 0
+    pub updated: str = ""
+    pub endings_only: bool = false
+    pub error: str = ""
+    pub non_unique: bool = false
+}
+
+pub struct MatchViewResult {
+    pub matches: Vec<EditSpan> = []
+    pub file_ending: str = "\n"
+    priv source: str = ""
+    priv replacement: str = ""
+}
+
+// MatchViewResult.replace is the replacement text for one matched span (the Go
+// MatchViewResult.Replace closure; Blood closures are second-class, so it is a method).
+pub fn MatchViewResult.replace(mv: MatchViewResult, span: EditSpan) -> str {
+    let a = span.start.to_u64()
+    let b = span.end.to_u64()
+    let reg = mv.source[a..b]
+    let fe = line_ending(reg, mv.file_ending)
+    with_region_endings(reg, mv.replacement, fe)
+}
+
+priv fn em_norm_replacement(cp: u32) -> str {
+    if cp == 0x2018 || cp == 0x2019 || cp == 0x201a || cp == 0x201b {
+        return "'"
+    }
+    if cp == 0x201c || cp == 0x201d || cp == 0x201e || cp == 0x201f {
+        return "\""
+    }
+    if cp == 0x2010 || cp == 0x2011 || cp == 0x2012 || cp == 0x2013 || cp == 0x2014 || cp == 0x2015 || cp == 0x2212 {
+        return "-"
+    }
+    if cp == 0x00a0 || (cp >= 0x2002 && cp <= 0x200a) || cp == 0x202f || cp == 0x205f || cp == 0x3000 {
+        return " "
+    }
+    ""
+}
+
+pub fn normalize_for_match(value: str) -> str {
+    let src: [u8] = value
+    let n = src.len()
+    let ascii = true
+    let i: u64 = 0
+    while i < n {
+        if src[i] >= 128 {
+            ascii = false
+            break
+        }
+        i += 1
+    }
+    if ascii {
+        return value.clone()
+    }
+    let out = std.text.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        let d = std.text.decode_char(value, pos)
+        let rep = em_norm_replacement(d.c)
+        if !rep.is_empty() {
+            out.push(rep)
+        } else {
+            out.push(std.text.from_scalar(d.c))
+        }
+        pos += d.len
+    }
+    out
+}
+
+// em_normalize_with_offsets returns (norm, offsets, identity).
+priv fn em_normalize_with_offsets(value: str) -> (str, Vec<i64>, bool) {
+    let src: [u8] = value
+    let n = src.len()
+    let ascii = true
+    let i: u64 = 0
+    while i < n {
+        if src[i] >= 128 {
+            ascii = false
+            break
+        }
+        i += 1
+    }
+    if ascii {
+        return (value.clone(), Vec.new<i64>(), true)
+    }
+    let out = std.text.with_capacity(n)
+    let offsets = Vec.new<i64>()
+    let pos: u64 = 0
+    while pos < n {
+        let d = std.text.decode_char(value, pos)
+        let rep = em_norm_replacement(d.c)
+        if !rep.is_empty() {
+            out.push(rep)
+            offsets.push(pos.to_i64())
+        } else {
+            out.push(std.text.from_scalar(d.c))
+            for _ in 0..d.len {
+                offsets.push(pos.to_i64())
+            }
+        }
+        pos += d.len
+    }
+    offsets.push(n.to_i64())
+    (out, offsets, false)
+}
+
+priv fn em_kmp_table(needle: [u8]) -> Vec<i64> {
+    let m = needle.len()
+    let pi = Vec.filled<i64>(m, 0)
+    if m == 0 {
+        return pi
+    }
+    let k: i64 = 0
+    let i: u64 = 1
+    while i < m {
+        if needle[i] == needle[k.to_u64()] {
+            k += 1
+            pi[i] = k
+            i += 1
+        } else if k > 0 {
+            k = pi[(k - 1).to_u64()]
+        } else {
+            pi[i] = 0
+            i += 1
+        }
+    }
+    pi
+}
+
+priv fn em_kmp_find(hay: [u8], needle: [u8], from: u64, pi: [i64]) -> i64 {
+    let m = needle.len()
+    if m == 0 {
+        if from <= hay.len() {
+            return from.to_i64()
+        }
+        return -1
+    }
+    if from > hay.len() || m > hay.len() - from {
+        return -1
+    }
+    let m_i = m.to_i64()
+    let j: i64 = 0
+    let i: u64 = from
+    while i < hay.len() {
+        if hay[i] == needle[j.to_u64()] {
+            i += 1
+            j += 1
+            if j == m_i {
+                return (i - m).to_i64()
+            }
+        } else if j > 0 {
+            j = pi[(j - 1).to_u64()]
+        } else {
+            i += 1
+        }
+    }
+    -1
+}
+
+// em_index_from finds the first byte offset of needle in haystack at or after from
+// (like strings.Index(haystack[from:], needle) + from), or -1. Guaranteed O(n + m).
+priv fn em_index_from(haystack: str, needle: str, from: u64) -> i64 {
+    let hay: [u8] = haystack
+    let nd: [u8] = needle
+    if nd.len() == 1 {
+        if from >= hay.len() {
+            return -1
+        }
+        let i = from
+        while i < hay.len() {
+            if hay[i] == nd[0] {
+                return i.to_i64()
+            }
+            i += 1
+        }
+        return -1
+    }
+    let pi = em_kmp_table(nd)
+    em_kmp_find(hay, nd, from, pi)
+}
+
+pub fn find_occurrences(content: str, search: str) -> Vec<EditSpan> {
+    let result = Vec.new<EditSpan>()
+    if search.is_empty() {
+        return result
+    }
+    let hay: [u8] = content
+    let nd: [u8] = search
+    let m = nd.len()
+    let pi = em_kmp_table(nd)
+    let offset: u64 = 0
+    loop {
+        let at = em_kmp_find(hay, nd, offset, pi)
+        if at < 0 {
+            break
+        }
+        let start = at.to_u64()
+        result.push(EditSpan { start: at, end: (start + m).to_i64() })
+        offset = start + m
+    }
+    result
+}
+
+@derive(Copy)
+priv struct LineWindow {
+    start: u64
+    end: u64
+    text_end: u64
+    content_end: u64
+    newline: bool
+}
+
+pub fn find_line_occurrences(content: str, search: str) -> Vec<EditSpan> {
+    let trailing_newline = search.ends_with("\n")
+    let expected = search.split("\n")
+    if trailing_newline && !expected.is_empty() {
+        expected.truncate(expected.len() - 1)
+    }
+    let empty_out = Vec.new<EditSpan>()
+    if expected.is_empty() {
+        return empty_out
+    }
+
+    let n = content.len()
+    let lines = Vec.new<LineWindow>()
+    let start: u64 = 0
+    while start < n {
+        let nl = std.bytes.find_byte(content, start, n, '\n')
+        if nl == n {
+            lines.push(LineWindow { start: start, end: n, text_end: n, content_end: n, newline: false })
+            break
+        }
+        let end = nl + 1
+        let ce = if nl > start && content.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        lines.push(LineWindow { start: start, end: end, text_end: nl, content_end: ce, newline: true })
+        start = end
+    }
+
+    let k = expected.len()
+    if k > lines.len() {
+        return empty_out
+    }
+
+    let line_keys = Vec.new<str>()
+    for lw in lines {
+        line_keys.push(normalize_for_match(cave.jsre.trim_end(content[lw.start..lw.text_end])))
+    }
+    let expected_keys = Vec.new<str>()
+    for e in expected {
+        expected_keys.push(normalize_for_match(cave.jsre.trim_end(e)))
+    }
+
+    let candidates = Vec.new<EditSpan>()
+    let last_index = lines.len() - k
+    for index in 0..=last_index {
+        let all_match = for j in 0..k {
+            if line_keys[index + j] != expected_keys[j] {
+                break false
+            }
+        } else { true }
+        if !all_match {
+            continue
+        }
+        let last = lines[index + k - 1]
+        if trailing_newline && !last.newline {
+            continue
+        }
+        let end = if trailing_newline { last.end } else { last.content_end }
+        candidates.push(EditSpan { start: lines[index].start.to_i64(), end: end.to_i64() })
+    }
+
+    let deduped = Vec.new<EditSpan>()
+    for c in move candidates {
+        let overlaps = for kept in deduped {
+            if kept.end > c.start && kept.start < c.end {
+                break true
+            }
+        } else { false }
+        if overlaps {
+            continue
+        }
+        deduped.push(c)
+    }
+    deduped
+}
+
+pub fn line_ending(text: str, fallback: str) -> str {
+    let src: [u8] = text
+    let n = src.len()
+    let crlf_count: i64 = 0
+    let lf_count: i64 = 0
+    let i: u64 = 0
+    while i < n {
+        if src[i] == '\n' {
+            if i > 0 && src[i - 1] == '\r' {
+                crlf_count += 1
+            } else {
+                lf_count += 1
+            }
+        }
+        i += 1
+    }
+    if crlf_count == lf_count {
+        return fallback.clone()
+    }
+    if crlf_count > lf_count {
+        return "\r\n"
+    }
+    "\n"
+}
+
+priv fn em_align_flush(gb: [i64], ga: [i64], mut result: Vec<i64>) {
+    for k in 0..ga.len() {
+        if k < gb.len() {
+            result[ga[k].to_u64()] = gb[k]
+        }
+    }
+}
+
+pub fn align_lines(before: [str], after: [str]) -> Vec<i64> {
+    if (before.len() + 1) * (after.len() + 1) > 4_000_000 {
+        return Vec.filled<i64>(after.len(), -1)
+    }
+    let width = after.len() + 1
+    let table = Vec.filled<u32>(before.len() * width + width, 0)
+    let bc = before.len()
+    let ac = after.len()
+    for ii in 0..bc {
+        let i = bc - 1 - ii
+        for jj in 0..ac {
+            let j = ac - 1 - jj
+            if before[i] == after[j] {
+                table[i * width + j] = table[(i + 1) * width + j + 1] + 1
+            } else {
+                let down = table[(i + 1) * width + j]
+                let right = table[i * width + j + 1]
+                table[i * width + j] = if down > right { down } else { right }
+            }
+        }
+    }
+
+    let result = Vec.filled<i64>(after.len(), -1)
+    let gap_before = Vec.new<i64>()
+    let gap_after = Vec.new<i64>()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < bc && j < ac {
+        if before[i] == after[j] {
+            em_align_flush(gap_before, gap_after, mut result)
+            gap_before.clear()
+            gap_after.clear()
+            result[j] = i.to_i64()
+            j += 1
+            i += 1
+            continue
+        }
+        if table[(i + 1) * width + j] >= table[i * width + j + 1] {
+            gap_before.push(i.to_i64())
+            i += 1
+        } else {
+            gap_after.push(j.to_i64())
+            j += 1
+        }
+    }
+    while i < bc {
+        gap_before.push(i.to_i64())
+        i += 1
+    }
+    while j < ac {
+        gap_after.push(j.to_i64())
+        j += 1
+    }
+    em_align_flush(gap_before, gap_after, mut result)
+    result
+}
+
+pub fn with_region_endings(region_text: str, replacement: str, fallback: str) -> str {
+    let before_keys = Vec.new<str>()
+    let endings = Vec.new<str>()
+    let n = region_text.len()
+    let last_end: u64 = 0
+    let pos: u64 = 0
+    loop {
+        if pos >= n {
+            break
+        }
+        let p = std.bytes.find_byte(region_text, pos, n, '\n')
+        if p == n {
+            break
+        }
+        let sep_start = if p > last_end && region_text.byte(p - 1) == '\r' { p - 1 } else { p }
+        before_keys.push(normalize_for_match(cave.jsre.trim_end(region_text[last_end..sep_start])))
+        endings.push(region_text[sep_start..p + 1].clone())
+        last_end = p + 1
+        pos = p + 1
+    }
+    before_keys.push(normalize_for_match(cave.jsre.trim_end(region_text[last_end..n])))
+
+    let after = replacement.split("\n")
+    let after_keys = Vec.new<str>()
+    for line in after {
+        after_keys.push(normalize_for_match(cave.jsre.trim_end(line)))
+    }
+    let source = align_lines(before_keys, after_keys)
+    let out = std.text.with_capacity(replacement.len() + 16)
+    for index in 0..after.len() {
+        out.push(after[index])
+        if index == after.len() - 1 {
+            continue
+        }
+        let src = source[index]
+        if src >= 0 && src < endings.len().to_i64() {
+            out.push(endings[src.to_u64()])
+        } else {
+            out.push(fallback)
+        }
+    }
+    out
+}
+
+pub fn count_before(positions: [i64], offset: i64) -> i64 {
+    let low: i64 = 0
+    let high = positions.len().to_i64()
+    while low < high {
+        let middle = (low + high) >> 1
+        if positions[middle.to_u64()] < offset {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+pub fn is_endings_only_change(old_string: str, new_string: str) -> bool {
+    old_string.replace("\r", "") == new_string.replace("\r", "")
+}
+
+pub fn match_view(source: str, old_string: str, new_string: str) -> MatchViewResult {
+    let removed = Vec.new<i64>()
+    let file_ending = "\n"
+    let has_cr = std.bytes.find_byte(source, 0, source.len(), '\r') != source.len()
+    let view = if has_cr {
+        source.replace("\r\n", "\n")
+    } else {
+        source.clone()
+    }
+    if has_cr {
+        let src: [u8] = source
+        let n = src.len()
+        let i: u64 = 0
+        let k: i64 = 0
+        while i + 1 < n {
+            if src[i] == '\r' && src[i + 1] == '\n' {
+                removed.push(i.to_i64() - k)
+                k += 1
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        file_ending = line_ending(source, "\n")
+    }
+
+    let search = if old_string.contains("\r") {
+        old_string.replace("\r\n", "\n")
+    } else {
+        old_string.clone()
+    }
+    let replacement = if new_string.contains("\r") {
+        new_string.replace("\r\n", "\n")
+    } else {
+        new_string.clone()
+    }
+
+    let exact = find_occurrences(view, search)
+    let unicode = Vec.new<EditSpan>()
+    if exact.is_empty() {
+        let (norm_view, offsets, identity) = em_normalize_with_offsets(view)
+        let norm_search = normalize_for_match(search)
+        let raw_u = find_occurrences(norm_view, norm_search)
+        if identity {
+            for s in raw_u {
+                unicode.push(s)
+            }
+        } else {
+            for s in raw_u {
+                unicode.push(EditSpan {
+                    start: offsets[s.start.to_u64()],
+                    end: offsets[s.end.to_u64()],
+                })
+            }
+        }
+    }
+    let trailing = Vec.new<EditSpan>()
+    if exact.is_empty() && unicode.is_empty() {
+        trailing = find_line_occurrences(view, search)
+    }
+    let picked = if !exact.is_empty() {
+        exact
+    } else if !unicode.is_empty() {
+        unicode
+    } else {
+        trailing
+    }
+
+    let matches = Vec.new<EditSpan>()
+    for m in picked {
+        matches.push(EditSpan {
+            start: m.start + count_before(removed, m.start),
+            end: m.end + count_before(removed, m.end),
+        })
+    }
+    MatchViewResult {
+        matches: matches,
+        file_ending: file_ending,
+        source: source.clone(),
+        replacement: replacement,
+    }
+}
+
+pub fn compute_edit(source: str, old_string: str, new_string: str, replace_all: bool) -> EditResult {
+    if old_string == new_string {
+        return EditResult { error: "No changes to apply: oldString and newString are identical." }
+    }
+    if old_string.is_empty() {
+        return EditResult { error: "oldString must not be empty. Use write to create or overwrite a file." }
+    }
+    let endings_only = is_endings_only_change(old_string, new_string)
+    let mv = match_view(source, old_string, new_string)
+    let matches = if endings_only { find_occurrences(source, old_string) } else { mv.matches.clone() }
+    let replacements = matches.len().to_i64()
+    if replacements == 0 {
+        return EditResult {
+            error: "Could not find oldString in the file. It must match exactly, including whitespace and indentation.",
+            endings_only: endings_only,
+        }
+    }
+    if replacements > 1 && !replace_all {
+        return EditResult {
+            error: "Found ${replacements} matches for oldString, but expected exactly one. Add more surrounding context to make oldString unique, or set replaceAll to true to replace every occurrence.",
+            non_unique: true,
+            matches: matches,
+            replacements: replacements,
+            endings_only: endings_only,
+        }
+    }
+    let applied = Vec.new<EditApplied>()
+    if replace_all {
+        for m in matches {
+            let rep = if endings_only { new_string.clone() } else { mv.replace(m) }
+            applied.push(EditApplied { start: m.start, end: m.end, replacement: rep })
+        }
+    } else {
+        let m = matches[0]
+        let rep = if endings_only { new_string.clone() } else { mv.replace(m) }
+        applied.push(EditApplied { start: m.start, end: m.end, replacement: rep })
+    }
+
+    let src: [u8] = source
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let pos: u64 = 0
+    for item in applied {
+        let a = item.start.to_u64()
+        let b = item.end.to_u64()
+        out.push_bytes(src[pos..a])
+        out.push_str(item.replacement)
+        pos = b
+    }
+    out.push_bytes(src[pos..])
+    let updated = std.text.from_utf8_lossy(out.view_of())
+    if updated == source {
+        if endings_only {
+            return EditResult {
+                error: "No changes to apply: the file already has those line endings.",
+                matches: matches,
+                replacements: replacements,
+                endings_only: endings_only,
+            }
+        }
+        return EditResult {
+            error: "No changes to apply: the edit leaves the file unchanged. Line endings follow the file; to change them, write \\r explicitly in oldString or newString.",
+            matches: matches,
+            replacements: replacements,
+            endings_only: endings_only,
+        }
+    }
+    EditResult {
+        ok: true,
+        matches: matches,
+        applied: applied,
+        replacements: replacements,
+        updated: updated,
+        endings_only: endings_only,
+    }
+}

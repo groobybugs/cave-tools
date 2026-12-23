@@ -1,0 +1,677 @@
+namespace cave.tools.bashstatus
+
+priv fn st_text(r: cave.types.ToolResult) -> str {
+    match r.content[0] {
+        .Text(t) => t.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn st_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn st_num(text: str) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: text.clone() } }
+}
+
+priv fn st_insert(job: cave.storage.JobRecord) -> ()
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { bsqlite.Error }
+{
+    cave.storage.insert_job(job)?
+}
+
+priv fn st_wait_reaped(pid: i64) needs { cave.runtime.CancelState, cave.runtime.JobPids, std.sys.ProcSys, std.sys.Clock } {
+    let deadline = std.time.wall_ns() + 5000000000i64
+    loop {
+        cave.runtime.JobPids.reap()
+        if !cave.runtime.is_process_alive(pid) {
+            return
+        }
+        if std.time.wall_ns() >= deadline {
+            return
+        }
+        cave.runtime.sleep_ms(10)
+    }
+}
+
+priv fn st_start_fake(job_id: str, session: str, command: str, log_path: str)
+    -> cave.runtime.BackgroundHandle
+    needs { cave.storage.StorageState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process }
+    fails { bsqlite.Error, std.sys.IoError }
+{
+    std.sys.write_text(log_path, "")?
+    let fd = std.sys.Fs.open(log_path, .Append)?
+    let raw_fd = std.os.into_raw(move fd)
+    let handle = cave.runtime.start_background_command(
+        cave.runtime.background_context(),
+        command,
+        cave.runtime.StartBackgroundOptions { shell: "/bin/sh", log_fd: raw_fd.to_i64() },
+    )
+    let parent_copy = std.os.from_raw(raw_fd)
+    std.sys.Fs.close_quiet(move parent_copy)
+    std.sys.Fs.make_dir_all(cave.storage.jobs_dir())?
+    cave.runtime.persist_job_identity(job_id, handle.pid)
+    let started_at = cave.runtime.now_ms()
+    let inserted = cave.storage.with_shared_db { mut db =>
+        try {
+            cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord {
+                job_id: job_id.clone(),
+                pid: handle.pid,
+                session_id: session.clone(),
+                command: command.clone(),
+                started_at: started_at,
+                state: cave.storage.JobRunning,
+                log_path: log_path.clone(),
+            })?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        }
+    }
+    inserted?
+    handle
+}
+
+test "bashstatus pure state, command truncation and number helpers" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-bashstatus-pure")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { Regexes.Live } {
+                let ended = 6000i64
+                let start = 1000i64
+                let exit9 = 9i64
+                let sigkill = "SIGKILL"
+                assert format_state(cave.storage.JobRecord { state: cave.storage.JobRunning, pid: 1234, started_at: 5000, ended_at: .Some(ended) }) == "running (1s elapsed, pid 1234)"
+                assert format_state(cave.storage.JobRecord { state: cave.storage.JobExited, started_at: start, ended_at: .Some(ended), exit_code: .Some(exit9) }) == "exited (code 9) after 5s"
+                assert format_state(cave.storage.JobRecord { state: cave.storage.JobExited, started_at: start, ended_at: .Some(ended), exit_code: .Some(exit9), signal: .Some(sigkill.clone()) }) == "exited (code 9, signal SIGKILL) after 5s"
+                assert format_state(cave.storage.JobRecord { state: cave.storage.JobExited, started_at: start, ended_at: .Some(ended) }) == "exited (code ?) after 5s"
+                assert format_state(cave.storage.JobRecord { state: cave.storage.JobKilled, started_at: start, ended_at: .Some(ended), signal: .Some(sigkill.clone()) }) == "killed (SIGKILL) after 5s"
+                assert format_state(cave.storage.JobRecord { state: cave.storage.JobKilled, started_at: start, ended_at: .Some(ended) }) == "killed (SIGTERM) after 5s"
+                assert format_state(cave.storage.JobRecord { state: cave.storage.JobLost, started_at: start, ended_at: .Some(ended) }) == "lost (server restarted; exit code unrecoverable \u{2014} log tail below)"
+                assert format_state(cave.storage.JobRecord { state: "weird", started_at: start, ended_at: .Some(ended) }) == "undefined"
+
+                assert truncate_command("  echo \n\t hi  ") == "echo hi"
+                let xs: Vec<str> = Vec.with_capacity<str>(120u64)
+                for _ in 0..120u64 { xs.push("x") }
+                assert truncate_command(std.text.join(xs, "")) == std.text.join(xs, "")
+                xs.push("x")
+                assert truncate_command(std.text.join(xs, "")) == "${std.text.join(xs.slice(0u64, 117u64), "")}..."
+                let emoji = "😀"
+                let emojis: Vec<str> = Vec.with_capacity<str>(60u64)
+                for _ in 0..60u64 { emojis.push(emoji.clone()) }
+                assert truncate_command(std.text.join(emojis, "")) == std.text.join(emojis, "")
+                let astral = "${std.text.join(emojis, "")}x"
+                assert truncate_command(astral) == "${std.text.join(emojis.slice(0u64, 58u64), "")}\u{fffd}..."
+
+                let n0 = nonnegative_integer(.None, 50.0)
+                assert n0.0 == 50.0 && n0.1
+                let n1 = nonnegative_integer(.Some(st_str("2.9")), 0.0)
+                assert n1.0 == 2.0 && n1.1
+                let n2 = nonnegative_integer(.Some(st_num("-1")), 0.0)
+                assert !n2.1
+                let n3 = nonnegative_integer(.Some(st_str("abc")), 0.0)
+                assert !n3.1
+                let n4 = nonnegative_integer(.Some(st_str("0x10")), 0.0)
+                assert n4.0 == 16.0 && n4.1
+                let n5 = nonnegative_integer(.Some(st_str("  ")), 0.0)
+                assert n5.0 == 0.0 && n5.1
+                let n6 = nonnegative_integer(.Some(st_str("Infinity")), 0.0)
+                assert !n6.1
+                let n7 = nonnegative_integer(.Some(std.json.Value.Null), 0.0)
+                assert n7.0 == 0.0 && n7.1
+                let n8 = nonnegative_integer(.Some(std.json.Value.Bool { value: true }), 0.0)
+                assert n8.0 == 1.0 && n8.1
+
+                let l1 = limit_incremental_lines("a\nb\nc", 2.0)
+                assert l1.0 == "a\nb\n" && l1.1 == 4i64 && l1.2
+                let l2 = limit_incremental_lines("a\nb", 5.0)
+                assert l2.0 == "a\nb" && l2.1 == 3i64 && !l2.2
+                let l3 = limit_incremental_lines("a\nb\n", 1.0)
+                assert l3.0 == "a\n" && l3.1 == 2i64 && l3.2
+                let l4 = limit_incremental_lines("a\nb\nc\nd", 2.5)
+                assert l4.0 == "a\nb\nc\n" && l4.1 == 6i64 && l4.2
+                let l5 = limit_incremental_lines("abc", 0.0)
+                assert l5.0 == "" && l5.1 == 0i64 && l5.2
+            }
+        }
+    }
+}
+
+test "bashstatus lists session jobs, filters sessions and validates args" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-bashstatus-list")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        let log_a = cave.storage.filepath_join(tmp.path(), "a.log")
+        let log_b = cave.storage.filepath_join(tmp.path(), "b.log")
+        let log_o = cave.storage.filepath_join(tmp.path(), "o.log")
+        std.sys.write_text(log_a, "a\n")?
+        std.sys.write_text(log_b, "b\n")?
+        std.sys.write_text(log_o, "other\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
+                st_insert(cave.storage.JobRecord {
+                    job_id: "j-list-a", pid: 4242, session_id: "test-jobs", command: "echo hello-bg",
+                    started_at: 1000000, ended_at: .Some(1004500), exit_code: .Some(0i64),
+                    state: cave.storage.JobExited, log_path: log_a.clone(),
+                })?
+                st_insert(cave.storage.JobRecord {
+                    job_id: "j-list-b", pid: 4243, session_id: "test-jobs",
+                    command: "printf safe-output # token=0123456789abcdef0123456789abcdef",
+                    started_at: 2000000, ended_at: .Some(2001500), signal: .Some("SIGINT"),
+                    state: cave.storage.JobKilled, log_path: log_b.clone(),
+                })?
+                st_insert(cave.storage.JobRecord {
+                    job_id: "j-other", pid: 4244, session_id: "other-session", command: "echo other",
+                    started_at: 3000000, ended_at: .Some(3007000), exit_code: .Some(7i64),
+                    state: cave.storage.JobExited, log_path: log_o.clone(),
+                })?
+
+                let ctx = cave.runtime.local_context("bs-test")
+                let a = std.json.object()
+                a.push("__sessionId", st_str("test-jobs"))
+                let listing = st_text(handle(ctx, a.finish())?)
+                assert listing.contains("j-list-b  killed (SIGINT) after 2s")
+                assert listing.contains("j-list-a  exited (code 0) after 5s  echo hello-bg")
+                assert !listing.contains("j-other")
+                assert !listing.contains("0123456789abcdef0123456789abcdef")
+                assert listing.contains("REDACTED")
+
+                let other = std.json.object()
+                other.push("__sessionId", st_str("no-such-session"))
+                let empty = handle(ctx, other.finish())?
+                assert !empty.is_error && st_text(empty) == "No background jobs for this session."
+
+                // Direct lookup is not filtered by session, matching Go.
+                let direct = std.json.object()
+                direct.push("jobId", st_str("j-other"))
+                direct.push("__sessionId", st_str("test-jobs"))
+                let direct_result = handle(ctx, direct.finish())?
+                assert direct_result.is_error
+                let direct_text = st_text(direct_result)
+                assert direct_text.contains("j-other  exited (code 7) after 7s")
+                assert direct_text.contains("other")
+
+                let unknown = std.json.object()
+                unknown.push("jobId", st_str("j-nope"))
+                let unknown_result = handle(ctx, unknown.finish())?
+                assert unknown_result.is_error
+                assert st_text(unknown_result) == "Unknown job: j-nope. Check the jobId from cave__bash_start, or omit jobId to list session jobs."
+
+                let neg = std.json.object()
+                neg.push("jobId", st_str("j-list-a"))
+                neg.push("tail_lines", st_num("-1"))
+                let neg_result = handle(ctx, neg.finish())?
+                assert neg_result.is_error
+                assert st_text(neg_result) == "tail_lines and cursor must be non-negative numbers"
+
+                let neg_cursor = std.json.object()
+                neg_cursor.push("jobId", st_str("j-list-a"))
+                neg_cursor.push("cursor", st_num("-2"))
+                let nc_result = handle(ctx, neg_cursor.finish())?
+                assert nc_result.is_error && st_text(nc_result) == "tail_lines and cursor must be non-negative numbers"
+
+                let bad_tail = std.json.object()
+                bad_tail.push("jobId", st_str("j-list-a"))
+                bad_tail.push("tail_lines", st_str("abc"))
+                let bad_result = handle(ctx, bad_tail.finish())?
+                assert bad_result.is_error && st_text(bad_result) == "tail_lines and cursor must be non-negative numbers"
+
+                // null tail_lines coerces to 0, which is the status-only branch.
+                let null_tail = std.json.object()
+                null_tail.push("jobId", st_str("j-list-a"))
+                null_tail.push("tail_lines", std.json.Value.Null)
+                let null_result = handle(ctx, null_tail.finish())?
+                assert !null_result.is_error
+                assert st_text(null_result).contains("log_size:")
+                assert st_text(null_result).contains("tail_lines=0 read no log bytes")
+            }
+        }
+    }
+}
+
+test "bashstatus tail, cursor, reset and empty log" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-bashstatus-cur")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        let log_path = cave.storage.filepath_join(tmp.path(), "j.log")
+        let empty_path = cave.storage.filepath_join(tmp.path(), "empty.log")
+        let multi_path = cave.storage.filepath_join(tmp.path(), "multi.log")
+        std.sys.write_text(log_path, "hello-bg\n")?
+        std.sys.write_text(empty_path, "")?
+        std.sys.write_text(multi_path, "a\nb\nc")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
+                st_insert(cave.storage.JobRecord { job_id: "j-cur", pid: 4242, session_id: "s1", command: "cmd", started_at: 1000, ended_at: .Some(2000), exit_code: .Some(0i64), state: cave.storage.JobExited, log_path: log_path.clone() })?
+                st_insert(cave.storage.JobRecord { job_id: "j-empty", pid: 4242, session_id: "s1", command: "cmd", started_at: 1000, ended_at: .Some(2000), exit_code: .Some(0i64), state: cave.storage.JobExited, log_path: empty_path.clone() })?
+                st_insert(cave.storage.JobRecord { job_id: "j-multi", pid: 4242, session_id: "s1", command: "cmd", started_at: 1000, ended_at: .Some(2000), exit_code: .Some(0i64), state: cave.storage.JobExited, log_path: multi_path.clone() })?
+                let ctx = cave.runtime.local_context("bs-test")
+
+                let id_args = std.json.object()
+                id_args.push("jobId", st_str("j-cur"))
+                let def = st_text(handle(ctx, id_args.finish())?)
+                assert def.contains("j-cur  exited (code 0) after 1s")
+                assert def.contains("next_cursor: 9")
+                assert def.contains("\n\nhello-bg")
+
+                let zero = std.json.object()
+                zero.push("jobId", st_str("j-cur"))
+                zero.push("tail_lines", st_num("0"))
+                let zero_text = st_text(handle(ctx, zero.finish())?)
+                assert zero_text.contains("log_size: 9 bytes")
+                assert zero_text.contains("next_cursor: 9")
+                assert zero_text.contains("(log output omitted; tail_lines=0 read no log bytes; use cursor=0 to read existing output)")
+                assert !zero_text.contains("hello-bg")
+
+                let first = std.json.object()
+                first.push("jobId", st_str("j-cur"))
+                first.push("cursor", st_num("0"))
+                first.push("tail_lines", st_num("100"))
+                let first_text = st_text(handle(ctx, first.finish())?)
+                assert first_text.contains("cursor: 0-9 of 9 bytes")
+                assert first_text.contains("next_cursor: 9")
+                assert first_text.contains("\n\nhello-bg")
+
+                let second = std.json.object()
+                second.push("jobId", st_str("j-cur"))
+                second.push("cursor", st_num("9"))
+                second.push("tail_lines", st_num("100"))
+                let second_text = st_text(handle(ctx, second.finish())?)
+                assert second_text.contains("(no new log output)")
+                assert !second_text.contains("hello-bg")
+
+                let reset = std.json.object()
+                reset.push("jobId", st_str("j-cur"))
+                reset.push("cursor", st_num("100"))
+                reset.push("tail_lines", st_num("100"))
+                let reset_text = st_text(handle(ctx, reset.finish())?)
+                assert reset_text.contains("cursor_reset: 100 exceeded log size; resumed at 0")
+                assert reset_text.contains("hello-bg")
+
+                let empty_def = std.json.object()
+                empty_def.push("jobId", st_str("j-empty"))
+                assert st_text(handle(ctx, empty_def.finish())?).contains("(log empty)")
+                let empty_cur = std.json.object()
+                empty_cur.push("jobId", st_str("j-empty"))
+                empty_cur.push("cursor", st_num("0"))
+                empty_cur.push("tail_lines", st_num("10"))
+                assert st_text(handle(ctx, empty_cur.finish())?).contains("(no new log output)")
+
+                let tailed = std.json.object()
+                tailed.push("jobId", st_str("j-multi"))
+                tailed.push("tail_lines", st_num("2"))
+                let tailed_text = st_text(handle(ctx, tailed.finish())?)
+                assert tailed_text.contains("tail_truncated: earlier log output omitted; use cursor=0 for incremental output")
+                assert tailed_text.ends_with("\n\nb\nc")
+            }
+        }
+    }
+}
+
+test "bashstatus secrets, exit errors and killed/lost states" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-bashstatus-sec")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        let secret_log = cave.storage.filepath_join(tmp.path(), "secret.log")
+        let sig_log = cave.storage.filepath_join(tmp.path(), "sig.log")
+        std.sys.write_text(secret_log, "token=0123456789abcdef0123456789abcdef\n")?
+        std.sys.write_text(sig_log, "sig\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
+                st_insert(cave.storage.JobRecord {
+                    job_id: "j-secret", pid: 4242, session_id: "s1",
+                    command: "printf safe-output # token=0123456789abcdef0123456789abcdef",
+                    started_at: 1000, ended_at: .Some(2000), exit_code: .Some(0i64),
+                    state: cave.storage.JobExited, log_path: secret_log.clone(),
+                })?
+                st_insert(cave.storage.JobRecord {
+                    job_id: "j-fail", pid: 4242, session_id: "s1", command: "exit 7",
+                    started_at: 1000, ended_at: .Some(2000), exit_code: .Some(7i64),
+                    state: cave.storage.JobExited, log_path: secret_log.clone(),
+                })?
+                st_insert(cave.storage.JobRecord {
+                    job_id: "j-nullcode", pid: 4242, session_id: "s1", command: "sleep 1",
+                    started_at: 1000, ended_at: .Some(2000), signal: .Some("SIGTERM"),
+                    state: cave.storage.JobExited, log_path: sig_log.clone(),
+                })?
+                st_insert(cave.storage.JobRecord {
+                    job_id: "j-killed", pid: 4242, session_id: "s1", command: "sleep 1",
+                    started_at: 1000, ended_at: .Some(2000), signal: .Some("SIGKILL"),
+                    state: cave.storage.JobKilled, log_path: sig_log.clone(),
+                })?
+                st_insert(cave.storage.JobRecord {
+                    job_id: "j-lost", pid: 4242, session_id: "s1", command: "sleep 1",
+                    started_at: 1000, ended_at: .Some(2000),
+                    state: cave.storage.JobLost, log_path: sig_log.clone(),
+                })?
+                let ctx = cave.runtime.local_context("bs-test")
+                let secret_args = std.json.object()
+                secret_args.push("jobId", st_str("j-secret"))
+                let sec_result = handle(ctx, secret_args.finish())?
+                assert !sec_result.is_error
+                let sec_text = st_text(sec_result)
+                assert !sec_text.contains("0123456789abcdef0123456789abcdef")
+                assert sec_text.contains("REDACTED")
+
+                let raw_args = std.json.object()
+                raw_args.push("jobId", st_str("j-secret"))
+                raw_args.push("redact_secrets", std.json.Value.Bool { value: false })
+                let raw_text = st_text(handle(ctx, raw_args.finish())?)
+                assert raw_text.contains("0123456789abcdef0123456789abcdef")
+
+                let fail_args = std.json.object()
+                fail_args.push("jobId", st_str("j-fail"))
+                let fail_result = handle(ctx, fail_args.finish())?
+                assert fail_result.is_error
+                assert st_text(fail_result).contains("exited (code 7)")
+
+                let null_args = std.json.object()
+                null_args.push("jobId", st_str("j-nullcode"))
+                let null_result = handle(ctx, null_args.finish())?
+                assert null_result.is_error
+                assert st_text(null_result).contains("exited (code ?, signal SIGTERM)")
+
+                let killed_args = std.json.object()
+                killed_args.push("jobId", st_str("j-killed"))
+                let killed_result = handle(ctx, killed_args.finish())?
+                assert !killed_result.is_error
+                assert st_text(killed_result).contains("killed (SIGKILL) after 1s")
+
+                let lost_args = std.json.object()
+                lost_args.push("jobId", st_str("j-lost"))
+                let lost_result = handle(ctx, lost_args.finish())?
+                assert !lost_result.is_error
+                assert st_text(lost_result).contains("lost (server restarted; exit code unrecoverable \u{2014} log tail below)")
+            }
+        }
+    }
+}
+
+test "bashstatus huge log tail and cursor stay bounded" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-bashstatus-huge")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        let log_path = cave.storage.filepath_join(tmp.path(), "huge.log")
+        let unit = "line-000001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+        let big = std.bytes.Bytes.with_capacity(5u64 * 1024u64 * 1024u64 + 128u64)
+        for _ in 0..50000u64 {
+            big.push_str(unit)
+        }
+        let big_text = std.text.from_utf8_lossy(big.view_of())
+        std.sys.write_text(log_path, big_text)?
+        let log_size = std.sys.Fs.stat(log_path)?.len.to_i64()
+        assert log_size >= 5000000i64
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
+                st_insert(cave.storage.JobRecord { job_id: "j-huge", pid: 4242, session_id: "s1", command: "cmd", started_at: 1000, ended_at: .Some(5000), exit_code: .Some(0i64), state: cave.storage.JobExited, log_path: log_path.clone() })?
+                let ctx = cave.runtime.local_context("bs-test")
+                let tail_args = std.json.object()
+                tail_args.push("jobId", st_str("j-huge"))
+                tail_args.push("tail_lines", st_num("5"))
+                let tail_result = handle(ctx, tail_args.finish())?
+                let tail_text = st_text(tail_result)
+                assert tail_text.contains("tail_truncated: earlier log output omitted")
+                assert tail_text.contains("next_cursor: ${log_size}")
+                assert tail_text.contains("line-000001")
+                assert tail_text.len() < 20000u64
+
+                let cur_args = std.json.object()
+                cur_args.push("jobId", st_str("j-huge"))
+                cur_args.push("cursor", st_num("0"))
+                cur_args.push("tail_lines", st_num("50"))
+                let cur_text = st_text(handle(ctx, cur_args.finish())?)
+                assert cur_text.contains("output_truncated: more log bytes remain (line limit)")
+                assert cur_text.contains("cursor: 0-")
+                assert cur_text.len() < 20000u64
+
+                let read_limit = std.json.object()
+                read_limit.push("jobId", st_str("j-huge"))
+                read_limit.push("cursor", st_num("0"))
+                read_limit.push("tail_lines", st_num("1000000"))
+                let rl_text = st_text(handle(ctx, read_limit.finish())?)
+                assert rl_text.contains("output_truncated: more log bytes remain (line limit); continue with cursor=")
+                assert rl_text.len() < 200000u64
+            }
+        }
+    }
+}
+
+test "bashstatus running wait limit and cancellation" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-bashstatus-wait")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        let log_path = cave.storage.filepath_join(tmp.path(), "run.log")
+        std.sys.write_text(log_path, "still here\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
+                std.sys.Fs.make_dir_all(cave.storage.jobs_dir())?
+                // pid 1 with its real birth identity stays "running" without
+                // spawning anything in the test process.
+                cave.runtime.persist_job_identity("j-run", 1)
+                st_insert(cave.storage.JobRecord { job_id: "j-run", pid: 1, session_id: "s1", command: "sleep 30", started_at: 1000000, ended_at: .Some(1004500), state: cave.storage.JobRunning, log_path: log_path.clone() })?
+                let ctx = cave.runtime.local_context("bs-test")
+                let wait_args = std.json.object()
+                wait_args.push("jobId", st_str("j-run"))
+                wait_args.push("wait", st_num("0.05"))
+                let timer = std.time.Timer.start()
+                let waited = handle(ctx, wait_args.finish())?
+                let elapsed = timer.elapsed_ns()
+                assert !waited.is_error
+                let waited_text = st_text(waited)
+                assert waited_text.contains("j-run  running (5s elapsed, pid 1)")
+                assert waited_text.contains("command: sleep 30")
+                assert elapsed >= 40000000u64 && elapsed < 1500000000u64
+
+                // Cancelled wait with a progress reporter attached returns at once.
+                let c1 = cave.runtime.with_progress_reporter(ctx, true)
+                let cancelled = cave.runtime.cancel_context(c1)
+                let cancel_args = std.json.object()
+                cancel_args.push("jobId", st_str("j-run"))
+                cancel_args.push("wait", st_num("5"))
+                let ctimer = std.time.Timer.start()
+                let cancelled_result = handle(cancelled, cancel_args.finish())?
+                let celapsed = ctimer.elapsed_ns()
+                assert !cancelled_result.is_error
+                assert st_text(cancelled_result).contains("running (5s elapsed, pid 1)")
+                assert celapsed < 200000000u64
+
+                // Timed cancellation mid-wait stops at the deadline instead of
+                // waiting out the full limit.
+                let timed_ctx = cave.runtime.with_progress_reporter(ctx, true).clone()
+                timed_ctx.cancel_after_ms = 80i64
+                let timed_args = std.json.object()
+                timed_args.push("jobId", st_str("j-run"))
+                timed_args.push("wait", st_num("5"))
+                let t_timer = std.time.Timer.start()
+                let timed_result = handle(timed_ctx, timed_args.finish())?
+                let t_elapsed = t_timer.elapsed_ns()
+                assert !timed_result.is_error
+                assert st_text(timed_result).contains("running (5s elapsed, pid 1)")
+                assert t_elapsed >= 70000000u64 && t_elapsed < 2000000000u64
+
+                // Without a progress reporter Go still waits out the limit.
+                let plain_cancel = cave.runtime.cancel_context(ctx)
+                let short_args = std.json.object()
+                short_args.push("jobId", st_str("j-run"))
+                short_args.push("wait", st_num("0.02"))
+                let ptimer = std.time.Timer.start()
+                let _ = handle(plain_cancel, short_args.finish())?
+                let pelapsed = ptimer.elapsed_ns()
+                assert pelapsed >= 15000000u64 && pelapsed < 1000000000u64
+            }
+        }
+    }
+}
+
+priv fn st_test_fake_supervisor(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = cave.storage.filepath_join(dir, "fake-supervisor")
+    cave.runtime.write_file_mode(path, std.bytes.of_str("#!/bin/sh\nprintf '%s' \"$$$$\" > \"$4.launch\"\n"), 0o755u32)?
+    path
+}
+
+test "bashstatus waits for completion while parallel tasks use status, start and stop" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-bashstatus-conc")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        let log_a = cave.storage.filepath_join(tmp.path(), "a.log")
+        let log_b = cave.storage.filepath_join(tmp.path(), "b.log")
+        let fake_supervisor = st_test_fake_supervisor(tmp.path())?
+        std.sys.write_text(log_b, "b\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Env.Test.set("CAVE_TOOLS_TEST_JOB_EXECUTABLE", fake_supervisor)
+            provide { Regexes.Live, cave.storage.StorageState.Live, cave.runtime.CancelState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.runtime.ProgressState.Live } {
+                let handle_a = st_start_fake("j-conc-a", "conc", "sleep 0.6; echo A-done; printf '[cave-job exit=0]\\n'", log_a)?
+                st_insert(cave.storage.JobRecord { job_id: "j-conc-b", pid: 4242, session_id: "conc", command: "already done", started_at: 1000, ended_at: .Some(2000), exit_code: .Some(0i64), state: cave.storage.JobExited, log_path: log_b.clone() })?
+                let waiter_result: i64 = 0
+                let actor_result: i64 = 0
+                let actor_pid: i64 = 0
+                scope {
+                    let waiter = fork {
+                        let ctx_w = cave.runtime.local_context("waiter")
+                        let args_w = std.json.object()
+                        args_w.push("jobId", st_str("j-conc-a"))
+                        args_w.push("wait", st_num("5"))
+                        let timer = std.time.Timer.start()
+                        let outcome = try {
+                            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.bashstatus.handle(ctx_w, args_w.finish())?)
+                        } catch {
+                            cave.runtime.RuntimeError { .. } => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(cave.runtime.RuntimeError { message: "" }),
+                        }
+                        match outcome {
+                            .Ok(r) => {
+                                let text = match r.content[0] { .Text(t) => t.text.clone(), _ => "" }
+                                let ok = !r.is_error && text.contains("A-done") && text.contains("exited (code 0)")
+                                if ok { timer.elapsed_ns().to_i64() } else { -1i64 }
+                            },
+                            .Err(_) => -1i64,
+                        }
+                    }
+                    let actor = fork {
+                        let ctx_a = cave.runtime.local_context("actor")
+                        cave.runtime.sleep_ms(40)
+                        let timer = std.time.Timer.start()
+                        let sa = std.json.object()
+                        sa.push("jobId", st_str("j-conc-a"))
+                        sa.push("tail_lines", st_num("0"))
+                        let saw_a = match (try { std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.bashstatus.handle(ctx_a, sa.finish())?) } catch {
+                            cave.runtime.RuntimeError { .. } => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(cave.runtime.RuntimeError { message: "" }),
+                        }) {
+                            .Ok(r) => st_text(r).contains("running ("),
+                            .Err(_) => false,
+                        }
+                        let start_args = std.json.object()
+                        start_args.push("command", st_str("true"))
+                        start_args.push("description", st_str("parallel start"))
+                        start_args.push("__sessionId", st_str("conc"))
+                        let started_pid: i64 = 0
+                        let started_ok = match (try { std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.bashstart.handle(ctx_a, start_args.finish())?) } catch {
+                            cave.runtime.RuntimeError { .. } => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(cave.runtime.RuntimeError { message: "" }),
+                        }) {
+                            .Ok(r) => {
+                                let t = st_text(r)
+                                let marker = "pid: "
+                                let at = t.find(marker) ?? 0u64
+                                if at > 0u64 {
+                                    let bytes: [u8] = t
+                                    let start = at + marker.len()
+                                    let end = std.bytes.find_byte(bytes, start, bytes.len(), 10u8)
+                                    let pid_text = t[start..end]
+                                    started_pid = std.num.parse_i64(pid_text) ?? 0i64
+                                }
+                                !r.is_error && started_pid > 0i64
+                            },
+                            .Err(_) => false,
+                        }
+                        let stop_args = std.json.object()
+                        stop_args.push("jobId", st_str("j-conc-b"))
+                        let stopped_ok = match (try { std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.bashstop.handle(ctx_a, stop_args.finish())?) } catch {
+                            cave.runtime.RuntimeError { .. } => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(cave.runtime.RuntimeError { message: "" }),
+                        }) {
+                            .Ok(r) => !r.is_error && st_text(r).contains("already finished (state: exited, exit 0)"),
+                            .Err(_) => false,
+                        }
+                        let elapsed = timer.elapsed_ns().to_i64()
+                        if saw_a && started_ok && stopped_ok { (elapsed, started_pid) } else { (-1i64, started_pid) }
+                    }
+                    let wa = std.tasks.Task.join_ok(move waiter)
+                    let ac = std.tasks.Task.join_ok(move actor)
+                    waiter_result = wa
+                    actor_result = ac.0
+                    actor_pid = ac.1
+                }
+                let (a_code, a_sig) = cave.runtime.BackgroundHandle.wait(mut handle_a)
+                assert a_code == .Some(0i64) && a_sig is .None
+                assert waiter_result >= 300000000i64
+                assert actor_result > 0i64
+                assert actor_result < waiter_result
+                assert actor_pid > 0i64
+                st_wait_reaped(actor_pid)
+            }
+        }
+    }
+}

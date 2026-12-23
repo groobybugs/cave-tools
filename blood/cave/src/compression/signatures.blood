@@ -1,0 +1,544 @@
+namespace cave.compression
+
+// SignatureKind values (Go's named string type SignatureKind).
+// port of go/internal/compression/signatures.go:SignatureKind
+
+pub const SigFn: str = "fn"
+pub const SigClass: str = "class"
+pub const SigInterface: str = "interface"
+pub const SigType: str = "type"
+pub const SigEnum: str = "enum"
+pub const SigConst: str = "const"
+pub const SigImpl: str = "impl"
+
+// Signature is one extracted declaration.
+// port of go/internal/compression/signatures.go:Signature
+pub struct Signature {
+    pub kind: str = ""
+    pub name: str = ""
+    pub params: str = ""
+    pub return_type: str = ""
+    pub is_async: bool = false
+    pub is_exported: bool = false
+    pub indent: i64 = 0
+}
+
+// signaturePattern pairs a declaration kind with its compiled Pike matcher.
+priv struct SignaturePattern {
+    kind: str = ""
+    pike: regex.Pike
+    num_subexp: u64 = 0
+}
+
+priv struct SigCompiled {
+    pike: regex.Pike
+    num_subexp: u64 = 0
+}
+
+// SignatureRegexes holds the compiled declaration patterns once.
+priv struct SignatureRegexes {
+    ts: Vec<SignaturePattern> = []
+    rust: Vec<SignaturePattern> = []
+    whitespace: cave.jsre.Regexp
+}
+
+priv const SIG_TS_FN: str = r#"^(\s*)(export\s+)?(async\s+)?function\s+(\w+)(?:\s*<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*([^{]+))?\s*\{?"#
+priv const SIG_TS_CLASS: str = r#"^(\s*)(export\s+)?(abstract\s+)?class\s+(\w+)"#
+priv const SIG_TS_INTERFACE: str = r#"^(\s*)(export\s+)?interface\s+(\w+)"#
+priv const SIG_TS_TYPE: str = r#"^(\s*)(export\s+)?type\s+(\w+)"#
+priv const SIG_TS_ENUM: str = r#"^(\s*)(export\s+)?enum\s+(\w+)"#
+priv const SIG_TS_ARROW: str = r#"^(\s*)(export\s+)?(const|let|var)\s+(\w+)\s*=\s*(async\s+)?\(([^)]*)\)(?:\s*:\s*([^=]+))?\s*=>"#
+priv const SIG_TS_CONST: str = r#"^(\s*)(export\s+)?(const|let|var)\s+(\w+)(?:\s*:\s*([^=]+))?\s*="#
+
+priv const SIG_RUST_FN: str = r#"^(\s*)(pub\s+)?(async\s+)?fn\s+(\w+)(?:\s*<[^>]*>)?\s*\(([^)]*)\)(?:\s*->\s*([^{]+))?\s*\{?"#
+priv const SIG_RUST_STRUCT: str = r#"^(\s*)(pub\s+)?struct\s+(\w+)"#
+priv const SIG_RUST_ENUM: str = r#"^(\s*)(pub\s+)?enum\s+(\w+)"#
+priv const SIG_RUST_TRAIT: str = r#"^(\s*)(pub\s+)?trait\s+(\w+)"#
+priv const SIG_RUST_TYPE: str = r#"^(\s*)(pub\s+)?type\s+(\w+)"#
+priv const SIG_RUST_IMPL: str = r#"^(\s*)impl\s+(?:(\w+)\s+for\s+)?(\w+)"#
+priv const SIG_RUST_CONST: str = r#"^(\s*)(pub\s+)?(const|static)\s+(\w+)(?:\s*:\s*([^=]+))?\s*="#
+
+priv fn sig_compile_trap() -> SigCompiled {
+    assert false
+}
+
+priv fn compile_signature_pattern(source: str) -> SigCompiled {
+    let translated = try {
+        cave.jsre.translate(source, "")?
+    } catch {
+        cave.jsre.Error { .. } => return sig_compile_trap(),
+    }
+    let norm = try {
+        cave.jsre.normalize_re2_for_blood(translated)?
+    } catch {
+        cave.jsre.Error { .. } => return sig_compile_trap(),
+    }
+    let parsed = try {
+        regex.parse_runtime(norm.pattern)?
+    } catch {
+        regex.Refused { .. } => return sig_compile_trap(),
+    }
+    let pike = try {
+        regex.pike_from_parsed(parsed)?
+    } catch {
+        regex.Refused { .. } => return sig_compile_trap(),
+    }
+    SigCompiled { pike: pike, num_subexp: norm.num_subexp }
+}
+
+priv fn signature_pattern(kind: str, source: str) -> SignaturePattern {
+    let compiled = compile_signature_pattern(source)
+    SignaturePattern {
+        kind: kind.clone(),
+        pike: compiled.pike,
+        num_subexp: compiled.num_subexp,
+    }
+}
+
+priv fn signature_regexes() -> SignatureRegexes {
+    let ts: Vec<SignaturePattern> = Vec.with_capacity<SignaturePattern>(7u64)
+    ts.push(signature_pattern(SigFn, SIG_TS_FN))
+    ts.push(signature_pattern(SigClass, SIG_TS_CLASS))
+    ts.push(signature_pattern(SigInterface, SIG_TS_INTERFACE))
+    ts.push(signature_pattern(SigType, SIG_TS_TYPE))
+    ts.push(signature_pattern(SigEnum, SIG_TS_ENUM))
+    // Arrow functions before plain const: the const pattern matches them too.
+    ts.push(signature_pattern(SigFn, SIG_TS_ARROW))
+    ts.push(signature_pattern(SigConst, SIG_TS_CONST))
+
+    let rust: Vec<SignaturePattern> = Vec.with_capacity<SignaturePattern>(7u64)
+    rust.push(signature_pattern(SigFn, SIG_RUST_FN))
+    rust.push(signature_pattern(SigClass, SIG_RUST_STRUCT))
+    rust.push(signature_pattern(SigEnum, SIG_RUST_ENUM))
+    rust.push(signature_pattern(SigInterface, SIG_RUST_TRAIT))
+    rust.push(signature_pattern(SigType, SIG_RUST_TYPE))
+    rust.push(signature_pattern(SigImpl, SIG_RUST_IMPL))
+    rust.push(signature_pattern(SigConst, SIG_RUST_CONST))
+
+    SignatureRegexes {
+        ts: ts,
+        rust: rust,
+        whitespace: cave.jsre.must_compile(r#"\s+"#, "g"),
+    }
+}
+
+// sig_space_width returns the UTF-8 width of one JavaScript whitespace scalar
+// at byte index pos, or 0 when the byte there does not start whitespace.
+priv fn sig_space_width(b: [u8], pos: u64, end: u64) -> u64 {
+    let b0 = b[pos]
+    if b0 < 128u8 {
+        if b0 == 32u8 || (b0 >= 9u8 && b0 <= 13u8) {
+            return 1u64
+        }
+        return 0u64
+    }
+    if b0 == 0xC2u8 && pos + 1u64 < end && b[pos + 1u64] == 0xA0u8 {
+        return 2u64
+    }
+    if b0 == 0xE1u8 && pos + 2u64 < end && b[pos + 1u64] == 0x9Au8 && b[pos + 2u64] == 0x80u8 {
+        return 3u64
+    }
+    if b0 == 0xE2u8 && pos + 2u64 < end {
+        let b1 = b[pos + 1u64]
+        let b2 = b[pos + 2u64]
+        if b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8Au8) || b2 == 0xA8u8 || b2 == 0xA9u8 || b2 == 0xAFu8) {
+            return 3u64
+        }
+        if b1 == 0x81u8 && b2 == 0x9Fu8 {
+            return 3u64
+        }
+    }
+    if b0 == 0xE3u8 && pos + 2u64 < end && b[pos + 1u64] == 0x80u8 && b[pos + 2u64] == 0x80u8 {
+        return 3u64
+    }
+    if b0 == 0xEFu8 && pos + 2u64 < end && b[pos + 1u64] == 0xBBu8 && b[pos + 2u64] == 0xBFu8 {
+        return 3u64
+    }
+    0u64
+}
+
+priv fn sig_skip_space(b: [u8], start: u64, end: u64) -> u64 {
+    let p = start
+    while p < end {
+        let w = sig_space_width(b, p, end)
+        if w == 0u64 {
+            break
+        }
+        p += w
+    }
+    p
+}
+
+priv fn sig_token_at(b: [u8], pos: u64, end: u64, token: str) -> bool {
+    let tb: [u8] = token
+    let n = tb.len()
+    if pos + n > end {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if b[pos + i] != tb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sig_has_arrow(b: [u8], from: u64, end: u64) -> bool {
+    let arrow: [u8] = "=>"
+    std.bytes.find(b, from, end, arrow) < end
+}
+
+// sig_ts_candidates returns a bitmask of TS patterns that can start at this
+// line. The keyword prefixes are disjoint; the regex still validates the rest.
+priv fn sig_ts_candidates(b: [u8], start: u64, end: u64) -> u64 {
+    let mut_p = sig_skip_space(b, start, end)
+    if mut_p >= end {
+        return 0u64
+    }
+    if sig_token_at(b, mut_p, end, "export") {
+        let q = mut_p + 6u64
+        if q >= end {
+            return 0u64
+        }
+        let w = sig_space_width(b, q, end)
+        if w == 0u64 {
+            return 0u64
+        }
+        mut_p = sig_skip_space(b, q + w, end)
+        if mut_p >= end {
+            return 0u64
+        }
+    }
+    if sig_token_at(b, mut_p, end, "async") {
+        return 1u64 << 0
+    }
+    if sig_token_at(b, mut_p, end, "abstract") {
+        return 1u64 << 1
+    }
+    if sig_token_at(b, mut_p, end, "function") {
+        return 1u64 << 0
+    }
+    if sig_token_at(b, mut_p, end, "class") {
+        return 1u64 << 1
+    }
+    if sig_token_at(b, mut_p, end, "interface") {
+        return 1u64 << 2
+    }
+    if sig_token_at(b, mut_p, end, "type") {
+        return 1u64 << 3
+    }
+    if sig_token_at(b, mut_p, end, "enum") {
+        return 1u64 << 4
+    }
+    if sig_token_at(b, mut_p, end, "const") || sig_token_at(b, mut_p, end, "let") || sig_token_at(b, mut_p, end, "var") {
+        if sig_has_arrow(b, mut_p, end) {
+            return (1u64 << 5) | (1u64 << 6)
+        }
+        return 1u64 << 6
+    }
+    0u64
+}
+
+// sig_rust_candidates is the Rust counterpart of sig_ts_candidates.
+priv fn sig_rust_candidates(b: [u8], start: u64, end: u64) -> u64 {
+    let mut_p = sig_skip_space(b, start, end)
+    if mut_p >= end {
+        return 0u64
+    }
+    if sig_token_at(b, mut_p, end, "pub") {
+        let q = mut_p + 3u64
+        if q >= end {
+            return 0u64
+        }
+        let w = sig_space_width(b, q, end)
+        if w == 0u64 {
+            return 0u64
+        }
+        mut_p = sig_skip_space(b, q + w, end)
+        if mut_p >= end {
+            return 0u64
+        }
+    }
+    if sig_token_at(b, mut_p, end, "async") {
+        return 1u64 << 0
+    }
+    if sig_token_at(b, mut_p, end, "fn") {
+        return 1u64 << 0
+    }
+    if sig_token_at(b, mut_p, end, "struct") {
+        return 1u64 << 1
+    }
+    if sig_token_at(b, mut_p, end, "enum") {
+        return 1u64 << 2
+    }
+    if sig_token_at(b, mut_p, end, "trait") {
+        return 1u64 << 3
+    }
+    if sig_token_at(b, mut_p, end, "type") {
+        return 1u64 << 4
+    }
+    if sig_token_at(b, mut_p, end, "impl") {
+        return 1u64 << 5
+    }
+    if sig_token_at(b, mut_p, end, "const") || sig_token_at(b, mut_p, end, "static") {
+        return 1u64 << 6
+    }
+    0u64
+}
+
+priv fn sig_group(content: str, line_start: u64, cap: regex.Captures, g: u64) -> str {
+    match cap.group(g) {
+        .Some((lo, hi)) => content[line_start + lo..line_start + hi].clone(),
+        .None => "",
+    }
+}
+
+// extractTsSignatures scans TS/JS lines in order.
+// port of go/internal/compression/signatures.go:extractTsSignatures
+priv fn extract_ts_signatures(content: str, patterns: [SignaturePattern]) -> Vec<Signature> {
+    let sigs: Vec<Signature> = Vec.new<Signature>()
+    let works: Vec<regex.PikeWork> = Vec.with_capacity<regex.PikeWork>(patterns.len())
+    let wi: u64 = 0
+    while wi < patterns.len() {
+        works.push(patterns[wi].pike.work())
+        wi += 1u64
+    }
+    let b: [u8] = content
+    let n = b.len()
+    let pos: u64 = 0
+    while true {
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        let line_end = if nl < n { nl } else { n }
+        if line_end > pos {
+            let candidates = sig_ts_candidates(b, pos, line_end)
+            if candidates != 0u64 {
+                let lb: [u8] = b[pos..line_end]
+                let pi: u64 = 0
+                while pi < patterns.len() {
+                    if (candidates & (1u64 << pi)) == 0u64 {
+                        pi += 1u64
+                        continue
+                    }
+                    let pattern = patterns[pi]
+                    let cap_opt = regex.captures_bytes(pattern.pike, mut works[pi], lb, 0u64)
+                    let .Some(cap) = cap_opt else {
+                        pi += 1u64
+                        continue
+                    }
+                    let indent = cave.runtime.utf16_length(sig_group(content, pos, cap, 1u64))
+                    let is_exported = sig_group(content, pos, cap, 2u64) != ""
+                    let g3 = sig_group(content, pos, cap, 3u64)
+                    let is_arrow: bool = pattern.kind == SigFn &&
+                        (g3 == "const" || g3 == "let" || g3 == "var")
+                    let is_async: bool = cave.jsre.trim(g3) == "async"
+                    if is_arrow {
+                        is_async = cave.jsre.trim(sig_group(content, pos, cap, 5u64)) == "async"
+                    }
+
+                    let name = ""
+                    let params = ""
+                    let return_type = ""
+
+                    if pattern.kind == SigFn && !is_arrow {
+                        name = sig_group(content, pos, cap, 4u64)
+                        params = sig_group(content, pos, cap, 5u64)
+                        return_type = cave.jsre.trim(sig_group(content, pos, cap, 6u64))
+                    } else if pattern.kind == SigFn {
+                        name = sig_group(content, pos, cap, 4u64)
+                        params = sig_group(content, pos, cap, 6u64)
+                        return_type = cave.jsre.trim(sig_group(content, pos, cap, 7u64))
+                    } else if pattern.kind == SigConst {
+                        name = sig_group(content, pos, cap, 4u64)
+                        return_type = cave.jsre.trim(sig_group(content, pos, cap, 5u64))
+                    } else {
+                        name = sig_group(content, pos, cap, pattern.num_subexp)
+                    }
+
+                    sigs.push(Signature {
+                        kind: pattern.kind.clone(),
+                        name: cave.jsre.trim(name),
+                        params: cave.jsre.trim(params),
+                        return_type: cave.jsre.trim(return_type),
+                        is_async: is_async,
+                        is_exported: is_exported,
+                        indent: indent,
+                    })
+                    break
+                }
+            }
+        }
+        if nl >= n {
+            break
+        }
+        pos = nl + 1u64
+    }
+    sigs
+}
+
+// extractRustSignatures scans Rust lines in order.
+// port of go/internal/compression/signatures.go:extractRustSignatures
+priv fn extract_rust_signatures(content: str, patterns: [SignaturePattern]) -> Vec<Signature> {
+    let sigs: Vec<Signature> = Vec.new<Signature>()
+    let works: Vec<regex.PikeWork> = Vec.with_capacity<regex.PikeWork>(patterns.len())
+    let wi: u64 = 0
+    while wi < patterns.len() {
+        works.push(patterns[wi].pike.work())
+        wi += 1u64
+    }
+    let b: [u8] = content
+    let n = b.len()
+    let pos: u64 = 0
+    while true {
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        let line_end = if nl < n { nl } else { n }
+        if line_end > pos {
+            let candidates = sig_rust_candidates(b, pos, line_end)
+            if candidates != 0u64 {
+                let lb: [u8] = b[pos..line_end]
+                let pi: u64 = 0
+                while pi < patterns.len() {
+                    if (candidates & (1u64 << pi)) == 0u64 {
+                        pi += 1u64
+                        continue
+                    }
+                    let pattern = patterns[pi]
+                    let cap_opt = regex.captures_bytes(pattern.pike, mut works[pi], lb, 0u64)
+                    let .Some(cap) = cap_opt else {
+                        pi += 1u64
+                        continue
+                    }
+                    let indent = cave.runtime.utf16_length(sig_group(content, pos, cap, 1u64))
+                    let is_exported = sig_group(content, pos, cap, 2u64) != ""
+                    let is_async = cave.jsre.trim(sig_group(content, pos, cap, 3u64)) == "async"
+
+                    let name = ""
+                    let params = ""
+                    let return_type = ""
+
+                    if pattern.kind == SigFn {
+                        name = sig_group(content, pos, cap, 4u64)
+                        params = sig_group(content, pos, cap, 5u64)
+                        return_type = cave.jsre.trim(sig_group(content, pos, cap, 6u64))
+                    } else if pattern.kind == SigImpl {
+                        name = sig_group(content, pos, cap, 3u64)
+                        let for_type = sig_group(content, pos, cap, 2u64)
+                        if for_type != "" {
+                            return_type = "for ${cave.jsre.trim(for_type)}"
+                        }
+                    } else if pattern.kind == SigConst {
+                        name = sig_group(content, pos, cap, 4u64)
+                        return_type = cave.jsre.trim(sig_group(content, pos, cap, 5u64))
+                    } else {
+                        name = sig_group(content, pos, cap, pattern.num_subexp)
+                    }
+
+                    sigs.push(Signature {
+                        kind: pattern.kind.clone(),
+                        name: cave.jsre.trim(name),
+                        params: cave.jsre.trim(params),
+                        return_type: cave.jsre.trim(return_type),
+                        is_async: is_async,
+                        is_exported: is_exported,
+                        indent: indent,
+                    })
+                    break
+                }
+            }
+        }
+        if nl >= n {
+            break
+        }
+        pos = nl + 1u64
+    }
+    sigs
+}
+
+priv fn extract_signatures_with_regexes(content: str, ext: str, rs: SignatureRegexes) -> Vec<Signature> {
+    let lower = std.text.lower(ext)
+    if lower == ".ts" || lower == ".tsx" || lower == ".js" || lower == ".jsx" {
+        return extract_ts_signatures(content, rs.ts.view_of())
+    }
+    if lower == ".rs" {
+        return extract_rust_signatures(content, rs.rust.view_of())
+    }
+    Vec.new<Signature>()
+}
+
+// ExtractSignatures dispatches on the file extension.
+// port of go/internal/compression/signatures.go:extractSignatures
+pub fn extract_signatures(content: str, ext: str) -> Vec<Signature> needs { State } {
+    State.extract_signatures(content, ext)
+}
+
+// compactType collapses whitespace runs in a type expression:
+// typeStr.replace(/\s+/g, " ").trim() in TS.
+// port of go/internal/compression/signatures.go:compactType
+priv fn compact_type(type_str: str, whitespace_re: cave.jsre.Regexp) -> str {
+    cave.jsre.trim(cave.jsre.replace_all(whitespace_re, type_str, " "))
+}
+
+priv fn indent_spaces(n: i64) -> str {
+    let out = ""
+    let i: i64 = 0
+    while i < n {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+// formatSignature renders one signature line.
+// port of go/internal/compression/signatures.go:formatSignature
+pub fn format_signature(sig: Signature) -> str needs { State } {
+    State.format_signature(sig)
+}
+
+priv fn format_signature_with_regexes(sig: Signature, whitespace_re: cave.jsre.Regexp) -> str {
+    let export_prefix = if sig.is_exported { "export " } else { "" }
+    let async_prefix = if sig.is_async { "async " } else { "" }
+    let indent = indent_spaces(sig.indent)
+
+    if sig.kind == SigFn {
+        let ret = ""
+        if sig.return_type != "" {
+            ret = " → ${compact_type(sig.return_type, whitespace_re)}"
+        }
+        let params = compact_type(sig.params, whitespace_re)
+        return "${indent}${export_prefix}${async_prefix}fn ${sig.name}(${params})${ret}"
+    }
+    if sig.kind == SigClass {
+        return "${indent}${export_prefix}class ${sig.name}"
+    }
+    if sig.kind == SigInterface {
+        return "${indent}${export_prefix}interface ${sig.name}"
+    }
+    if sig.kind == SigType {
+        return "${indent}${export_prefix}type ${sig.name}"
+    }
+    if sig.kind == SigEnum {
+        return "${indent}${export_prefix}enum ${sig.name}"
+    }
+    if sig.kind == SigConst {
+        let ty = ""
+        if sig.return_type != "" {
+            ty = ": ${compact_type(sig.return_type, whitespace_re)}"
+        }
+        return "${indent}${export_prefix}const ${sig.name}${ty}"
+    }
+    if sig.kind == SigImpl {
+        let ret = ""
+        if sig.return_type != "" {
+            ret = " ${compact_type(sig.return_type, whitespace_re)}"
+        }
+        return "${indent}impl ${sig.name}${ret}"
+    }
+    return "${indent}${sig.kind} ${sig.name}"
+}
+
+// formatSignatures renders every signature in content, one per line.
+// port of go/internal/compression/signatures.go:formatSignatures
+pub fn format_signatures(content: str, ext: str) -> str needs { State } {
+    State.format_signatures(content, ext)
+}

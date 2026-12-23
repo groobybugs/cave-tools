@@ -1,0 +1,589 @@
+namespace cave.server
+
+// Benchmark dispatcher for probes/delivery.blood ("fn": "bench").
+// Not library API. Both this probe and the Go bridge run the same workload
+// inside one request and report {"ns": <elapsed ns>, "sink": <checksum>}.
+
+priv fn jb_out(ns: u64, sink: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("{\"ns\":")
+    b.push_u64(ns)
+    b.push_str(",\"sink\":")
+    b.push_u64(sink)
+    b.push_byte(125u8)
+    dp_ok_raw(std.text.from_utf8_lossy(b.view_of()))
+}
+
+priv fn jb_elapsed(t0: u64, t1: u64) -> u64 {
+    if t1 > t0 { t1 - t0 } else { 0u64 }
+}
+
+priv fn jb_pad(size: u64, last: str) -> str {
+    if size == 0u64 { return "" }
+    if size == 1u64 { return last.clone() }
+    "${std.text.repeat(" ", size - 1u64)}${last}"
+}
+
+priv fn jb_params_with_named_tool(tool: str) -> str {
+    "{\"name\":\"${tool}\",\"arguments\":{},\"_meta\":{\"sessionID\":\"bench-nopending\"}}"
+}
+
+priv fn jb_core_lock_with_tools(jobs_dir: str, now_ns: i64) -> std.sync.Shared<std.sync.Mutex<cave.mcp.ServerCore>> {
+    let names = Map.new<str, bool>()
+    names.insert("cave__bash", true)
+    names.insert("cave__bash_start", true)
+    names.insert("cave__bash_status", true)
+    names.insert("cave__bash_stop", true)
+    names.insert("cave__read", true)
+    let opts = cave.mcp.ServerOptions { fixed_wall_ns: now_ns, has_fixed_wall: true }
+    let core = cave.mcp.new_server_core(opts, "0.1.0", jobs_dir, "[]", move names, false)
+    std.sync.Shared.new_mutex<cave.mcp.ServerCore>(core)
+}
+
+pub fn delivery_bench(a: std.json.Value) -> str
+    needs { cave.web.WebRx, cave.runtime.Posix, cave.runtime.ProgressState, cave.runtime.FileMutation,
+        JobPiggybackTracker,
+        cave.runtime.CancelState,
+        DeliveryEnv,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+        cave.compression.State,
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
+        cave.mcp.JobTaskHost,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Env,
+        std.sys.Env.TestControl,
+        std.sys.Clock,
+        std.sys.ProcSys,
+        std.sys.Process,
+        std.sys.Random,
+        std.tasks.Tasks,
+    } {
+    let op = dp_arg_str(a, "op", "")
+    let iters_raw = dp_arg_i64(a, "iters", 1i64)
+    let iters = if iters_raw < 1i64 { 1u64 } else { iters_raw.to_u64() }
+    let size_raw = dp_arg_i64(a, "size", 1024i64)
+    let size = if size_raw < 1i64 { 1u64 } else { size_raw.to_u64() }
+    let jobs_dir = dp_arg_str(a, "jobs_dir", "")
+
+    if op == "go_trim_space" {
+        let s = jb_pad(size, "x")
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ go_trim_space(s).len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_piggyback_notify_off" {
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY", jb_pad(size, "x"))
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { if job_piggyback_notify_off() { sink = sink ^ 1u64 } }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_piggyback_enabled" {
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_PIGGYBACK", jb_pad(size, "x"))
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { if job_piggyback_enabled("unknown") { sink = sink ^ 1u64 } }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_notify_failures_only" {
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_MODE", jb_pad(size, "x"))
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { if job_notify_failures_only() { sink = sink ^ 1u64 } }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_notify_output_mode" {
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", jb_pad(size, "x"))
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ job_notify_output_mode().to_u64() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_failed" {
+        let job = cave.storage.JobRecord {
+            job_id: "j", state: cave.storage.JobExited,
+            exit_code: .Some(0i64), signal: .Some(std.text.repeat("s", size)),
+        }
+        let job_opt: Option<cave.storage.JobRecord> = .Some(job.clone())
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { if job_failed(job_opt) { sink = sink ^ 1u64 } else { sink = sink ^ 2u64 } }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "piggyback_register" {
+        let id = std.text.repeat("j", size)
+        let t0 = std.perf.now_ns()
+        for _i in 0..iters {
+            piggyback_register("bench-s", id)
+            piggyback_remove("bench-s", id)
+        }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), iters)
+    }
+    if op == "piggyback_remove" {
+        let id = std.text.repeat("j", size)
+        let total = 0u64
+        for _i in 0..iters {
+            piggyback_register("bench-s", id)
+            let t0 = std.perf.now_ns()
+            piggyback_remove("bench-s", id)
+            total = total + jb_elapsed(t0, std.perf.now_ns())
+        }
+        return jb_out(total, iters)
+    }
+    if op == "piggyback_drain" {
+        let job_id = dp_arg_str(a, "job_id", "bench-job")
+        let total = 0u64
+        let sink = 0u64
+        for _i in 0..iters {
+            piggyback_register("bench-s", job_id)
+            let t0 = std.perf.now_ns()
+            let got = piggyback_drain("bench-s")
+            total = total + jb_elapsed(t0, std.perf.now_ns())
+            sink = sink ^ got.len()
+        }
+        return jb_out(total, sink)
+    }
+    if op == "format_job_summary" {
+        let job = dp_value_to_job(dp_value_arg(a, "job"))
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ format_job_summary(job).len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_header_line" {
+        let line = "# cave-job ${std.text.repeat("h", size)}"
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { if job_header_line(line) { sink = sink ^ 1u64 } }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "piggy_utf16" {
+        let text = std.text.repeat("a", size)
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ piggy_utf16(text).len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "piggy_from_utf16" {
+        let units = Vec.new<u16>()
+        let count = if size / 2u64 == 0u64 { 1u64 } else { size / 2u64 }
+        for i in 0..count {
+            let v: u16 = ((i % 60u64) + 65u64).to_u16()
+            units.push(v)
+        }
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ piggy_from_utf16(units.view_of()).len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "go_decode_utf8_bytes" {
+        let raw = std.bytes.Bytes.with_capacity(size)
+        for i in 0..size {
+            if i % 3u64 == 0u64 { raw.push_byte(0xffu8) } else if i % 3u64 == 1u64 { raw.push_byte(0xe2u8) } else { raw.push_byte(0x28u8) }
+        }
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ go_decode_utf8_bytes(raw.view_of()).len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "bounded_job_tail" {
+        let job = dp_value_to_job(dp_value_arg(a, "job"))
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ bounded_job_tail(job).len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "detect_call_host_live" {
+        let name = "${std.text.repeat("z", size - 1u64)}codex"
+        let ob = std.json.object()
+        let ci = std.json.object()
+        ci.push("name", std.json.Value.Str { value: name })
+        ob.push("io.modelcontextprotocol/clientInfo", ci.finish())
+        let meta = ob.finish()
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ detect_call_host_live(meta, "").len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "decode_call_arguments_for_piggyback" {
+        let filler = std.text.repeat("j", size)
+        let params = "{\"name\":\"cave__bash_status\",\"arguments\":{\"jobId\":\"${filler}\"}}"
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters {
+            match decode_call_arguments_for_piggyback(params) {
+                .Some(args) => match args.get_view("jobId") {
+                    .Some(v) => sink = sink ^ v.len(),
+                    .None => sink = sink ^ 1u64,
+                },
+                .None => sink = sink ^ 2u64,
+            }
+        }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "apply_job_piggyback" {
+        let long_tool = "${std.text.repeat("a", size - 1u64)}cave__read"
+        let params = jb_params_with_named_tool(long_tool.clone())
+        let res = cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text("read-ok"))],
+            is_error: false,
+            meta: .Null,
+        }
+        let res_opt: Option<cave.types.ToolResult> = .Some(res.clone())
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters {
+            let out = apply_job_piggyback(res_opt, params, "")
+            match out {
+                .Some(r) => sink = sink ^ r.content.len(),
+                .None => sink = sink ^ 99u64,
+            }
+        }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "apply_job_piggyback_parts" {
+        let long_tool = "${std.text.repeat("a", size - 1u64)}cave__read"
+        let res = cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text("read-ok"))],
+            is_error: false,
+            meta: .Null,
+        }
+        let res_opt: Option<cave.types.ToolResult> = .Some(res.clone())
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters {
+            let out = apply_job_piggyback_parts(res_opt, long_tool, "bench-nopending", std.json.Value.Null, .None, "")
+            match out {
+                .Some(r) => sink = sink ^ r.content.len(),
+                .None => sink = sink ^ 99u64,
+            }
+        }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_id_from_tool_result" {
+        let id = std.text.repeat("j", size)
+        let res = cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text("jobId: ${id}"))],
+            is_error: false,
+            meta: .Null,
+        }
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ job_id_from_tool_result(res).len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "is_pending_in_memory_task_result" {
+        let w = cave.mcp.TaskWire {
+            task_id: "t", status: TASK_WORKING, created_at: "", last_updated_at: "",
+            job_id: std.text.repeat("j", size), has_ttl: false, ttl_ms: 0i64, poll_interval_ms: 0i64,
+            result_json: "", has_error: false, err_code: -32603i64, err_message: "",
+        }
+        let w_opt: Option<cave.mcp.TaskWire> = .Some(w.clone())
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { if is_pending_in_memory_task_result(w_opt) { sink = sink ^ 1u64 } else { sink = sink ^ 2u64 } }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_task_key_path" {
+        std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", std.text.repeat("d", size))
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ job_task_key_path(cave.storage.jobs_dir()).len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_task_mac" {
+        let key: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        let job_id = std.text.repeat("j", size)
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ job_task_mac(key, job_id, "s").len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "new_job_task_id" {
+        let job_id = std.text.repeat("j", size)
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters {
+            match new_job_task_id(jobs_dir, job_id, "s") {
+                .Some(v) => sink = sink ^ v.len(),
+                .None => sink = sink ^ 1u64,
+            }
+        }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_id_from_task_id" {
+        let job_id = "${std.text.repeat("j", size - 1u64)}x"
+        let tid = match new_job_task_id(jobs_dir, job_id, "s") {
+            .Some(v) => v,
+            .None => return jb_out(0u64, 0u64),
+        }
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters {
+            let got = job_id_from_task_id(jobs_dir, tid, "s")
+            if got.0 { sink = sink ^ got.1.len() } else { sink = sink ^ 1u64 }
+        }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_task_info" {
+        let job = cave.storage.JobRecord {
+            job_id: std.text.repeat("j", size), session_id: "s", started_at: 1i64,
+            ended_at: .Some(2i64), state: cave.storage.JobExited,
+        }
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ job_task_info(job).job_id.len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_record_task_wire" {
+        let task_id = std.text.repeat("t", size)
+        let job = cave.storage.JobRecord {
+            job_id: "bench-job", session_id: "s", started_at: 1000i64,
+            ended_at: .Some(2000i64), state: cave.storage.JobKilled,
+        }
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters {
+            let w = job_record_task_wire(task_id, job, 1700000000000000000i64, "")
+            sink = sink ^ w.task_id.len()
+        }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "parse_task_time" {
+        let value = "2023-11-14T22:13:20Z${std.text.repeat("x", size - 1u64)}"
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { let _pt = parse_task_time(value, 1700000000000000000i64)
+			sink = sink ^ 1u64 }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_status_result" {
+        let job = dp_value_to_job(dp_value_arg(a, "job"))
+        let ctx = cave.runtime.background_context()
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters {
+            let out: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+                std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(job_status_result(ctx, job)?)
+            } catch {
+                e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+            }
+            match out {
+                .Ok(r) => sink = sink ^ r.content.len(),
+                .Err(_) => sink = sink ^ 99u64,
+            }
+        }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "tasks_enabled" {
+        std.sys.Env.Test.set("CAVE_TOOLS_TASKS", std.text.repeat("x", size))
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { if tasks_enabled() { sink = sink ^ 1u64 } }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "task_after_ms" || op == "task_after" {
+        std.sys.Env.Test.set("CAVE_TOOLS_TASK_AFTER_MS", "${std.text.repeat("0", size - 1u64)}1")
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        if op == "task_after_ms" {
+            for _i in 0..iters { sink = sink ^ task_after_ms().to_u64() }
+        } else {
+            for _i in 0..iters { sink = sink ^ task_after().to_u64() }
+        }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "request_declares_tasks" {
+        let ext = std.json.object()
+        ext.push(TASKS_EXTENSION, std.json.Value.Str { value: std.text.repeat("x", size) })
+        let exts = std.json.object()
+        exts.push("extensions", ext.finish())
+        let meta = std.json.object()
+        meta.push("io.modelcontextprotocol/clientCapabilities", exts.finish())
+        let meta_v = meta.finish()
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { if request_declares_tasks(meta_v) { sink = sink ^ 1u64 } }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "request_declares_tasks_params" {
+        let params = "{\"_meta\":{\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"other\":\"${std.text.repeat("x", size)}\"}}}}"
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { if request_declares_tasks_params(params) { sink = sink ^ 1u64 } else { sink = sink ^ 2u64 } }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "is_task_eligible_tool" {
+        let name = std.text.repeat("n", size)
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { if is_task_eligible_tool(name) { sink = sink ^ 1u64 } else { sink = sink ^ 2u64 } }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "new_task_id" {
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ new_task_id().len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "unknown_task_message" {
+        let id = std.text.repeat("t", size)
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters { sink = sink ^ unknown_task_message(id).len() }
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "create_task" || op == "finish_task" || op == "prune_tasks" || op == "task_snapshot_for" || op == "cancel_task_for" {
+        let base = 1700000000000000000i64
+        let session = std.text.repeat("s", size)
+        if op == "prune_tasks" {
+            let count = if size / 64u64 == 0u64 { 1u64 } else { size / 64u64 }
+            let lock = dp_new_core_lock(jobs_dir.clone(), base)
+            let total = 0u64
+            for _i in 0..iters {
+                std.sync.Shared.with_mutex(lock) { mut s =>
+                    s.mem_tasks = Map.new<str, cave.mcp.MemTaskRecord>()
+                    for k in 0..count {
+                        let id = "cave-p-${k}"
+                        s.mem_tasks.insert(id.clone(), cave.mcp.MemTaskRecord {
+                            id: id.clone(), session_id: "s", status: TASK_COMPLETED,
+                            created_ns: 0i64, updated_ns: 0i64, result_json: "", has_error: false,
+                            err_code: -32603i64, err_message: "", cancel_key: "",
+                        })
+                    }
+                }
+                let t0 = std.perf.now_ns()
+                prune_tasks(lock, base)
+                total = total + jb_elapsed(t0, std.perf.now_ns())
+            }
+            cave.mcp.release_core_handle(move lock)
+            return jb_out(total, count)
+        }
+        let lock = dp_new_core_lock(jobs_dir.clone(), base)
+        if op == "create_task" {
+            let t0 = std.perf.now_ns()
+            let sink = 0u64
+            for _i in 0..iters {
+                let (id, w) = create_task(lock, session, "ck", base, "")
+                sink = sink ^ id.len() ^ w.status.len()
+            }
+            cave.mcp.release_core_handle(move lock)
+            return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+        }
+        if op == "finish_task" {
+            let (id, _) = create_task(lock, session, "ck", base, "")
+            let result = cave.types.ToolResult {
+                content: [cave.types.Content.Text(cave.types.text(std.text.repeat("r", size)))],
+                is_error: false,
+                meta: .Null,
+            }
+            let t0 = std.perf.now_ns()
+            for _i in 0..iters { finish_task(lock, id, base + 1000000i64, false, 0i64, "", result) }
+            cave.mcp.release_core_handle(move lock)
+            return jb_out(jb_elapsed(t0, std.perf.now_ns()), iters)
+        }
+        if op == "task_snapshot_for" {
+            let (id, _) = create_task(lock, session.clone(), "ck", base, "cave-bench-snap")
+            let t0 = std.perf.now_ns()
+            let sink = 0u64
+            for _i in 0..iters {
+                let snap = task_snapshot_for(lock, id, session, jobs_dir)
+                if snap.0 { sink = sink ^ 1u64 }
+            }
+            cave.mcp.release_core_handle(move lock)
+            return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+        }
+        // cancel_task_for
+        let (id, _) = create_task(lock, session.clone(), "ck", base, "cave-bench-cancel")
+        let t0 = std.perf.now_ns()
+        let sink = 0u64
+        for _i in 0..iters {
+            let got = cancel_task_for(lock, id, session, jobs_dir)
+            if got.0 { sink = sink ^ 1u64 }
+        }
+        cave.mcp.release_core_handle(move lock)
+        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
+    }
+    if op == "job_task_snapshot" {
+        let job_id = dp_arg_str(a, "job_id", "bench-job")
+        let session = std.text.repeat("s", size)
+        let tid = match new_job_task_id(jobs_dir.clone(), job_id.clone(), session.clone()) {
+            .Some(v) => v,
+            .None => return jb_out(0u64, 0u64),
+        }
+        let lock = dp_new_core_lock(jobs_dir.clone(), 1700000000000000000i64)
+        let total = 0u64
+        let sink = 0u64
+        for _i in 0..iters {
+            let t0 = std.perf.now_ns()
+            let snap = job_task_snapshot(lock, tid, session, jobs_dir)
+            total = total + jb_elapsed(t0, std.perf.now_ns())
+            if snap.0 { sink = sink ^ 1u64 }
+        }
+        cave.mcp.release_core_handle(move lock)
+        return jb_out(total, sink)
+    }
+    if op == "cancel_job_task" {
+        let job_id = dp_arg_str(a, "job_id", "bench-job")
+        let session = std.text.repeat("s", size)
+        let tid = match new_job_task_id(jobs_dir.clone(), job_id.clone(), session.clone()) {
+            .Some(v) => v,
+            .None => return jb_out(0u64, 0u64),
+        }
+        let total = 0u64
+        let sink = 0u64
+        for _i in 0..iters {
+            let t0 = std.perf.now_ns()
+            let got = cancel_job_task(jobs_dir, tid, session)
+            total = total + jb_elapsed(t0, std.perf.now_ns())
+            if got.0 { sink = sink ^ 1u64 }
+        }
+        return jb_out(total, sink)
+    }
+    if op == "dispatch_call_tool_for_request" {
+        let job_id = dp_arg_str(a, "job_id", "bench-job")
+        let params = "{\"name\":\"cave__bash_status\",\"arguments\":{\"jobId\":\"${job_id}\"},\"_meta\":{\"sessionID\":\"bench-sess\"}}"
+        std.sys.Env.Test.set("DELIVERY_PROBE_PIGGYBACK", "0")
+        let lock = jb_core_lock_with_tools(jobs_dir.clone(), 1700000000000000000i64)
+        let total = 0u64
+        let sink = 0u64
+        for _i in 0..iters {
+            let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+            let ch = std.sync.Channel.unbounded<cave.runtime.OutputItem>()
+            let out_snk = ch.sink()
+            let t0 = std.perf.now_ns()
+            let outcome = dispatch_call_tool_for_request(lock, params, "bench", flag, out_snk, false, delivery_tool_handler)
+            total = total + jb_elapsed(t0, std.perf.now_ns())
+            std.sync.Channel.release(move ch)
+            if outcome.is_err { sink = sink ^ 99u64 } else { sink = sink ^ outcome.result.content.len() }
+        }
+        cave.mcp.release_core_handle(move lock)
+        return jb_out(total, sink)
+    }
+    if op == "call_bash_start_as_task" {
+        let params = "{\"name\":\"cave__bash_start\",\"arguments\":{\"command\":\"true\",\"description\":\"bench\"},\"_meta\":{\"sessionID\":\"bench-sess\"}}"
+        std.sys.Env.Test.set("DELIVERY_PROBE_PIGGYBACK", "0")
+        let lock = jb_core_lock_with_tools(jobs_dir.clone(), 1700000000000000000i64)
+        let total = 0u64
+        let sink = 0u64
+        for _i in 0..iters {
+            let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+            let ch = std.sync.Channel.unbounded<cave.runtime.OutputItem>()
+            let out_snk = ch.sink()
+            let t0 = std.perf.now_ns()
+            let outcome = dispatch_call_tool_for_request(lock, params, "bench", flag, out_snk, false, delivery_tool_handler)
+            let wrapped = call_bash_start_as_task(lock, outcome, "bench-sess", jobs_dir)
+            total = total + jb_elapsed(t0, std.perf.now_ns())
+            std.sync.Channel.release(move ch)
+            if wrapped.is_task { sink = sink ^ wrapped.wire.status.len() } else { sink = sink ^ 1u64 }
+        }
+        cave.mcp.release_core_handle(move lock)
+        return jb_out(total, sink)
+    }
+    jb_out(0u64, 0u64)
+}

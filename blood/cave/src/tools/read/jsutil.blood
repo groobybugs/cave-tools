@@ -1,0 +1,188 @@
+namespace cave.tools.read
+
+// JavaScript value semantics used by read.ts.
+// Port of go/internal/tools/read/jsutil.go.
+
+pub fn arg(args: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = try {
+        .Some(args.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    found
+}
+
+pub fn arg_or_null(args: std.json.Value, key: str) -> std.json.Value {
+    arg(args, key) ?? std.json.Value.Null
+}
+
+pub fn json_number_f64(number: std.json.Number) -> f64 {
+    cave.jsval.json_number_f64(number)
+}
+
+pub fn is_decimal_literal(s: str) -> bool {
+    cave.jsval.is_decimal_literal(s)
+}
+
+// parse_radix_float accumulates 0x/0b/0o literals in float64, matching JS's
+// precision loss for oversized values.
+pub fn parse_radix_float(digits: str, radix: f64) -> f64 {
+    cave.jsval.parse_radix_float(digits, radix)
+}
+
+// string_to_number implements the StringNumericLiteral subset Number() accepts.
+pub fn string_to_number(value: str) -> f64 {
+    cave.jsval.string_to_number(value)
+}
+
+// js_string mirrors String(value) for the JSON value shapes a tool argument can
+// hold. A missing key or JSON null reads as nil in Go, hence "undefined" here.
+pub fn js_string(value: std.json.Value) -> str {
+    cave.jsval.js_string_undefined(value)
+}
+
+// js_number mirrors Number(value), including NaN for non-numeric strings.
+pub fn js_number(value: std.json.Value) -> f64 {
+    cave.jsval.js_number_undefined(value)
+}
+
+// is_falsy mirrors JS truthiness for `value || fallback`.
+pub fn is_falsy(value: std.json.Value) -> bool {
+    cave.jsval.js_is_falsy(value)
+}
+
+pub fn js_number_string(value: f64) -> str {
+    cave.jsval.js_number_to_string(value)
+}
+
+pub fn utf16_len(value: str) -> i64 {
+    cave.runtime.utf16_length(value)
+}
+
+// utf16_prefix returns the first n UTF-16 code units of value, like
+// value.slice(0, n). A surrogate pair that straddles the cut is dropped: a Go
+// string cannot hold the lone surrogate TS would produce there.
+pub fn utf16_prefix(value: str, n: i64) -> str {
+    let units: i64 = 0
+    let index: u64 = 0u64
+    let size = value.len()
+    while index < size {
+        let b0 = value.byte(index)
+        let step: u64 = if b0 < 0x80u8 {
+            1u64
+        } else if b0 < 0xe0u8 {
+            2u64
+        } else if b0 < 0xf0u8 {
+            3u64
+        } else {
+            4u64
+        }
+        let width: i64 = if step == 4u64 { 2 } else { 1 }
+        if units + width > n {
+            return value[0..index].clone()
+        }
+        units += width
+        if units == n {
+            return value[0..index + step].clone()
+        }
+        index += step
+    }
+    value.clone()
+}
+
+// js_integer is ToIntegerOrInfinity clamped to the int64 range.
+pub fn js_integer(value: f64) -> i64 {
+    if std.f64.is_nan(value) {
+        return 0
+    }
+    let t = std.f64.trunc(value)
+    if t >= 9223372036854775808.0 {
+        return 9223372036854775807
+    }
+    if t <= -9223372036854775808.0 {
+        return -9223372036854775808
+    }
+    t.to_i64()
+}
+
+// js_slice_bounds applies Array.prototype.slice index normalization for
+// slice(start, end).
+pub fn js_slice_bounds(start: f64, end: f64, length: i64) -> (i64, i64) {
+    let from = js_integer(start)
+    let to = js_integer(end)
+    let size = length
+    if from < 0 {
+        from += size
+        if from < 0 {
+            from = 0
+        }
+    } else if from > size {
+        from = size
+    }
+    if to < 0 {
+        to += size
+        if to < 0 {
+            to = 0
+        }
+    } else if to > size {
+        to = size
+    }
+    if to < from {
+        to = from
+    }
+    (from, to)
+}
+
+// go_float_to_int converts float64 to Go int (int64) on amd64/arm64 CVTTSD2SI
+// semantics: out-of-range or NaN produces MinInt64.
+pub fn go_float_to_int(value: f64) -> i64 {
+    if std.f64.is_nan(value) {
+        return -9223372036854775808
+    }
+    let t = std.f64.trunc(value)
+    if t >= 9223372036854775808.0 || t < -9223372036854775808.0 {
+        return -9223372036854775808
+    }
+    t.to_i64()
+}
+
+pub fn go_math_max(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        return std.f64.NAN
+    }
+    if a == 0.0 && b == 0.0 {
+        // Go math.Max(+0, -0) = +0; signbit distinguishes -0.
+        if std.f64.to_bits(a) == 0u64 {
+            return a
+        }
+        return b
+    }
+    if a > b { a } else { b }
+}
+
+pub fn go_math_min(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        return std.f64.NAN
+    }
+    if a == 0.0 && b == 0.0 {
+        if std.f64.to_bits(a) != 0u64 {
+            return a
+        }
+        return b
+    }
+    if a < b { a } else { b }
+}
+
+fn go_trim_space(cp: u32) -> bool {
+    cp == 0x85u32 || cave.jsre.is_space(cp)
+}
+
+// trim_space_is_empty reports strings.TrimSpace(s) == "" (Go unicode.IsSpace set).
+pub fn trim_space_is_empty(s: str) -> bool {
+    for c in s.chars() {
+        if !go_trim_space(c) {
+            return false
+        }
+    }
+    true
+}

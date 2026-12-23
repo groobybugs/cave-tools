@@ -1,0 +1,153 @@
+namespace cave.server
+
+// go/internal/server/index.go StartServer + startup housekeeping.
+
+pub shareable service Housekeeper {
+    fn run_once();
+}
+
+priv fn housekeeping_once() needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.Process,
+    cave.storage.StorageState,
+    cave.runtime.JobPids,
+} {
+    let _ = cave.compression.is_subagent_context(cave.runtime.background_context())
+    let _ = cave.compression.prune_dead_sessions()
+    let prune_res: std.Result<i64, bsqlite.Error> = try {
+        std.Result<i64, bsqlite.Error>.Ok(cave.runtime.prune_jobs(.None)?)
+    } catch {
+        e => std.Result<i64, bsqlite.Error>.Err(e),
+    }
+    let _ = prune_res
+    let _ = cave.compression.cleanup_archives(.None)
+}
+
+pub layer Housekeeper.Live: Housekeeper needs {
+    cave.server.DeliveryEnv,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.Process,
+    std.sys.Stdio,
+    cave.storage.StorageState,
+    cave.runtime.JobPids,
+} {
+    fn run_once() {
+        let env_map = cave.server.DeliveryEnv.snapshot()
+        provide { std.sys.Env.Fixed(env_map) } {
+            housekeeping_once()
+        }
+    }
+}
+
+pub layer Housekeeper.None: Housekeeper {
+    fn run_once() {}
+}
+
+pub fn start_server(version: str) -> u8 needs {
+    cave.runtime.Posix,
+    std.os.Libc,
+    std.sys.Poll,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    cave.mcp.JobTaskHost,
+    cave.mcp.ToolDispatch,
+    cave.server.CallMetrics,
+    cave.server.JobPiggybackTracker,
+    cave.server.StatsWriter,
+    cave.server.Housekeeper,
+    cave.statusline.EmitterState,
+    cave.runtime.CancelState,
+    cave.runtime.ProgressState,
+    cave.runtime.FileMutation,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.web.WebRx,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.storage.StorageState,
+    cave.mcp.PingResponder,
+    cave.daemon.DaemonClients,
+} {
+    let opts = cave.mcp.default_options()
+    let tools = cave.server.all_tools()
+    cave.mcp.serve_real(tools, version, opts)
+}
+
+pub service ServerLauncher {
+    fn start(version: str) -> u8;
+}
+
+pub layer ServerLauncher.None: ServerLauncher {
+    fn start(version: str) -> u8 {
+        let _ = version
+        1u8
+    }
+}
+
+pub layer ServerLauncher.Real: ServerLauncher needs {
+    cave.runtime.Posix,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Signals,
+    std.sys.Poll,
+    std.os.Libc,
+    std.tasks.Tasks,
+    cave.mcp.JobTaskHost,
+    cave.mcp.ToolDispatch,
+    cave.mcp.PingResponder,
+    cave.server.CallMetrics,
+    cave.server.JobPiggybackTracker,
+    cave.server.StatsWriter,
+    cave.server.Housekeeper,
+    cave.statusline.EmitterState,
+    cave.runtime.CancelState,
+    cave.runtime.ProgressState,
+    cave.runtime.FileMutation,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.web.WebRx,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.storage.StorageState,
+    cave.daemon.DaemonClients,
+} {
+    fn start(version: str) -> u8 {
+        cave.server.start_server(version)
+    }
+}

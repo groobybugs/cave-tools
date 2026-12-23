@@ -1,0 +1,99 @@
+namespace cave.tools
+
+priv fn rp_test_env(fuzzy_off: bool) -> std.Map<str, str> {
+    let m = std.Map<str, str>.new()
+    if fuzzy_off {
+        m.insert("CAVE_TOOLS_FUZZY_EDIT", "0")
+    }
+    m
+}
+
+test "replacers find replacement tiers" {
+    let env = rp_test_env(false)
+    let m1 = find_replacement(env, "hello world\n", "world", false)
+    assert m1.search == .Some("world") && m1.index == .Some(6) && m1.error == ""
+    let m2 = find_replacement(env, "a a a", "a", false)
+    assert m2.non_unique && m2.error == "non-unique"
+    let m2all = find_replacement(env, "a a a", "a", true)
+    assert m2all.search == .Some("a") && m2all.index == .Some(0)
+    let content = "say \u{201c}hello\u{201d} ok"
+    let m3 = find_replacement(env, content, "\"hello\"", false)
+    assert m3.search == .Some("\u{201c}hello\u{201d}") && m3.index == .Some(4)
+    let m4 = find_replacement(env, "foo   \n", "foo", false)
+    assert m4.search == .Some("foo") && m4.index == .Some(0)
+    assert find_replacement(env, "abc", "zzz", false).error.len() > 0
+    assert find_replacement(env, "abc", "", false).error == "not-found: old_string cannot be empty."
+}
+
+test "replacers compute edit result fuzzy and pure" {
+    let env = rp_test_env(false)
+    let off = rp_test_env(true)
+    let r = compute_edit_result(env, "hello world\n", "world", "there", false)
+    assert r.ok && !r.fuzzy && r.updated == "hello there\n"
+    let uni = compute_edit_result(env, "it’s a “test” — done\n", "it's a \"test\" - done", "it's a \"test\" - changed", false)
+    assert uni.ok && !uni.fuzzy && uni.updated.contains("changed")
+    let trail = compute_edit_result(env, "alpha   \nbeta\t\n", "alpha\nbeta", "alpha\nGAMMA", false)
+    assert trail.ok && !trail.fuzzy && trail.updated.contains("GAMMA")
+
+    let c1 = compute_edit_result(env, "    foo\n    bar\n", "foo\nbar", "x\ny", false)
+    assert c1.ok && c1.fuzzy && c1.updated == "x\ny\n"
+    let c2 = compute_edit_result(off, "    foo\n    bar\n", "foo\nbar", "x\ny", false)
+    assert !c2.ok && !c2.fuzzy && c2.error.contains("Could not find oldString")
+    assert find_replacement(off, "    foo\n    bar\n", "foo\nbar", false).error.contains("Could not find oldString")
+
+    let c4 = compute_edit_result(env, "  foo\n  bar\n  foo\n  bar\n", "foo\nbar", "x\ny", false)
+    assert !c4.ok && c4.non_unique && c4.fuzzy && !c4.error.contains("Could not find")
+    let c4dis = compute_edit_result(off, "  foo\n  bar\n  foo\n  bar\n", "foo\nbar", "x\ny", false)
+    assert !c4dis.ok && !c4dis.non_unique && c4dis.error.contains("Could not find oldString")
+    let c5a = compute_edit_result(env, "a a a", "a", "b", false)
+    assert !c5a.ok && c5a.non_unique && !c5a.fuzzy
+    let c5u = compute_edit_result(env, "foo\n", "foo   ", "foo", false)
+    assert !c5u.ok && c5u.error.contains("unchanged") && !c5u.fuzzy
+}
+
+test "replacers specific fuzzy replacer kinds" {
+    let env = rp_test_env(false)
+    // line trimmed
+    let lt = compute_edit_result(env, "function f() {\n\treturn 1;\n}\n", "  return 1;  ", "  return 2;", false)
+    assert lt.ok && lt.fuzzy && lt.updated == "function f() {\n  return 2;\n}\n"
+    // whitespace normalized
+    let ws = compute_edit_result(env, "const   x   =   1;\n", "const x = 1;", "const x = 2;", false)
+    assert ws.ok && ws.fuzzy && ws.updated == "const x = 2;\n"
+    // block anchor
+    let ba = compute_edit_result(env, "if (cond) {\n  doSomethingElse();\n}\n", "if (cond) {\n  doSomething();\n}", "if (cond) {\n  done();\n}", false)
+    assert ba.ok && ba.fuzzy && ba.updated == "if (cond) {\n  done();\n}\n"
+    // escape normalized
+    let esc = compute_edit_result(env, "line one\nline two\n", "line one\\nline two", "changed", false)
+    assert esc.ok && esc.fuzzy && esc.updated == "changed\n"
+    // indentation flexible (leading blank line prevents line-trimmed tier from matching only one line)
+    let ind = compute_edit_result(env, "a\n    if x:\n        y()\n    end\nb\n", "if x:\n    y()\n    end\n", "done", false)
+    assert ind.ok
+}
+
+test "levenshtein table from go tests" {
+    assert levenshtein("", "") == 0
+    assert levenshtein("abc", "abc") == 0
+    assert levenshtein("", "abc") == 3
+    assert levenshtein("abc", "") == 3
+    assert levenshtein("kitten", "sitting") == 3
+    assert levenshtein("doSomething();", "doSomethingElse();") == 4
+    // UTF-16 code units: emoji is 2 units
+    assert levenshtein("\u{1f600}", "") == 2
+    assert levenshtein("a\u{1f600}b", "ab") == 2
+}
+
+test "replacers defensive slice helpers" {
+    assert rp_js_slice("abcdef", -3, 5) == "de"
+    assert rp_js_slice("abcdef", -10, -20) == ""
+    assert rp_js_slice("abcdef", 10, 2) == ""
+    assert rp_js_slice("abcdef", 1, 99) == "bcdef"
+    assert rp_js_substring("abcdef", 5, 2) == "cde"
+    assert rp_js_substring("abcdef", -2, 99) == "abcdef"
+    assert levenshtein("", "abc") == 3
+    assert levenshtein("\u{1f600}\u{1f600}", "") == 4
+    assert cave.jsre.split_ws(" a").len() == 2 && cave.jsre.split_ws(" a")[0] == ""
+    assert cave.jsre.split_ws("").len() == 1 && cave.jsre.split_ws("")[0] == ""
+    assert cave.jsre.split_ws("a\u{85}b").len() == 1
+    assert cave.jsre.trim("  x  ") == "x" && cave.jsre.trim("   ").is_empty() && cave.jsre.trim("").is_empty()
+    assert cave.jsre.trim_end("x \t\u{feff}") == "x"
+}

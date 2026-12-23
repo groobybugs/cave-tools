@@ -1,0 +1,133 @@
+namespace cave.web
+
+// Cached compiled regexes for the web lane. Go keeps these in package-level
+// vars; Blood has no mutable globals, so they live in a shareable service and
+// are compiled on first use.
+
+pub const RX_SCHEME: str = "scheme"
+pub const RX_NBSP_ENTITY: str = "nbsp_entity"
+pub const RX_AMP_ENTITY: str = "amp_entity"
+pub const RX_LT_ENTITY: str = "lt_entity"
+pub const RX_GT_ENTITY: str = "gt_entity"
+pub const RX_QUOT_ENTITY: str = "quot_entity"
+pub const RX_APOS39_ENTITY: str = "apos39_entity"
+pub const RX_APOS_ENTITY: str = "apos_entity"
+pub const RX_DECIMAL_ENTITY: str = "decimal_entity"
+pub const RX_HEX_ENTITY: str = "hex_entity"
+pub const RX_ATTRS: str = "attrs"
+pub const RX_TRAILING_SPACE_BEFORE_N: str = "trailing_space_before_n"
+pub const RX_THREE_NEWLINES: str = "three_newlines"
+pub const RX_TWO_SPACE_RUNS: str = "two_space_runs"
+pub const RX_DECIMAL_NUMBER: str = "decimal_number"
+pub const RX_HEX_NUMBER: str = "hex_number"
+pub const RX_OCTAL_NUMBER: str = "octal_number"
+pub const RX_BINARY_NUMBER: str = "binary_number"
+
+pub struct RegexState {
+    pub cache: Map<str, cave.jsre.Regexp> = Map.new<str, cave.jsre.Regexp>(),
+}
+
+pub shareable service WebRx default WebRx.Live {
+    fn rx(key: str) -> cave.jsre.Regexp
+}
+
+priv fn web_rx_compile(key: str) -> cave.jsre.Regexp {
+    if key == RX_SCHEME {
+        return cave.jsre.must_compile("^https?://", "i")
+    }
+    if key == RX_NBSP_ENTITY {
+        return cave.jsre.must_compile("&nbsp;", "gi")
+    }
+    if key == RX_AMP_ENTITY {
+        return cave.jsre.must_compile("&amp;", "gi")
+    }
+    if key == RX_LT_ENTITY {
+        return cave.jsre.must_compile("&lt;", "gi")
+    }
+    if key == RX_GT_ENTITY {
+        return cave.jsre.must_compile("&gt;", "gi")
+    }
+    if key == RX_QUOT_ENTITY {
+        return cave.jsre.must_compile("&quot;", "gi")
+    }
+    if key == RX_APOS39_ENTITY {
+        return cave.jsre.must_compile("&#39;", "gi")
+    }
+    if key == RX_APOS_ENTITY {
+        return cave.jsre.must_compile("&apos;", "gi")
+    }
+    if key == RX_DECIMAL_ENTITY {
+        return cave.jsre.must_compile("&#(\\d+);", "g")
+    }
+    if key == RX_HEX_ENTITY {
+        return cave.jsre.must_compile("&#x([0-9a-f]+);", "gi")
+    }
+    if key == RX_ATTRS {
+        return cave.jsre.must_compile(
+            "([a-zA-Z_:][a-zA-Z0-9_:.-]*)\\s*(?:=\\s*\"([^\"]*)\"|\\s*=\\s*'([^']*)'|\\s*=\\s*([^\\s>]+))?",
+            "g",
+        )
+    }
+    if key == RX_TRAILING_SPACE_BEFORE_N {
+        return cave.jsre.must_compile("[ \\t]+\\n", "g")
+    }
+    if key == RX_THREE_NEWLINES {
+        return cave.jsre.must_compile("\\n{3,}", "g")
+    }
+    if key == RX_TWO_SPACE_RUNS {
+        return cave.jsre.must_compile("[ \\t]{2,}", "g")
+    }
+    if key == RX_DECIMAL_NUMBER {
+        return cave.jsre.must_compile("^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?$", "")
+    }
+    if key == RX_HEX_NUMBER {
+        return cave.jsre.must_compile("^0[xX][0-9a-fA-F]+$", "")
+    }
+    if key == RX_OCTAL_NUMBER {
+        return cave.jsre.must_compile("^0[oO][0-7]+$", "")
+    }
+    if key == RX_BINARY_NUMBER {
+        return cave.jsre.must_compile("^0[bB][01]+$", "")
+    }
+    cave.jsre.must_compile("(?:)", "")
+}
+
+priv fn web_rx(cell: view std.sync.Shared<std.sync.Mutex<RegexState>>, key: str) -> cave.jsre.Regexp {
+    std.sync.Shared.with_mutex<RegexState, cave.jsre.Regexp>(cell, |mut state: RegexState| {
+        match state.cache.lookup(key.clone()) {
+            .Some(re) => re,
+            .None => {
+                let re = web_rx_compile(key)
+                state.cache.insert(key.clone(), re.clone())
+                re
+            },
+        }
+    })
+}
+
+pub layer WebRx.Live: WebRx {
+    let cell: std.sync.Shared<std.sync.Mutex<RegexState>> = std.sync.Shared.new_mutex<RegexState>(RegexState {})
+    fn rx(key: str) -> cave.jsre.Regexp {
+        web_rx(cell, key)
+    }
+}
+
+test "web regex cache compiles once and matches" {
+    provide { WebRx.Live } {
+        let scheme = WebRx.rx(RX_SCHEME)
+        assert scheme.is_match("http://x")
+        assert scheme.is_match("HTTPS://x")
+        assert !scheme.is_match("ftp://x")
+        let again = WebRx.rx(RX_SCHEME)
+        assert !again.is_match("ftp://x")
+        let attrs = WebRx.rx(RX_ATTRS)
+        let matches = attrs.find_all_string_submatch("href=\"/x\" id='y'", -1)
+        assert matches.len() == 2u64
+        assert matches[0][1] == "href"
+        assert matches[0][2] == "/x"
+        assert matches[1][1] == "id"
+        assert matches[1][3] == "y"
+        let three = WebRx.rx(RX_THREE_NEWLINES)
+        assert three.replace_all("a\n\n\n\nb", "\n\n") == "a\n\nb"
+    }
+}

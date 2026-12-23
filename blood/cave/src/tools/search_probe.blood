@@ -1,0 +1,426 @@
+namespace cave.tools.search_probe
+
+// JSON-lines probe dispatcher for go/parityblood/search. Not library API.
+// Input line: {"fn": "...", "args": {...}} -> {"ok":true,"result":...} or
+// {"ok":false,"error":"..."}.
+
+priv fn sp_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn sp_json_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn sp_json_u64(v: u64) -> str {
+    std.text.show(v)
+}
+
+priv fn sp_ok(value_json: str) -> str {
+    std.text.concat("{\"ok\":true,\"result\":", std.text.concat(value_json, "}"))
+}
+
+priv fn sp_err(message: str) -> str {
+    std.text.concat("{\"ok\":false,\"error\":", std.text.concat(sp_json_str(message), "}"))
+}
+
+priv fn sp_arg(root: std.json.Value, key: str) -> std.json.Value {
+    let found: Option<std.json.Value> = try {
+        .Some(root.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match found {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn sp_arg_str(root: std.json.Value, key: str) -> str {
+    match sp_arg(root, key) {
+        .Str { value: text } => text,
+        _ => "",
+    }
+}
+
+priv fn sp_arg_bool(root: std.json.Value, key: str) -> bool {
+    match sp_arg(root, key) {
+        .Bool { value: b } => b,
+        _ => false,
+    }
+}
+
+priv fn sp_arg_f64(root: std.json.Value, key: str) -> f64 {
+    match sp_arg(root, key) {
+        .Number { value } => cave.tools.grep.json_number_f64(value),
+        _ => 0.0,
+    }
+}
+
+priv fn sp_field_str(root: std.json.Value, key: str) -> str {
+    let found: Option<std.json.Value> = try {
+        .Some(root.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match found {
+        .Some(value) => match value {
+            .Str { value: text } => text,
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn sp_map(root: std.json.Value, key: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let found: Option<std.json.Value> = try {
+        .Some(root.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match found {
+        .Some(value) => match value {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let k = keys[i].clone()
+                    let v = match values[i].clone() {
+                        .Str { value: text } => text,
+                        _ => "",
+                    }
+                    out.insert(k, v)
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn sp_ctx(root: std.json.Value) -> cave.runtime.CallContext {
+    let c = cave.runtime.CallContext {}
+    let ctx_val = sp_arg(root, "ctx")
+    let is_obj = match ctx_val {
+        .Object { .. } => true,
+        _ => false,
+    }
+    if is_obj {
+        c.cwd = sp_field_str(ctx_val, "cwd")
+        c.env = sp_map(ctx_val, "env")
+        c.session_id = sp_field_str(ctx_val, "session_id")
+        c.client_id = sp_field_str(ctx_val, "client_id")
+        c.cancelled = sp_arg_bool(ctx_val, "cancelled")
+        c.kill_on_cancel = sp_arg_bool(ctx_val, "kill_on_cancel")
+        c.has_call = true
+    }
+    c
+}
+
+priv fn sp_matches(root: std.json.Value, key: str) -> Vec<cave.runtime.GrepMatch> {
+    let out = Vec.new<cave.runtime.GrepMatch>()
+    let value = sp_arg(root, key)
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                let is_obj = match item {
+                    .Object { .. } => true,
+                    _ => false,
+                }
+                if !is_obj {
+                    continue()
+                }
+                let path = sp_field_str(item, "path")
+                let text = sp_field_str(item, "text")
+                let line = match sp_arg(item, "line") {
+                    .Number { value } => cave.tools.grep.json_number_f64(value),
+                    _ => 0.0,
+                }
+                out.push(cave.runtime.GrepMatch { path, line: line.to_i64(), text })
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn sp_tool_definition(tool: str) -> cave.types.ToolDefinition {
+    if tool == "grep" {
+        return cave.tools.grep.definition()
+    }
+    if tool == "find" {
+        return cave.tools.find.definition()
+    }
+    cave.tools.ls.definition()
+}
+
+priv fn sp_definition_json(tool: str) -> str {
+    let d = sp_tool_definition(tool)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"name\":")
+    std.json.push_str(mut b, d.name)
+    b.push_str(",\"description\":")
+    std.json.push_str(mut b, d.description)
+    b.push_str(",\"annotations\":")
+    std.json.push_str(mut b, d.annotations)
+    b.push_str(",\"input_schema\":")
+    std.json.push_str(mut b, d.input_schema)
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn sp_tool_result_json(r: cave.types.ToolResult) -> str {
+    cave.types.encode_tool_result_opts(r, false)
+}
+
+priv fn sp_time_handle(root: std.json.Value) -> str needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State } fails { cave.runtime.RuntimeError } {
+    let raw_iterations = sp_arg(root, "iterations")
+    let iterations = match raw_iterations {
+        .Number { value } => cave.tools.grep.json_number_f64(value),
+        _ => 1.0,
+    }
+    let count = if iterations < 1.0 { 1u64 } else { iterations.to_u64() }
+    let timer = std.time.Timer.start()
+    for _ in 0..count {
+        let _ = sp_handle(root)?
+    }
+    sp_ok(std.text.show(timer.elapsed_ns()))
+}
+
+priv fn sp_handle(root: std.json.Value) -> str needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State } fails { cave.runtime.RuntimeError } {
+    let tool = sp_arg_str(root, "tool")
+    let ctx = sp_ctx(root)
+    let args = sp_arg(root, "args")
+    let result = if tool == "grep" {
+        cave.tools.grep.handle(ctx, args)?
+    } else if tool == "find" {
+        cave.tools.find.handle(ctx, args)?
+    } else if tool == "ls" {
+        cave.tools.ls.handle(ctx, args)?
+    } else {
+        return sp_err("unknown tool: ${tool}")
+    }
+    sp_ok(sp_tool_result_json(result))
+}
+
+priv fn sp_f64_json(value: f64) -> str {
+    if std.f64.is_nan(value) {
+        return sp_json_str("NaN")
+    }
+    if std.f64.is_infinite(value) {
+        if value > 0.0 {
+            return sp_json_str("Infinity")
+        }
+        return sp_json_str("-Infinity")
+    }
+    std.json.encode(value)
+}
+
+priv fn sp_option_f64_json(value: Option<f64>) -> str {
+    match value {
+        .Some(number) => sp_f64_json(number),
+        .None => sp_json_str("None"),
+    }
+}
+
+priv fn sp_pure(root: std.json.Value, fn_name: str) -> str needs { std.sys.Fs, std.sys.Env, cave.compression.State } {
+    let value = sp_arg(root, "value")
+    if fn_name == "js_string" {
+        return sp_ok(sp_json_str(cave.tools.grep.js_string(value)))
+    }
+    if fn_name == "js_number" {
+        return sp_ok(sp_f64_json(cave.tools.grep.js_number(value)))
+    }
+    if fn_name == "js_truthy" {
+        return sp_ok(sp_json_bool(cave.tools.grep.js_truthy(value)))
+    }
+    if fn_name == "number_value" {
+        return sp_ok(sp_option_f64_json(cave.tools.grep.number_value(value)))
+    }
+    if fn_name == "is_true" {
+        return sp_ok(sp_json_bool(cave.tools.grep.is_true(value)))
+    }
+    if fn_name == "is_false" {
+        return sp_ok(sp_json_bool(cave.tools.grep.is_false(value)))
+    }
+    if fn_name == "string_to_number" {
+        return sp_ok(sp_f64_json(cave.tools.grep.string_to_number(sp_arg_str(root, "text"))))
+    }
+    if fn_name == "js_max1" {
+        return sp_ok(sp_f64_json(cave.tools.grep.js_max1(sp_arg_f64(root, "value"))))
+    }
+    if fn_name == "js_number_string" {
+        return sp_ok(sp_json_str(cave.runtime.js_number_string(sp_arg_f64(root, "value"))))
+    }
+    if fn_name == "js_arg_string" {
+        let target = sp_arg(root, "object")
+        return sp_ok(sp_json_str(cave.tools.grep.js_arg_string(target, sp_arg_str(root, "key"))))
+    }
+    if fn_name == "path_base" {
+        return sp_ok(sp_json_str(cave.tools.grep.path_base(sp_arg_str(root, "path"))))
+    }
+    if fn_name == "path_dir" {
+        return sp_ok(sp_json_str(cave.tools.grep.path_dir(sp_arg_str(root, "path"))))
+    }
+    if fn_name == "relative_path" {
+        return sp_ok(sp_json_str(cave.tools.grep.relative_path(sp_arg_str(root, "from"), sp_arg_str(root, "to"))))
+    }
+    if fn_name == "format_matches" {
+        let (output, full) = cave.tools.grep.format_matches(
+            sp_matches(root, "matches"),
+            sp_arg_str(root, "cwd"),
+            sp_arg_str(root, "search_path"),
+            sp_arg_f64(root, "context_value"),
+            sp_arg_bool(root, "truncated"),
+            sp_arg_f64(root, "effective_limit"),
+        )
+        let b = std.bytes.Bytes.new()
+        b.push_byte(91u8)
+        std.json.push_str(mut b, output)
+        b.push_byte(44u8)
+        std.json.push_str(mut b, full)
+        b.push_byte(93u8)
+        return sp_ok(std.text.from_utf8_lossy(b.view_of()))
+    }
+    if fn_name == "sort_entries" {
+        let entries = Vec.new<cave.tools.ls.Entry>()
+        let value2 = sp_arg(root, "entries")
+        match value2 {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items[i].clone()
+                    let name = sp_field_str(item, "name")
+                    let is_dir = sp_arg_bool(item, "is_directory")
+                    entries.push(cave.tools.ls.Entry { name, is_directory: is_dir, order: i })
+                }
+            },
+            _ => (),
+        }
+        cave.tools.ls.sort_entries(mut entries)
+        let b = std.bytes.Bytes.new()
+        b.push_byte(91u8)
+        for i in 0..entries.len() {
+            if i > 0u64 {
+                b.push_byte(44u8)
+            }
+            b.push_str("{\"name\":")
+            std.json.push_str(mut b, entries[i].name)
+            b.push_str(",\"is_directory\":")
+            b.push_str(sp_json_bool(entries[i].is_directory))
+            b.push_byte(125u8)
+        }
+        b.push_byte(93u8)
+        return sp_ok(std.text.from_utf8_lossy(b.view_of()))
+    }
+    if fn_name == "parse_path_lines" {
+        let lines = cave.runtime.parse_path_lines(sp_arg_str(root, "stdout"), sp_arg_f64(root, "limit"))
+        let b = std.bytes.Bytes.new()
+        b.push_byte(91u8)
+        for i in 0..lines.len() {
+            if i > 0u64 {
+                b.push_byte(44u8)
+            }
+            std.json.push_str(mut b, lines[i])
+        }
+        b.push_byte(93u8)
+        return sp_ok(std.text.from_utf8_lossy(b.view_of()))
+    }
+    sp_err("unknown fn: ${fn_name}")
+}
+
+priv fn sp_dispatch(root: std.json.Value) -> str needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State, cave.compression.Snapshots } fails { cave.runtime.RuntimeError } {
+    let fn_name = sp_arg_str(root, "fn")
+    if fn_name == "definition" {
+        return sp_ok(sp_definition_json(sp_arg_str(root, "tool")))
+    }
+    if fn_name == "handle" {
+        return sp_handle(root)?
+    }
+    if fn_name == "time_handle" {
+        return sp_time_handle(root)?
+    }
+    if fn_name == "reset_state" {
+        cave.compression.reset_stats_state(sp_ctx(root))
+        return sp_ok("null")
+    }
+    if fn_name == "state" {
+        return sp_ok(cave.compression.stats_state_json(sp_ctx(root)))
+    }
+    if fn_name == "save_pending_stats" {
+        cave.compression.save_pending_stats()
+        return sp_ok("null")
+    }
+    if fn_name == "persisted_stats" {
+        cave.compression.save_pending_stats()
+        return sp_ok(cave.compression.local_persisted_stats_json())
+    }
+    if fn_name == "archive_entries" {
+        return sp_ok(cave.compression.archive_entries_json())
+    }
+    sp_pure(root, fn_name)
+}
+
+priv fn sp_handle_line(line: [u8]) -> str needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State, cave.compression.Snapshots } {
+    let root: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse_bytes(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let parsed = match root {
+        .Some(value) => value,
+        .None => return "{\"ok\":false,\"error\":\"invalid request json\"}",
+    }
+    let outcome: Result<str, cave.runtime.RuntimeError> = try {
+        .Ok(sp_dispatch(parsed)?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Ok(text) => text,
+        .Err(e) => sp_err(e.message),
+    }
+}
+
+pub fn search_probe_main() -> u8 needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State, cave.compression.Snapshots } {
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let read_more = true
+    while read_more {
+        chunk.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if line.len() > 0 {
+                let out = sp_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_str(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+            }
+            read_more = false
+            break
+        }
+        let cb: [u8] = chunk.view_of()
+        let at: u64 = 0
+        while at < cb.len() {
+            let nl = std.bytes.find_byte(cb, at, cb.len(), 10u8)
+            line.push_bytes(cb[at..nl])
+            if nl < cb.len() {
+                let out = sp_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_str(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+                line.clear()
+            }
+            at = if nl < cb.len() { nl + 1u64 } else { cb.len() }
+        }
+    }
+    0u8
+}

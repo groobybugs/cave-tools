@@ -1,0 +1,55 @@
+namespace cave.cli
+
+// Port of go/internal/cli/cli_raw.go: raw shell passthrough shared by
+// `cave-tools raw`, CAVE_RAW=1 and the Windows cmd.exe branch.
+
+// run_raw runs command untouched: no rtk rewrite, no compression, inherited
+// stdio, shell-style exit status (128+n on signal).
+pub fn run_raw(ctx: cave.runtime.CallContext, command: str, workdir: Option<str>) -> i64 needs { std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.FsSys, cave.tools.bash.BashRegex } {
+    let call = derive_local_context(ctx, "cli-raw")
+    let shell = cave.tools.bash.cli_shell(call)
+    let cmd = std.sys.command(shell)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    match workdir {
+        .Some(dir) => cmd.cwd = dir.clone(),
+        .None => (),
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = try {
+        std.Result<std.sys.IoChild, std.sys.IoError>.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => std.Result<std.sys.IoChild, std.sys.IoError>.Err(e),
+    }
+    match child {
+        .Ok(c) => {
+            let exit = try {
+                std.Result<std.sys.Exit, std.sys.IoError>.Ok(c.close_exit()?)
+            } catch {
+                e => std.Result<std.sys.Exit, std.sys.IoError>.Err(e),
+            }
+            match exit {
+                .Ok(status) => raw_exit_code(status),
+                .Err(_) => 1i64,
+            }
+        },
+        .Err(e) => {
+            let message = node_spawn_message(shell, e)
+            let written = try {
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str("cave-tools raw: ${message}\n"))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = written
+            127i64
+        },
+    }
+}

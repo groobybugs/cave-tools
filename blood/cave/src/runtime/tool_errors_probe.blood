@@ -1,0 +1,896 @@
+namespace cave.runtime
+
+// JSON-lines probe dispatcher for go/parityblood/errors. Not library API.
+// Input line: {"fn": "...", "args": {...}} -> one output line {"ok":true,"result":...} or {"ok":false,"error":"..."}.
+
+priv fn ep_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ep_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn ep_opt_i64_json(v: Option<i64>) -> str {
+    match v {
+        .Some(n) => "${n}",
+        .None => "null",
+    }
+}
+
+priv fn ep_opt_str_json(v: Option<str>) -> str {
+    match v {
+        .Some(s) => ep_json_str(s),
+        .None => "null",
+    }
+}
+
+priv fn ep_str_array_json(items: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(items.len() * 8u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0..items.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        std.json.push_str(mut b, items[i])
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ep_str_map_json(m: Map<str, str>) -> str {
+    let keys = m.keys()
+    keys.sort()
+    let b = std.bytes.Bytes.with_capacity(keys.len() * 16u64 + 2u64)
+    b.push_byte(123u8)
+    for i in 0..keys.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        std.json.push_str(mut b, keys[i])
+        b.push_byte(58u8)
+        std.json.push_str(mut b, m.get_cloned_str(keys[i]) ?? "")
+    }
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ep_i64_map_json(m: Map<str, i64>, order: Vec<str>) -> str {
+    let keys = if order.len() > 0u64 { order } else { m.keys() }
+    let b = std.bytes.Bytes.with_capacity(keys.len() * 16u64 + 2u64)
+    b.push_byte(123u8)
+    for i in 0..keys.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        std.json.push_str(mut b, keys[i])
+        b.push_byte(58u8)
+        b.push_str("${m.get_cloned(keys[i]) ?? 0i64}")
+    }
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ep_summary_json(s: ArgSummary) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"keys\":")
+    b.push_str(ep_str_array_json(s.keys.view_of()))
+    b.push_str(",\"types\":")
+    b.push_str(ep_str_map_json(s.types))
+    b.push_str(",\"count\":")
+    b.push_str("${s.count}")
+    b.push_str(",\"unknownCount\":")
+    b.push_str("${s.unknown_count}")
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ep_record_json(r: ToolErrorRecord) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"id\":")
+    b.push_str(ep_json_str(r.id))
+    b.push_str(",\"createdAt\":")
+    b.push_str("${r.created_at}")
+    b.push_str(",\"tool\":")
+    b.push_str(ep_json_str(r.tool))
+    b.push_str(",\"outcome\":")
+    b.push_str(ep_json_str(r.outcome))
+    b.push_str(",\"reasonCode\":")
+    b.push_str(ep_json_str(r.reason_code))
+    b.push_str(",\"elapsedMs\":")
+    b.push_str("${r.elapsed_ms}")
+    b.push_str(",\"mode\":")
+    b.push_str(ep_json_str(r.mode))
+    b.push_str(",\"operation\":")
+    b.push_str(ep_opt_str_json(r.operation))
+    b.push_str(",\"batchIndex\":")
+    b.push_str(ep_opt_i64_json(r.batch_index))
+    b.push_str(",\"agent\":")
+    b.push_str(ep_json_str(r.agent))
+    b.push_str(",\"sessionHash\":")
+    b.push_str(ep_json_str(r.session_hash))
+    b.push_str(",\"fileHash\":")
+    b.push_str(ep_opt_str_json(r.file_hash))
+    b.push_str(",\"argKeys\":")
+    b.push_str(ep_str_array_json(r.arg_keys.view_of()))
+    b.push_str(",\"argTypes\":")
+    b.push_str(ep_str_map_json(r.arg_types))
+    b.push_str(",\"argCount\":")
+    b.push_str("${r.arg_count}")
+    b.push_str(",\"unknownArgCount\":")
+    b.push_str("${r.unknown_arg_count}")
+    b.push_str(",\"errorKind\":")
+    b.push_str(ep_opt_str_json(r.error_kind))
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ep_records_json(rows: Vec<ToolErrorRecord>) -> str {
+    let b = std.bytes.Bytes.with_capacity(rows.len() * 512u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0..rows.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_str(ep_record_json(rows[i]))
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ep_counts_json(c: ToolErrorCounts) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"total\":")
+    b.push_str("${c.total}")
+    b.push_str(",\"byCode\":")
+    b.push_str(ep_i64_map_json(c.by_code, c.by_code_order))
+    b.push_str(",\"byTool\":")
+    b.push_str(ep_i64_map_json(c.by_tool, c.by_tool_order))
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ep_arg_value(args: view std.json.Value, key: str) -> std.json.Value {
+    match args.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn ep_arg_str(args: view std.json.Value, key: str) -> str {
+    match args.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn ep_arg_bool(args: view std.json.Value, key: str, fallback: bool) -> bool {
+    match args.get_view(key) {
+        .Some(v) => v.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn ep_arg_opt_i64(args: view std.json.Value, key: str) -> Option<i64> {
+    match args.get_view(key) {
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                .Some(v.as_i64() ?? 0i64)
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn ep_arg_opt_str(args: view std.json.Value, key: str) -> Option<str> {
+    match args.get_view(key) {
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                .Some(v.as_str() ?? "")
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn ep_arg_str_list(args: view std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match args.get_view(key) {
+        .Some(v) => match v {
+            std.json.Value.List { items } => {
+                for i in 0..items.len() {
+                    out.push(items[i].as_str() ?? "")
+                }
+            }
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn ep_arg_str_map(args: view std.json.Value, key: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    match args.get_view(key) {
+        .Some(v) => match v {
+            std.json.Value.Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    out.insert(keys[i].clone(), values[i].as_str() ?? "")
+                }
+            }
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn ep_hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return b.to_i32() - 48 }
+    if b >= 97u8 && b <= 102u8 { return b.to_i32() - 87 }
+    if b >= 65u8 && b <= 70u8 { return b.to_i32() - 55 }
+    -1
+}
+
+priv fn ep_from_hex(raw: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let b: [u8] = raw
+    let i: u64 = 0u64
+    while i + 1u64 < b.len() {
+        let hi = ep_hex_val(b[i])
+        let lo = ep_hex_val(b[i + 1u64])
+        if hi < 0 || lo < 0 { break }
+        out.push(((hi * 16) + lo).to_u8())
+        i += 2u64
+    }
+    out
+}
+
+priv fn ep_arg_ctx(args: view std.json.Value, key: str) -> CallContext {
+    let ctx = CallContext {}
+    match args.get_view(key) {
+        .Some(n) => {
+            match n {
+                std.json.Value.Object { .. } => {
+                    match n.get_view("session_id") { .Some(x) => ctx.session_id = x.as_str() ?? "", .None => () }
+                    match n.get_view("cwd") { .Some(x) => ctx.cwd = x.as_str() ?? "", .None => () }
+                    match n.get_view("client_id") { .Some(x) => ctx.client_id = x.as_str() ?? "", .None => () }
+                    if n.get_view("env") is .Some(_) {
+                        ctx.env = ep_arg_str_map(n, "env")
+                    }
+                    match n.get_view("has_call") { .Some(x) => ctx.has_call = x.as_bool() ?? true, .None => () }
+                }
+                _ => (),
+            }
+        }
+        .None => (),
+    }
+    ctx
+}
+
+priv fn ep_observe(args: view std.json.Value) needs { ToolErrorsState, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    let ctx = ep_arg_ctx(args, "ctx")
+    let tool = ep_arg_str(args, "tool")
+    let arg_val = ep_arg_value(args, "args")
+    let schema_props = ep_arg_str_list(args, "schema_props")
+    let session_id = ep_arg_str(args, "session_id")
+    let started_at = match ep_arg_opt_i64(args, "started_at") {
+        .Some(v) => v,
+        .None => std.time.wall_ns() / 1000000i64,
+    }
+    let env = ep_arg_str_map(args, "env")
+    let batch_index = ep_arg_opt_i64(args, "batch_index")
+    let result = ep_arg_value(args, "result")
+    let thrown: Option<ThrownError> = match args.get_view("thrown") {
+        .Some(v) => {
+            if v.is_null() {
+                std.Option<ThrownError>.None
+            } else {
+                let name = match v.get_view("name") { .Some(x) => x.as_str() ?? "", .None => "" }
+                let message = match v.get_view("message") { .Some(x) => x.as_str() ?? "", .None => "" }
+                std.Option<ThrownError>.Some(ThrownError { name, message })
+            }
+        }
+        .None => std.Option<ThrownError>.None,
+    }
+    observe_tool_call(ctx, ObserveToolCallOptions {
+        tool,
+        args: arg_val,
+        schema_props,
+        session_id,
+        started_at,
+        env,
+        batch_index,
+        result,
+        thrown,
+    })
+}
+
+priv fn ep_make_result(text: str, is_error: bool) -> std.json.Value {
+    let block_keys: buf<str> = std.buf.new<str>()
+    block_keys.push("type")
+    block_keys.push("text")
+    let block_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    block_vals.push(std.json.Value.Str { value: "text" })
+    block_vals.push(std.json.Value.Str { value: text.clone() })
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(std.json.Value.Object { keys: block_keys, values: block_vals })
+    let keys: buf<str> = std.buf.new<str>()
+    keys.push("content")
+    keys.push("isError")
+    let vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    vals.push(std.json.Value.List { items })
+    vals.push(std.json.Value.Bool { value: is_error })
+    std.json.Value.Object { keys, values: vals }
+}
+
+priv fn ep_make_object(key: str, value: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    keys.push(key.clone())
+    let vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    vals.push(value.clone())
+    std.json.Value.Object { keys, values: vals }
+}
+
+priv fn ep_bench_eval(
+    op: str,
+    text: str,
+    str_val: std.json.Value,
+    args_val: std.json.Value,
+    result_val: std.json.Value,
+    lines: [str],
+    log_path: str,
+) -> u64 needs { ToolErrorsState, Posix, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if op == "set_known_tool_names" {
+        set_known_tool_names([text.clone()])
+        return 1u64
+    }
+    if op == "sanitize_tool_name" {
+        return sanitize_tool_name(str_val).len()
+    }
+    if op == "sanitize_mode" {
+        return sanitize_mode(str_val).len()
+    }
+    if op == "is_tool_error_logging_enabled" {
+        let env = Map.new<str, str>()
+        env.insert("CAVE_TOOLS_ERROR_LOG", text.clone())
+        return if is_tool_error_logging_enabled(env) { 1u64 } else { 0u64 }
+    }
+    if op == "parse_batch_index" {
+        return match parse_batch_index(text) {
+            .Some(v) => v.to_u64(),
+            .None => 0u64,
+        }
+    }
+    if op == "classify_soft_reason_code" {
+        return classify_soft_reason_code("cave__edit", text).len()
+    }
+    if op == "normalize_thrown_kind" {
+        return normalize_thrown_kind(str_val).len()
+    }
+    if op == "classify_thrown_reason_code" {
+        return classify_thrown_reason_code("cave__edit", "Error", text).len()
+    }
+    if op == "summarize_args" {
+        let summary = summarize_args(args_val, lines)
+        return summary.count.to_u64() + summary.keys.len()
+    }
+    if op == "derive_operation" {
+        return match derive_operation("cave__edit", args_val) {
+            .Some(v) => v.len(),
+            .None => 0u64,
+        }
+    }
+    if op == "session_hash_for" {
+        return session_hash_for(text).len()
+    }
+    if op == "file_hash_for" {
+        return match file_hash_for(args_val) {
+            .Some(v) => v.len(),
+            .None => 0u64,
+        }
+    }
+    if op == "set_subagent_detector" {
+        set_subagent_detector(true)
+        return 1u64
+    }
+    if op == "to_valid_utf8" {
+        let decoded = to_valid_utf8(std.bytes.of_str(text).view_of())
+        return decoded.len()
+    }
+    if op == "first_text" {
+        return first_text(result_val, 1000).len()
+    }
+    if op == "tool_errors_db_path" {
+        return tool_errors_db_path().len()
+    }
+    if op == "tool_result_is_error" {
+        return if tool_result_is_error(result_val) { 1u64 } else { 0u64 }
+    }
+    if op == "flush_tool_error_queue" {
+        flush_tool_error_queue(1)
+        return 1u64
+    }
+    if op == "observe_tool_call" {
+        let now = std.time.wall_ns() / 1000000i64
+        observe_tool_call(CallContext {}, ObserveToolCallOptions {
+            tool: "cave__ls",
+            args: args_val.clone(),
+            schema_props: ["path"],
+            session_id: "bench",
+            started_at: now,
+            result: result_val.clone(),
+        })
+        return 1u64
+    }
+    if op == "list_tool_errors" {
+        return list_tool_errors(20).len()
+    }
+    if op == "count_tool_errors" {
+        return count_tool_errors().total.to_u64()
+    }
+    if op == "reset_tool_error_state_for_tests" {
+        reset_tool_error_state_for_tests()
+        return 1u64
+    }
+    if op == "tool_error_queue_depth_for_tests" {
+        return tool_error_queue_depth_for_tests().to_u64()
+    }
+    if op == "set_auto_flush_disabled_for_tests" {
+        set_auto_flush_disabled_for_tests(true)
+        return 1u64
+    }
+    if op == "orca_redact_secrets" {
+        return orca_redact_secrets(text).len()
+    }
+    if op == "orca_notify_enabled" {
+        return if orca_notify_enabled() { 1u64 } else { 0u64 }
+    }
+    if op == "orca_job_succeeded" {
+        return if orca_job_succeeded(.Some(0i64), .None) { 1u64 } else { 0u64 }
+    }
+    if op == "orca_output_mode" {
+        return orca_output_mode().len()
+    }
+    if op == "valid_orca_terminal_handle" {
+        return if valid_orca_terminal_handle(text) { 1u64 } else { 0u64 }
+    }
+    if op == "allowlisted_orca_command" {
+        return allowlisted_orca_command(text).len()
+    }
+    if op == "orca_truncation_hint" {
+        return orca_truncation_hint(text).len()
+    }
+    if op == "strip_job_log_header" {
+        return strip_job_log_header(lines).len()
+    }
+    if op == "scrub_orca_paths" {
+        return scrub_orca_paths(text, log_path).len()
+    }
+    if op == "truncate_orca_runes" {
+        let (out, cut) = truncate_orca_runes(text, 240i64)
+        return out.len() + if cut { 1u64 } else { 0u64 }
+    }
+    if op == "read_orca_tail" {
+        let (out, cut) = read_orca_tail(log_path)
+        return out.len() + if cut { 1u64 } else { 0u64 }
+    }
+    if op == "build_orca_notification_body" {
+        return build_orca_notification_body("job-bench", log_path, .Some(0i64), .None).len()
+    }
+    if op == "notify_orca_job_done" {
+        notify_orca_job_done("job-bench", log_path, .Some(0i64), .None)
+        return 1u64
+    }
+    0u64
+}
+
+priv fn ep_bench(args: view std.json.Value) -> str needs { ToolErrorsState, Posix, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let op = ep_arg_str(args, "op")
+    let text = ep_arg_str(args, "text")
+    let log_path = ep_arg_str(args, "log_path")
+    let raw_iters = match ep_arg_opt_i64(args, "iters") {
+        .Some(v) => v,
+        .None => 1i64,
+    }
+    let iters: u64 = if raw_iters < 1i64 { 1u64 } else { raw_iters.to_u64() }
+    let str_val = std.json.Value.Str { value: text.clone() }
+    let result_val = ep_make_result(text, true)
+    let lines = text.split("\n")
+    let summarize_key = if lines.len() > 0u64 { lines[0u64].clone() } else { "" }
+    let args_val = if op == "summarize_args" {
+        ep_make_object(summarize_key, std.json.Value.Str { value: "v" })
+    } else {
+        ep_make_object("file_path", std.json.Value.Str { value: text.clone() })
+    }
+
+    if op == "prune_tool_errors" {
+        set_auto_flush_disabled_for_tests(true)
+        reset_tool_error_state_for_tests()
+        observe_tool_call(CallContext {}, ObserveToolCallOptions {
+            tool: "cave__ls",
+            args: args_val.clone(),
+            schema_props: ["path"],
+            session_id: "bench",
+            started_at: std.time.wall_ns() / 1000000i64,
+            result: result_val.clone(),
+        })
+        flush_tool_error_queue()
+        let open_res: std.Result<bsqlite.Database, bsqlite.Error> = try {
+            std.Result<bsqlite.Database, bsqlite.Error>.Ok(bsqlite.Database.open_rw(tool_errors_db_path())?)
+        } catch {
+            e => std.Result<bsqlite.Database, bsqlite.Error>.Err(e),
+        }
+        let db = match open_res {
+            .Ok(d) => d,
+            .Err(_) => return "{\"ns\":0,\"iters\":0,\"checksum\":0}",
+        }
+        defer bsqlite.Database.close(move db)
+        let now = std.time.wall_ns() / 1000000i64
+        let timer = std.time.Timer.start()
+        let i: u64 = 0u64
+        let checksum: u64 = 0u64
+        while i < iters {
+            let res: std.Result<bool, bsqlite.Error> = try {
+                prune_tool_errors(mut db, .Some(now))?
+                std.Result<bool, bsqlite.Error>.Ok(true)
+            } catch {
+                e => std.Result<bool, bsqlite.Error>.Err(e),
+            }
+            if res is .Ok(_) {
+                checksum += 1u64
+            }
+            i += 1u64
+        }
+        let ns = timer.elapsed_ns()
+        return "{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}"
+    }
+
+    if op == "sanitize_tool_name" {
+        set_known_tool_names([text.clone()])
+    }
+    if op == "observe_tool_call" {
+        set_auto_flush_disabled_for_tests(true)
+        reset_tool_error_state_for_tests()
+    }
+    if op == "list_tool_errors" || op == "count_tool_errors" {
+        set_auto_flush_disabled_for_tests(true)
+        reset_tool_error_state_for_tests()
+        observe_tool_call(CallContext {}, ObserveToolCallOptions {
+            tool: "cave__ls",
+            args: args_val.clone(),
+            schema_props: ["path"],
+            session_id: "bench",
+            started_at: std.time.wall_ns() / 1000000i64,
+            result: result_val.clone(),
+        })
+        flush_tool_error_queue()
+    }
+
+    let _warm = ep_bench_eval(op, text, str_val, args_val, result_val, lines.view_of(), log_path)
+    let timer = std.time.Timer.start()
+    let i: u64 = 0u64
+    let checksum: u64 = 0u64
+    while i < iters {
+        checksum += ep_bench_eval(op, text, str_val, args_val, result_val, lines.view_of(), log_path)
+        i += 1u64
+    }
+    let ns = timer.elapsed_ns()
+    "{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}"
+}
+
+priv fn ep_dispatch(fn_name: str, args: view std.json.Value) -> str needs { ToolErrorsState, Posix, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if fn_name == "set_env" {
+        match args.get_view("env") {
+            .Some(env) => match env {
+                std.json.Value.Object { keys, values } => {
+                    let n = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        if values[i].is_str() {
+                            std.sys.Env.Test.set(keys[i], values[i].as_str() ?? "")
+                        }
+                    }
+                }
+                _ => (),
+            },
+            .None => (),
+        }
+        return "true"
+    }
+    if fn_name == "unset_env" {
+        match args.get_view("names") {
+            .Some(names) => match names {
+                std.json.Value.List { items } => {
+                    for i in 0..items.len() {
+                        if items[i].is_str() {
+                            std.sys.Env.Test.unset(items[i].as_str() ?? "")
+                        }
+                    }
+                }
+                _ => (),
+            },
+            .None => (),
+        }
+        return "true"
+    }
+    if fn_name == "bench" {
+        return ep_bench(args)
+    }
+    if fn_name == "set_known_tool_names" {
+        let names = ep_arg_str_list(args, "names")
+        set_known_tool_names(names.view_of())
+        return "true"
+    }
+    if fn_name == "sanitize_tool_name" {
+        return ep_json_str(sanitize_tool_name(ep_arg_value(args, "name")))
+    }
+    if fn_name == "sanitize_mode" {
+        return ep_json_str(sanitize_mode(ep_arg_value(args, "raw")))
+    }
+    if fn_name == "is_tool_error_logging_enabled" {
+        let env = ep_arg_str_map(args, "env")
+        return ep_bool(is_tool_error_logging_enabled(env))
+    }
+    if fn_name == "parse_batch_index" {
+        return ep_opt_i64_json(parse_batch_index(ep_arg_str(args, "text")))
+    }
+    if fn_name == "classify_soft_reason_code" {
+        return ep_json_str(classify_soft_reason_code(ep_arg_str(args, "tool"), ep_arg_str(args, "text")))
+    }
+    if fn_name == "normalize_thrown_kind" {
+        return ep_json_str(normalize_thrown_kind(ep_arg_value(args, "name")))
+    }
+    if fn_name == "classify_thrown_reason_code" {
+        return ep_json_str(classify_thrown_reason_code(ep_arg_str(args, "tool"), ep_arg_str(args, "name"), ep_arg_str(args, "message")))
+    }
+    if fn_name == "summarize_args" {
+        let arg_val = ep_arg_value(args, "args")
+        let props = ep_arg_str_list(args, "schema_props")
+        return ep_summary_json(summarize_args(arg_val, props.view_of()))
+    }
+    if fn_name == "derive_operation" {
+        return ep_opt_str_json(derive_operation(ep_arg_str(args, "tool"), ep_arg_value(args, "args")))
+    }
+    if fn_name == "session_hash_for" {
+        return ep_json_str(session_hash_for(ep_arg_str(args, "session_id")))
+    }
+    if fn_name == "file_hash_for" {
+        return ep_opt_str_json(file_hash_for(ep_arg_value(args, "args")))
+    }
+    if fn_name == "set_subagent_detector" {
+        set_subagent_detector(ep_arg_bool(args, "enabled", false))
+        return "true"
+    }
+    if fn_name == "set_auto_flush_disabled" {
+        set_auto_flush_disabled_for_tests(ep_arg_bool(args, "disabled", false))
+        return "true"
+    }
+    if fn_name == "first_text" {
+        let max_chars = match ep_arg_opt_i64(args, "max_chars") {
+            .Some(v) => v,
+            .None => 1000i64,
+        }
+        return ep_json_str(first_text(ep_arg_value(args, "result"), max_chars))
+    }
+    if fn_name == "js_slice_utf16" {
+        let end = match ep_arg_opt_i64(args, "end") {
+            .Some(v) => v,
+            .None => 0i64,
+        }
+        return ep_json_str(te_js_slice_utf16(ep_arg_str(args, "s"), end.to_u64()))
+    }
+    if fn_name == "js_type" {
+        let value = ep_arg_value(args, "value")
+        return ep_json_str(te_js_type(value))
+    }
+    if fn_name == "strip_error_prefix" {
+        return ep_json_str(te_strip_error_prefix(ep_arg_str(args, "text")))
+    }
+    if fn_name == "to_valid_utf8" {
+        let raw = ep_from_hex(ep_arg_str(args, "hex"))
+        return ep_json_str(to_valid_utf8(raw.view_of()))
+    }
+    if fn_name == "observe_tool_call" {
+        ep_observe(args)
+        return "true"
+    }
+    if fn_name == "flush_tool_error_queue" {
+        let max_batches = match ep_arg_opt_i64(args, "max_batches") {
+            .Some(v) => v,
+            .None => 8i64,
+        }
+        flush_tool_error_queue(max_batches)
+        return "true"
+    }
+    if fn_name == "reset_tool_error_state_for_tests" {
+        reset_tool_error_state_for_tests()
+        return "true"
+    }
+    if fn_name == "tool_error_queue_depth_for_tests" {
+        return "${tool_error_queue_depth_for_tests()}"
+    }
+    if fn_name == "list_tool_errors" {
+        let limit = match ep_arg_opt_i64(args, "limit") {
+            .Some(v) => v,
+            .None => 20i64,
+        }
+        return ep_records_json(list_tool_errors(limit))
+    }
+    if fn_name == "count_tool_errors" {
+        return ep_counts_json(count_tool_errors())
+    }
+    if fn_name == "tool_errors_db_path" {
+        return ep_json_str(tool_errors_db_path())
+    }
+    if fn_name == "prune_tool_errors_path" {
+        let path = ep_arg_str(args, "db_path")
+        let now = ep_arg_opt_i64(args, "now_millis")
+        let open_res: std.Result<bsqlite.Database, bsqlite.Error> = try {
+            std.Result<bsqlite.Database, bsqlite.Error>.Ok(bsqlite.Database.open_rw(path)?)
+        } catch {
+            e => std.Result<bsqlite.Database, bsqlite.Error>.Err(e),
+        }
+        let db = match open_res {
+            .Ok(d) => d,
+            .Err(_) => return "false",
+        }
+        defer bsqlite.Database.close(move db)
+        let prune_res: std.Result<bool, bsqlite.Error> = try {
+            prune_tool_errors(mut db, now)?
+            std.Result<bool, bsqlite.Error>.Ok(true)
+        } catch {
+            e => std.Result<bool, bsqlite.Error>.Err(e),
+        }
+        return ep_bool(prune_res is .Ok(_))
+    }
+    if fn_name == "orca_redact_secrets" {
+        return ep_json_str(orca_redact_secrets(ep_arg_str(args, "input")))
+    }
+    if fn_name == "orca_notify_enabled" {
+        return ep_bool(orca_notify_enabled())
+    }
+    if fn_name == "orca_job_succeeded" {
+        let exit_code = ep_arg_opt_i64(args, "exit_code")
+        let signal = ep_arg_opt_str(args, "signal")
+        return ep_bool(orca_job_succeeded(exit_code, signal))
+    }
+    if fn_name == "orca_output_mode" {
+        return ep_json_str(orca_output_mode())
+    }
+    if fn_name == "valid_orca_terminal_handle" {
+        return ep_bool(valid_orca_terminal_handle(ep_arg_str(args, "handle")))
+    }
+    if fn_name == "allowlisted_orca_command" {
+        return ep_json_str(allowlisted_orca_command(ep_arg_str(args, "raw")))
+    }
+    if fn_name == "orca_truncation_hint" {
+        return ep_json_str(orca_truncation_hint(ep_arg_str(args, "job_id")))
+    }
+    if fn_name == "strip_job_log_header" {
+        let lines = ep_arg_str_list(args, "lines")
+        let stripped = strip_job_log_header(lines.view_of())
+        return ep_str_array_json(stripped.view_of())
+    }
+    if fn_name == "scrub_orca_paths" {
+        return ep_json_str(scrub_orca_paths(ep_arg_str(args, "text"), ep_arg_str(args, "log_path")))
+    }
+    if fn_name == "truncate_orca_runes" {
+        let (text, cut) = truncate_orca_runes(ep_arg_str(args, "text"), ep_arg_opt_i64(args, "max_chars") ?? 1500i64)
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"text\":")
+        b.push_str(ep_json_str(text))
+        b.push_str(",\"cut\":")
+        b.push_str(ep_bool(cut))
+        b.push_byte(125u8)
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    if fn_name == "read_orca_tail" {
+        let (text, cut) = read_orca_tail(ep_arg_str(args, "log_path"))
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"tail\":")
+        b.push_str(ep_json_str(text))
+        b.push_str(",\"truncated\":")
+        b.push_str(ep_bool(cut))
+        b.push_byte(125u8)
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    if fn_name == "build_orca_notification_body" {
+        let body = build_orca_notification_body(
+            ep_arg_str(args, "job_id"),
+            ep_arg_str(args, "log_path"),
+            ep_arg_opt_i64(args, "exit_code"),
+            ep_arg_opt_str(args, "signal"),
+        )
+        return ep_json_str(body)
+    }
+    if fn_name == "notify_orca_job_done" {
+        notify_orca_job_done(
+            ep_arg_str(args, "job_id"),
+            ep_arg_str(args, "log_path"),
+            ep_arg_opt_i64(args, "exit_code"),
+            ep_arg_opt_str(args, "signal"),
+        )
+        return "true"
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut b, "unknown fn: ${fn_name}")
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ep_handle_line(line: [u8]) -> str needs { ToolErrorsState, Posix, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let req = std.json.Value.parse_bytes(line) ?? std.json.Value.Null
+    if !req.is_object() {
+        return "{\"ok\":false,\"error\":\"invalid JSON request\"}"
+    }
+    let fn_name = match req.get_view("fn") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let args: std.json.Value = match req.get_view("args") {
+        .Some(v) => v.to_owned(),
+        .None => req.clone(),
+    }
+    let result = ep_dispatch(fn_name, args)
+    if result.starts_with("{\"ok\":false,\"error\":") {
+        return result
+    }
+    let b = std.bytes.Bytes.with_capacity(result.len() + 32u64)
+    b.push_str("{\"ok\":true,\"result\":")
+    b.push_str(result)
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ep_run_loop() needs { ToolErrorsState, Posix, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let read_more = true
+    while read_more {
+        chunk.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if line.len() > 0u64 {
+                let out = ep_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+            }
+            read_more = false
+            break
+        }
+        let cb: [u8] = chunk.view_of()
+        let at: u64 = 0u64
+        while at < cb.len() {
+            let nl = std.bytes.find_byte(cb, at, cb.len(), 10u8)
+            line.push_bytes(cb[at..nl])
+            if nl < cb.len() {
+                let out = ep_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+                line.clear()
+            }
+            at = if nl < cb.len() { nl + 1u64 } else { cb.len() }
+        }
+    }
+}
+
+pub fn errors_probe_main() -> u8 needs { ToolErrorsState, Posix, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    ep_run_loop()
+    0u8
+}

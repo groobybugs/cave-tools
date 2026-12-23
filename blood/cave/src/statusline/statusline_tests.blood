@@ -1,0 +1,366 @@
+namespace cave.statusline
+
+// Port of the checks in go/internal/statusline/statusline_test.go plus the
+// numeric cases from go/internal/cli/status_ui_test.go and
+// go/internal/tools/status/status_test.go.
+
+test "js_to_fixed matches JavaScript" {
+    assert js_to_fixed(14.5, 0i64) == "15"
+    assert js_to_fixed(2.5, 0i64) == "3"
+    assert js_to_fixed(0.5, 0i64) == "1"
+    assert js_to_fixed(1.25, 1i64) == "1.3"
+    assert js_to_fixed(1.45, 1i64) == "1.4"
+    assert js_to_fixed(1.005, 2i64) == "1.00"
+    assert js_to_fixed(-0.4, 0i64) == "-0"
+    assert js_to_fixed(0.0, 1i64) == "0.0"
+    assert js_to_fixed(48.2, 0i64) == "48"
+    assert js_to_fixed(87.9, 1i64) == "87.9"
+    assert js_to_fixed(0.0, 1i64) == "0.0"
+    assert js_to_fixed(12.5, 1i64) == "12.5"
+    assert js_to_fixed(12.5, 0i64) == "13"
+    assert js_to_fixed(0.15, 1i64) == "0.1"
+    assert js_to_fixed(87.525, 1i64) == "87.5"
+    assert js_to_fixed(100.0, 1i64) == "100.0"
+}
+
+test "js_to_fixed special values" {
+    assert js_to_fixed(std.f64.NAN, 0i64) == "NaN"
+    assert js_to_fixed(std.f64.INFINITY, 2i64) == "Infinity"
+    assert js_to_fixed(-std.f64.INFINITY, 2i64) == "-Infinity"
+    assert js_to_fixed(1e21, 0i64) == "1e+21"
+    assert js_to_fixed(-1.5e21, 0i64) == "-1.5e+21"
+    assert js_to_fixed(-0.0, 0i64) == "0"
+    // Go's digits<=0 path multiplies by 1 and rounds.
+    assert js_to_fixed(2.5, -1i64) == "3"
+}
+
+test "js_math_round matches Math.round" {
+    assert js_math_round(2.5) == 3i64
+    assert js_math_round(2.4) == 2i64
+    assert js_math_round(-2.5) == -2i64
+    assert js_math_round(-2.6) == -3i64
+    assert js_math_round(0.0) == 0i64
+    assert js_math_round(std.f64.NAN) == 0i64
+    assert js_math_round(std.f64.INFINITY) == 0i64
+    assert js_math_round(-std.f64.INFINITY) == 0i64
+    // Out of int64 range: Go on amd64 converts to the minimum int64.
+    assert js_math_round(1e20) == -9223372036854775808i64
+    assert js_math_round(-1e20) == -9223372036854775808i64
+    assert js_math_round(9223372036854775808.0) == -9223372036854775808i64
+    assert js_math_round(-9223372036854775808.0) == -9223372036854775808i64
+}
+
+test "format badge" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("CAVE_TOOLS_ASCII")
+        assert format(Summary {}) == ""
+        assert format(Summary {
+            has_data: true,
+            reduction_pct: 38.4,
+            tokens_saved: 1100000i64,
+            cache_hits: 5i64,
+        }) == "↓38% • 1.1M tok"
+        assert format(Summary { has_data: true, reduction_pct: 48.0, tokens_saved: 1500i64 }) == "↓48% • 2k tok"
+        assert format(Summary { has_data: true, reduction_pct: 12.0, tokens_saved: 999i64 }) == "↓12% • 999 tok"
+        assert format(Summary { has_data: true, reduction_pct: 5.0, cache_hits: 18i64 }) == "↓5% • 18cache"
+        std.sys.Env.Test.set("CAVE_TOOLS_ASCII", "1")
+        assert format(Summary { has_data: true, reduction_pct: 38.0, tokens_saved: 1100000i64 }) == "v38% | 1.1M tok"
+    }
+}
+
+test "budget_entries keeps known order then sorted extras" {
+    let budgets = Map.new<str, cave.storage.BudgetConfig>()
+    budgets.insert("custom_b", cave.storage.BudgetConfig { max_lines: 2.0 })
+    budgets.insert("read", cave.storage.BudgetConfig { max_lines: 2000.0, head_lines: 800.0, tail_lines: 800.0 })
+    budgets.insert("bash", cave.storage.BudgetConfig { max_lines: 100.0, head_lines: 50.0, tail_lines: 50.0 })
+    budgets.insert("custom_a", cave.storage.BudgetConfig { head_lines: 3.0 })
+    let entries = budget_entries(budgets)
+    assert entries.len() == 4u64
+    assert entries[0].name == "bash"
+    assert entries[1].name == "read"
+    assert entries[2].name == "custom_a"
+    assert entries[3].name == "custom_b"
+    assert entries[0].value.max_lines == 100.0
+    assert entries[0].value.head_lines == 50.0
+    assert entries[0].value.tail_lines == 50.0
+    assert budget_entries(Map.new<str, cave.storage.BudgetConfig>()).len() == 0u64
+}
+
+test "emitter debounces a burst" {
+    let emitter = new_emitter(30_000_000u64)
+    for i in 0..5u64 {
+        emitter.schedule(i * 2_000_000u64)
+    }
+    assert emitter.take_due(37_999_999u64) == false
+    assert emitter.take_due(38_000_000u64) == true
+    assert emitter.take_due(100_000_000u64) == false
+    assert emitter.pending() == false
+}
+
+test "emitter flush writes pending once" {
+    let emitter = new_emitter(1_000_000_000u64)
+    emitter.schedule(0u64)
+    assert emitter.take_pending() == true
+    assert emitter.take_pending() == false
+}
+
+test "emitter zero delay takes the default" {
+    let emitter = new_emitter(0u64)
+    assert emitter.delay_ns == EMIT_DEBOUNCE_NS
+    emitter.set_delay(5_000_000u64)
+    assert emitter.delay_ns == 5_000_000u64
+    emitter.set_delay(0u64)
+    assert emitter.delay_ns == EMIT_DEBOUNCE_NS
+}
+
+test "emit_disabled reads the savings opt-out" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("CAVE_TOOLS_STATUSLINE_SAVINGS")
+        assert emit_disabled() == false
+        std.sys.Env.Test.set("CAVE_TOOLS_STATUSLINE_SAVINGS", "0")
+        assert emit_disabled() == true
+        std.sys.Env.Test.set("CAVE_TOOLS_STATUSLINE_SAVINGS", "1")
+        assert emit_disabled() == false
+    }
+}
+
+test "emitter state arms and fires on the deadline" {
+    provide { std.sys.Clock.Test, EmitterState.Live } {
+        EmitterState.set_delay(10_000_000u64)
+        EmitterState.schedule()
+        assert EmitterState.pending() == true
+        assert EmitterState.take_due(std.sys.Clock.now()) == false
+        std.sys.Clock.Test.advance(std.time.millis(9))
+        assert EmitterState.take_due(std.sys.Clock.now()) == false
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert EmitterState.take_due(std.sys.Clock.now()) == true
+        assert EmitterState.pending() == false
+    }
+}
+
+test "suffix_path follows the config dir rules" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.unset("CLAUDE_CONFIG_DIR")
+        assert suffix_path() == "/home/tester/.claude/.cave-tools-statusline-suffix"
+        std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", "/cfg/../cfg2//claude")
+        assert suffix_path() == "/cfg2/claude/.cave-tools-statusline-suffix"
+        std.sys.Env.Test.set("HOME", "")
+        std.sys.Env.Test.unset("CLAUDE_CONFIG_DIR")
+        assert suffix_path() == ".claude/.cave-tools-statusline-suffix"
+    }
+}
+
+test "write badge atomically with mode 600" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("statusline-write")?
+        defer dir.close_quiet()
+        let claude = std.path.join(dir.path(), "claude")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", dir.path())
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            write("↓38% • 1.1M tok")
+            let path = std.path.join(claude, SUFFIX_NAME)
+            assert std.sys.Fs.read_text(path)? == "↓38% • 1.1M tok"
+            let info = std.sys.Fs.stat(path)?
+            assert (info.mode & 0o777u16) == 0o600u16
+            let entries = std.sys.Fs.list(claude)?
+            assert entries.len() == 1u64
+            write("new")
+            assert std.sys.Fs.read_text(path)? == "new"
+            write("new")
+            assert std.sys.Fs.read_text(path)? == "new"
+        }
+    }
+}
+
+test "write refuses symlink target" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("statusline-symlink")?
+        defer dir.close_quiet()
+        let victim = std.path.join(dir.path(), "victim")
+        std.sys.write_text(victim, "keep")?
+        let claude = std.path.join(dir.path(), "claude")
+        std.sys.Fs.make_dir_all(claude)?
+        std.sys.Fs.symlink(victim, std.path.join(claude, SUFFIX_NAME))?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            write("new")
+            assert std.sys.Fs.read_text(victim)? == "keep"
+        }
+    }
+}
+
+test "schedule honours the savings opt-out" {
+    provide { std.sys.Clock.Test, std.sys.Env.Test, EmitterState.Live } {
+        std.sys.Env.Test.set("CAVE_TOOLS_STATUSLINE_SAVINGS", "0")
+        schedule()
+        assert EmitterState.pending() == false
+        std.sys.Env.Test.unset("CAVE_TOOLS_STATUSLINE_SAVINGS")
+        schedule()
+        assert EmitterState.pending() == true
+    }
+}
+
+test "write follows a config dir symlink owned by the user" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("statusline-dirlink-ok")?
+        defer dir.close_quiet()
+        let target = std.path.join(dir.path(), "target")
+        std.sys.Fs.make_dir_all(target)?
+        let link = std.path.join(dir.path(), "claude")
+        std.sys.Fs.symlink(target, link)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", link)
+            write("badge")
+            assert std.sys.Fs.read_text(std.path.join(target, SUFFIX_NAME))? == "badge"
+            let entries = std.sys.Fs.list(target)?
+            assert entries.len() == 1u64
+        }
+    }
+}
+
+test "write refuses a config dir symlink owned by another uid" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        if cave.runtime.current_uid() == 0u32 {
+            return
+        }
+        let dir = std.r#test.TempDir.with_prefix("statusline-dirlink-other")?
+        defer dir.close_quiet()
+        let link = std.path.join(dir.path(), "claude")
+        // /tmp is root-owned and world-writable: exactly the case the owner
+        // check exists for.
+        std.sys.Fs.symlink("/tmp", link)?
+        let badge = "/tmp/.cave-tools-statusline-suffix"
+        let before = std.sys.Fs.exists(badge)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", link)
+            write("badge")
+        }
+        let after = std.sys.Fs.exists(badge)?
+        if after && !before {
+            let _ = std.sys.Fs.remove(badge) ?? ()
+        }
+        assert before == after
+    }
+}
+
+test "write survives a dangling config dir symlink" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("statusline-dirlink-dangling")?
+        defer dir.close_quiet()
+        let link = std.path.join(dir.path(), "claude")
+        std.sys.Fs.symlink(std.path.join(dir.path(), "missing"), link)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", link)
+            write("badge")
+            assert std.sys.Fs.exists(std.path.join(dir.path(), "missing"))? == false
+        }
+    }
+}
+
+test "write survives a config dir symlink loop" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("statusline-dirlink-loop")?
+        defer dir.close_quiet()
+        let a = std.path.join(dir.path(), "a")
+        let b = std.path.join(dir.path(), "b")
+        std.sys.Fs.symlink(b, a)?
+        std.sys.Fs.symlink(a, b)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", a)
+            write("badge")
+            assert std.sys.Fs.exists(std.path.join(dir.path(), ".cave-tools-statusline-suffix"))? == false
+        }
+    }
+}
+
+test "write refuses a config dir symlink to a file" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("statusline-dirlink-file")?
+        defer dir.close_quiet()
+        let file = std.path.join(dir.path(), "plain")
+        std.sys.write_text(file, "keep")?
+        let link = std.path.join(dir.path(), "claude")
+        std.sys.Fs.symlink(file, link)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", link)
+            write("badge")
+            assert std.sys.Fs.read_text(file)? == "keep"
+        }
+    }
+}
+
+test "write is silent when the config dir cannot be made" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("statusline-badcfg")?
+        defer dir.close_quiet()
+        let blocker = std.path.join(dir.path(), "claude")
+        std.sys.write_text(blocker, "not a directory")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", blocker)
+            write("badge")
+            assert std.sys.Fs.read_text(blocker)? == "not a directory"
+        }
+    }
+}
+
+test "build and build_suffix aggregate a seeded session" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix, std.os.Libc, cave.compression.StatsState.Live } {
+        let dir = std.r#test.TempDir.with_prefix("statusline-build")?
+        defer dir.close_quiet()
+        let claude = std.path.join(dir.path(), "claude")
+        let data = std.path.join(dir.path(), "data")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", dir.path())
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Env.Test.unset("CAVE_TOOLS_ASCII")
+            let by_tool = Map.new<str, cave.storage.ToolSavings>()
+            by_tool.insert("read", cave.storage.ToolSavings { calls: 3i64, raw_chars: 700i64, saved_chars: 350i64 })
+            by_tool.insert("bash", cave.storage.ToolSavings { calls: 1i64, raw_chars: 300i64, saved_chars: 150i64 })
+            let budgets = Map.new<str, cave.storage.BudgetConfig>()
+            budgets.insert("read", cave.storage.BudgetConfig { max_lines: 2000.0, head_lines: 800.0, tail_lines: 800.0 })
+            cave.storage.upsert_session_stats(cave.storage.PersistedStats {
+                pid: std.sys.Process.pid().to_i64(),
+                session_start: 1i64,
+                updated_at: 1234i64,
+                cache: cave.storage.CacheStats { hits: 3i64, misses: 1i64, total: 4i64, files_tracked: 2i64 },
+                savings: cave.storage.SavingsStats {
+                    total_calls: 4i64,
+                    raw_chars: 1000i64,
+                    compressed_chars: 500i64,
+                    compression_saved_chars: 400i64,
+                    dedup_saved_chars: 100i64,
+                    saved_chars: 500i64,
+                    by_tool,
+                },
+                budgets,
+            })?
+            let summary = build()
+            assert summary.cache_hits == 3i64
+            assert summary.cache_misses == 1i64
+            assert summary.files_tracked == 2i64
+            assert summary.raw_chars == 1000i64
+            assert summary.compression_saved_chars == 400i64
+            assert summary.saved_chars == 500i64
+            assert summary.tokens_saved == 125i64
+            assert summary.live_sessions == 1i64
+            assert summary.visible_sessions == 1i64
+            assert summary.has_data == true
+            assert summary.reduction_pct == 40.0
+            assert summary.hit_rate_pct == 75.0
+            assert summary.by_tool.len() == 2u64
+            assert summary.by_tool[0].name == "bash"
+            assert summary.by_tool[1].name == "read"
+            assert summary.budgets.len() == 1u64
+            assert summary.budgets[0].name == "read"
+            let suffix = build_suffix()
+            assert suffix == format(build_core())
+            assert suffix.len() > 0u64
+            write(suffix)
+            assert std.sys.Fs.read_text(std.path.join(claude, SUFFIX_NAME))? == suffix
+        }
+    }
+}

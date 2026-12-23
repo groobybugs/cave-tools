@@ -1,0 +1,85 @@
+namespace cave.tools.grep
+
+// JS value coercions for MCP tool arguments (port of go/internal/tools/grep/args.go).
+// Shared semantics live in cave.jsval.
+
+// js_decimal_literal reports whether s matches the JS StrDecimalLiteral grammar.
+// strconv.ParseFloat is looser (it accepts "inf", "nan", hex floats and underscores).
+pub fn js_decimal_literal(s: str) -> bool {
+    cave.jsval.is_decimal_literal(s)
+}
+
+// json_number_f64 reads a JSON number's exact text as the float64 Go's
+// encoding/json would produce.
+pub fn json_number_f64(number: std.json.Number) -> f64 {
+    cave.jsval.json_number_f64(number)
+}
+
+// js_string mirrors ECMAScript ToString for values that can appear in JSON arguments.
+pub fn js_string(value: std.json.Value) -> str {
+    cave.jsval.js_string(value)
+}
+
+// string_to_number mirrors JS Number(string): whitespace trim, empty 0,
+// Infinity spellings, unsigned 0x/0b/0o prefixes and decimal/exponent syntax.
+pub fn string_to_number(value: str) -> f64 {
+    cave.jsval.string_to_number_u64(value)
+}
+
+// js_number mirrors the ECMAScript ToNumber abstract operation.
+pub fn js_number(value: std.json.Value) -> f64 {
+    cave.jsval.js_number_u64(value)
+}
+
+// number_value reports whether value is a JS number (not a numeric string).
+pub fn number_value(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => .Some(cave.jsval.json_number_f64(number)),
+        _ => .None,
+    }
+}
+
+// js_truthy mirrors ECMAScript ToBoolean.
+pub fn js_truthy(value: std.json.Value) -> bool {
+    cave.jsval.js_truthy(value)
+}
+
+pub fn is_true(value: std.json.Value) -> bool {
+    match value {
+        .Bool { value: b } => b,
+        _ => false,
+    }
+}
+
+pub fn is_false(value: std.json.Value) -> bool {
+    match value {
+        .Bool { value: b } => !b,
+        _ => false,
+    }
+}
+
+// js_max1 mirrors Go math.Max(1, value).
+pub fn js_max1(value: f64) -> f64 {
+    if std.f64.is_nan(value) {
+        return value
+    }
+    if value > 1.0 { value } else { 1.0 }
+}
+
+// arg reads a present member; .None when the key is absent.
+pub fn arg(args: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = try {
+        .Some(args.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    found
+}
+
+// js_arg_string mirrors String(args[key]) where a missing key is undefined.
+pub fn js_arg_string(args: std.json.Value, key: str) -> str {
+    match arg(args, key) {
+        .Some(value) => cave.jsval.js_string(value),
+        .None => "undefined",
+    }
+}

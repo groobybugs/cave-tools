@@ -1,0 +1,426 @@
+namespace cave.tools.bash
+
+priv fn bt_args(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn bt_text(r: cave.types.ToolResult) -> str {
+    match r.content[0] {
+        cave.types.Content.Text(t) => t.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn bt_env(home: str, data: str, claude: str) -> Map<str, str> {
+    let env = Map.new<str, str>()
+    env.insert("PATH", "/usr/bin:/bin")
+    env.insert("HOME", home.clone())
+    env.insert("CAVE_TOOLS_DATA_DIR", data.clone())
+    env.insert("CLAUDE_CONFIG_DIR", claude.clone())
+    env.insert("CAVE_TOOLS_DAEMON", "0")
+    env
+}
+
+priv fn bt_ctx(cwd: str, env: Map<str, str>) -> cave.runtime.CallContext {
+    cave.runtime.CallContext {
+        session_id: "test-bash",
+        cwd: cwd.clone(),
+        env: env.clone(),
+        client_id: "local",
+        has_call: true,
+    }
+}
+
+priv fn bt_set_env(home: str, data: str, claude: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", home)
+    std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+    std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+    std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+}
+
+priv fn bt_handle_result(ctx: cave.runtime.CallContext, args: std.json.Value) -> str needs {
+    BashRegex,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.runtime.CancelState,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
+} {
+    let outcome: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+        .Ok(handle(ctx, args)?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Ok(result) => bt_text(result),
+        .Err(e) => "ERR:${e.message}",
+    }
+}
+
+test "bash definition and argument metadata" {
+    let d = definition()
+    assert d.name == "cave__bash"
+    assert d.annotations == ""
+    assert d.description == TOOL_DESCRIPTION
+    assert d.input_schema == TOOL_INPUT_SCHEMA
+    assert d.input_schema.contains("\"required\":[\"command\",\"description\"]")
+    assert d.input_schema.contains("\"default\":600000") == false
+}
+
+test "bash JS argument coercions" {
+    assert js_string(.Null) == "null"
+    assert js_string(.Bool { value: true }) == "true"
+    assert js_string(.Bool { value: false }) == "false"
+    assert js_string(.Number { value: std.json.Number { text: "600000" } }) == "600000"
+    assert js_string(.Number { value: std.json.Number { text: "1.5" } }) == "1.5"
+    assert js_string(.Number { value: std.json.Number { text: "1e21" } }) == "1e+21"
+    assert js_string(.Number { value: std.json.Number { text: "0.000001" } }) == "0.000001"
+    assert js_string(.Number { value: std.json.Number { text: "0.0000001" } }) == "1e-7"
+    assert js_string(std.json.Value.parse("[1,\"a\",null]") ?? .Null) == "1,a,"
+    assert js_string(std.json.Value.parse("{}") ?? .Null) == "[object Object]"
+    assert js_arg_string(std.json.Value.parse("{}") ?? .Null, "missing") == "undefined"
+    assert js_number(.Null) == 0.0
+    assert string_to_number(" 12 ") == 12.0
+    assert string_to_number("") == 0.0
+    assert string_to_number("0x10") == 16.0
+    assert string_to_number("0b101") == 5.0
+    assert string_to_number("1e3") == 1000.0
+    assert string_to_number("Infinity") == std.f64.INFINITY
+    assert string_to_number("-Infinity") == std.f64.NEG_INFINITY
+    assert std.f64.is_nan(string_to_number("inf"))
+    assert std.f64.is_nan(string_to_number("12px"))
+    assert std.f64.is_nan(string_to_number("+0x10"))
+    assert js_number(.Bool { value: true }) == 1.0
+    assert js_number(std.json.Value.parse("[]") ?? .Null) == 0.0
+    assert js_truthy(std.json.Value.parse("[]") ?? .Null)
+    assert !js_truthy(.Str { value: "" })
+    assert !js_truthy(.Number { value: std.json.Number { text: "0" } })
+}
+
+test "bash shell exit codes and cli shell" {
+    provide { std.sys.Env.Test, cave.tools.bash.BashRegex.Live } {
+        let seven = 7i64
+        assert shell_exit_code(cave.runtime.RunCommandResult { timed_out: true, exit_code: .Some(0i64) }) == 124
+        assert shell_exit_code(cave.runtime.RunCommandResult { signal: .Some("SIGTERM") }) == 143
+        assert shell_exit_code(cave.runtime.RunCommandResult { exit_code: .Some(seven) }) == 7
+        assert shell_exit_code(cave.runtime.RunCommandResult {}) == 1
+        assert shell_exit_code(cave.runtime.RunCommandResult { signal: .Some("") }) == 128
+        assert shell_exit_code(cave.runtime.RunCommandResult { signal: .Some("SIGKILL") }) == 137
+        assert shell_exit_code(cave.runtime.RunCommandResult { signal: .Some("SIGBOGUS") }) == 128
+
+        let env = Map.new<str, str>()
+        env.insert("SHELL", "/bin/zsh")
+        assert cli_shell(bt_ctx("/", env)) == "/bin/zsh"
+        env.insert("SHELL", "/usr/bin/fish")
+        assert cli_shell(bt_ctx("/", env)) == "/bin/sh"
+        env.insert("SHELL", "/opt/bash")
+        assert cli_shell(bt_ctx("/", env)) == "/opt/bash"
+        env.insert("SHELL", "bash")
+        assert cli_shell(bt_ctx("/", env)) == "/bin/sh"
+        env.insert("SHELL", "")
+        assert cli_shell(bt_ctx("/", env)) == "/bin/sh"
+    }
+}
+
+test "bash filter passthrough redaction verbatim and budget" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.State.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.StructuredState.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bash-filter")?
+        defer tmp.close_quiet()
+        let home = "${tmp.path()}/home"
+        let data = "${tmp.path()}/data"
+        let claude = "${tmp.path()}/claude"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            bt_set_env(home, data, claude)
+            let env = bt_env(home, data, claude)
+            let ctx = bt_ctx("/tmp", env)
+
+            let pass = filter_shell_output(ctx, ShellOutput {
+                command: "git commit -m msg",
+                stdout: "line1\nline2   \nline3\n",
+            })
+            assert pass.stdout == "line1\nline2   \nline3\n"
+            assert pass.stderr == ""
+
+            let on = filter_shell_output(ctx, ShellOutput {
+                command: "echo x",
+                stdout: "token=abcdef0123456789abcdef0123456789\n",
+                redact: .Some(true),
+            })
+            assert on.stdout.contains("[REDACTED")
+            let off = filter_shell_output(ctx, ShellOutput {
+                command: "echo x",
+                stdout: "token=abcdef0123456789abcdef0123456789\n",
+                redact: .Some(false),
+            })
+            assert off.stdout.contains("abcdef0123456789abcdef0123456789")
+
+            let many = ""
+            for i in 0..600u64 {
+                many.push("row ${i}\n")
+            }
+            let verbatim = filter_shell_output(ctx, ShellOutput {
+                command: "cat note.txt",
+                stdout: many,
+                redact: .Some(false),
+            })
+            assert verbatim.stdout.contains("... (101 lines truncated) ...")
+            assert verbatim.stdout.contains("row 0\n")
+            assert verbatim.stdout.contains("row 599\n")
+
+            let repeated = ""
+            for _ in 0..300u64 {
+                repeated.push("same line\n")
+            }
+            let compressed = filter_shell_output(ctx, ShellOutput {
+                command: "seq 1 200",
+                stdout: repeated,
+                redact: .Some(false),
+            })
+            assert compressed.stdout.contains("identical lines elided")
+            assert compressed.stdout.contains("[cave: full output (")
+            assert compressed.stdout.contains("— cave__read offset/limit or cave__grep]")
+
+            let emoji = filter_shell_output(ctx, ShellOutput {
+                command: "echo x",
+                stdout: "\u{feff}héllo 🙂 世界\r\nrow2\r\n",
+                redact: .Some(false),
+            })
+            assert emoji.stdout.contains("héllo")
+
+            let stderr_out = filter_shell_output(ctx, ShellOutput {
+                command: "echo x",
+                stdout: "ok",
+                stderr: "Authorization: Bearer sk-live-abc123xyz789secret\n",
+            })
+            assert stderr_out.stderr.contains("[REDACTED:Bearer token]")
+        }
+    }
+}
+
+test "bash handler validation success failure and timeout" {
+    provide {
+        std.sys.Host,
+        std.sys.ProcSys,
+        std.sys.FsSys,
+        cave.runtime.Posix,
+        std.os.Libc,
+        cave.runtime.CancelState.Live,
+        cave.compression.State.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.StructuredState.Live,
+        cave.tools.bash.BashRegex.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bash-handler")?
+        defer tmp.close_quiet()
+        let home = "${tmp.path()}/home"
+        let data = "${tmp.path()}/data"
+        let claude = "${tmp.path()}/claude"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            bt_set_env(home, data, claude)
+            let env = bt_env(home, data, claude)
+            let ctx = bt_ctx(tmp.path(), env)
+
+            let missing_alias = handle(ctx, bt_args("{\"cmd\":\"echo no\",\"description\":\"d\"}"))?
+            assert missing_alias.is_error
+            assert bt_text(missing_alias) == "Missing required key \"command\". Use \"command\", not \"cmd\"; aliases are not accepted."
+
+            let echo = handle(ctx, bt_args("{\"command\":\"echo hello\",\"description\":\"d\"}"))?
+            assert !echo.is_error
+            assert bt_text(echo) == "hello\n"
+
+            let soft = handle(ctx, bt_args("{\"command\":\"sh -c 'echo out; echo err >&2; exit 7'\",\"description\":\"d\",\"allowFailure\":true}"))?
+            assert !soft.is_error
+            assert bt_text(soft).contains("[exit: 7]")
+            assert bt_text(soft).contains("out")
+            assert bt_text(soft).contains("err")
+
+            let hard = handle(ctx, bt_args("{\"command\":\"sh -c 'exit 7'\",\"description\":\"d\"}"))?
+            assert hard.is_error
+            assert bt_text(hard).contains("[exit: 7]")
+
+            let bearer = handle(ctx, bt_args("{\"command\":\"echo 'Authorization: Bearer sk-live-abc123xyz789secret'\",\"description\":\"d\"}"))?
+            assert bt_text(bearer).contains("[REDACTED:Bearer token]")
+            let no_redact = handle(ctx, bt_args("{\"command\":\"echo 'api_key=AKIAIOSFODNN7EXAMPLE'\",\"description\":\"d\",\"redact_secrets\":false}"))?
+            assert bt_text(no_redact).contains("AKIAIOSFODNN7EXAMPLE")
+
+            let negative = handle(ctx, bt_args("{\"command\":\"echo hi\",\"description\":\"d\",\"timeout\":-1}"))?
+            assert negative.is_error && bt_text(negative).contains("Invalid timeout value: -1")
+            let oversize = handle(ctx, bt_args("{\"command\":\"echo hi\",\"description\":\"d\",\"timeout\":600001}"))?
+            assert oversize.is_error && bt_text(oversize).contains("must be <= 600000ms")
+            let string_timeout = handle(ctx, bt_args("{\"command\":\"echo hi\",\"description\":\"d\",\"timeout\":\"abc\"}"))?
+            assert string_timeout.is_error && bt_text(string_timeout).contains("Invalid timeout value: abc")
+            let zero_timeout = handle(ctx, bt_args("{\"command\":\"echo no-timeout-ok\",\"description\":\"d\",\"timeout\":0}"))?
+            assert !zero_timeout.is_error && bt_text(zero_timeout).contains("no-timeout-ok")
+
+            let empty = handle(ctx, bt_args("{\"command\":\"\",\"description\":\"empty\",\"__cli\":true}"))?
+            assert empty.is_error
+            assert bt_text(empty) == "Command failed to launch\nOriginal command: \nExecuted command: \nMessage: The argument 'file' cannot be empty. Received ''"
+            assert empty.meta is .Null
+
+            let space = handle(ctx, bt_args("{\"command\":\" \",\"description\":\"space\",\"__cli\":true}"))?
+            assert !space.is_error && bt_text(space) == ""
+
+            let cli = handle(ctx, bt_args("{\"command\":\"echo o; echo e >&2; exit 3\",\"description\":\"cli\",\"__cli\":true}"))?
+            assert cli.is_error
+            assert !bt_text(cli).contains("[exit: 3]")
+            assert !bt_text(cli).contains("stderr:")
+            match cli.meta {
+                .Object { keys, values } => {
+                    assert keys.len() == 1u64 && keys[0] == "caveCli"
+                    match values[0] {
+                        .Object { keys: ik, values: iv } => {
+                            assert ik.len() == 2u64 && ik[0] == "exitCode" && ik[1] == "stderr"
+                            assert iv[0] == std.json.Value.from_i64(3)
+                            match iv[1] {
+                                .Str { value: stderr_text } => assert stderr_text.contains("e") && !stderr_text.contains("[exit: 3]"),
+                                _ => assert false,
+                            }
+                        },
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+
+            let bad_wd = handle(ctx, bt_args("{\"command\":\"echo hi\",\"description\":\"d\",\"workdir\":\"nope-does-not-exist\"}"))?
+            assert bad_wd.is_error
+            assert bt_text(bad_wd).contains("ENOENT: no such file or directory, stat '")
+
+            let timeout = handle(ctx, bt_args("{\"command\":\"sleep 5\",\"description\":\"d\",\"timeout\":30}"))?
+            assert timeout.is_error
+            assert bt_text(timeout).contains("[timed out after 30ms - process group killed]")
+
+            let signal = handle(ctx, bt_args("{\"command\":\"kill -TERM $$$$\",\"description\":\"d\"}"))?
+            assert signal.is_error
+            assert bt_text(signal).contains("[killed by signal SIGTERM]")
+
+            let invalid_utf8 = handle(ctx, bt_args("{\"command\":\"printf 'ok\\\\377\\\\376tail\\\\n'\",\"description\":\"d\"}"))?
+            assert !invalid_utf8.is_error
+            assert bt_text(invalid_utf8).contains("ok\u{fffd}\u{fffd}tail")
+
+            let big = handle(ctx, bt_args("{\"command\":\"seq 1 300\",\"description\":\"d\"}"))?
+            assert !big.is_error
+            let stats = cave.compression.get_savings_stats(ctx)
+            assert stats.by_tool.get_cloned_str("bash") is .Some(_)
+            match stats.by_tool.get_cloned_str("bash") {
+                .Some(tool) => {
+                    assert tool.calls >= 1
+                    assert tool.saved_chars > 0
+                },
+                .None => assert false,
+            }
+            cave.compression.flush_stats()
+            let rows = cave.compression.list_session_stats(false)
+            let persisted = false
+            for row in rows {
+                if row.stats.savings.by_tool.get_cloned_str("bash") is .Some(t) {
+                    if t.calls >= 1 && t.saved_chars > 0 {
+                        persisted = true
+                    }
+                }
+            }
+            assert persisted
+        }
+    }
+}
+
+test "bash handle forked workers eight parallel with cancellation" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        cave.runtime.Posix,
+        std.os.Libc,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.SystemStdio,
+        std.tasks.PoolTasks,
+        cave.runtime.CancelState.Live,
+        cave.compression.State.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.StructuredState.Live,
+        cave.tools.bash.BashRegex.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bash-fork")?
+        defer tmp.close_quiet()
+        let home = "${tmp.path()}/home"
+        let data = "${tmp.path()}/data"
+        let claude = "${tmp.path()}/claude"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        bt_set_env(home, data, claude)
+        let env = bt_env(home, data, claude)
+        let base = bt_ctx(tmp.path(), env)
+        let cancelled = cave.runtime.with_kill_on_cancel(base.clone())
+        let h1 = cave.runtime.new_cancel()
+        let h3 = cave.runtime.new_cancel()
+        let h7 = cave.runtime.new_cancel()
+        let _ = h1.cancel()
+        let _ = h3.cancel()
+        let _ = h7.cancel()
+        let c1 = h1.attach(cancelled.clone())
+        let c3 = h3.attach(cancelled.clone())
+        let c7 = h7.attach(cancelled.clone())
+        let a0 = bt_args("{\"command\":\"echo worker-0\",\"description\":\"d\"}")
+        let a1 = bt_args("{\"command\":\"sleep 5\",\"description\":\"d\"}")
+        let a2 = bt_args("{\"command\":\"echo worker-2\",\"description\":\"d\"}")
+        let a3 = bt_args("{\"command\":\"sleep 5\",\"description\":\"d\"}")
+        let a4 = bt_args("{\"command\":\"echo worker-4\",\"description\":\"d\"}")
+        let a5 = bt_args("{\"command\":\"echo worker-5\",\"description\":\"d\"}")
+        let a6 = bt_args("{\"command\":\"echo worker-6\",\"description\":\"d\"}")
+        let a7 = bt_args("{\"command\":\"sleep 5\",\"description\":\"d\"}")
+        let r0 = ""
+        let r1 = ""
+        let r2 = ""
+        let r3 = ""
+        let r4 = ""
+        let r5 = ""
+        let r6 = ""
+        let r7 = ""
+        scope {
+            let t0 = fork { bt_handle_result(base.clone(), a0) }
+            let t1 = fork { bt_handle_result(c1.clone(), a1) }
+            let t2 = fork { bt_handle_result(base.clone(), a2) }
+            let t3 = fork { bt_handle_result(c3.clone(), a3) }
+            let t4 = fork { bt_handle_result(base.clone(), a4) }
+            let t5 = fork { bt_handle_result(base.clone(), a5) }
+            let t6 = fork { bt_handle_result(base.clone(), a6) }
+            let t7 = fork { bt_handle_result(c7.clone(), a7) }
+            r0 = std.tasks.Task.join_ok(move t0)
+            r1 = std.tasks.Task.join_ok(move t1)
+            r2 = std.tasks.Task.join_ok(move t2)
+            r3 = std.tasks.Task.join_ok(move t3)
+            r4 = std.tasks.Task.join_ok(move t4)
+            r5 = std.tasks.Task.join_ok(move t5)
+            r6 = std.tasks.Task.join_ok(move t6)
+            r7 = std.tasks.Task.join_ok(move t7)
+        }
+        assert r0 == "worker-0\n"
+        assert r1.contains("[killed by signal SIGTERM]")
+        assert r2 == "worker-2\n"
+        assert r3.contains("[killed by signal SIGTERM]")
+        assert r4 == "worker-4\n"
+        assert r5 == "worker-5\n"
+        assert r6 == "worker-6\n"
+        assert r7.contains("[killed by signal SIGTERM]")
+        let _ = h1.close()
+        let _ = h3.close()
+        let _ = h7.close()
+    }
+}

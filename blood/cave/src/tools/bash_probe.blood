@@ -1,0 +1,912 @@
+namespace cave.tools.bash_probe
+
+// JSON-lines probe dispatcher for go/parityblood/bash. Not library API.
+// Input line: {"fn": "...", "args": {...}} -> {"ok":true,"result":...} or
+// {"ok":false,"error":"..."}.
+
+priv fn bp_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+priv fn bp_bool_json(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn bp_ok(result_json: str) -> str {
+    std.text.concat("{\"ok\":true,\"result\":", std.text.concat(result_json, "}"))
+}
+
+priv fn bp_err(message: str) -> str {
+    std.text.concat("{\"ok\":false,\"error\":", std.text.concat(bp_json_str(message), "}"))
+}
+
+priv fn bp_ok_str(value: str) -> str {
+    bp_ok(bp_json_str(value))
+}
+
+priv fn bp_arg(root: std.json.Value, key: str) -> std.json.Value {
+    let found: Option<std.json.Value> = try {
+        .Some(root.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match found {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn bp_arg_opt(root: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = try {
+        .Some(root.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    found
+}
+
+priv fn bp_arg_str(root: std.json.Value, key: str) -> str {
+    match bp_arg(root, key) {
+        .Str { value: text } => text,
+        _ => "",
+    }
+}
+
+priv fn bp_arg_bool(root: std.json.Value, key: str) -> bool {
+    match bp_arg(root, key) {
+        .Bool { value: flag } => flag,
+        _ => false,
+    }
+}
+
+priv fn bp_arg_f64(root: std.json.Value, key: str, fallback: f64) -> f64 {
+    match bp_arg(root, key) {
+        .Number { value } => cave.tools.find.json_number_f64(value),
+        _ => fallback,
+    }
+}
+
+priv fn bp_arg_i64(root: std.json.Value, key: str, fallback: i64) -> i64 {
+    match bp_arg(root, key) {
+        .Number { value } => cave.tools.find.json_number_f64(value).to_i64(),
+        _ => fallback,
+    }
+}
+
+priv fn bp_field_str(root: std.json.Value, key: str) -> str {
+    match bp_arg_opt(root, key) {
+        .Some(value) => match value {
+            .Str { value: text } => text,
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn bp_field_bool(root: std.json.Value, key: str) -> bool {
+    match bp_arg_opt(root, key) {
+        .Some(value) => match value {
+            .Bool { value: flag } => flag,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn bp_field_opt_i64(root: std.json.Value, key: str) -> Option<i64> {
+    match bp_arg_opt(root, key) {
+        .Some(value) => match value {
+            .Number { value: num } => .Some(cave.tools.find.json_number_f64(num).to_i64()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn bp_field_opt_str(root: std.json.Value, key: str) -> Option<str> {
+    match bp_arg_opt(root, key) {
+        .Some(value) => match value {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn bp_map(root: std.json.Value, key: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    match bp_arg(root, key) {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let v = match values[i] {
+                    .Str { value: text } => text.clone(),
+                    .Null => "",
+                    other => std.json.Value.encode(other),
+                }
+                out.insert(keys[i].clone(), v)
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn bp_ctx(root: std.json.Value) -> cave.runtime.CallContext {
+    let raw = match bp_arg_opt(root, "ctx") {
+        .Some(value) => value,
+        .None => return cave.runtime.background_context(),
+    }
+    let is_obj = match raw {
+        .Object { .. } => true,
+        _ => false,
+    }
+    if !is_obj {
+        return cave.runtime.background_context()
+    }
+    let has_call = match bp_arg_opt(raw, "has_call") {
+        .Some(value) => bp_field_bool(raw, "has_call"),
+        .None => true,
+    }
+    cave.runtime.CallContext {
+        session_id: bp_field_str(raw, "session_id"),
+        cwd: bp_field_str(raw, "cwd"),
+        env: bp_map(raw, "env"),
+        client_id: bp_field_str(raw, "client_id"),
+        has_call,
+        kill_on_cancel: bp_field_bool(raw, "kill_on_cancel"),
+        cancelled: bp_field_bool(raw, "cancelled"),
+        cancel_key: bp_field_str(raw, "cancel_key"),
+        cancel_after_ms: bp_arg_i64(raw, "cancel_after_ms", -1),
+    }
+}
+
+priv fn bp_tool_definition_json() -> str {
+    let d = cave.tools.bash.definition()
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"name\":")
+    std.json.push_str(mut b, d.name)
+    b.push_str(",\"description\":")
+    std.json.push_str(mut b, d.description)
+    b.push_str(",\"annotations\":")
+    std.json.push_str(mut b, d.annotations)
+    b.push_str(",\"input_schema\":")
+    std.json.push_str(mut b, d.input_schema)
+    b.push_byte(125u8)
+    b.to_str() ?? "{}"
+}
+
+priv fn bp_handle_json(root: std.json.Value) -> str needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Stdio,
+    cave.runtime.CancelState,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
+} {
+    let ctx = bp_ctx(root)
+    let args = bp_arg(root, "args")
+    let outcome: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+        .Ok(cave.tools.bash.handle(ctx, args)?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Ok(result) => bp_ok(cave.types.encode_tool_result_opts(result, false)),
+        .Err(e) => bp_err(e.message),
+    }
+}
+
+priv fn bp_filter_json(root: std.json.Value) -> str needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Clock,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+} {
+    let ctx = bp_ctx(root)
+    let input = cave.tools.bash.ShellOutput {
+        command: bp_arg_str(root, "command"),
+        stdout: bp_arg_str(root, "stdout"),
+        stderr: bp_arg_str(root, "stderr"),
+        exit_code: bp_field_opt_i64(root, "exit_code"),
+        rewritten_command: bp_field_opt_str(root, "rewritten_command"),
+        redact: match bp_arg_opt(root, "redact") {
+            .Some(value) => match value {
+                .Bool { value: flag } => .Some(flag),
+                _ => .None,
+            },
+            .None => .None,
+        },
+    }
+    let out = cave.tools.bash.filter_shell_output(ctx, input)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"stdout\":")
+    std.json.push_str(mut b, out.stdout)
+    b.push_str(",\"stderr\":")
+    std.json.push_str(mut b, out.stderr)
+    b.push_byte(125u8)
+    bp_ok(b.to_str() ?? "{}")
+}
+
+priv fn bp_sleep_ms(ms: i64) needs { std.sys.Clock } {
+    if ms > 0i64 {
+        std.time.sleep(std.time.nanos((ms * 1000000i64).to_u64()))
+    }
+}
+
+priv fn bp_wait_file(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    if path == "" {
+        return
+    }
+    let deadline = std.sys.Clock.now() + 10000000000u64
+    while std.sys.Clock.now() < deadline {
+        let exists = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            return
+        }
+        std.time.sleep(std.time.nanos(2000000u64))
+    }
+}
+
+priv fn bp_handle_cancel_run(
+    ctx: cave.runtime.CallContext,
+    args: std.json.Value,
+) -> cave.types.ToolResult needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Stdio,
+    cave.runtime.CancelState,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
+} fails { cave.runtime.RuntimeError } {
+    cave.tools.bash.handle(ctx, args)?
+}
+
+priv fn bp_handle_cancel_json(root: std.json.Value) -> str needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    cave.runtime.CancelState,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
+} {
+    let base = bp_ctx(root)
+    let args = bp_arg(root, "args")
+    let cancel_after_ms = bp_arg_i64(root, "cancel_after_ms", -1)
+    let cancel_before = bp_arg_bool(root, "cancel_before")
+    let ready_file = bp_arg_str(root, "ready_file")
+    let h = cave.runtime.new_cancel()
+    let attached = h.attach(base)
+    let ctx = if base.kill_on_cancel {
+        cave.runtime.with_kill_on_cancel(attached)
+    } else {
+        attached
+    }
+    let outcome: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = .Ok(cave.types.ToolResult { content: [] })
+    if cancel_before {
+        let _ = h.cancel()
+        outcome = try {
+            Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(bp_handle_cancel_run(ctx, args)?)
+        } catch {
+            e => Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+    } else if cancel_after_ms >= 0 || ready_file != "" {
+        scope {
+            let watcher = fork {
+                bp_wait_file(ready_file)
+                bp_sleep_ms(cancel_after_ms)
+                let _ = h.cancel()
+            }
+            let r: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+                Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(bp_handle_cancel_run(ctx, args)?)
+            } catch {
+                e => Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+            }
+            let _ = std.tasks.Task.join_ok(move watcher)
+            outcome = r
+        }
+    } else {
+        outcome = try {
+            Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(bp_handle_cancel_run(ctx, args)?)
+        } catch {
+            e => Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+    }
+    let _ = h.close()
+    match outcome {
+        .Ok(result) => bp_ok(cave.types.encode_tool_result_opts(result, false)),
+        .Err(e) => bp_err(e.message),
+    }
+}
+
+priv fn bp_savings_stats_json(ctx: cave.runtime.CallContext) -> str needs { cave.compression.StatsState } {
+    let stats = cave.compression.get_savings_stats(ctx)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"totalCalls\":")
+    b.push_i64(stats.total_calls)
+    b.push_str(",\"rawChars\":")
+    b.push_i64(stats.raw_chars)
+    b.push_str(",\"compressedChars\":")
+    b.push_i64(stats.compressed_chars)
+    b.push_str(",\"compressionSavedChars\":")
+    b.push_i64(stats.compression_saved_chars)
+    b.push_str(",\"dedupSavedChars\":")
+    b.push_i64(stats.dedup_saved_chars)
+    b.push_str(",\"savedChars\":")
+    b.push_i64(stats.saved_chars)
+    b.push_str(",\"estimatedTokensSaved\":")
+    b.push_i64(stats.estimated_tokens_saved)
+    b.push_str(",\"byTool\":{")
+    let keys = stats.by_tool.keys()
+    keys.sort()
+    for i in 0..keys.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        std.json.push_str(mut b, keys[i])
+        b.push_byte(58u8)
+        let tool = stats.by_tool.get_cloned_str(keys[i]) ?? cave.storage.ToolSavings {}
+        b.push_str("{\"calls\":")
+        b.push_i64(tool.calls)
+        b.push_str(",\"rawChars\":")
+        b.push_i64(tool.raw_chars)
+        b.push_str(",\"compressedChars\":")
+        b.push_i64(tool.compressed_chars)
+        b.push_str(",\"savedChars\":")
+        b.push_i64(tool.saved_chars)
+        b.push_byte(125u8)
+    }
+    b.push_str("}}")
+    b.to_str() ?? "{}"
+}
+
+priv fn bp_set_budget(root: std.json.Value) -> str needs { cave.compression.StatsState } {
+    let ctx = bp_ctx(root)
+    let tool = bp_arg_str(root, "tool")
+    let max_lines = bp_arg_f64(root, "max_lines", 0.0)
+    let head_lines = bp_arg_f64(root, "head_lines", 0.0)
+    let tail_lines = bp_arg_f64(root, "tail_lines", 0.0)
+    let max_chars: Option<f64> = match bp_arg_opt(root, "max_chars") {
+        .Some(value) => match value {
+            .Number { value: num } => .Some(cave.tools.find.json_number_f64(num)),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    cave.compression.set_budget(ctx, tool, max_lines, head_lines, tail_lines, max_chars)
+    bp_ok("null")
+}
+
+priv struct BpJob {
+    args: std.json.Value,
+    ctx: cave.runtime.CallContext,
+    cancel_key: str,
+    cancel: bool,
+    cancel_before: bool,
+}
+
+priv fn BpJob.dupe(j: BpJob) -> BpJob {
+    BpJob {
+        args: j.args.clone(),
+        ctx: j.ctx.clone(),
+        cancel_key: j.cancel_key.clone(),
+        cancel: j.cancel,
+        cancel_before: j.cancel_before,
+    }
+}
+
+priv fn bp_run_job(job: BpJob) -> str needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Stdio,
+    cave.runtime.CancelState,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
+} {
+    let outcome: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+        .Ok(cave.tools.bash.handle(job.ctx, job.args)?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Ok(result) => cave.types.encode_tool_result_opts(result, false),
+        .Err(e) => bp_err(e.message),
+    }
+}
+
+priv fn bp_handles_forked_json(root: std.json.Value) -> str needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    cave.runtime.CancelState,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
+} {
+    let cancel_delay_ms = bp_arg_i64(root, "cancel_delay_ms", 0i64)
+    let jobs: Vec<BpJob> = Vec.new<BpJob>()
+    match bp_arg(root, "jobs") {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let base = bp_ctx(item)
+                let h = cave.runtime.new_cancel()
+                let attached = h.attach(base)
+                let ctx = if base.kill_on_cancel {
+                    cave.runtime.with_kill_on_cancel(attached)
+                } else {
+                    attached
+                }
+                let key = h.key.clone()
+                let pre = bp_arg_bool(item, "cancel_before")
+                if pre {
+                    let _ = cave.runtime.cancel_key(key)
+                }
+                jobs.push(BpJob {
+                    args: bp_arg(item, "args"),
+                    ctx,
+                    cancel_key: key,
+                    cancel: bp_arg_bool(item, "cancel"),
+                    cancel_before: pre,
+                })
+            }
+        },
+        _ => (),
+    }
+    let r0 = ""
+    let r1 = ""
+    let r2 = ""
+    let r3 = ""
+    let r4 = ""
+    let r5 = ""
+    let r6 = ""
+    let r7 = ""
+    if jobs.len() == 8u64 {
+        let j0 = jobs[0].dupe()
+        let j1 = jobs[1].dupe()
+        let j2 = jobs[2].dupe()
+        let j3 = jobs[3].dupe()
+        let j4 = jobs[4].dupe()
+        let j5 = jobs[5].dupe()
+        let j6 = jobs[6].dupe()
+        let j7 = jobs[7].dupe()
+        scope {
+            let t0 = fork { bp_run_job(j0) }
+            let t1 = fork { bp_run_job(j1) }
+            let t2 = fork { bp_run_job(j2) }
+            let t3 = fork { bp_run_job(j3) }
+            let t4 = fork { bp_run_job(j4) }
+            let t5 = fork { bp_run_job(j5) }
+            let t6 = fork { bp_run_job(j6) }
+            let t7 = fork { bp_run_job(j7) }
+            if cancel_delay_ms > 0i64 {
+                bp_sleep_ms(cancel_delay_ms)
+            }
+            for i in 0..8u64 {
+                if jobs[i].cancel && !jobs[i].cancel_before {
+                    let _ = cave.runtime.cancel_key(jobs[i].cancel_key)
+                }
+            }
+            r0 = std.tasks.Task.join_ok(move t0)
+            r1 = std.tasks.Task.join_ok(move t1)
+            r2 = std.tasks.Task.join_ok(move t2)
+            r3 = std.tasks.Task.join_ok(move t3)
+            r4 = std.tasks.Task.join_ok(move t4)
+            r5 = std.tasks.Task.join_ok(move t5)
+            r6 = std.tasks.Task.join_ok(move t6)
+            r7 = std.tasks.Task.join_ok(move t7)
+        }
+    }
+    for i in 0..jobs.len() {
+        let _ = cave.runtime.release_cancel_key(jobs[i].cancel_key)
+    }
+    if jobs.len() != 8u64 {
+        return bp_err("handles_forked requires exactly 8 jobs")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91u8)
+    b.push_str(r0)
+    b.push_byte(44u8)
+    b.push_str(r1)
+    b.push_byte(44u8)
+    b.push_str(r2)
+    b.push_byte(44u8)
+    b.push_str(r3)
+    b.push_byte(44u8)
+    b.push_str(r4)
+    b.push_byte(44u8)
+    b.push_str(r5)
+    b.push_byte(44u8)
+    b.push_str(r6)
+    b.push_byte(44u8)
+    b.push_str(r7)
+    b.push_byte(93u8)
+    bp_ok(b.to_str() ?? "[]")
+}
+
+priv fn bp_make_text(size: u64, unit: str) -> str {
+    if size == 0u64 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(size + unit.len())
+    while b.len() < size {
+        b.push_str(unit)
+    }
+    b.truncate(size)
+    b.to_str() ?? ""
+}
+
+priv fn bp_bench_json(root: std.json.Value) -> str needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Stdio,
+    cave.runtime.CancelState,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
+} fails { cave.runtime.RuntimeError } {
+    let op = bp_arg_str(root, "op")
+    let size = bp_arg_i64(root, "size", 1024i64).to_u64()
+    let raw_iters = bp_arg_i64(root, "iters", 1i64)
+    let iters = if raw_iters < 1i64 { 1u64 } else { raw_iters.to_u64() }
+    let ctx = bp_ctx(root)
+    let ns = 0u64
+    if op == "definition" {
+        let d0 = cave.tools.bash.definition()
+        if d0.name.len() == 0u64 { return bp_err("empty name") }
+        let timer = std.time.Timer.start()
+        for _ in 0..iters {
+            let d = cave.tools.bash.definition()
+            if d.name.len() == 0u64 {
+                return bp_err("empty name")
+            }
+        }
+        ns = timer.elapsed_ns()
+    } else if op == "shell_exit_code" {
+        let result = cave.runtime.RunCommandResult {
+            exit_code: .Some(7i64),
+            signal: .None,
+        }
+        let c0 = cave.tools.bash.shell_exit_code(result)
+        if c0 == 12345i64 { return bp_err("impossible") }
+        let acc = 0i64
+        let timer = std.time.Timer.start()
+        for _ in 0..iters {
+            acc += cave.tools.bash.shell_exit_code(result)
+        }
+        ns = timer.elapsed_ns()
+        if acc == -123456789i64 {
+            return bp_err("impossible")
+        }
+    } else if op == "cli_shell" {
+        let shell = std.text.concat(bp_make_text(size, "x"), "/bin/bash")
+        let env = Map.new<str, str>()
+        env.insert("SHELL", shell)
+        let bctx = cave.runtime.CallContext {
+            session_id: "bench",
+            cwd: "/",
+            env,
+            has_call: true,
+        }
+        let w0 = cave.tools.bash.cli_shell(bctx)
+        if w0.len() == 0u64 { return bp_err("empty shell") }
+        let timer = std.time.Timer.start()
+        for _ in 0..iters {
+            let got = cave.tools.bash.cli_shell(bctx)
+            if got.len() == 0u64 {
+                return bp_err("empty shell")
+            }
+        }
+        ns = timer.elapsed_ns()
+    } else if op == "handle" {
+        let command = bp_make_text(size, "echo x ")
+        let keys: buf<str> = std.buf.new<str>()
+        keys.push("command")
+        keys.push("description")
+        keys.push("redact_secrets")
+        let vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        vals.push(std.json.Value.Str { value: command })
+        vals.push(std.json.Value.Str { value: "bench" })
+        vals.push(std.json.Value.Bool { value: false })
+        let args = std.json.Value.Object { keys, values: vals }
+        let env = Map.new<str, str>()
+        env.insert("PATH", "/usr/bin:/bin")
+        let bctx = cave.runtime.CallContext {
+            session_id: "bench",
+            cwd: "/nonexistent-bash-bench-cwd",
+            env,
+            has_call: true,
+        }
+        let rw = cave.tools.bash.handle(bctx, args)?
+        if rw.content.len() == 999999u64 { return bp_err("impossible") }
+        let timer = std.time.Timer.start()
+        for _ in 0..iters {
+            let r = cave.tools.bash.handle(bctx, args)?
+            if r.content.len() == 999999u64 {
+                return bp_err("impossible")
+            }
+        }
+        ns = timer.elapsed_ns()
+    } else if op == "filter_shell_output" {
+        let command = "echo x"
+        let text = bp_make_text(size, "line 000001 payload 0123456789abcdef\n")
+        let input = cave.tools.bash.ShellOutput {
+            command,
+            stdout: text,
+            stderr: "",
+            exit_code: .Some(0i64),
+            rewritten_command: .None,
+            redact: .Some(false),
+        }
+        let bctx = cave.runtime.CallContext {
+            session_id: "bench",
+            cwd: "/",
+            env: ctx.env.clone(),
+            has_call: true,
+        }
+        let ow = cave.tools.bash.filter_shell_output(bctx, input)
+        if ow.stdout.len() == 9999999999u64 { return bp_err("impossible") }
+        let timer = std.time.Timer.start()
+        for _ in 0..iters {
+            let out = cave.tools.bash.filter_shell_output(bctx, input)
+            if out.stdout.len() == 9999999999u64 {
+                return bp_err("impossible")
+            }
+        }
+        ns = timer.elapsed_ns()
+    } else {
+        return bp_err("unknown bench op: ${op}")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ns\":")
+    b.push_u64(ns)
+    b.push_str(",\"iters\":")
+    b.push_u64(iters)
+    b.push_byte(125u8)
+    bp_ok(b.to_str() ?? "{}")
+}
+
+priv fn bp_shell_exit_json(root: std.json.Value) -> str {
+    let result = cave.runtime.RunCommandResult {
+        timed_out: bp_arg_bool(root, "timed_out"),
+        signal: bp_field_opt_str(root, "signal"),
+        exit_code: bp_field_opt_i64(root, "exit_code"),
+    }
+    let code = cave.tools.bash.shell_exit_code(result)
+    bp_ok(std.text.show(code))
+}
+
+priv fn bp_dispatch(root: std.json.Value) -> str needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    cave.runtime.CancelState,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
+} fails { cave.runtime.RuntimeError } {
+    let fn_name = bp_arg_str(root, "fn")
+    if fn_name == "definition" {
+        return bp_ok(bp_tool_definition_json())
+    }
+    if fn_name == "handle" {
+        return bp_handle_json(root)
+    }
+    if fn_name == "handle_cancel" {
+        return bp_handle_cancel_json(root)
+    }
+    if fn_name == "handles_forked" {
+        return bp_handles_forked_json(root)
+    }
+    if fn_name == "filter" {
+        return bp_filter_json(root)
+    }
+    if fn_name == "cli_shell" {
+        let ctx = bp_ctx(root)
+        return bp_ok_str(cave.tools.bash.cli_shell(ctx))
+    }
+    if fn_name == "set_budget" {
+        return bp_set_budget(root)
+    }
+    if fn_name == "reset_stats" {
+        let ctx = bp_ctx(root)
+        cave.compression.reset_stats(ctx)
+        return bp_ok("null")
+    }
+    if fn_name == "savings_stats" {
+        let ctx = bp_ctx(root)
+        return bp_ok(bp_savings_stats_json(ctx))
+    }
+    if fn_name == "reset_rtk_cache" {
+        cave.compression.reset_rtk_availability_cache()
+        return bp_ok("null")
+    }
+    if fn_name == "rtk_stats" {
+        let ctx = bp_ctx(root)
+        let stats = cave.compression.get_rtk_stats(ctx)
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"rewrites\":")
+        b.push_i64(stats.rewrites)
+        b.push_str(",\"alreadyWrapped\":")
+        b.push_i64(stats.already_wrapped)
+        b.push_str(",\"passthrough\":")
+        b.push_i64(stats.passthrough)
+        b.push_byte(125u8)
+        return bp_ok(b.to_str() ?? "{}")
+    }
+    if fn_name == "shell_exit_code" {
+        return bp_shell_exit_json(root)
+    }
+    if fn_name == "bench" {
+        return bp_bench_json(root)?
+    }
+    bp_err("unknown fn: ${fn_name}")
+}
+
+priv fn bp_handle_line(line: [u8]) -> str needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    cave.runtime.CancelState,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
+} {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse_bytes(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let root = match parsed {
+        .Some(value) => value,
+        .None => return "{\"ok\":false,\"error\":\"invalid request json\"}",
+    }
+    let outcome: Result<str, cave.runtime.RuntimeError> = try {
+        .Ok(bp_dispatch(root)?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Ok(text) => text,
+        .Err(e) => bp_err(e.message),
+    }
+}
+
+pub fn bash_probe_main() -> u8 needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    cave.runtime.CancelState,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.StructuredState,
+    cave.tools.bash.BashRegex,
+    cave.runtime.PosixFfi,
+    std.os.Libc,
+} {
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let read_more = true
+    while read_more {
+        chunk.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if line.len() > 0u64 {
+                let out = bp_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_str(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+            }
+            read_more = false
+            break
+        }
+        let cb: [u8] = chunk.view_of()
+        let at: u64 = 0
+        while at < cb.len() {
+            let nl = std.bytes.find_byte(cb, at, cb.len(), 10u8)
+            line.push_bytes(cb[at..nl])
+            if nl < cb.len() {
+                let out = bp_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_str(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+                line.clear()
+            }
+            at = if nl < cb.len() { nl + 1u64 } else { cb.len() }
+        }
+    }
+    0u8
+}

@@ -94,7 +94,7 @@ const OWNED_LOCK_PATTERN = /^[0-9a-f]{64}\.json\.lock$/;
 const OWNED_TEMP_PATTERN = /^\.[0-9a-f]{64}\.json\.\d+\.[0-9a-f]{8}\.tmp$/;
 const METRICS_HOSTS = new Set(["codex", "opencode", "cursor", "claude", "unknown"]);
 const METRICS_EVENTS = new Set(["call", "register", "drain", "notify"]);
-const METRICS_RUNTIMES = new Set(["ts", "go", "hook"]);
+const METRICS_RUNTIMES = new Set(["ts", "go", "blood", "hook"]);
 const METRICS_KEYS = new Set([
   "ts",
   "version",

@@ -1,0 +1,313 @@
+namespace cave.cli
+
+// Port of go/internal/cli/cli_commands_test.go (dispatch, init, jobs, daemon,
+// raw, filter and tool command paths).
+
+fn demo_tool() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__demo",
+        description: "Demo tool.",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"count\":{\"type\":\"number\"},\"flag\":{\"type\":\"boolean\"}},\"required\":[\"name\"]}",
+    }
+}
+
+fn stdout_text() -> str needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.stdout_text() ?? ""
+}
+
+fn stderr_text() -> str needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.stderr_text() ?? ""
+}
+
+fn clear_capture() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+fn sandbox_env(prefix: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix(prefix)?
+    let path = dir.path()
+    std.sys.Env.Test.set("HOME", path.clone())
+    std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", std.path.join(path.clone(), "data"))
+    std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", std.path.join(path.clone(), "claude"))
+    std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+    std.sys.Env.Test.set("CAVE_TOOLS_STATUS_RTK", "0")
+    std.sys.Env.Test.set("NO_COLOR", "1")
+    std.sys.Env.Test.set("CAVE_TOOLS_ASCII", "1")
+    std.r#test.TempDir.keep(move dir)
+}
+
+test "run dispatch basics" {
+    provide { cave.compression.StructuredState.Live, cave.compression.StatsRegex.Live, cave.tools.bash.BashRegex.Live, cave.runtime.Posix, std.os.Libc, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let _ = sandbox_env("cli-dispatch")?
+            let ctx = cave.runtime.background_context()
+            assert run(ctx, ["--version"], "1.2.3") == 0i64
+            assert stdout_text() == "cave-tools-blood 1.2.3\n"
+            clear_capture()
+            assert run(ctx, ["bogus"], "1.2.3") == 2i64
+            assert stderr_text() == "${USAGE_LINE_CLI}\n"
+            clear_capture()
+            assert run(ctx, ["bench"], "1.2.3") == 0i64
+            assert stdout_text() == "Benchmark mode - not yet implemented\n"
+            clear_capture()
+            assert run(ctx, ["daemon", "bogus"], "1.2.3") == 2i64
+            assert stderr_text() == "Usage: cave-tools daemon [start|stop|status]\n"
+            clear_capture()
+            assert run(ctx, ["tool"], "1.2.3") == 2i64
+            assert stderr_text() == "cave-tools: unknown tool \"\". Run `cave-tools help` for the list.\n"
+        }
+    }
+}
+
+test "run help lists fixture tools" {
+    provide { cave.compression.StructuredState.Live, cave.compression.StatsRegex.Live, cave.tools.bash.BashRegex.Live, cave.runtime.Posix, std.os.Libc, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let _ = sandbox_env("cli-help")?
+            CliFixtures.set_tools([demo_tool()])
+            assert run(cave.runtime.background_context(), ["help"], "test") == 0i64
+            assert std.text.contains(stdout_text(), "  demo         Demo tool.\n")
+            clear_capture()
+            assert run(cave.runtime.background_context(), ["help", "demo"], "test") == 0i64
+            assert std.text.starts_with(stdout_text(), "demo: Demo tool.\n")
+            clear_capture()
+            assert run(cave.runtime.background_context(), ["help", "nope"], "test") == 2i64
+            assert stderr_text() == "cave-tools: unknown tool \"nope\". Run `cave-tools help` for the list.\n"
+        }
+    }
+}
+
+test "run tool command local and shapes" {
+    provide { cave.compression.StructuredState.Live, cave.compression.StatsRegex.Live, cave.tools.bash.BashRegex.Live, cave.runtime.Posix, std.os.Libc, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let _ = sandbox_env("cli-tool")?
+            CliFixtures.set_tools([demo_tool()])
+            CliFixtures.set("call_result", std.json.Value.parse("{\"blocks\":[{\"kind\":\"text\",\"text\":\"ok\"}]}") ?? std.json.Value.Null)
+            assert run(cave.runtime.background_context(), ["demo", "x", "--count", "0x2", "--flag"], "test") == 0i64
+            assert stdout_text() == "ok\n"
+            clear_capture()
+            CliFixtures.set("call_result", std.json.Value.parse("{\"blocks\":[{\"kind\":\"text\",\"text\":\"bad\"}],\"isError\":true}") ?? std.json.Value.Null)
+            assert run(cave.runtime.background_context(), ["demo", "x"], "test") == 1i64
+            assert stderr_text() == "bad\n"
+            clear_capture()
+            CliFixtures.set("call_result", std.json.Value.parse("{\"blocks\":[{\"kind\":\"text\",\"text\":\"out\"}],\"meta\":{\"caveCli\":{\"exitCode\":7,\"stderr\":\"err\"}}}") ?? std.json.Value.Null)
+            assert run(cave.runtime.background_context(), ["demo", "x"], "test") == 7i64
+            assert stdout_text() == "out\n" && stderr_text() == "err\n"
+            clear_capture()
+            CliFixtures.set("call_error", std.json.Value.parse("\"boom\"") ?? std.json.Value.Null)
+            assert run(cave.runtime.background_context(), ["demo", "x"], "test") == 1i64
+            assert stderr_text() == "cave-tools demo: boom\n"
+            clear_capture()
+            assert run(cave.runtime.background_context(), ["demo"], "test") == 2i64
+            assert stderr_text() == "cave-tools demo: missing required: name\nusage: cave-tools demo <name> [--count <number>] [--flag]\n"
+        }
+    }
+}
+
+test "run tool command daemon outcome and fallback" {
+    provide { cave.compression.StructuredState.Live, cave.compression.StatsRegex.Live, cave.tools.bash.BashRegex.Live, cave.runtime.Posix, std.os.Libc, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let _ = sandbox_env("cli-daemon-call")?
+            CliFixtures.set_tools([demo_tool()])
+            CliFixtures.set("daemon_enabled", std.json.Value.parse("true") ?? std.json.Value.Null)
+            CliFixtures.set("daemon_outcome", std.json.Value.parse("{\"sent\":true,\"result\":{\"blocks\":[{\"kind\":\"text\",\"text\":\"remote\"}]}}") ?? std.json.Value.Null)
+            assert run(cave.runtime.background_context(), ["demo", "x", "--session", "s9"], "test") == 0i64
+            assert stdout_text() == "remote\n"
+            clear_capture()
+            CliFixtures.set("daemon_outcome", std.json.Value.parse("{\"sent\":false}") ?? std.json.Value.Null)
+            CliFixtures.set("call_result", std.json.Value.parse("{\"blocks\":[{\"kind\":\"text\",\"text\":\"local\"}]}") ?? std.json.Value.Null)
+            assert run(cave.runtime.background_context(), ["demo", "x"], "test") == 0i64
+            assert stdout_text() == "local\n"
+        }
+    }
+}
+
+test "init writes instructions once" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let _ = sandbox_env("cli-init")?
+            let dir = std.r#test.TempDir.with_prefix("cli-init-dir")?
+            defer std.r#test.TempDir.close(move dir)?
+            let path = dir.path()
+            assert run_init_in(path.clone()) == 0i64
+            assert stdout_text() == "Cave Tools instructions:\n  CLAUDE.md  created\n  AGENTS.md  created\n"
+            assert std.sys.Fs.read_text(std.path.join(path.clone(), "CLAUDE.md"))? == CAVE_INSTRUCTIONS
+            assert std.sys.Fs.read_text(std.path.join(path.clone(), "AGENTS.md"))? == CAVE_INSTRUCTIONS
+            clear_capture()
+            assert run_init_in(path.clone()) == 0i64
+            assert stdout_text() == "Cave Tools instructions:\n  CLAUDE.md  already exists (left untouched)\n  AGENTS.md  already exists (left untouched)\n"
+        }
+    }
+}
+
+test "jobs usage and empty list" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let _ = sandbox_env("cli-jobs")?
+            let ctx = cave.runtime.background_context()
+            assert run_jobs_command(ctx, ["kill"]) == 1i64
+            assert stderr_text() == "Usage: cave-tools jobs kill <jobId> [signal]\n"
+            clear_capture()
+            assert run_jobs_command(ctx, ["log"]) == 1i64
+            assert stderr_text() == "Usage: cave-tools jobs log <jobId> [lines]\n"
+            clear_capture()
+            assert run_jobs_command(ctx, ["kill", "nope"]) == 1i64
+            assert stderr_text() == "Unknown job: nope\n"
+            clear_capture()
+            assert run_jobs_command(ctx, []) == 0i64
+            assert stdout_text() == "No background jobs recorded.\n"
+        }
+    }
+}
+
+test "jobs list formatting" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let _ = sandbox_env("cli-jobs-list")?
+            let dir = std.r#test.TempDir.with_prefix("cli-jobs-log")?
+            defer std.r#test.TempDir.close(move dir)?
+            let log_path = std.path.join(dir.path(), "job.log")
+            std.sys.write_text(log_path.clone(), "out\n")?
+            cave.storage.insert_job(cave.storage.JobRecord {
+                job_id: "jobfmt1",
+                pid: 4242,
+                session_id: "s",
+                command: "echo   token=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n  next",
+                started_at: 1700000000000,
+                ended_at: .Some(1700000002000),
+                exit_code: .Some(3),
+                state: cave.storage.JobExited,
+                log_path: log_path.clone(),
+            })?
+            assert run_jobs_command(cave.runtime.background_context(), []) == 0i64
+            let out = stdout_text()
+            assert std.text.contains(out, "jobfmt1")
+            assert std.text.contains(out, "exited(3)")
+            assert std.text.contains(out, "pid=4242")
+            assert std.text.contains(out, "  log: ${log_path}")
+            assert !std.text.contains(out, "ghp_abcdefghijklmnopqrstuvwxyz0123456789")
+            assert std.text.contains(out, "echo token=")
+            assert !std.text.contains(out, "\n  next")
+        }
+    }
+}
+
+test "raw usage and silent commands" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.runtime.ToolErrorsState.Live, cave.tools.bash.BashRegex.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let _ = sandbox_env("cli-raw")?
+            std.sys.Env.Test.set("SHELL", "/bin/sh")
+            let ctx = cave.runtime.background_context()
+            assert run_raw_command(ctx, []) == 2i64
+            assert stderr_text() == "usage: cave-tools raw [--] <command...>\n"
+            clear_capture()
+            assert run_raw_command(ctx, ["true"]) == 0i64
+            assert run_raw_command(ctx, ["exit 7"]) == 7i64
+            let dollar = "$"
+            assert run_raw_command(ctx, ["kill -TERM ${dollar}${dollar}"]) == 143i64
+            clear_capture()
+            std.sys.Env.Test.set("SHELL", "/nonexistent/bash")
+            assert run_raw_command(ctx, ["true"]) == 127i64
+            assert stderr_text() == "cave-tools raw: spawn /nonexistent/bash ENOENT\n"
+        }
+    }
+}
+
+test "filter failure paths" {
+    provide { cave.compression.StructuredState.Live, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.compression.StatsRegex.Live, cave.runtime.ToolErrorsState.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let _ = sandbox_env("cli-filter")?
+            let ctx = cave.runtime.background_context()
+            std.sys.Stdio.Capture.feed_text("{\"command\":\"echo\",\"stdout\":\"hi\\n\"}")
+            assert run_filter_command(ctx, ["--json", "--session", "s1"]) == 0i64
+            assert stdout_text() == "{\"stdout\":\"hi\\n\",\"stderr\":\"\"}\n"
+            clear_capture()
+            std.sys.Stdio.Capture.feed_text("not json")
+            assert run_filter_command(ctx, ["--json"]) == 1i64
+            assert std.text.starts_with(stderr_text(), "cave-tools filter:")
+            clear_capture()
+            std.sys.Stdio.Capture.feed_text("{\"stdout\":\"x\"}")
+            assert run_filter_command(ctx, ["--json"]) == 1i64
+            assert std.text.contains(stderr_text(), "stdin must be JSON {command, stdout, stderr?, exitCode?}")
+            clear_capture()
+            std.sys.Stdio.Capture.feed_text("[]")
+            assert run_filter_command(ctx, ["--json"]) == 1i64
+            assert std.text.contains(stderr_text(), "stdin must be JSON")
+            clear_capture()
+            std.sys.Stdio.Capture.feed_text("{}")
+            assert run_filter_command(ctx, []) == 2i64
+            assert std.text.contains(stderr_text(), "usage: cave-tools filter --json")
+            clear_capture()
+            std.sys.Stdio.Capture.feed_text("{}")
+            assert run_filter_command(ctx, ["--json", "x"]) == 2i64
+            assert std.text.contains(stderr_text(), "unexpected argument \"x\"")
+            clear_capture()
+        }
+    }
+}
+
+test "daemon start error and control output" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliFixtures.Live, CliHost.Probe, cave.runtime.ToolErrorsState.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let _ = sandbox_env("cli-daemon")?
+            let ctx = cave.runtime.background_context()
+            CliFixtures.set("start_daemon_error", std.json.Value.parse("\"boom\"") ?? std.json.Value.Null)
+            assert run_daemon_command(ctx, ["start"]) == 1i64
+            assert stderr_text() == "daemon failed: boom\n"
+            clear_capture()
+            CliFixtures.set("daemon_control", std.json.Value.parse("{\"code\":1,\"text\":\"not running (socket /tmp/x.sock)\\n\"}") ?? std.json.Value.Null)
+            assert run_daemon_command(ctx, ["status"]) == 1i64
+            assert stdout_text() == "not running (socket /tmp/x.sock)\n"
+            clear_capture()
+            CliFixtures.set("daemon_control_error", std.json.Value.parse("\"socket gone\"") ?? std.json.Value.Null)
+            assert run_daemon_command(ctx, ["stop"]) == 1i64
+            assert stderr_text() == "daemon stop: socket gone\n"
+        }
+    }
+}
+
+test "mcp start error is fatal" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliFixtures.Live, CliHost.Probe, cave.runtime.ToolErrorsState.Live } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let _ = sandbox_env("cli-mcp")?
+            CliFixtures.set("start_server_error", std.json.Value.parse("\"server runtime not linked\"") ?? std.json.Value.Null)
+            assert run_mcp_command(cave.runtime.background_context(), "test") == 1i64
+            assert stderr_text() == "Fatal error: server runtime not linked\n"
+        }
+    }
+}
+
+test "status emit-statusline writes the badge" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, cave.compression.StatsState.Live, cave.compression.State.Live, cave.storage.StorageState.Live, cave.runtime.Posix, std.os.Libc } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let base = sandbox_env("cli-status")?
+            assert run_status_command(["--emit-statusline"]) == 0i64
+            assert stdout_text() == ""
+            let badge = std.path.join(std.path.join(base, "claude"), ".cave-tools-statusline-suffix")
+            assert std.sys.Fs.exists(badge)?
+        }
+    }
+}
+
+test "write_if_missing creates 0666-masked files and keeps existing ones" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cli-write-missing")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        // Calibrate the process umask with a 0777 probe.
+        let probe = std.path.join(base.clone(), "probe")
+        let pfd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe.clone()), std.sys.OpenHow.Truncate, 0o777u32)?
+        std.sys.Fs.close_quiet(move pfd)
+        let umask: u16 = 0o777u16 ^ (std.sys.Fs.stat(probe)?.mode & 0o777u16)
+
+        let target = std.path.join(base.clone(), "CLAUDE.md")
+        assert write_if_missing(target.clone(), "hello")? == "created"
+        assert std.sys.Fs.read_text(target.clone())? == "hello"
+        let created_mode = std.sys.Fs.stat(target.clone())?.mode & 0o777u16
+        assert created_mode == (0o666u16 ^ (0o666u16 & umask))
+
+        assert write_if_missing(target.clone(), "other")? == "exists"
+        assert std.sys.Fs.read_text(target.clone())? == "hello"
+        assert (std.sys.Fs.stat(target)?.mode & 0o777u16) == created_mode
+    }
+}

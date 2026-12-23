@@ -1,0 +1,1435 @@
+namespace cave.server
+
+// JSON-lines parity probe for go/parityblood/dispatch. Not library API.
+// Input line: {"fn":"...","args":{...}} -> stdout "@@" + response JSON + "\n".
+// Non-fork requests with process_env run inside a fresh per-request std.sys.Env.Test
+// (empty map + set keys = Go pbWithEnv's Clearenv + set keys). parallel_16 runs with
+// root's std.sys.Env.Snapshot so every worker fork sees process env snapshot.
+
+fn dp_s(a: std.json.Value, key: str, def: str) -> str {
+    match a.get_view(key) {
+        .Some(n) => n.as_str() ?? def,
+        .None => def,
+    }
+}
+
+fn dp_b(a: std.json.Value, key: str, def: bool) -> bool {
+    match a.get_view(key) {
+        .Some(n) => n.as_bool() ?? def,
+        .None => def,
+    }
+}
+
+fn dp_i64(a: std.json.Value, key: str, def: i64) -> i64 {
+    match a.get_view(key) {
+        .Some(n) => match n {
+            .Number { value } => std.num.parse_i64(value.text) ?? def,
+            _ => def,
+        },
+        .None => def,
+    }
+}
+
+fn dp_u64(a: std.json.Value, key: str, def: u64) -> u64 {
+    match a.get_view(key) {
+        .Some(n) => match n {
+            .Number { value } => std.num.parse_u64(value.text) ?? def,
+            _ => def,
+        },
+        .None => def,
+    }
+}
+
+fn dp_val(a: std.json.Value, key: str) -> std.json.Value {
+    match a.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn dp_opt_i64(a: std.json.Value, key: str) -> Option<i64> {
+    match a.get_view(key) {
+        .Some(n) => {
+            if n.is_null() { return std.Option.None }
+            match n {
+                .Number { value } =>                 std.Option.Some(std.num.parse_i64(value.text) ?? 0i64),
+                _ => std.Option.None,
+            }
+        },
+        .None => std.Option.None,
+    }
+}
+
+fn dp_opt_str(a: std.json.Value, key: str) -> Option<str> {
+    match a.get_view(key) {
+        .Some(n) => {
+            if n.is_null() { return std.Option.None }
+            match n.as_str() {
+                .Some(s) => std.Option.Some(s),
+                .None => std.Option.None,
+            }
+        },
+        .None => std.Option.None,
+    }
+}
+
+fn dp_str_vec(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                out.push(items[i].as_str() ?? "")
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn dp_i64_vec(v: std.json.Value) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .Number { value } => out.push(std.num.parse_i64(value.text) ?? 0i64),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn dp_env_map(v: std.json.Value) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                m.insert(keys[i].clone(), values[i].as_str() ?? "")
+            }
+        },
+        _ => (),
+    }
+    m
+}
+
+fn dp_apply_env_test(a: std.json.Value, key: str) -> () needs { std.sys.Env.TestControl } {
+    let obj = dp_val(a, key)
+    match obj {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                match values[i].as_str() {
+                    .Some(sv) => std.sys.Env.Test.set(keys[i].clone(), sv),
+                    .None => std.sys.Env.Test.unset(keys[i].clone()),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+fn dp_arg_state(s: str) -> cave.server.ArgsState {
+    if s == "undefined" { return cave.server.ArgsState.Undefined }
+    if s == "null" { return cave.server.ArgsState.Null }
+    cave.server.ArgsState.Present
+}
+
+fn dp_arg_state_str(s: cave.server.ArgsState) -> str {
+    match s {
+        .Present => "present",
+        .Undefined => "undefined",
+        .Null => "null",
+    }
+}
+
+fn dp_partial_from_json(v: std.json.Value) -> cave.runtime.CallContext {
+    cave.runtime.CallContext {
+        session_id: dp_s(v, "session_id", ""),
+        cwd: dp_s(v, "cwd", ""),
+        env: dp_env_map(dp_val(v, "env")),
+        client_id: dp_s(v, "client_id", ""),
+        client_pid: dp_opt_i64(v, "client_pid"),
+        session_namespace: dp_s(v, "session_namespace", ""),
+        has_call: !dp_b(v, "is_nil", false),
+    }
+}
+
+fn dp_outer_ctx_from_json(v: std.json.Value) -> cave.runtime.CallContext {
+    cave.runtime.CallContext {
+        session_id: dp_s(v, "session_id", ""),
+        cwd: dp_s(v, "cwd", ""),
+        env: dp_env_map(dp_val(v, "env")),
+        client_id: dp_s(v, "client_id", ""),
+        session_namespace: dp_s(v, "session_namespace", ""),
+        has_call: dp_b(v, "has_call", false),
+        kill_on_cancel: dp_b(v, "kill_on_cancel", false),
+        cancelled: dp_b(v, "cancelled", false),
+        cancel_after_ms: dp_i64(v, "cancel_after_ms", -1i64),
+        cancel_key: dp_s(v, "cancel_key", ""),
+        progress_enabled: dp_b(v, "progress_enabled", false),
+        disable_bin_download: dp_b(v, "disable_bin_download", false),
+    }
+}
+
+fn dp_sval(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn dp_bval(v: bool) -> std.json.Value {
+    std.json.Value.Bool { value: v }
+}
+
+fn dp_ival(v: i64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: std.text.show(v) } }
+}
+
+fn dp_num_text(text: str) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: text.clone() } }
+}
+
+fn dp_str_array_val(items: [str]) -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    for i in 0u64..items.len() {
+        list.push(dp_sval(items[i]))
+    }
+    std.json.Value.List { items: list }
+}
+
+fn dp_finish_obj(move ob: std.json.ObjectBuilder) -> str {
+    cave.types.value_go_json(ob.finish(), false)
+}
+
+fn dp_ok_envelope(result_raw: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(result_raw.len() + 24u64)
+    b.push_str("{\"ok\":true,\"result\":")
+    b.push_str(result_raw)
+    b.push_byte(0x7Du8)
+    let body = std.bytes.to_str(b.view_of()) ?? "{\"ok\":false}"
+    "@@${body}"
+}
+
+fn dp_err_envelope(msg: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(msg.len() + 32u64)
+    b.push_str("{\"ok\":false,\"error\":")
+    cave.types.push_go_json_str(mut b, msg)
+    b.push_byte(0x7Du8)
+    let body = std.bytes.to_str(b.view_of()) ?? "{\"ok\":false}"
+    "@@${body}"
+}
+
+fn dp_result_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    cave.types.push_go_json_str(mut b, s)
+    dp_ok_envelope(std.bytes.to_str(b.view_of()) ?? "\"\"")
+}
+
+fn dp_result_bool(v: bool) -> str {
+    dp_ok_envelope(if v { "true" } else { "false" })
+}
+
+// Canonical JSON with numbers encoded by exact float64 bits ("$f64": bits u64).
+fn dp_push_f64_canonical(mut out: std.bytes.Bytes, v: view std.json.Value) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value: b } => out.push_str(if b { "true" } else { "false" }),
+        .Str { value: s } => cave.types.push_go_json_str(mut out, s),
+        .Number { value: num } => {
+            let f = cave.tools.find.json_number_f64(num)
+            out.push_str("{\"$$f64\":")
+            out.push_u64(std.f64.to_bits(f))
+            out.push_byte(0x7Du8)
+        },
+        .List { items } => {
+            out.push_byte(0x5Bu8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(0x2Cu8) }
+                dp_push_f64_canonical(mut out, items[i])
+            }
+            out.push_byte(0x5Du8)
+        },
+        .Object { keys, values } => {
+            let m = Map.new<str, std.json.Value>()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                m.insert(keys[i].clone(), values[i].clone())
+            }
+            let ks = m.keys()
+            ks.sort()
+            out.push_byte(0x7Bu8)
+            for i in 0u64..ks.len() {
+                if i > 0u64 { out.push_byte(0x2Cu8) }
+                cave.types.push_go_json_str(mut out, ks[i])
+                out.push_byte(0x3Au8)
+                match m.get_view(ks[i]) {
+                    .Some(sv) => dp_push_f64_canonical(mut out, sv),
+                    .None => out.push_str("null"),
+                }
+            }
+            out.push_byte(0x7Du8)
+        },
+    }
+}
+
+fn dp_f64_canonical(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    dp_push_f64_canonical(mut out, v)
+    std.bytes.to_str(out.view_of()) ?? "null"
+}
+
+fn dp_tools_array_raw(tools: Vec<cave.types.ToolDefinition>) -> str {
+    match cave.mcp.build_tools_array_json(tools) {
+        .Some(s) => s,
+        .None => "[]",
+    }
+}
+
+fn dp_decode_args_json(raw: [u8], detailed: bool) -> str {
+    let ob = std.json.object()
+    if detailed {
+        let res: std.Result<(std.json.Value, cave.server.ArgsState, Option<std.bytes.Bytes>), cave.server.JsonRpcError> = try {
+            std.Result<(std.json.Value, cave.server.ArgsState, Option<std.bytes.Bytes>), cave.server.JsonRpcError>.Ok(cave.server.decode_call_arguments_detailed(raw)?)
+        } catch {
+            e => std.Result<(std.json.Value, cave.server.ArgsState, Option<std.bytes.Bytes>), cave.server.JsonRpcError>.Err(e),
+        }
+        match res {
+            .Ok(t) => {
+                let (a, s, clean) = t
+                // args uses f64bits canonical text embedded via raw object below
+                ob.push("has_error", dp_bval(false))
+                ob.push("code", dp_ival(0i64))
+                ob.push("message", dp_sval(""))
+                ob.push("state", dp_sval(dp_arg_state_str(s)))
+                ob.push("args_canon", dp_sval(dp_f64_canonical(a)))
+                ob.push("has_clean", dp_bval(clean.is_some()))
+                match clean {
+                    .Some(cb) => ob.push("clean_hex", dp_sval(std.enc.hex_str(cb.view_of()))),
+                    .None => ob.push("clean_hex", dp_sval("")),
+                }
+                return dp_finish_obj(move ob)
+            },
+            .Err(e) => {
+                ob.push("has_error", dp_bval(true))
+                ob.push("code", dp_ival(e.code))
+                ob.push("message", dp_sval(e.message))
+                ob.push("state", dp_sval(""))
+                ob.push("args_canon", dp_sval(""))
+                ob.push("has_clean", dp_bval(false))
+                ob.push("clean_hex", dp_sval(""))
+                return dp_finish_obj(move ob)
+            },
+        }
+    }
+    let res2: std.Result<(std.json.Value, cave.server.ArgsState), cave.server.JsonRpcError> = try {
+        std.Result<(std.json.Value, cave.server.ArgsState), cave.server.JsonRpcError>.Ok(cave.server.decode_call_arguments(raw)?)
+    } catch {
+        e => std.Result<(std.json.Value, cave.server.ArgsState), cave.server.JsonRpcError>.Err(e),
+    }
+    match res2 {
+        .Ok(t2) => {
+            let (a2, s2) = t2
+            ob.push("has_error", dp_bval(false))
+            ob.push("state", dp_sval(dp_arg_state_str(s2)))
+            ob.push("args_json", dp_sval(cave.types.value_go_json(a2, false)))
+            dp_finish_obj(move ob)
+        },
+        .Err(e2) => {
+            ob.push("has_error", dp_bval(true))
+            ob.push("code", dp_ival(e2.code))
+            ob.push("message", dp_sval(e2.message))
+            dp_finish_obj(move ob)
+        },
+    }
+}
+
+fn dp_decode_tool_result(v: std.json.Value) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    match v.get_view("content") {
+        .Some(c) => match c {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let typ = dp_s(items[i], "type", "")
+                    if typ == "image" {
+                        content.push(cave.types.Content.Image(cave.types.ImageContent {
+                            data: dp_s(items[i], "data", ""),
+                            mime_type: dp_s(items[i], "mimeType", ""),
+                            r#type: "image",
+                        }))
+                    } else if typ == "resource" {
+                        let res = dp_val(items[i], "resource")
+                        content.push(cave.types.Content.Resource(cave.types.ResourceContent {
+                            resource: cave.types.Resource {
+                                uri: dp_s(res, "uri", ""),
+                                mime_type: dp_s(res, "mimeType", ""),
+                                blob: dp_s(res, "blob", ""),
+                            },
+                            r#type: "resource",
+                        }))
+                    } else {
+                        content.push(cave.types.Content.Text(cave.types.TextContent {
+                            text: dp_s(items[i], "text", ""),
+                            r#type: "text",
+                        }))
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    let meta = match v.get_view("_meta") {
+        .Some(m) => {
+            if m.is_object() { m.to_owned() } else { std.json.Value.Null }
+        },
+        .None => std.json.Value.Null,
+    }
+    cave.types.ToolResult {
+        content: content,
+        is_error: dp_b(v, "isError", false),
+        meta: meta,
+    }
+}
+
+fn dp_call_outcome_json(
+    ctx_outer: cave.runtime.CallContext,
+    name: str,
+    args_val: std.json.Value,
+    state: cave.server.ArgsState,
+    partial: cave.runtime.CallContext,
+    env_omitted: bool,
+    variant: str,
+) -> str needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} {
+    let outcome: std.Result<cave.types.ToolResult, cave.server.CallError> = try {
+        let r: cave.types.ToolResult = if variant == "default" {
+            cave.server.call_tool_default(ctx_outer, name, args_val, partial)?
+        } else if variant == "go" {
+            cave.server.call_tool_go(ctx_outer, name, args_val, partial, state)?
+        } else if variant == "env_state" || (partial.has_call && env_omitted) {
+            cave.server.call_tool_with_env_state(ctx_outer, name, args_val, state, partial, env_omitted)?
+        } else {
+            cave.server.call_tool(ctx_outer, name, args_val, state, partial)?
+        }
+        std.Result<cave.types.ToolResult, cave.server.CallError>.Ok(r)
+    } catch {
+        e => std.Result<cave.types.ToolResult, cave.server.CallError>.Err(e),
+    }
+
+    let input_after = cave.types.value_go_json(args_val, false)
+    let ob = std.json.object()
+    match outcome {
+        .Ok(r) => {
+            ob.push("threw", dp_bval(false))
+            ob.push("error", dp_sval(""))
+            ob.push("errorName", dp_sval(""))
+            match cave.server.tool_call_result_json(r, "") {
+                .Some(w) => {
+                    ob.push("wire", dp_sval(w))
+                    ob.push("marshal_error", dp_sval(""))
+                },
+                .None => {
+                    ob.push("wire", dp_sval(""))
+                    ob.push("marshal_error", dp_sval(cave.types.nonfinite_go_json_error(r.meta)))
+                },
+            }
+        },
+        .Err(e) => {
+            ob.push("threw", dp_bval(true))
+            ob.push("wire", dp_sval(""))
+            ob.push("error", dp_sval(e.message))
+            ob.push("errorName", dp_sval(e.name))
+            ob.push("marshal_error", dp_sval(""))
+        },
+    }
+    ob.push("input_after", dp_sval(input_after))
+    dp_finish_obj(move ob)
+}
+
+fn dp_call_tool_op(a: std.json.Value) -> str needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} {
+    let ctx_outer = dp_outer_ctx_from_json(dp_val(a, "ctx"))
+    let name = dp_s(a, "name", "")
+    let args_val = dp_val(a, "args")
+    let state = dp_arg_state(dp_s(a, "state", "present"))
+    let partial = dp_partial_from_json(dp_val(a, "partial"))
+    let env_omitted = dp_b(a, "env_omitted", !partial.has_call)
+    let variant = dp_s(a, "variant", "main")
+    let payload = if dp_b(a, "has_process_env", false) {
+        provide { std.sys.Env.Test } {
+            dp_apply_env_test(a, "process_env")
+            dp_call_outcome_json(ctx_outer, name, args_val, state, partial, env_omitted, variant)
+        }
+    } else {
+        dp_call_outcome_json(ctx_outer, name, args_val, state, partial, env_omitted, variant)
+    }
+    dp_ok_envelope(payload)
+}
+
+fn dp_persisted_stats_val(ps: cave.storage.PersistedStats, own_pid: i64) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("pid", dp_ival(if ps.pid == own_pid { 0i64 } else { ps.pid }))
+    let c = std.json.object()
+    c.push("hits", dp_ival(ps.cache.hits))
+    c.push("misses", dp_ival(ps.cache.misses))
+    c.push("total", dp_ival(ps.cache.total))
+    c.push("hitRate", dp_num_text(cave.types.format_go_float(ps.cache.hit_rate)))
+    c.push("filesTracked", dp_ival(ps.cache.files_tracked))
+    ob.push("cache", c.finish())
+
+    let s = std.json.object()
+    s.push("totalCalls", dp_ival(ps.savings.total_calls))
+    s.push("rawChars", dp_ival(ps.savings.raw_chars))
+    s.push("compressedChars", dp_ival(ps.savings.compressed_chars))
+    s.push("compressionSavedChars", dp_ival(ps.savings.compression_saved_chars))
+    s.push("dedupSavedChars", dp_ival(ps.savings.dedup_saved_chars))
+    s.push("savedChars", dp_ival(ps.savings.saved_chars))
+    s.push("estimatedTokensSaved", dp_ival(ps.savings.estimated_tokens_saved))
+    let bt = std.json.object()
+    let bt_keys = ps.savings.by_tool.keys_view()
+    for i in 0u64..bt_keys.len() {
+        let k = bt_keys[i]
+        let t = ps.savings.by_tool.get_view(k)
+        match t {
+            .Some(tv) => {
+                let to = std.json.object()
+                to.push("calls", dp_ival(tv.calls))
+                to.push("rawChars", dp_ival(tv.raw_chars))
+                to.push("compressedChars", dp_ival(tv.compressed_chars))
+                to.push("savedChars", dp_ival(tv.saved_chars))
+                bt.push(k, to.finish())
+            },
+            .None => (),
+        }
+    }
+    s.push("byTool", bt.finish())
+    ob.push("savings", s.finish())
+
+    let r = std.json.object()
+    r.push("rewrites", dp_ival(ps.rtk.rewrites))
+    r.push("alreadyWrapped", dp_ival(ps.rtk.already_wrapped))
+    r.push("passthrough", dp_ival(ps.rtk.passthrough))
+    ob.push("rtk", r.finish())
+
+    let bud = std.json.object()
+    let bud_keys = ps.budgets.keys_view()
+    for i in 0u64..bud_keys.len() {
+        let k = bud_keys[i]
+        match ps.budgets.get_view(k) {
+            .Some(bv) => {
+                let bo = std.json.object()
+                bo.push("maxLines", dp_num_text(cave.types.format_go_float(bv.max_lines)))
+                bo.push("headLines", dp_num_text(cave.types.format_go_float(bv.head_lines)))
+                bo.push("tailLines", dp_num_text(cave.types.format_go_float(bv.tail_lines)))
+                match bv.max_chars {
+                    .Some(mc) => bo.push("maxChars", dp_num_text(cave.types.format_go_float(mc))),
+                    .None => (),
+                }
+                bud.push(k, bo.finish())
+            },
+            .None => (),
+        }
+    }
+    ob.push("budgets", bud.finish())
+
+    let bz = std.json.object()
+    bz.push("totalBounces", dp_ival(ps.bounces.total_bounces))
+    bz.push("totalWastedChars", dp_ival(ps.bounces.total_wasted_chars))
+    let be = std.json.object()
+    let be_keys = ps.bounces.by_extension.keys_view()
+    for i in 0u64..be_keys.len() {
+        let k = be_keys[i]
+        match ps.bounces.by_extension.get_view(k) {
+            .Some(ev) => {
+                let eo = std.json.object()
+                eo.push("totalReads", dp_ival(ev.total_reads))
+                eo.push("bounces", dp_ival(ev.bounces))
+                eo.push("wastedChars", dp_ival(ev.wasted_chars))
+                be.push(k, eo.finish())
+            },
+            .None => (),
+        }
+    }
+    bz.push("byExtension", be.finish())
+    ob.push("bounces", bz.finish())
+    ob.finish()
+}
+
+fn dp_stats_body(a: std.json.Value) -> str needs {
+    cave.compression.StatsState,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let pids = dp_i64_vec(dp_val(a, "pids"))
+    let include_local = dp_b(a, "include_local", true)
+    let own_pid = std.sys.Process.pid().to_i64()
+    let buckets = std.buf.new<std.json.Value>()
+    for i in 0u64..pids.len() {
+        let pid = pids[i]
+        let cc = cave.runtime.CallContext { client_pid: std.Option.Some(pid), has_call: true }
+        let ps = cave.compression.build_stats(cc, std.Option.None)
+        buckets.push(dp_persisted_stats_val(ps, own_pid))
+    }
+    let ob = std.json.object()
+    ob.push("buckets", std.json.Value.List { items: buckets })
+    if include_local {
+        let lps = cave.compression.build_stats(cave.runtime.background_context(), std.Option.None)
+        ob.push("local", dp_persisted_stats_val(lps, own_pid))
+    }
+    if dp_b(a, "include_db_rows", false) {
+        let rows = cave.storage.list_session_stats(true) ?? Vec.new<cave.storage.SessionStatsRow>()
+        let strs = Vec.new<str>()
+        for i in 0u64..rows.len() {
+            let row_ob = std.json.object()
+            match dp_persisted_stats_val(rows[i].stats, own_pid) {
+                .Object { keys, values } => {
+                    for j in 0u64..keys.len() {
+                        row_ob.push(keys[j].clone(), values[j].clone())
+                    }
+                },
+                _ => (),
+            }
+            row_ob.push("ended", dp_bval(rows[i].ended_at.is_some()))
+            strs.push(cave.types.value_go_json(row_ob.finish(), false))
+        }
+        strs.sort()
+        ob.push("db_rows", dp_str_array_val(strs.view_of()))
+    }
+    dp_finish_obj(move ob)
+}
+
+fn dp_stats_op(a: std.json.Value) -> str needs {
+    cave.compression.StatsState,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    if dp_b(a, "has_process_env", false) {
+        let inner = provide { std.sys.Env.Test } {
+            dp_apply_env_test(a, "process_env")
+            dp_stats_body(a)
+        }
+        dp_ok_envelope(inner)
+    } else {
+        dp_ok_envelope(dp_stats_body(a))
+    }
+}
+
+fn dp_error_log_row_val(r: cave.runtime.ToolErrorRecord) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("tool", dp_sval(r.tool))
+    ob.push("outcome", dp_sval(r.outcome))
+    ob.push("reason_code", dp_sval(r.reason_code))
+    ob.push("mode", dp_sval(r.mode))
+    match r.operation {
+        .Some(op) => ob.push("operation", dp_sval(op)),
+        .None => ob.push("operation", std.json.Value.Null),
+    }
+    match r.batch_index {
+        .Some(bi) => ob.push("batch_index", dp_ival(bi)),
+        .None => ob.push("batch_index", std.json.Value.Null),
+    }
+    ob.push("agent", dp_sval(r.agent))
+    ob.push("session_hash", dp_sval(r.session_hash))
+    match r.file_hash {
+        .Some(fh) => ob.push("file_hash", dp_sval(fh)),
+        .None => ob.push("file_hash", std.json.Value.Null),
+    }
+    ob.push("arg_keys", dp_str_array_val(r.arg_keys.view_of()))
+    let at = std.json.object()
+    let at_keys = r.arg_types.keys_view()
+    for i in 0u64..at_keys.len() {
+        match r.arg_types.get_view(at_keys[i]) {
+            .Some(v) => at.push(at_keys[i].clone(), std.json.Value.Str { value: v.to_owned() }),
+            .None => (),
+        }
+    }
+    ob.push("arg_types", at.finish())
+    ob.push("arg_count", dp_ival(r.arg_count))
+    ob.push("unknown_arg_count", dp_ival(r.unknown_arg_count))
+    match r.error_kind {
+        .Some(ek) => ob.push("error_kind", dp_sval(ek)),
+        .None => ob.push("error_kind", std.json.Value.Null),
+    }
+    ob.finish()
+}
+
+fn dp_error_log_body(a: std.json.Value) -> str needs {
+    cave.runtime.ToolErrorsState,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    let _ = a
+    cave.runtime.flush_tool_error_queue(16)
+    let rows = cave.runtime.list_tool_errors(500)
+    let strs = Vec.new<str>()
+    for i in 0u64..rows.len() {
+        strs.push(cave.types.value_go_json(dp_error_log_row_val(rows[i]), false))
+    }
+    strs.sort()
+    let ob = std.json.object()
+    ob.push("rows", dp_str_array_val(strs.view_of()))
+    ob.push("count", dp_ival(rows.len().to_i64()))
+    dp_finish_obj(move ob)
+}
+
+fn dp_error_log_op(a: std.json.Value) -> str needs {
+    cave.runtime.ToolErrorsState,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    if dp_b(a, "has_process_env", false) {
+        let inner = provide { std.sys.Env.Test } {
+            dp_apply_env_test(a, "process_env")
+            dp_error_log_body(a)
+        }
+        dp_ok_envelope(inner)
+    } else {
+        dp_ok_envelope(dp_error_log_body(a))
+    }
+}
+
+fn dp_seed_jobs_body(a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let jobs = dp_val(a, "jobs")
+    let inserted: i64 = 0i64
+    let failed = false
+    match jobs {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if failed { break }
+                let j = items[i]
+                let rec = cave.storage.JobRecord {
+                    job_id: dp_s(j, "job_id", ""),
+                    pid: dp_i64(j, "pid", 0i64),
+                    session_id: dp_s(j, "session_id", ""),
+                    command: dp_s(j, "command", ""),
+                    workdir: dp_opt_str(j, "workdir"),
+                    started_at: dp_i64(j, "started_at", 0i64),
+                    ended_at: dp_opt_i64(j, "ended_at"),
+                    exit_code: dp_opt_i64(j, "exit_code"),
+                    signal: dp_opt_str(j, "signal"),
+                    state: dp_s(j, "state", ""),
+                    log_path: dp_s(j, "log_path", ""),
+                }
+                let r: std.Result<(), bsqlite.Error> = try {
+                    cave.storage.insert_job(rec)?
+                    std.Result<(), bsqlite.Error>.Ok(())
+                } catch {
+                    e => std.Result<(), bsqlite.Error>.Err(e),
+                }
+                match r {
+                    .Ok(_) => inserted += 1i64,
+                    .Err(_) => failed = true,
+                }
+            }
+        },
+        _ => (),
+    }
+    let ob = std.json.object()
+    ob.push("inserted", dp_ival(inserted))
+    ob.push("has_error", dp_bval(failed))
+    dp_finish_obj(move ob)
+}
+
+fn dp_seed_jobs_op(a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if dp_b(a, "has_process_env", false) {
+        let inner = provide { std.sys.Env.Test } {
+            dp_apply_env_test(a, "process_env")
+            dp_seed_jobs_body(a)
+        }
+        dp_ok_envelope(inner)
+    } else {
+        dp_ok_envelope(dp_seed_jobs_body(a))
+    }
+}
+
+fn dp_parallel_one(w: std.json.Value, wid: u64) -> std.json.Value needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    std.tasks.Tasks,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} {
+    let ctx_outer = dp_outer_ctx_from_json(dp_val(w, "ctx"))
+    let name = dp_s(w, "name", "")
+    let args_val = dp_val(w, "args")
+    let state = dp_arg_state(dp_s(w, "state", "present"))
+    let partial = dp_partial_from_json(dp_val(w, "partial"))
+    let env_omitted = dp_b(w, "env_omitted", !partial.has_call)
+    let variant = dp_s(w, "variant", "main")
+    let out_s = dp_call_outcome_json(ctx_outer, name, args_val, state, partial, env_omitted, variant)
+    let ob = std.json.object()
+    ob.push("worker", dp_ival(wid.to_i64()))
+    ob.push("out", dp_sval(out_s))
+    ob.finish()
+}
+
+// dp_parallel_16 runs 16 scoped fork workers with root Env.Snapshot in scope.
+fn dp_parallel_16(a: std.json.Value) -> str needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    std.tasks.Tasks,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} {
+    let workers_json = dp_val(a, "workers")
+    let items = Vec.new<std.json.Value>()
+    match workers_json {
+        .List { items: w } => {
+            for i in 0u64..w.len() {
+                items.push(w[i].clone())
+            }
+        },
+        _ => (),
+    }
+    if items.len() != 16u64 {
+        return dp_err_envelope("parallel_16 requires exactly 16 workers")
+    }
+    let results = scope {
+        let tasks = std.Vec.new_linear<std.tasks.Task<std.json.Value, std.tasks.NoError>>()
+        for i in 0u64..16u64 {
+            let wid = i
+            let t = fork {
+                dp_parallel_one(items[wid], wid)
+            }
+            tasks.push_linear(move t)
+        }
+        let joined = Vec.new<std.json.Value>()
+        for t in move tasks {
+            joined.push(std.tasks.Task.join_ok(move t))
+        }
+        joined
+    }
+    results.sort_by({ (x: std.json.Value, y: std.json.Value) -> std.Ordering =>
+        let a0 = dp_i64(x, "worker", 0i64)
+        let b0 = dp_i64(y, "worker", 0i64)
+        if a0 < b0 { std.Ordering.Less } else if a0 > b0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let arr = std.buf.new<std.json.Value>()
+    for i in 0u64..results.len() {
+        arr.push(results[i].clone())
+    }
+    let ob = std.json.object()
+    ob.push("results", std.json.Value.List { items: arr })
+    dp_ok_envelope(dp_finish_obj(move ob))
+}
+
+// dp_bench times pure and public entry points in-process (no IPC/JSON encode in timed loop).
+fn dp_bench_one(kind: str, text: str, size: u64, iters: u64, partial: cave.runtime.CallContext, name: str, obj_args: std.json.Value) -> (u64, u64) needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    std.sys.Clock,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} {
+    let t0 = std.sys.Clock.now()
+    let acc: u64 = 0u64
+    for _ in 0u64..iters {
+        if kind == "is_tool_name" {
+            if cave.server.is_tool_name(name) { acc += 1u64 }
+        } else if kind == "load_tool" {
+            let t = cave.server.load_tool(name) ?? cave.types.ToolDefinition { name: "" }
+            acc += t.name.len()
+        } else if kind == "all_tools" {
+            let v = cave.server.all_tools()
+            acc += v.len()
+        } else if kind == "tool_names" {
+            let v = cave.server.tool_names()
+            acc += v.len()
+        } else if kind == "listed_tools" {
+            let pv = [text.clone()]
+            let v = cave.server.listed_tools(pv)
+            acc += v.len()
+        } else if kind == "list_tools_for_request" {
+            let v = cave.server.list_tools_for_request()
+            acc += v.len()
+        } else if kind == "normalize_paths" {
+            let v = cave.server.normalize_paths("cave__edit", obj_args, partial.cwd)
+            match v {
+                .Object { keys, values } => acc += keys.len(),
+                _ => acc += 1u64,
+            }
+        } else if kind == "absolutize" {
+            let v = cave.server.absolutize(std.json.Value.Str { value: text.clone() }, partial.cwd)
+            match v {
+                .Str { value: s } => acc += s.len(),
+                _ => acc += 1u64,
+            }
+        } else if kind == "clone_map" {
+            let v = cave.server.clone_map(obj_args)
+            match v {
+                .Object { keys, values } => acc += keys.len(),
+                _ => acc += 1u64,
+            }
+        } else if kind == "schema_property_names" {
+            let v = cave.server.schema_property_names(text)
+            acc += v.len()
+        } else if kind == "resolve_call_context" {
+            let c = cave.server.resolve_call_context(partial, false)
+            acc += c.cwd.len()
+        } else if kind == "js_string" {
+            let s = cave.server.js_string(obj_args)
+            acc += s.len()
+        } else if kind == "js_number_string" {
+            let s = cave.server.js_number_string(size.to_f64() * 1.23456789)
+            acc += s.len()
+        } else if kind == "process_cwd" {
+            let s = cave.server.process_cwd()
+            acc += s.len()
+        } else if kind == "session_id_from_meta" {
+            let s = cave.server.session_id_from_meta(obj_args)
+            acc += s.len()
+        } else if kind == "progress_token_from_call_params" {
+            let (ok, tok) = cave.server.progress_token_from_call_params(obj_args)
+            if ok { acc += 1u64 }
+        } else if kind == "uses_modern_protocol" {
+            if cave.server.uses_modern_protocol(obj_args) { acc += 1u64 }
+        } else if kind == "raw_json_clean_for_daemon" {
+            if cave.server.raw_json_clean_for_daemon(text) { acc += 1u64 }
+        } else if kind == "zod_arguments_error" {
+            let ze = cave.server.zod_arguments_error(text)
+            acc += ze.message.len()
+        } else if kind == "decode_call_arguments_detailed" {
+            let r: std.Result<(std.json.Value, cave.server.ArgsState, Option<std.bytes.Bytes>), cave.server.JsonRpcError> = try {
+                std.Result<(std.json.Value, cave.server.ArgsState, Option<std.bytes.Bytes>), cave.server.JsonRpcError>.Ok(cave.server.decode_call_arguments_detailed(text)?)
+            } catch {
+                e => std.Result<(std.json.Value, cave.server.ArgsState, Option<std.bytes.Bytes>), cave.server.JsonRpcError>.Err(e),
+            }
+            if r.is_ok() { acc += 1u64 }
+        } else if kind == "tool_call_result_json" {
+            let tr = dp_decode_tool_result(obj_args)
+            match cave.server.tool_call_result_json(tr, "") {
+                .Some(w) => acc += w.len(),
+                .None => (),
+            }
+        } else if kind == "decode_call_arguments" {
+            let r: std.Result<(std.json.Value, cave.server.ArgsState), cave.server.JsonRpcError> = try {
+                std.Result<(std.json.Value, cave.server.ArgsState), cave.server.JsonRpcError>.Ok(cave.server.decode_call_arguments(text)?)
+            } catch {
+                e => std.Result<(std.json.Value, cave.server.ArgsState), cave.server.JsonRpcError>.Err(e),
+            }
+            if r.is_ok() { acc += 1u64 }
+        } else if kind == "wire_json" {
+            let tr = dp_decode_tool_result(obj_args)
+            let mcr = cave.server.tool_call_result(move tr)
+            match mcr.wire_json() {
+                .Some(w) => acc += w.len(),
+                .None => (),
+            }
+        } else if kind == "tool_call_result" {
+            let tr = dp_decode_tool_result(obj_args)
+            let mcr = cave.server.tool_call_result(move tr)
+            match mcr.wire_json() {
+                .Some(w) => acc += w.len(),
+                .None => (),
+            }
+        } else if kind == "tool_definition_for" {
+            match cave.server.tool_definition_for(name) {
+                .Some(t) => acc += t.name.len(),
+                .None => acc += 1u64,
+            }
+        } else if kind == "init_dispatch" {
+            cave.server.init_dispatch()
+            acc += 1u64
+        } else if kind == "call_tool" || kind == "call_tool_go" || kind == "call_tool_default" || kind == "call_tool_with_env_state" {
+            let r: std.Result<cave.types.ToolResult, cave.server.CallError> = try {
+                let rv: cave.types.ToolResult = if kind == "call_tool_with_env_state" {
+                    cave.server.call_tool_with_env_state(cave.runtime.background_context(), name, obj_args, cave.server.ArgsState.Present, partial, false)?
+                } else if kind == "call_tool_default" {
+                    cave.server.call_tool_default(cave.runtime.background_context(), name, obj_args, partial)?
+                } else if kind == "call_tool_go" {
+                    cave.server.call_tool_go(cave.runtime.background_context(), name, obj_args, partial, cave.server.ArgsState.Present)?
+                } else {
+                    cave.server.call_tool(cave.runtime.background_context(), name, obj_args, cave.server.ArgsState.Present, partial)?
+                }
+                std.Result<cave.types.ToolResult, cave.server.CallError>.Ok(rv)
+            } catch {
+                e => std.Result<cave.types.ToolResult, cave.server.CallError>.Err(e),
+            }
+            match r {
+                .Ok(rv) => acc += rv.content.len(),
+                .Err(_) => acc += 1u64,
+            }
+        }
+    }
+    let dt = std.sys.Clock.now() - t0
+    (dt, acc)
+}
+
+fn dp_bench_op(a: std.json.Value) -> str needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    std.sys.Clock,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} {
+    let kind = dp_s(a, "kind", "")
+    let text = dp_s(a, "text", "")
+    let size = dp_u64(a, "size", 0u64)
+    let iters = dp_u64(a, "iters", 1u64)
+    let partial = dp_partial_from_json(dp_val(a, "partial"))
+    let name = dp_s(a, "name", "cave__compress")
+    let obj_args = dp_val(a, "args")
+    let hashes_input = if kind == "absolutize" || kind == "schema_property_names" ||
+        kind == "raw_json_clean_for_daemon" || kind == "zod_arguments_error" ||
+        kind == "decode_call_arguments_detailed" || kind == "decode_call_arguments" { text } else {
+        if kind == "js_number_string" { "js_number_string" } else { cave.types.value_go_json(obj_args, false) }
+    }
+    let hash = cave.compression.hash_content(std.bytes.of_str(hashes_input))
+    let timing: (u64, u64) = if kind == "list_tools_for_request" || kind == "call_tool" || kind == "call_tool_default" || kind == "call_tool_go" || kind == "call_tool_with_env_state" {
+        provide { std.sys.Env.Test } {
+            dp_apply_env_test(a, "process_env")
+            dp_bench_one(kind, text, size, iters, partial, name, obj_args)
+        }
+    } else {
+        dp_bench_one(kind, text, size, iters, partial, name, obj_args)
+    }
+    let (total_ns, sink) = timing
+    let ob = std.json.object()
+    ob.push("total_ns", dp_num_text(std.text.show(total_ns.to_i64())))
+    ob.push("input_hash", dp_sval(hash))
+    ob.push("iters", dp_num_text(std.text.show(iters.to_i64())))
+    ob.push("sink", dp_num_text(std.text.show(sink.to_i64())))
+    dp_ok_envelope(dp_finish_obj(move ob))
+}
+
+fn dp_resolve_ctx_payload(p: cave.runtime.CallContext, env_omitted: bool) -> str needs { std.sys.Env, std.sys.FsSys } {
+    let c = cave.server.resolve_call_context(p, env_omitted)
+    let ob = std.json.object()
+    ob.push("session_id", dp_sval(c.session_id))
+    ob.push("cwd", dp_sval(c.cwd))
+    ob.push("client_id", dp_sval(c.client_id))
+    ob.push("session_namespace", dp_sval(c.session_namespace))
+    ob.push("has_call", dp_bval(c.has_call))
+    let em = std.json.object()
+    let ek = c.env.keys_view()
+    for i in 0u64..ek.len() {
+        em.push(ek[i].clone(), dp_sval(c.env.get_cloned_str(ek[i]) ?? ""))
+    }
+    ob.push("env", em.finish())
+    dp_finish_obj(move ob)
+}
+
+fn dp_handle_inner(fn_name: str, a: std.json.Value) -> str needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    std.tasks.Tasks,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} {
+    if fn_name == "ping" { return dp_result_str("pong") }
+    if fn_name == "bridge_info" {
+        let ob = std.json.object()
+        ob.push("data_dir", dp_sval(cave.storage.cave_tools_data_dir()))
+        ob.push("home_dir", dp_sval(std.sys.Env.var("HOME") ?? ""))
+        ob.push("claude_dir", dp_sval(std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""))
+        ob.push("pid", dp_ival(std.sys.Process.pid().to_i64()))
+        return dp_ok_envelope(dp_finish_obj(move ob))
+    }
+    if fn_name == "is_tool_name" { return dp_result_bool(cave.server.is_tool_name(dp_s(a, "name", ""))) }
+    if fn_name == "load_tool" {
+        let r: std.Result<cave.types.ToolDefinition, cave.server.CallError> = try {
+            std.Result<cave.types.ToolDefinition, cave.server.CallError>.Ok(cave.server.load_tool(dp_s(a, "name", ""))?)
+        } catch {
+            e => std.Result<cave.types.ToolDefinition, cave.server.CallError>.Err(e),
+        }
+        return match r {
+            .Ok(t) => {
+                let b = std.bytes.Bytes.with_capacity(t.input_schema.len() + 256u64)
+                let _ = cave.types.push_tool_definition(mut b, t)
+                dp_ok_envelope(std.bytes.to_str(b.view_of()) ?? "{}")
+            },
+            .Err(e) => {
+                let ob = std.json.object()
+                ob.push("code_name", dp_sval(e.name))
+                ob.push("message", dp_sval(e.message))
+                dp_ok_envelope(dp_finish_obj(move ob))
+            },
+        }
+    }
+    if fn_name == "tool_names" {
+        return dp_ok_envelope(cave.types.value_go_json(dp_str_array_val(cave.server.tool_names().view_of()), false))
+    }
+    if fn_name == "all_tools" { return dp_ok_envelope(dp_tools_array_raw(cave.server.all_tools())) }
+    if fn_name == "listed_tools" {
+        let prof = dp_str_vec(dp_val(a, "profile"))
+        let raw = if dp_b(a, "has_process_env", false) {
+            provide { std.sys.Env.Test } {
+                dp_apply_env_test(a, "process_env")
+                dp_tools_array_raw(cave.server.listed_tools(prof.view_of()))
+            }
+        } else {
+            dp_tools_array_raw(cave.server.listed_tools(prof.view_of()))
+        }
+        return dp_ok_envelope(raw)
+    }
+    if fn_name == "list_tools_for_request" {
+        let raw = if dp_b(a, "has_process_env", false) {
+            provide { std.sys.Env.Test } {
+                dp_apply_env_test(a, "process_env")
+                dp_tools_array_raw(cave.server.list_tools_for_request())
+            }
+        } else {
+            dp_tools_array_raw(cave.server.list_tools_for_request())
+        }
+        return dp_ok_envelope(raw)
+    }
+    if fn_name == "normalize_paths" {
+        let v = cave.server.normalize_paths(dp_s(a, "name", ""), dp_val(a, "args"), dp_s(a, "cwd", ""))
+        let orig_after = cave.types.value_go_json(dp_val(a, "args"), false)
+        let ob = std.json.object()
+        ob.push("norm", dp_sval(cave.types.value_go_json(v, false)))
+        ob.push("orig_after", dp_sval(orig_after))
+        return dp_ok_envelope(dp_finish_obj(move ob))
+    }
+    if fn_name == "absolutize" {
+        let v = cave.server.absolutize(dp_val(a, "value"), dp_s(a, "cwd", ""))
+        return dp_ok_envelope(cave.types.value_go_json(v, false))
+    }
+    if fn_name == "clone_map" {
+        return dp_ok_envelope(cave.types.value_go_json(cave.server.clone_map(dp_val(a, "args")), false))
+    }
+    if fn_name == "schema_property_names" {
+        return dp_ok_envelope(cave.types.value_go_json(dp_str_array_val(cave.server.schema_property_names(dp_s(a, "schema", "")).view_of()), false))
+    }
+    if fn_name == "resolve_call_context" {
+        let p = dp_partial_from_json(dp_val(a, "partial"))
+        let env_omitted = dp_b(a, "env_omitted", !p.has_call)
+        if dp_b(a, "has_process_env", false) {
+            return dp_ok_envelope(provide { std.sys.Env.Test } {
+                dp_apply_env_test(a, "process_env")
+                dp_resolve_ctx_payload(p, env_omitted)
+            })
+        }
+        return dp_ok_envelope(dp_resolve_ctx_payload(p, env_omitted))
+    }
+    if fn_name == "js_string" { return dp_result_str(cave.server.js_string(dp_val(a, "value"))) }
+    if fn_name == "js_number_string" {
+        return dp_result_str(cave.server.js_number_string(std.f64.from_bits(dp_u64(a, "bits", 0u64))))
+    }
+    if fn_name == "process_cwd" { return dp_result_str(cave.server.process_cwd()) }
+    if fn_name == "session_id_from_meta" { return dp_result_str(cave.server.session_id_from_meta(dp_val(a, "meta"))) }
+    if fn_name == "progress_token_from_call_params" {
+        let (ok, tok) = cave.server.progress_token_from_call_params(dp_val(a, "params"))
+        let ob = std.json.object()
+        ob.push("ok", dp_bval(ok))
+        let merr = if ok { cave.types.nonfinite_go_json_error(tok) } else { "" }
+        ob.push("marshal_error", dp_sval(merr))
+        if ok && merr == "" {
+            ob.push("token", dp_sval(cave.types.value_go_json(tok, false)))
+        } else {
+            ob.push("token", dp_sval("null"))
+        }
+        return dp_ok_envelope(dp_finish_obj(move ob))
+    }
+    if fn_name == "uses_modern_protocol" {
+        let rk = dp_s(a, "req_kind", "call_params")
+        if rk == "nil_req" || rk == "nil_params" || rk == "typed_nil_params" {
+            return dp_result_bool(cave.server.uses_modern_protocol(std.json.Value.Null))
+        }
+        let pob = std.json.object()
+        pob.push("_meta", dp_val(a, "meta"))
+        return dp_result_bool(cave.server.uses_modern_protocol(pob.finish()))
+    }
+    if fn_name == "decode_call_arguments_detailed" {
+        let raw_b = std.enc.hex_decode_vec(dp_s(a, "raw_hex", "")) ?? Vec.new<u8>()
+        return dp_ok_envelope(dp_decode_args_json(raw_b.view_of(), true))
+    }
+    if fn_name == "decode_call_arguments" {
+        let raw_b2 = std.enc.hex_decode_vec(dp_s(a, "raw_hex", "")) ?? Vec.new<u8>()
+        return dp_ok_envelope(dp_decode_args_json(raw_b2.view_of(), false))
+    }
+    if fn_name == "raw_json_clean_for_daemon" {
+        let raw_b3 = std.enc.hex_decode_vec(dp_s(a, "raw_hex", "")) ?? Vec.new<u8>()
+        return dp_result_bool(cave.server.raw_json_clean_for_daemon(raw_b3.view_of()))
+    }
+    if fn_name == "zod_arguments_error" {
+        let ze = cave.server.zod_arguments_error(dp_s(a, "received", ""))
+        let ob = std.json.object()
+        ob.push("code", dp_ival(ze.code))
+        ob.push("message", dp_sval(ze.message))
+        return dp_ok_envelope(dp_finish_obj(move ob))
+    }
+    if fn_name == "tool_call_result" {
+        let r = dp_decode_tool_result(dp_val(a, "result"))
+        let mcr = cave.server.tool_call_result(move r)
+        let mcr2 = mcr
+        mcr2.result_type = dp_s(a, "result_type", "")
+        let ob = std.json.object()
+        match mcr2.wire_json() {
+            .Some(w) => {
+                ob.push("has_wire", dp_bval(true))
+                ob.push("wire", dp_sval(w))
+            },
+            .None => {
+                ob.push("has_wire", dp_bval(false))
+                ob.push("wire", dp_sval(""))
+            },
+        }
+        return dp_ok_envelope(dp_finish_obj(move ob))
+    }
+    if fn_name == "call_tool" { return dp_call_tool_op(a) }
+    if fn_name == "parallel_16" { return dp_parallel_16(a) }
+    if fn_name == "bench" { return dp_bench_op(a) }
+    if fn_name == "stats" { return dp_stats_op(a) }
+    if fn_name == "error_log" { return dp_error_log_op(a) }
+    if fn_name == "seed_jobs" { return dp_seed_jobs_op(a) }
+    dp_err_envelope("unknown probe fn: ${fn_name}")
+}
+
+pub fn dispatch_probe_main() -> u8 needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    std.tasks.Tasks,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} {
+    // Durable job worker re-exec handshake (same as bashjobs_probe_main): bash_start
+    // re-executes this binary with argv[1] == JOB_WORKER_COMMAND.
+    let argv = std.os.args()
+    if argv.len() > 0u64 && argv[0] == cave.runtime.JOB_WORKER_COMMAND {
+        let rest: Vec<str> = []
+        for i in 1u64..argv.len() {
+            rest.push(argv[i].clone())
+        }
+        let code = cave.runtime.run_job_worker(rest)
+        return code.to_u8()
+    }
+    cave.server.init_dispatch()
+    let inbuf = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let scanned: u64 = 0u64
+    loop {
+        let nb = inbuf.view_of()
+        let n = nb.len()
+        let scan_i = scanned
+        while scan_i < n && nb[scan_i] != 10u8 {
+            scan_i += 1u64
+        }
+        if scan_i < n && nb[scan_i] == 10u8 {
+            let line = std.text.from_utf8_lossy(nb[pos..scan_i])
+            pos = scan_i + 1u64
+            scanned = pos
+            if line.len() > 0u64 {
+                let out_line = std.text.concat(dp_dispatch_line(line), "\n")
+                std.sys.Stdio.write_out(std.bytes.of_str(out_line)) ?? ()
+            }
+            continue
+        }
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(nb[pos..n])
+        let rem = n - pos
+        pos = 0u64
+        scanned = rem
+        let got = try { std.sys.Stdio.read_in(mut next)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 {
+            if next.len() > 0u64 {
+                let tail_line = std.text.from_utf8_lossy(next.view_of())
+                if tail_line.len() > 0u64 {
+                    let out_line2 = std.text.concat(dp_dispatch_line(tail_line), "\n")
+                    std.sys.Stdio.write_out(std.bytes.of_str(out_line2)) ?? ()
+                }
+            }
+            break
+        }
+        inbuf = next
+    }
+    0u8
+}
+
+fn dp_dispatch_line(line: str) -> str needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    std.tasks.Tasks,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} {
+    let req = std.json.Value.parse(line) ?? std.json.Value.Null
+    let fn_name = dp_s(req, "fn", "")
+    let a = dp_val(req, "args")
+    dp_handle_inner(fn_name, a)
+}

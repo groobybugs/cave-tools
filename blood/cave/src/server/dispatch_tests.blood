@@ -1,0 +1,367 @@
+namespace cave.server
+
+priv fn list_nth_str(v: std.json.Value, key: str, idx: u64) -> str {
+    match v.get_view(key) {
+        .Some(lv) => match lv {
+            .List { items } => items[idx].as_str() ?? "",
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn first_text_of_result(r: cave.types.ToolResult) -> str {
+    if r.content.len() == 0u64 {
+        return ""
+    }
+    match r.content[0] {
+        .Text(t) => t.text.clone(),
+        _ => "",
+    }
+}
+
+test "dispatch normalize_paths absolutize clone_map pure non-mutation" {
+    let cwd = "/tmp/café-😀"
+    let args = std.json.Value.parse(r#"{"file_path":"sub/../a.txt","edits":[{"file_path":"x/y.txt"},{"old_string":"b"},null,"s"],"file_paths":["p1","","/abs","é😀"]}"#)?
+    let norm = normalize_paths("cave__edit", args, cwd)
+    assert (norm.get("file_path")?.as_str() ?? "") == "/tmp/café-😀/a.txt"
+    match norm.get("edits")? {
+        .List { items } => {
+            assert (items[0].get("file_path")?.as_str() ?? "") == "/tmp/café-😀/x/y.txt"
+            assert items[1].get_view("file_path").is_none()
+            assert items[2].is_null()
+            assert (items[3].as_str() ?? "") == "s"
+        },
+        _ => assert false,
+    }
+    assert list_nth_str(norm, "file_paths", 0) == "p1"
+
+    let inv = normalize_paths("cave__invalidate", args, cwd)
+    assert list_nth_str(inv, "file_paths", 0) == "/tmp/café-😀/p1"
+    assert list_nth_str(inv, "file_paths", 1) == ""
+    assert list_nth_str(inv, "file_paths", 2) == "/abs"
+
+    // Original args never mutated.
+    assert (args.get("file_path")?.as_str() ?? "") == "sub/../a.txt"
+
+    assert (absolutize(std.json.Value.Str { value: "" }, cwd).as_str() ?? "x") == ""
+    assert (absolutize(std.json.Value.Str { value: "/abs//x" }, cwd).as_str() ?? "") == "/abs//x"
+    assert (absolutize(std.json.Value.Str { value: "../up" }, "/a/b").as_str() ?? "") == "/a/up"
+    assert (absolutize(std.json.Value.parse("123")?, cwd).as_f64() ?? 0.0) == 123.0
+
+    // clone_map(nil map) = non-nil empty map ({}).
+    let cm = clone_map(std.json.Value.Null)
+    match cm {
+        .Object { keys, values } => assert keys.len() == 0u64 && values.len() == 0u64,
+        _ => assert false,
+    }
+}
+
+test "dispatch schema_property_names declaration order and js_string" {
+    let names = schema_property_names(r#"{"properties":{"b":1,"a":2,"é":3,"😀":4}}"#)
+    assert names.len() == 4u64
+    assert names[0] == "b" && names[1] == "a" && names[2] == "é" && names[3] == "😀"
+    assert schema_property_names(r#"{"type":"object"}"#).len() == 0u64
+    assert schema_property_names("not json").len() == 0u64
+
+    assert js_string(std.json.Value.parse(r#"[null,"a",2,true,{"k":1}]"#)?) == ",a,2,true,[object Object]"
+    assert js_number_string(std.f64.from_bits(0x8000000000000000u64)) == "0"
+    assert js_number_string(1e21) == "1e+21"
+    assert js_number_string(0.0000001) == "1e-7"
+
+    provide { std.sys.Clock.Live } {
+        let err = try {
+            let _ = load_tool("cave__nope")?
+            ""
+        } catch {
+            e => "${e.name}|${e.message}",
+        }
+        assert err == "Error|Unknown tool: cave__nope"
+    }
+}
+
+test "dispatch call_tool session namespacing errors and save_pending_stats" {
+    provide { cave.runtime.ProgressState.Live, cave.runtime.Posix,
+        std.os.Libc,
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.Random.Live,
+        cave.tools.bash.BashRegex.Live,
+        cave.tools.bashstatus.Regexes.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.State.Live,
+        cave.compression.StructuredState.Live,
+        cave.compression.Snapshots.Live,
+        cave.runtime.CancelState.Live,
+        cave.runtime.FileMutation.Live,
+        cave.runtime.ReadRegistry.Live,
+        cave.runtime.JobPids.Live,
+        cave.runtime.ToolErrorsState.Live,
+        cave.storage.StorageState.Live,
+        cave.web.WebRx.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("dispatch-call-test")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let home = std.text.concat(base, "/home")
+        let data = std.text.concat(base, "/data")
+        let claude = std.text.concat(base, "/claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.make_dir_all(claude)?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Env.Test.unset("CAVE_TOOLS_PROFILE")
+            init_dispatch()
+
+            let file_path = std.text.concat(base, "/note.txt")
+            std.sys.write_text(file_path, "one\ntwo\n")?
+
+            let empty_env = Map.new<str, str>()
+            let p1 = cave.runtime.CallContext {
+                session_id: "s1", cwd: base.clone(), env: empty_env, client_id: "daemon-conn", has_call: true,
+            }
+            let read_args = std.json.Value.parse(r#"{"file_path":"note.txt"}"#)?
+
+            let r1 = call_tool(cave.runtime.background_context(), "cave__read", read_args, ArgsState.Present, p1)?
+            assert !r1.is_error
+            assert first_text_of_result(r1) == "one\ntwo\n"
+
+            let r2 = call_tool(cave.runtime.background_context(), "cave__read", read_args, ArgsState.Present, p1)?
+            assert !r2.is_error
+            assert first_text_of_result(r2).contains("daemon-conn:s1")
+
+            let p2 = cave.runtime.CallContext {
+                session_id: "s1", cwd: base.clone(), env: Map.new<str, str>(), client_id: "other-client", has_call: true,
+            }
+            let r3 = call_tool(cave.runtime.background_context(), "cave__read", read_args, ArgsState.Present, p2)?
+            assert first_text_of_result(r3) == "one\ntwo\n"
+
+            // Missing args on cave__ls -> TypeError undefined vs null, error log disabled or enabled.
+            let ls_partial = disp_test_partial(base, "s", Map.new<str, str>())
+            let msg_undef = try {
+                let _ = call_tool(cave.runtime.background_context(), "cave__ls", std.json.Value.Null, ArgsState.Undefined, ls_partial)?
+                ""
+            } catch {
+                e => "${e.name}:${e.message}",
+            }
+            assert msg_undef == "TypeError:Cannot read properties of undefined (reading 'path')"
+
+            let msg_null = try {
+                let _ = call_tool(cave.runtime.background_context(), "cave__ls", std.json.Value.Null, ArgsState.Null, ls_partial)?
+                ""
+            } catch {
+                e => "${e.name}:${e.message}",
+            }
+            assert msg_null == "TypeError:Cannot read properties of null (reading 'path')"
+
+            // edit nil args soft error
+            let er = call_tool(cave.runtime.background_context(), "cave__edit", std.json.Value.Null, ArgsState.Present, ls_partial)?
+            assert er.is_error
+            assert first_text_of_result(er) == "Error: edit arguments must be an object"
+
+            // Statistics persisted to SQLite on soft-error result (cave__ls on subdir records ls budget stats).
+            let ls_ok = call_tool(cave.runtime.background_context(), "cave__ls", std.json.Value.parse(r#"{"path":"."}"#)?, ArgsState.Present, ls_partial)?
+            assert !ls_ok.is_error
+            let in_mem = cave.compression.build_stats(cave.runtime.background_context(), std.Option.None)
+            assert in_mem.savings.total_calls > 0i64
+            let db_rows = cave.storage.list_session_stats(true)?
+            assert find_local_stats_row(db_rows, std.sys.Process.pid().to_i64(), in_mem.savings.total_calls)
+
+            // Unknown tool -> CallError, error log persists sanitized unknown_tool.
+            let empty_obj_for_unk = std.json.Value.parse("{}")?
+            let unk_msg = try {
+                let _ = call_tool(cave.runtime.background_context(), "cave__secret_unknown_xyz", empty_obj_for_unk, ArgsState.Present, ls_partial)?
+                ""
+            } catch {
+                e => e.message,
+            }
+            assert unk_msg == "Unknown tool: cave__secret_unknown_xyz"
+            cave.runtime.flush_tool_error_queue()
+            let err_rows = cave.runtime.list_tool_errors(20)
+            let er_ok = false
+            for row in err_rows {
+                if row.tool == "unknown_tool" && row.outcome == cave.runtime.TOOL_ERROR_THROWN {
+                    er_ok = true
+                }
+            }
+            assert er_ok
+        }
+    }
+}
+
+priv fn find_local_stats_row(rows: Vec<cave.storage.SessionStatsRow>, pid: i64, total_calls: i64) -> bool {
+    for r in rows {
+        if r.stats.pid == pid && r.stats.savings.total_calls == total_calls {
+            return true
+        }
+    }
+    false
+}
+
+priv fn disp_test_partial(cwd: str, session_id: str, env: Map<str, str>) -> cave.runtime.CallContext {
+    cave.runtime.CallContext {
+        session_id: session_id.clone(),
+        cwd: cwd.clone(),
+        env: env.clone(),
+        client_id: "local",
+        has_call: true,
+    }
+}
+
+fn disp_parallel_worker(w: view std.json.Value, wid: u64) -> (u64, str) needs { cave.runtime.ProgressState, cave.runtime.Posix,
+    std.tasks.Tasks,
+    cave.tools.bash.BashRegex,
+    cave.tools.bashstatus.Regexes,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.State,
+    cave.compression.StructuredState,
+    cave.compression.Snapshots,
+    cave.runtime.CancelState,
+    cave.runtime.FileMutation,
+    cave.runtime.ReadRegistry,
+    cave.runtime.JobPids,
+    cave.runtime.ToolErrorsState,
+    cave.storage.StorageState,
+    cave.web.WebRx,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+} {
+    let kind = match w.get_view("kind") {
+        .Some(k) => k.as_str() ?? "",
+        .None => "",
+    }
+    let env = Map.new<str, str>()
+    env.insert("CAVE_TOOLS_ERROR_LOG", "0")
+    let partial = cave.runtime.CallContext {
+        session_id: "ps", cwd: "/tmp", env: env, client_id: "local", has_call: true,
+    }
+    let ctx_outer = cave.runtime.background_context()
+    if kind == "unknown" {
+        let name = match w.get_view("name") {
+            .Some(n) => n.as_str() ?? "",
+            .None => "",
+        }
+        let m = try {
+            let _ = call_tool(ctx_outer, name, std.json.Value.Null, ArgsState.Present, partial)?
+            "no-error"
+        } catch {
+            e => e.message,
+        }
+        return (wid, m)
+    }
+    if kind == "nil-ls" {
+        let m = try {
+            let _ = call_tool(ctx_outer, "cave__ls", std.json.Value.Null, ArgsState.Undefined, partial)?
+            "no-error"
+        } catch {
+            e => e.message,
+        }
+        return (wid, m)
+    }
+    let msg = try {
+        first_text_of_result(call_tool(ctx_outer, "cave__edit", std.json.Value.Null, ArgsState.Present, partial)?)
+    } catch {
+        e => e.message,
+    }
+    return (wid, msg)
+}
+
+// Native scope { fork { ... } } test with root std.sys.Env.Snapshot (never SystemEnv).
+// Workers call only non-stats-dirtying paths with CAVE_TOOLS_ERROR_LOG=0 in partial.env,
+// so save_pending_stats flushes zero dirty buckets and never touches real disk data.
+test "dispatch call_tool inside scope fork 16 workers with Env.Snapshot" {
+    provide { cave.runtime.ProgressState.Live, cave.runtime.Posix,
+        std.os.Libc,
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.Clock.Live,
+        std.sys.Env.Snapshot,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        cave.tools.bash.BashRegex.Live,
+        cave.tools.bashstatus.Regexes.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.State.Live,
+        cave.compression.StructuredState.Live,
+        cave.compression.Snapshots.Live,
+        cave.runtime.CancelState.Live,
+        cave.runtime.FileMutation.Live,
+        cave.runtime.ReadRegistry.Live,
+        cave.runtime.JobPids.Live,
+        cave.runtime.ToolErrorsState.Live,
+        cave.storage.StorageState.Live,
+        cave.web.WebRx.Live,
+    } {
+        init_dispatch()
+        let specs = Vec.new<std.json.Value>()
+        for i in 0u64..16u64 {
+            let ob = std.json.object()
+            let m = i % 3u64
+            if m == 0u64 {
+                ob.push("kind", std.json.Value.Str { value: "unknown" })
+                ob.push("name", std.json.Value.Str { value: "cave__nope_${i}" })
+            } else if m == 1u64 {
+                ob.push("kind", std.json.Value.Str { value: "nil-ls" })
+            } else {
+                ob.push("kind", std.json.Value.Str { value: "edit-soft" })
+            }
+            specs.push(ob.finish())
+        }
+
+        let pairs = scope {
+            let tasks = std.Vec.new_linear<std.tasks.Task<(u64, str), std.tasks.NoError>>()
+            for i in 0u64..16u64 {
+                let wid = i
+                let t = fork {
+                    disp_parallel_worker(specs[wid], wid)
+                }
+                tasks.push_linear(move t)
+            }
+            let out = Vec.new<(u64, str)>()
+            for t in move tasks {
+                out.push(std.tasks.Task.join_ok(move t))
+            }
+            out
+        }
+
+        assert pairs.len() == 16u64
+        // Order may vary by join completion; place into indexed slots.
+        let slots = std.buf.filled(16u64, "")
+        for p in pairs {
+            std.buf.set(mut slots, p.0, p.1.clone())
+        }
+        for i in 0u64..16u64 {
+            let m = i % 3u64
+            if m == 0u64 {
+                assert slots[i] == "Unknown tool: cave__nope_${i}"
+            } else if m == 1u64 {
+                assert slots[i] == "Cannot read properties of undefined (reading 'path')"
+            } else {
+                assert slots[i] == "Error: edit arguments must be an object"
+            }
+        }
+    }
+}

@@ -1,0 +1,104 @@
+namespace cave.httpdecode
+
+priv fn hex_bytes(text: str) -> Vec<u8> {
+    try {
+        std.enc.hex_decode_vec(text)?
+    } catch {
+        std.Malformed { .. } => Vec.new<u8>(),
+    }
+}
+
+priv fn decode_combined(body: [u8], values: [str]) -> Vec<u8> fails { Error } {
+    let codings = content_encodings(values)?
+    match codings {
+        .Some(list) => decoded_body(body, list)?,
+        .None => body.to_vec(),
+    }
+}
+
+test "content_encodings caps and pass-through" {
+    assert content_encodings([])? is .None
+    assert content_encodings([""])? is .None
+    assert content_encodings(["identity"])? is .None
+    assert content_encodings(["foo"])? is .None
+    assert content_encodings(["gzip, identity"])? is .None
+    assert content_encodings(["gzip,"])? is .None
+    assert content_encodings(["gzip", ""])? is .None
+    let mixed = content_encodings(["  GZip ,  DEFLATE "])? ?? Vec.new<str>()
+    assert mixed.len() == 2u64
+    assert mixed[0] == "gzip" && mixed[1] == "deflate"
+    let two = content_encodings(["gzip", "br"])? ?? Vec.new<str>()
+    assert two.len() == 2u64 && two[1] == "br"
+    let five = content_encodings(["gzip, x-gzip, deflate, br, zstd"])? ?? Vec.new<str>()
+    assert five.len() == 5u64
+    let six: Result<Option<Vec<str>>, Error> = try { .Ok(content_encodings(["gzip,gzip,gzip,gzip,gzip,gzip"])?) } catch { e => .Err(e) }
+    assert match six { .Err(e) => Error.message(e) == "fetch failed", .Ok(_) => false }
+    let spaced = content_encodings(["\u{00A0}gzip\u{2003}"])?
+    assert spaced is .Some
+    assert Error.message(Error.FetchFailed) == "fetch failed"
+    assert Error.message(Error.Terminated) == "terminated"
+}
+
+test "decoded_body fixture corpus" {
+    let rows: [[str; 5]] = [
+        ["gzip", "gzip", "1f8b0800000000000003cb48cdc9c957482a0200c8ea9e2e08000000", "68656c6c6f206272", ""],
+        ["x-gzip", "x-gzip", "1f8b0800000000000003cb48cdc9c957482a0200c8ea9e2e08000000", "68656c6c6f206272", ""],
+        ["deflate zlib", "deflate", "789ccb48cdc9c957482a02000e010309", "68656c6c6f206272", ""],
+        ["deflate raw", "deflate", "cb48cdc9c957482a0200", "68656c6c6f206272", ""],
+        ["br", "br", "8b038068656c6c6f20627203", "68656c6c6f206272", ""],
+        ["gzip deflate", "gzip, deflate", "789c93efe6600003e6d31e674f9e0cf7d0626238f16a9e1e48140064e20779", "68656c6c6f206272", ""],
+        ["deflate gzip", "deflate, gzip", "1f8b0800000000000003ab9873dae3ecc993e11e5a4c0c7c8ccc9c0016ea458c10000000", "68656c6c6f206272", ""],
+        ["gzip br", "gzip, br", "8b0d801f8b0800000000000003cb48cdc9c957482a0200c8ea9e2e0800000003", "68656c6c6f206272", ""],
+        ["mixed case whitespace", "  GZip ,  DEFLATE ", "789c93efe6600003e6d31e674f9e0cf7d0626238f16a9e1e48140064e20779", "68656c6c6f206272", ""],
+        ["identity passthrough", "identity", "68656c6c6f206272", "68656c6c6f206272", ""],
+        ["unknown foo passthrough", "foo", "1f8b0800000000000003cb48cdc9c957482a0200c8ea9e2e08000000", "1f8b0800000000000003cb48cdc9c957482a0200c8ea9e2e08000000", ""],
+        ["five gzip", "gzip, gzip, gzip, gzip, gzip", "1f8b080000000000000393efe6600003e6c9ef9f2530303f3bf97ebeaa8181bdf5cfba7dab1a1bffe6cd7df9fecdeff9fff362175dba2bfff367676ff7915d3b3bf5d58cb20c8d0a8eceda99c9fc958121b57f5fa70dd014007292c8d34e000000", "68656c6c6f206272", ""],
+        ["six stacked rejected", "gzip, gzip, gzip, gzip, gzip, gzip", "1f8b080000000000000393efe6600003e6c9ef9f2530303f3bf97ebeaa8181bdf5cfba7dab1a1bf77e3dbfab76b594f4ff67676b7ffe3bfbfee7ffcf49e2b1bbb4ff7f4e4fcfff3e31d6dafaebd59e4d3cbd5c7de76ecd3cf9676aa3e2d6faf8e5bc1744188a269db8ec07341800d95bcfa561000000", "", "fetch failed"],
+        ["corrupt gzip", "gzip", "6e6f7420677a697020617420616c6c", "", "terminated"],
+        ["corrupt deflate", "deflate", "6e6f74206465666c61746520617420616c6c", "", "terminated"],
+        ["corrupt br", "br", "6e6f742062726f746c6920617420616c6c", "", "terminated"],
+        ["empty gzip", "gzip", "", "", ""],
+        ["empty deflate", "deflate", "", "", ""],
+        ["empty br", "br", "", "", ""],
+        ["truncated gzip", "gzip", "1f8b0800000000000003cb48", "68", ""],
+        ["truncated br", "br", "8b038068", "68", ""],
+        ["truncated deflate zlib", "deflate", "789ccb48cdc9c957", "68656c6c6f", ""],
+        ["br trailing junk", "br", "8b038068656c6c6f206272036a756e6b", "68656c6c6f206272", ""],
+        ["br concatenated", "br", "8b038068656c6c6f206272038b038068656c6c6f20627203", "68656c6c6f206272", ""],
+        ["gzip concatenated", "gzip", "1f8b0800000000000003cb48cdc9c957482a0200c8ea9e2e080000001f8b0800000000000003cb48cdc9c957482a0200c8ea9e2e08000000", "68656c6c6f20627268656c6c6f206272", ""],
+        ["empty zstd", "zstd", "", "", ""],
+        ["corrupt zstd", "zstd", "6e6f74207a73746420617420616c6c", "", "terminated"],
+        ["zstd", "zstd", "28b52ffd200841000068656c6c6f206272", "68656c6c6f206272", "terminated"],
+        ["zstd gzip", "zstd, gzip", "1f8b0800000000000003d3d8aaff5781c3918121233527275f21a90800a2e6433d11000000", "68656c6c6f206272", "terminated"],
+        ["gzip zstd", "gzip, zstd", "28b52ffd201ce100001f8b0800000000000003cb48cdc9c957482a0200c8ea9e2e08000000", "68656c6c6f206272", "terminated"],
+        ["gzip trailing one junk", "gzip", "1f8b08000000000002ffcb48cdc9c95728cf2fca49010085114a0d0b00000078", "68656c6c6f20776f726c64", ""],
+        ["gzip trailing zeros ten", "gzip", "1f8b08000000000002ffcb48cdc9c95728cf2fca49010085114a0d0b00000000000000000000000000", "", "terminated"],
+        ["gzip truncated trailer", "gzip", "1f8b08000000000002ffcb48cdc9c95728cf2fca49010085114a0d", "68656c6c6f20776f726c64", ""],
+        ["gzip bad crc", "gzip", "1f8b08000000000002ffcb48cdc9c95728cf2fca490100000000000b000000", "", "terminated"],
+        ["gzip one junk byte", "gzip", "78", "", ""],
+        ["gzip two junk bytes", "gzip", "7878", "", "terminated"],
+        ["gzip ten junk bytes", "gzip", "1f8b08000000000002ffcb48cdc9c95728cf2fca49010085114a0d0b00000078787878787878787878", "", "terminated"],
+        ["br compressed truncated", "br", "1bc908882c0e78d3d0955d9710bb172ba9cad092cc8cad415ce6f236c8199e9e0a7b830d387048206f34b841a715ce1c1e27", "54686520717569636b", ""],
+        ["empty passthrough", "", "68656c6c6f", "68656c6c6f", ""],
+    ]
+    for row in rows {
+        let body = hex_bytes(row[2])
+        let values: Vec<str> = Vec.new<str>()
+        if !row[1].is_empty() { values.push(row[1].clone()) }
+        let outcome: Result<Vec<u8>, Error> = try { .Ok(decode_combined(body.view_of(), values)?) } catch { e => .Err(e) }
+        if !row[4].is_empty() {
+            let matched: bool = match outcome {
+                .Err(e) => Error.message(e) == row[4],
+                .Ok(_) => false,
+            }
+            assert matched
+        } else {
+            let matched: bool = match outcome {
+                .Ok(decoded) => std.enc.hex_str(decoded.view_of()) == row[3],
+                .Err(_) => false,
+            }
+            assert matched
+        }
+    }
+}
+

@@ -1,0 +1,338 @@
+namespace cave.tools.webfetch
+
+// Port of go/internal/tools/webfetch: the cave__webfetch tool. Fetches
+// http(s) URLs over the system curl executable (see cave.http) and returns
+// text, hand-converted markdown or raw HTML.
+
+pub const MAX_RESPONSE_BYTES: u64 = 5242880u64
+pub const DEFAULT_TIMEOUT_SECONDS: u64 = 30u64
+pub const MAX_TIMEOUT_SECONDS: u64 = 120u64
+pub const MAX_REDIRECTS: u64 = 10u64
+pub const ACCEPT_ENCODING: str = "gzip, deflate"
+pub const OPENCODE_USER_AGENT: str = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; OpenCode-User/1.0; +https://opencode.ai"
+
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: TOOL_NAME,
+        annotations: TOOL_ANNOTATIONS,
+        description: TOOL_DESCRIPTION,
+        input_schema: TOOL_INPUT_SCHEMA,
+    }
+}
+
+pub const TOOL_NAME: str = "cave__webfetch"
+pub const TOOL_ANNOTATIONS: str = "{\"readOnlyHint\":true,\"openWorldHint\":true}"
+pub const TOOL_DESCRIPTION: str = "Use instead of WebFetch. Returns markdown/text/html; non-text content rejected, non-2xx is an error. Follows redirects; any http(s) URL incl. localhost."
+pub const TOOL_INPUT_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"format\":{\"type\":\"string\",\"enum\":[\"text\",\"markdown\",\"html\"],\"description\":\"Default markdown\"},\"timeout\":{\"type\":\"number\",\"description\":\"Seconds, max 120\"},\"redact_secrets\":{\"type\":\"boolean\",\"description\":\"false skips redaction\"}},\"required\":[\"url\"]}"
+
+pub struct WebFetchInput {
+    pub url: str = "",
+    pub format: str = "markdown",
+    pub timeout: u64 = DEFAULT_TIMEOUT_SECONDS,
+    pub redact_secrets: bool = true,
+}
+
+pub struct FetchResult {
+    pub buffer: Vec<u8> = [],
+    pub content_type: str = "",
+}
+
+pub enum WebError {
+    Message { text: str },
+    Cloudflare,
+}
+
+pub fn WebError.message(move e: WebError) -> str {
+    match e {
+        WebError.Message { text } => text,
+        WebError.Cloudflare => "Cloudflare bot challenge",
+    }
+}
+
+fn arg_value(args: std.json.Value, key: str) -> std.json.Value {
+    match std.json.Value.get_view(args, key) {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn arg_present(args: std.json.Value, key: str) -> bool {
+    std.json.Value.get_view(args, key).is_some()
+}
+
+fn empty_string_value() -> std.json.Value {
+    std.json.Value.Str { value: "" }
+}
+
+/// The Accept header for a response format.
+pub fn accept_for(format: str) -> str {
+    if format == "markdown" {
+        return "text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1"
+    }
+    if format == "text" {
+        return "text/plain;q=1.0, text/markdown;q=0.9, text/html;q=0.8, */*;q=0.1"
+    }
+    if format == "html" {
+        return "text/html;q=1.0, application/xhtml+xml;q=0.9, text/plain;q=0.8, text/markdown;q=0.7, */*;q=0.1"
+    }
+    ""
+}
+
+/// Normalizes the handler arguments.
+pub fn parse_input(args: std.json.Value) -> WebFetchInput needs { cave.web.WebRx } {
+    let url_value = cave.web.js_or(arg_value(args, "url"), empty_string_value())
+    let url = cave.jsre.trim(cave.web.js_string(url_value))
+    let format_value = arg_value(args, "format")
+    let format = if cave.web.js_string_equals(format_value, "text") || cave.web.js_string_equals(format_value, "html") {
+        match std.json.Value.as_str(format_value) {
+            .Some(text) => text.clone(),
+            .None => "markdown",
+        }
+    } else {
+        "markdown"
+    }
+    let timeout: u64 = DEFAULT_TIMEOUT_SECONDS
+    if arg_present(args, "timeout") {
+        let raw = cave.web.js_number(arg_value(args, "timeout"))
+        if !std.f64.is_nan(raw) && !std.f64.is_infinite(raw) && raw > 0.0 {
+            timeout = std.f64.min(std.f64.trunc(raw), MAX_TIMEOUT_SECONDS.to_f64()).to_u64()
+        }
+    }
+    WebFetchInput {
+        url,
+        format,
+        timeout,
+        redact_secrets: !cave.web.js_is_false(arg_value(args, "redact_secrets")),
+    }
+}
+
+/// Parses a URL and reports whether it carries a non-empty username or
+/// password (empty userinfo like http://@host is allowed).
+pub fn has_url_credentials(raw: str) -> bool {
+    match cave.http.parse_url(raw) {
+        .Some(parsed) => cave.http.Url.has_credentials(parsed),
+        .None => false,
+    }
+}
+
+fn wf_too_large() -> WebError {
+    WebError.Message { text: "Response too large (exceeds 5MB limit)" }
+}
+
+fn wf_map_http_error(move e: cave.http.HttpError) -> WebError {
+    match e {
+        cave.http.HttpError.Parse { url } => WebError.Message { text: "Failed to parse URL from ${url}" },
+        cave.http.HttpError.Credentials => WebError.Message { text: "URL must not include credentials" },
+        cave.http.HttpError.Timeout { seconds } => WebError.Message { text: "Request timed out after ${seconds}s" },
+        cave.http.HttpError.Redirect { message } => WebError.Message { text: message },
+        cave.http.HttpError.Aborted => WebError.Message { text: "fetch failed" },
+        cave.http.HttpError.Canceled => WebError.Message { text: "context canceled" },
+        cave.http.HttpError.FetchFailed => WebError.Message { text: "fetch failed" },
+        cave.http.HttpError.TooLarge => wf_too_large(),
+        cave.http.HttpError.Body { message } => WebError.Message { text: message },
+        cave.http.HttpError.CurlNotFound => WebError.Message { text: "fetch failed (curl executable not found)" },
+    }
+}
+
+/// The GET with a hard timeout and a 5MB body cap.
+pub fn fetch_bounded(
+    ctx: cave.runtime.CallContext,
+    url: str,
+    move headers: Vec<(str, str)>,
+    timeout_seconds: u64,
+) -> FetchResult needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, cave.runtime.PosixFfi, std.os.Libc } fails { WebError } {
+    if cave.http.headers_get(headers.view_of(), "Accept-Encoding").is_empty() {
+        cave.http.headers_set(mut headers, "Accept-Encoding", ACCEPT_ENCODING)
+    }
+    let request = cave.http.HttpRequest {
+        method: "GET",
+        url: url.clone(),
+        headers,
+        body: .None,
+        timeout_seconds,
+        max_redirects: MAX_REDIRECTS,
+        policy: cave.http.RedirectPolicy.Fetch,
+        max_body_bytes: MAX_RESPONSE_BYTES,
+    }
+    let response = try {
+        cave.http.http_request(ctx, request)?
+    } catch {
+        e => fail wf_map_http_error(move e),
+    }
+
+    let encoding_values = response.header_values("content-encoding")
+    let codings = try {
+        cave.httpdecode.content_encodings(encoding_values.view_of())?
+    } catch {
+        e => fail WebError.Message { text: e.message() },
+    }
+
+    if response.status == 403u16 && response.header_get("cf-mitigated") == "challenge" {
+        fail WebError.Cloudflare
+    }
+
+    if response.status < 200u16 || response.status > 299u16 {
+        fail WebError.Message { text: "Request failed with status ${response.status}" }
+    }
+
+    let declared = response.header_get("content-length")
+    if !declared.is_empty() {
+        let (parsed, ok) = cave.web.parse_decimal_prefix(declared)
+        if ok && cave.web.is_safe_integer(parsed) && parsed > MAX_RESPONSE_BYTES.to_f64() {
+            fail wf_too_large()
+        }
+    }
+
+    let content_type = response.header_get("content-type")
+    let cave.http.HttpResponse { body: raw, body_partial, .. } = response
+    let coding_list: Vec<str> = match codings {
+        .Some(list) => list,
+        .None => Vec.new<str>(),
+    }
+    let has_codings = coding_list.len() > 0u64
+    if has_codings {
+        if cave.http.bomb_guard(raw.view_of(), coding_list.view_of(), MAX_RESPONSE_BYTES) {
+            fail wf_too_large()
+        }
+    }
+    let decoded: Vec<u8> = if has_codings {
+        try {
+            cave.httpdecode.decoded_body(raw.view_of(), coding_list.view_of())?
+        } catch {
+            e => fail WebError.Message { text: e.message() },
+        }
+    } else {
+        raw
+    }
+    if decoded.len() > MAX_RESPONSE_BYTES {
+        fail wf_too_large()
+    }
+    if body_partial && !has_codings {
+        fail WebError.Message { text: "unexpected EOF" }
+    }
+    FetchResult { buffer: decoded, content_type }
+}
+
+/// Truncates text to at most max_bytes UTF-8 bytes without splitting a
+/// multibyte character.
+pub fn cap_utf8_bytes(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let end = max_bytes
+    let cut = end
+    while cut > 0u64 && cut < text.len() && (text.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    text[0..cut].clone()
+}
+
+/// Whether a MIME type is safe to decode as text.
+pub fn is_textual_mime(mime: str) -> bool {
+    mime.is_empty()
+        || mime.starts_with("text/")
+        || mime == "application/json"
+        || mime.ends_with("+json")
+        || mime == "application/xml"
+        || mime.ends_with("+xml")
+        || mime == "application/javascript"
+        || mime == "application/x-javascript"
+}
+
+// --- Handler ----------------------------------------------------------------
+
+pub fn error_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content, is_error: true }
+}
+
+pub fn text_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content, is_error: false }
+}
+
+fn wf_index_byte(s: str, needle: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn failure(url: str, move err: WebError) -> cave.types.ToolResult {
+    error_result("Unable to fetch ${url}: ${err.message()}")
+}
+
+pub fn handle(
+    ctx: cave.runtime.CallContext,
+    args: std.json.Value,
+) -> cave.types.ToolResult needs { cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, cave.runtime.CancelState, std.sys.Fs, std.sys.FsSys, cave.runtime.PosixFfi, std.os.Libc } fails { cave.runtime.RuntimeError } {
+    let input = parse_input(args)
+    if input.url.is_empty() {
+        return error_result("Error: url is required")
+    }
+    if !cave.web.WebRx.rx(cave.web.RX_SCHEME).is_match(input.url) {
+        return error_result("URL must start with http:// or https://")
+    }
+    if has_url_credentials(input.url) {
+        return error_result("URL must not include credentials")
+    }
+    let url = input.url.clone()
+    let headers = Vec.new<(str, str)>()
+    headers.push(("User-Agent", OPENCODE_USER_AGENT))
+    headers.push(("Accept", accept_for(input.format)))
+    headers.push(("Accept-Language", "en-US,en;q=0.9"))
+
+    let result: FetchResult = try {
+        fetch_bounded(ctx, url.clone(), headers.clone(), input.timeout)?
+    } catch {
+        WebError.Cloudflare => {
+            let retry_headers = headers.clone()
+            cave.http.headers_set(mut retry_headers, "User-Agent", "opencode")
+            try {
+                fetch_bounded(ctx, url, retry_headers, input.timeout)?
+            } catch {
+                e => return failure(url.clone(), move e),
+            }
+        },
+        e => return failure(url.clone(), move e),
+    }
+
+    let content_type = result.content_type
+    let first: str = match wf_index_byte(content_type, 59u8) {
+        .Some(semicolon) => content_type[0..semicolon].clone(),
+        .None => content_type.clone(),
+    }
+    let mime = std.text.lower(cave.jsre.trim(first))
+
+    if mime.starts_with("image/") && mime != "image/svg+xml" {
+        return failure(url, WebError.Message { text: "Unsupported fetched image content type: ${mime}" })
+    }
+    if !is_textual_mime(mime) {
+        return failure(url, WebError.Message { text: "Unsupported fetched file content type: ${mime}" })
+    }
+
+    let content = cave.web.decode_text_decoder(result.buffer.view_of())
+    let output = if input.format == "html" {
+        content
+    } else if content_type.contains("text/html") {
+        if input.format == "text" {
+            extract_text_from_html(content)
+        } else {
+            convert_html_to_markdown(content)
+        }
+    } else {
+        content
+    }
+
+    let capped = cap_utf8_bytes(output, MAX_RESPONSE_BYTES)
+    let redacted = if input.redact_secrets { cave.compression.redact_secrets(capped) } else { capped }
+    let final_text = cap_utf8_bytes(redacted, MAX_RESPONSE_BYTES)
+    let full = final_text.clone()
+    let shown = cave.compression.apply_budget(ctx, final_text, "web")
+    let archive = cave.compression.archive_handle(full, shown, "webfetch:${url}")
+    text_result("${shown}${archive}")
+}

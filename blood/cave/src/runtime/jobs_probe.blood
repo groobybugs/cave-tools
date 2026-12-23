@@ -1,0 +1,626 @@
+namespace cave.runtime
+
+// JSON-lines probe for the jobs lane: {"fn": ..., "args": ...} in, one JSON
+// result per line out. The Go parity tests in go/parityblood/jobs drive it.
+// Each request opens its own database, like the storage probe, so the probe
+// never depends on a custom service layer.
+
+priv fn probe_ok(raw_result: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"result\":")
+    out.push_str(raw_result)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn probe_err(msg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn json_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn arg_str(args: view std.json.Value, key: str, fallback: str) -> str {
+    match args.get_view(key) {
+        .Some(v) => v.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn arg_i64(args: view std.json.Value, key: str, fallback: i64) -> i64 {
+    match args.get_view(key) {
+        .Some(v) => {
+            if v.is_number() { cave.storage.go_f64_to_i64(v.as_f64() ?? 0.0) } else { fallback }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn arg_opt_str(args: view std.json.Value, key: str) -> Option<str> {
+    match args.get_view(key) {
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                match v.as_str() {
+                    .Some(s) => .Some(s.clone()),
+                    .None => .None,
+                }
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn arg_opt_i64(args: view std.json.Value, key: str) -> Option<i64> {
+    match args.get_view(key) {
+        .Some(v) => {
+            if v.is_null() || !v.is_number() {
+                .None
+            } else {
+                .Some(cave.storage.go_f64_to_i64(v.as_f64() ?? 0.0))
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn push_opt_i64(mut out: std.bytes.Bytes, key: str, v: Option<i64>) {
+    out.push_str(",\"${key}\":")
+    match v {
+        .Some(x) => push_i64(mut out, x),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, key: str, v: Option<str>) {
+    out.push_str(",\"${key}\":")
+    match v {
+        .Some(s) => json_quote_into(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+pub fn job_record_json(job: cave.storage.JobRecord) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jobId\":")
+    json_quote_into(mut out, job.job_id)
+    out.push_str(",\"pid\":")
+    push_i64(mut out, job.pid)
+    out.push_str(",\"sessionId\":")
+    json_quote_into(mut out, job.session_id)
+    out.push_str(",\"command\":")
+    json_quote_into(mut out, job.command)
+    push_opt_str(mut out, "workdir", job.workdir)
+    out.push_str(",\"startedAt\":")
+    push_i64(mut out, job.started_at)
+    push_opt_i64(mut out, "endedAt", job.ended_at)
+    push_opt_i64(mut out, "exitCode", job.exit_code)
+    push_opt_str(mut out, "signal", job.signal)
+    out.push_str(",\"state\":")
+    json_quote_into(mut out, job.state)
+    out.push_str(",\"logPath\":")
+    json_quote_into(mut out, job.log_path)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn job_list_json(jobs: Vec<cave.storage.JobRecord>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..jobs.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(job_record_json(jobs[i].clone()))
+    }
+    out.push_str("]")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn chunk_json(c: FileByteChunk) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"text\":")
+    json_quote_into(mut out, c.text)
+    out.push_str(",\"requestedCursor\":")
+    push_i64(mut out, c.requested_cursor)
+    out.push_str(",\"startCursor\":")
+    push_i64(mut out, c.start_cursor)
+    out.push_str(",\"nextCursor\":")
+    push_i64(mut out, c.next_cursor)
+    out.push_str(",\"fileSize\":")
+    push_i64(mut out, c.file_size)
+    out.push_str(",\"truncated\":")
+    out.push_str(if c.truncated { "true" } else { "false" })
+    out.push_str(",\"cursorReset\":")
+    out.push_str(if c.cursor_reset { "true" } else { "false" })
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn marker_json(m: RecoveredMarker) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"exitCode\":")
+    push_i64(mut out, m.exit_code)
+    push_opt_str(mut out, "signal", m.signal)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// with_probe_db runs f on a fresh connection for the request's data dir, then
+// closes it. It stands in for StorageState, which the probe cannot provide
+// outside the package entry.
+priv fn with_probe_db(f: (mut bsqlite.Database) -> std.Result<(), bsqlite.Error>) -> std.Result<(), bsqlite.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let db = try { cave.storage.open_db()? } catch { e => return .Err(e) }
+    let outcome = f(mut db)
+    bsqlite.Database.close(move db)
+    outcome
+}
+
+// run_probe_op runs one probe request. Ok(raw JSON) or Err(message).
+priv fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, str> needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
+    if fn_name == "new_job_id" {
+        let made = try { std.Result<str, std.os.Errno>.Ok(new_job_id()?) } catch { e => std.Result<str, std.os.Errno>.Err(e) }
+        return match made {
+            .Ok(id) => .Ok(json_str(id)),
+            .Err(_) => .Err("random failed"),
+        }
+    }
+    if fn_name == "log_path_for" { return .Ok(json_str(log_path_for(arg_str(args, "jobId", "")))) }
+    if fn_name == "result_path_for" { return .Ok(json_str(result_path_for(arg_str(args, "jobId", "")))) }
+    if fn_name == "identity_path_for" { return .Ok(json_str(identity_path_for(arg_str(args, "jobId", "")))) }
+    if fn_name == "recover_from_result" {
+        return match recover_from_result(arg_str(args, "jobId", ""), arg_str(args, "path", "")) {
+            .Some(r) => .Ok(durable_result_json(r)),
+            .None => .Ok("null"),
+        }
+    }
+    if fn_name == "recover_from_marker" {
+        return match recover_from_marker(arg_str(args, "path", "")) {
+            .Some(m) => .Ok(marker_json(m)),
+            .None => .Ok("null"),
+        }
+    }
+    if fn_name == "parse_exit_marker" {
+        return match parse_exit_marker(arg_str(args, "text", "")) {
+            .Some(m) => .Ok(marker_json(m)),
+            .None => .Ok("null"),
+        }
+    }
+    if fn_name == "read_file_chunk" {
+        return .Ok(chunk_json(read_file_chunk(arg_str(args, "path", ""), arg_i64(args, "cursor", 0), arg_i64(args, "maxBytes", 0))))
+    }
+    if fn_name == "read_file_chunk_at_size" {
+        let done = try { std.Result<FileByteChunk, std.sys.IoError>.Ok(read_file_chunk_at_size(arg_str(args, "path", ""), arg_i64(args, "cursor", 0), arg_i64(args, "maxBytes", 0), arg_i64(args, "fileSize", 0))?) } catch {
+            _ => std.Result<FileByteChunk, std.sys.IoError>.Err(std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "" }),
+        }
+        return match done {
+            .Ok(c) => .Ok(chunk_json(c)),
+            .Err(_) => .Err("read failed"),
+        }
+    }
+    if fn_name == "tail_file_bytes" { return .Ok(json_str(tail_file_bytes(arg_str(args, "path", ""), arg_i64(args, "maxBytes", 0)))) }
+    if fn_name == "file_byte_size" {
+        let size = ""
+        std.text.push_i64(mut size, file_byte_size(arg_str(args, "path", "")))
+        return .Ok(size)
+    }
+    if fn_name == "utf16_suffix" { return .Ok(json_str(cave.compression.utf16_suffix(arg_str(args, "s", ""), arg_i64(args, "n", 0)))) }
+    if fn_name == "get_job_info" {
+        let got = try { std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Ok(get_job_info(arg_str(args, "jobId", ""))?) } catch {
+            e => std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Err(e),
+        }
+        return match got {
+            .Ok(.Some(j)) => .Ok(job_record_json(j)),
+            .Ok(.None) => .Ok("null"),
+            .Err(e) => .Err(bsqlite.error_text(e)),
+        }
+    }
+    if fn_name == "list_session_jobs" {
+        let out: Vec<cave.storage.JobRecord> = []
+        let outcome = with_probe_db { mut db =>
+            try {
+                out = list_session_jobs_with_db(mut db, arg_str(args, "sessionId", ""))?
+                std.Result<(), bsqlite.Error>.Ok(())
+            } catch {
+                e => std.Result<(), bsqlite.Error>.Err(e),
+            }
+        }
+        return match outcome {
+            .Ok(_) => .Ok(job_list_json(out)),
+            .Err(e) => .Err(bsqlite.error_text(e)),
+        }
+    }
+    if fn_name == "stop_job" {
+        let got = try { std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Ok(stop_job(arg_str(args, "jobId", ""), arg_opt_str(args, "signal"))?) } catch {
+            e => std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Err(e),
+        }
+        return match got {
+            .Ok(.Some(j)) => .Ok(job_record_json(j)),
+            .Ok(.None) => .Ok("null"),
+            .Err(e) => .Err(bsqlite.error_text(e)),
+        }
+    }
+    if fn_name == "wait_for_job" {
+        let got = try { std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Ok(wait_for_job(arg_str(args, "jobId", ""), arg_i64(args, "waitMs", 0))?) } catch {
+            e => std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Err(e),
+        }
+        return match got {
+            .Ok(.Some(j)) => .Ok(job_record_json(j)),
+            .Ok(.None) => .Ok("null"),
+            .Err(e) => .Err(bsqlite.error_text(e)),
+        }
+    }
+    if fn_name == "prune_jobs" {
+        let got = try { std.Result<i64, bsqlite.Error>.Ok(prune_jobs(arg_opt_i64(args, "maxAgeMs"))?) } catch {
+            e => std.Result<i64, bsqlite.Error>.Err(e),
+        }
+        return match got {
+            .Ok(n) => {
+                let out = std.bytes.Bytes.new()
+                push_i64(mut out, n)
+                .Ok(std.text.from_utf8_lossy(out.view_of()))
+            },
+            .Err(e) => .Err(bsqlite.error_text(e)),
+        }
+    }
+    if fn_name == "start_job" {
+        let ctx = background_context()
+        return try {
+            let db = cave.storage.open_db()?
+            defer bsqlite.Database.close(move db)
+            let record = start_job_with_db(mut db, ctx, StartJobInput {
+                command: arg_str(args, "command", ""),
+                session_id: arg_str(args, "sessionId", "default"),
+                workdir: arg_opt_str(args, "workdir"),
+            })?
+            .Ok(job_record_json(record))
+        } catch {
+            _ => .Err("start failed"),
+        }
+    }
+    if fn_name == "insert_job" {
+        let record = cave.storage.JobRecord {
+            job_id: arg_str(args, "jobId", ""),
+            pid: arg_i64(args, "pid", 0),
+            session_id: arg_str(args, "sessionId", ""),
+            command: arg_str(args, "command", ""),
+            workdir: arg_opt_str(args, "workdir"),
+            started_at: arg_i64(args, "startedAt", 0),
+            ended_at: arg_opt_i64(args, "endedAt"),
+            exit_code: arg_opt_i64(args, "exitCode"),
+            signal: arg_opt_str(args, "signal"),
+            state: arg_str(args, "state", cave.storage.JobRunning),
+            log_path: arg_str(args, "logPath", ""),
+        }
+        let outcome = with_probe_db { mut db => try {
+            cave.storage.insert_job_with_db(mut db, record)?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        } }
+        return match outcome {
+            .Ok(_) => .Ok("true"),
+            .Err(e) => .Err(bsqlite.error_text(e)),
+        }
+    }
+    if fn_name == "list_jobs" {
+        let out: Vec<cave.storage.JobRecord> = []
+        let outcome = with_probe_db { mut db => try {
+            out = cave.storage.list_jobs_with_db(mut db, .None)?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        } }
+        return match outcome {
+            .Ok(_) => .Ok(job_list_json(out)),
+            .Err(e) => .Err(bsqlite.error_text(e)),
+        }
+    }
+    if fn_name == "file_exists" {
+        let exists = try { std.sys.Fs.exists(arg_str(args, "path", ""))? } catch { std.sys.IoError { .. } => false }
+        return .Ok(if exists { "true" } else { "false" })
+    }
+    if fn_name == "delete_job" {
+        let outcome = with_probe_db { mut db => try {
+            cave.storage.delete_job_with_db(mut db, arg_str(args, "jobId", ""))?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        } }
+        return match outcome {
+            .Ok(_) => .Ok("true"),
+            .Err(e) => .Err(bsqlite.error_text(e)),
+        }
+    }
+    if fn_name == "raw_job" {
+        let out: Option<cave.storage.JobRecord> = .None
+        let outcome = with_probe_db { mut db => try {
+            out = cave.storage.get_job_with_db(mut db, arg_str(args, "jobId", ""))?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        } }
+        return match outcome {
+            .Ok(_) => match out {
+                .Some(j) => .Ok(job_record_json(j)),
+                .None => .Ok("null"),
+            },
+            .Err(e) => .Err(bsqlite.error_text(e)),
+        }
+    }
+    if fn_name == "durable_result_json" {
+        let result = DurableJobResult {
+            version: arg_i64(args, "version", 0),
+            job_id: arg_str(args, "jobId", ""),
+            ended_at: arg_i64(args, "endedAt", 0),
+            exit_code: arg_opt_i64(args, "exitCode"),
+            signal: arg_opt_str(args, "signal"),
+        }
+        return .Ok(json_str(durable_result_json(result)))
+    }
+    if fn_name == "store_archive" {
+        let got = try { std.Result<(str, str), bsqlite.Error>.Ok(cave.compression.store_archive(arg_str(args, "output", ""), arg_str(args, "command", ""))?) } catch {
+            _ => std.Result<(str, str), bsqlite.Error>.Err(bsqlite.Error.Mismatch),
+        }
+        return match got {
+            .Ok(pair) => {
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"id\":")
+                json_quote_into(mut out, pair.0)
+                out.push_str(",\"path\":")
+                json_quote_into(mut out, pair.1)
+                out.push_str("}")
+                .Ok(std.text.from_utf8_lossy(out.view_of()))
+            },
+            .Err(_) => .Err("store failed"),
+        }
+    }
+    if fn_name == "archive_handle" {
+        return .Ok(json_str(cave.compression.archive_handle(arg_str(args, "full", ""), arg_str(args, "shown", ""), arg_str(args, "command", ""))))
+    }
+    if fn_name == "archive_if_large" {
+        let got = try { std.Result<Option<cave.compression.ArchiveSummary>, bsqlite.Error>.Ok(cave.compression.archive_if_large(arg_str(args, "output", ""), arg_str(args, "command", ""))?) } catch {
+            _ => std.Result<Option<cave.compression.ArchiveSummary>, bsqlite.Error>.Err(bsqlite.Error.Mismatch),
+        }
+        return match got {
+            .Ok(.Some(summary)) => {
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"id\":")
+                json_quote_into(mut out, summary.id)
+                out.push_str(",\"summary\":")
+                json_quote_into(mut out, summary.summary)
+                out.push_str("}")
+                .Ok(std.text.from_utf8_lossy(out.view_of()))
+            },
+            .Ok(.None) => .Ok("null"),
+            .Err(_) => .Err("archive failed"),
+        }
+    }
+    if fn_name == "expand_archive" {
+        return match cave.compression.expand_archive(arg_str(args, "id", "")) {
+            .Some(content) => .Ok(json_str(content)),
+            .None => .Ok("null"),
+        }
+    }
+    if fn_name == "list_archives" {
+        let entries = cave.compression.list_archives()
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        for i in 0..entries.len() {
+            if i > 0u64 { out.push_str(",") }
+            let entry = entries[i]
+            out.push_str("{\"id\":")
+            json_quote_into(mut out, entry.id)
+            out.push_str(",\"command\":")
+            json_quote_into(mut out, entry.command)
+            out.push_str(",\"sizeChars\":")
+            push_i64(mut out, entry.size_chars)
+            out.push_str(",\"createdAt\":")
+            push_i64(mut out, entry.created_at)
+            out.push_str(",\"contentPath\":")
+            json_quote_into(mut out, entry.content_path)
+            out.push_str("}")
+        }
+        out.push_str("]")
+        return .Ok(std.text.from_utf8_lossy(out.view_of()))
+    }
+    if fn_name == "cleanup_archives" {
+        let removed = cave.compression.cleanup_archives(arg_opt_i64(args, "maxAgeMs"))
+        let out = std.bytes.Bytes.new()
+        push_i64(mut out, removed)
+        return .Ok(std.text.from_utf8_lossy(out.view_of()))
+    }
+    if fn_name == "get_archive_stats" {
+        let totals = cave.compression.get_archive_stats()
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"count\":")
+        push_i64(mut out, totals.count)
+        out.push_str(",\"totalChars\":")
+        push_i64(mut out, totals.total_chars)
+        out.push_str("}")
+        return .Ok(std.text.from_utf8_lossy(out.view_of()))
+    }
+    if fn_name == "bench_get_job" {
+        let n = arg_i64(args, "n", 200)
+        let mode = arg_str(args, "mode", "shared")
+        let job_id = arg_str(args, "jobId", "bench-job")
+        let elapsed: i64 = 0
+        if mode == "open" {
+            let timer = std.time.Timer.start()
+            for _ in 0..n.to_u64() {
+                let got = try { std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Ok(cave.storage.get_job(job_id)?) } catch {
+                    e => std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Err(e),
+                }
+                match got {
+                    .Ok(_) => (),
+                    .Err(e) => return .Err(bsqlite.error_text(e)),
+                }
+            }
+            elapsed = timer.elapsed_ns().to_i64()
+        } else {
+            let outcome = with_probe_db { mut db =>
+                let timer = std.time.Timer.start()
+                for _ in 0..n.to_u64() {
+                    let got = try { std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Ok(cave.storage.get_job_with_db(mut db, job_id)?) } catch {
+                        e => std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Err(e),
+                    }
+                    match got {
+                        .Ok(_) => (),
+                        .Err(e) => return std.Result<(), bsqlite.Error>.Err(e),
+                    }
+                }
+                elapsed = timer.elapsed_ns().to_i64()
+                std.Result<(), bsqlite.Error>.Ok(())
+            }
+            match outcome {
+                .Ok(_) => (),
+                .Err(e) => return .Err(bsqlite.error_text(e)),
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ns\":")
+        push_i64(mut out, elapsed)
+        out.push_str("}")
+        return .Ok(std.text.from_utf8_lossy(out.view_of()))
+    }
+    .Err("unknown fn")
+}
+
+priv fn handle_request(line: str) -> str needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
+    let req = std.json.Value.parse_bytes(std.bytes.of_str(line)) ?? std.json.Value.Null
+    if !req.is_object() { return probe_err("invalid JSON request") }
+    let fn_name = arg_str(req, "fn", "")
+    let outer_home = std.sys.Env.var("HOME") ?? ""
+    let outer_data = std.sys.Env.var("CAVE_TOOLS_DATA_DIR") ?? ""
+    let outer_claude = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    let args_owned: std.json.Value = {
+        let picked = std.json.Value.Null
+        match req.get_view("args") {
+            .Some(v) => picked = v.to_owned(),
+            .None => (),
+        }
+        picked
+    }
+    let home = arg_str(args_owned, "home", outer_home)
+    let data_dir = if args_owned.get_view("dataDir") is .Some(_) {
+        arg_str(args_owned, "dataDir", outer_data)
+    } else {
+        arg_str(args_owned, "override", outer_data)
+    }
+    let claude_dir = arg_str(args_owned, "claudeDir", outer_claude)
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data_dir)
+        std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude_dir)
+        std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+        match run_probe_op(fn_name, args_owned) {
+            .Ok(raw) => probe_ok(raw),
+            .Err(message) => probe_err(message),
+        }
+    }
+}
+
+priv fn find_newline(bytes: [u8], start: u64) -> (bool, u64) {
+    let i = start
+    while i < bytes.len() {
+        if bytes[i] == 10u8 { return (true, i) }
+        i += 1u64
+    }
+    (false, bytes.len())
+}
+
+priv fn stdio_read(mut b: std.bytes.Bytes) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.read_in(mut b)?
+}
+
+priv fn write_all_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out(bytes)?
+}
+
+priv fn run_json_loop() needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let inbuf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let scanned: u64 = 0
+    loop {
+        let meta = find_newline(inbuf.view_of(), scanned)
+        if meta.0 {
+            let line = std.text.from_utf8_lossy(inbuf.view_of()[pos..meta.1])
+            pos = meta.1 + 1u64
+            scanned = pos
+            if line.trim().len() > 0u64 {
+                let out_line = handle_request(line)
+                write_all_bytes(std.bytes.of_str("${out_line}\n"))?
+            }
+            continue
+        }
+        let n = inbuf.len()
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(inbuf.view_of()[pos..n])
+        let rem = n - pos
+        pos = 0
+        scanned = rem
+        let got = stdio_read(mut next)?
+        if got == 0u64 {
+            if next.len() > 0u64 {
+                let line = std.text.from_utf8_lossy(next.view_of())
+                if line.trim().len() > 0u64 {
+                    let out_line = handle_request(line)
+                    write_all_bytes(std.bytes.of_str("${out_line}\n"))?
+                }
+            }
+            break
+        }
+        inbuf = next
+    }
+}
+
+// start_job_hang starts a long job, prints its id and pid, then stays alive so
+// a test can SIGKILL the starter and prove the job survives.
+priv fn start_job_hang() -> u8 needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let ctx = background_context()
+    let started = try {
+        std.Result<cave.storage.JobRecord, bsqlite.Error>.Ok(start_job(ctx, StartJobInput {
+            command: "sleep 30",
+            session_id: "hang",
+        })?)
+    } catch {
+        _ => std.Result<cave.storage.JobRecord, bsqlite.Error>.Err(bsqlite.Error.Mismatch),
+    }
+    match started {
+        .Ok(job) => {
+            let wrote = try { std.sys.Stdio.write_out(std.bytes.of_str("${job.job_id}\t${job.pid}\n"))?; true } catch { std.sys.IoError { .. } => false }
+            let _ = wrote
+            std.time.sleep(std.time.seconds(60))
+            0u8
+        },
+        .Err(_) => 1u8,
+    }
+}
+
+pub fn jobs_probe_main() -> u8 needs { cave.storage.StorageState, JobPids, Posix, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() > 0u64 && args[0] == JOB_WORKER_COMMAND {
+        let rest: Vec<str> = []
+        for i in 1u64..args.len() {
+            rest.push(args[i].clone())
+        }
+        let code = run_job_worker(rest)
+        return code.to_u8()
+    }
+    if args.len() > 0u64 && args[0] == "__start-job-hang" {
+        return start_job_hang()
+    }
+    let ran = try {
+        run_json_loop()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ran { 0u8 } else { 1u8 }
+}

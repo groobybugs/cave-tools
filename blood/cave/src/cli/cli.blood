@@ -1,0 +1,498 @@
+namespace cave.cli
+
+// Port of go/internal/cli/cli.go: argument dispatch and the CLI-only commands.
+
+// usage_line_cli is the top-level usage error for unknown commands.
+pub const USAGE_LINE_CLI: str = "Usage: cave-tools [mcp|bench|install-agent|init|status [--emit-statusline|--verbose]|errors [--limit N]|doctor [--json]|jobs [kill <id> [signal]|log <id> [lines]]|bins|daemon [start|stop|status]|raw <command...>|filter --json [--session <id>]|help [tool]|<tool> [args...]|tool <tool> [args...]]"
+
+// cave_instructions is the CLAUDE.md/AGENTS.md text `init` writes.
+pub const CAVE_INSTRUCTIONS: str = "# Cave Tools — token-optimized MCP\n\nCave Tools provides optimized drop-in replacements for shell + file ops (RTK\nrewriting, structured JSON/XML extraction, per-tool line budgets). Same results,\nfewer tokens. Prefer file/web/edit replacements over built-ins; use shell routing below.\n\n## Tools\n- `cave__read` instead of Read — optimized drop-in replacement (dedup cache + line budgets).\n- `cave__grep`, `cave__find`, `cave__ls` instead of shell/Glob/Grep.\n- Shell: native shell is the default on Claude Code / opencode, with output auto-compressed through the CLI filter (Claude: successful commands only). Use `cave__bash` for RTK pre-rewrite or guaranteed failure compression — never prefix `cave-tools` or `rtk` yourself. Other hosts: use `cave__bash` (max 10min), or `cave-tools bash -- '<cmd>'` from the shell if MCP is down.\n- Long jobs: native background for servers/watchers (uncompressed); `cave__bash_start` when a long job's final output should be compressed — poll `cave__bash_status` (`wait` up to 300s), stop `cave__bash_stop`. `cave-tools jobs` lists/kills jobs from a terminal.\n- `[cave: full output … at <path>]`: `cave__read` offset/limit or `cave__grep` that path instead of re-running. Unfiltered: `cave-tools raw <cmd>` / `CAVE_RAW=1`. `CAVE_TOOLS_FILTER_BASH=0` disables the native filter; `CAVE_TOOLS_WRAP_BASH=1` wraps commands before they run (changes which permission/deny rules match).\n- `cave__compress` to optimize large pasted or tool-produced text down to fewer tokens.\n- `cave__status` to inspect savings, cache hit rate, reduction % + budgets.\n- `cave__write` to create/overwrite a single file; `cave__edit` for fuzzy string replacement.\n- After editing a file outside Cave Tools, call `cave__invalidate` to refresh the read dedup cache.\n\n## Rules\n- Do not double-wrap: never run `rtk <cmd>` inside `cave__bash` (it already prepends rtk).\n- Pass raw file paths / patterns / commands — do not wrap tools in extra scripts.\n- Never `sleep`-poll to wait for long tasks.\n- Interactive commands (vim, less, ssh) and hook-sensitive stdin: native shell.\n\n## Savings\nRun `cave-tools status` (CLI) or `cave__status` (MCP) for reduction % and an\nrtk-gain-style efficiency meter aggregated across live sessions.\n"
+
+// write_stdout writes text to stdout, dropping a closed-pipe failure.
+pub fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let written = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = written
+}
+
+// write_stderr writes text to stderr, dropping a closed-pipe failure.
+pub fn write_stderr(text: str) needs { std.sys.Stdio } {
+    let written = try {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = written
+}
+
+// optional_arg returns argv[index] when present.
+pub fn optional_arg(args: Vec<str>, index: u64) -> Option<str> {
+    if index >= args.len() {
+        return .None
+    }
+    .Some(args[index].clone())
+}
+
+// args_from returns argv[index:] or an empty list when past the end.
+pub fn args_from(args: Vec<str>, index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if index >= args.len() {
+        return out
+    }
+    for i in index..args.len() {
+        out.push(args[i].clone())
+    }
+    out
+}
+
+// contains_arg reports whether argv contains token.
+pub fn contains_arg(argv: Vec<str>, token: str) -> bool {
+    contains_string(argv.view_of(), token)
+}
+
+// run executes one CLI invocation and returns its process exit code.
+pub fn run(ctx: cave.runtime.CallContext, args: Vec<str>, version: str) -> i64 needs { cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, cave.runtime.ToolErrorsState, cave.compression.StatsState, cave.compression.State, cave.runtime.JobPids, cave.storage.StorageState, cave.tools.bash.BashRegex, CliHost, CliRx } {
+    if args.len() == 1u64 && args[0] == "--version" {
+        write_stdout("cave-tools-blood ${version}\n")
+        return 0i64
+    }
+    if args.len() == 0u64 || args[0] == "mcp" {
+        return run_mcp_command(ctx, version)
+    }
+
+    let command = args[0]
+    let rest = args_from(args, 1u64)
+    if command == "status" {
+        return run_status_command(rest)
+    }
+    if command == "bench" {
+        write_stdout("Benchmark mode - not yet implemented\n")
+        return 0i64
+    }
+    if command == "install-agent" || command == "init" {
+        return run_init_command()
+    }
+    if command == "jobs" {
+        return run_jobs_command(ctx, rest)
+    }
+    if command == "bins" {
+        return run_bins_command(ctx)
+    }
+    if command == "daemon" {
+        return run_daemon_command(ctx, rest)
+    }
+    if command == "errors" {
+        return cave.runtime.run_errors_command(rest)
+    }
+    if command == "help" || command == "--help" || command == "-h" {
+        return run_help_command(optional_arg(args, 1u64))
+    }
+    if command == "raw" {
+        return run_raw_command(ctx, rest)
+    }
+    if command == "filter" {
+        return run_filter_command(ctx, rest)
+    }
+    if command == "tool" {
+        let short: Option<str> = optional_arg(args, 1u64)
+        return run_tool_command(ctx, short, args_from(args, 2u64))
+    }
+    if CliHost.is_tool_name("cave__${command}") {
+        return run_tool_command(ctx, .Some(command.clone()), rest)
+    }
+    write_stderr("${USAGE_LINE_CLI}\n")
+    2i64
+}
+
+// run_mcp_command starts the stdio MCP server.
+pub fn run_mcp_command(ctx: cave.runtime.CallContext, version: str) -> i64 needs { std.sys.Stdio, CliHost } {
+    try {
+        CliHost.start_server(version)?
+    } catch {
+        e => {
+            write_stderr("Fatal error: ${cli_error_message(e)}\n")
+            return 1i64
+        },
+    }
+    0i64
+}
+
+// run_status_command implements `status [--emit-statusline|--verbose|-v]`.
+pub fn run_status_command(args: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, cave.compression.StatsState, cave.runtime.Posix, std.os.Libc, CliRx } {
+    if contains_arg(args, "--emit-statusline") {
+        // Only the aggregates the badge needs: no rtk probe, no by-tool table.
+        write_statusline_suffix(build_statusline_suffix())
+        return 0i64
+    }
+    let summary = build_status_summary()
+    let rtk_skipped = (std.sys.Env.var("CAVE_TOOLS_STATUS_RTK") ?? "") == "0"
+    let rtk_gain: Option<RtkGainSummary> = .None
+    if !rtk_skipped {
+        rtk_gain = fetch_rtk_gain_summary()
+    }
+    let verbose = contains_arg(args, "--verbose") || contains_arg(args, "-v")
+    let input = StatusRenderInput {
+        rtk_available: summary.rtk_available,
+        reduction_pct: summary.reduction_pct,
+        hit_rate_pct: summary.hit_rate_pct,
+        cache_hits: summary.cache_hits,
+        cache_misses: summary.cache_misses,
+        files_tracked: summary.files_tracked,
+        rtk_rewrites: summary.rtk_rewrites,
+        rtk_already_wrapped: summary.rtk_already_wrapped,
+        rtk_passthrough: summary.rtk_passthrough,
+        total_calls: summary.total_calls,
+        raw_chars: summary.raw_chars,
+        compressed_chars: summary.compressed_chars,
+        compression_saved_chars: summary.compression_saved_chars,
+        dedup_saved_chars: summary.dedup_saved_chars,
+        saved_chars: summary.saved_chars,
+        tokens_saved: summary.tokens_saved,
+        live_sessions: summary.live_sessions,
+        ended_sessions: summary.ended_sessions,
+        last_update: summary.last_update,
+        has_data: summary.has_data,
+        budgets: summary.budgets,
+        by_tool: summary.by_tool,
+        rtk_gain,
+        rtk_gain_skipped: rtk_skipped,
+        verbose,
+    }
+    write_stdout("${render_status_cli(input)}\n")
+    0i64
+}
+
+// run_init_command writes CLAUDE.md/AGENTS.md only when missing.
+pub fn run_init_command() -> i64 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys } {
+    let dir = try {
+        std.sys.cwd()?
+    } catch {
+        e => {
+            write_stderr("cave-tools init: ${io_error_text(e)}\n")
+            return 1i64
+        },
+    }
+    run_init_in(dir)
+}
+
+// run_init_in is run_init_command with the target directory named.
+pub fn run_init_in(dir: str) -> i64 needs { std.sys.Stdio, std.sys.Fs } {
+    let claude = try {
+        write_if_missing(std.path.join(dir, "CLAUDE.md"), CAVE_INSTRUCTIONS)?
+    } catch {
+        e => {
+            write_stderr("cave-tools init: ${io_error_text(e)}\n")
+            return 1i64
+        },
+    }
+    let agents = try {
+        write_if_missing(std.path.join(dir, "AGENTS.md"), CAVE_INSTRUCTIONS)?
+    } catch {
+        e => {
+            write_stderr("cave-tools init: ${io_error_text(e)}\n")
+            return 1i64
+        },
+    }
+    write_stdout("Cave Tools instructions:\n")
+    if claude == "created" {
+        write_stdout("  CLAUDE.md  created\n")
+    } else {
+        write_stdout("  CLAUDE.md  already exists (left untouched)\n")
+    }
+    if agents == "created" {
+        write_stdout("  AGENTS.md  created\n")
+    } else {
+        write_stdout("  AGENTS.md  already exists (left untouched)\n")
+    }
+    0i64
+}
+
+// write_if_missing ports writeIfMissing's exists/created result.
+// The file is created like os.WriteFile with perm 0666: the umask decides the
+// final mode (0664 under the usual 002), and an existing file is left untouched.
+pub fn write_if_missing(file: str, content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(file)? {
+        return "exists"
+    }
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), std.sys.OpenHow.Truncate, 0o666u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
+    "created"
+}
+
+// run_jobs_command implements `jobs [kill <id> [signal]|log <id> [lines]]`.
+pub fn run_jobs_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, cave.storage.StorageState, cave.runtime.JobPids, CliHost, CliRx, cave.compression.State } {
+    let sub = if argv.len() > 0u64 { argv[0].clone() } else { "" }
+    if sub == "kill" {
+        if argv.len() < 2u64 || argv[1] == "" {
+            write_stderr("Usage: cave-tools jobs kill <jobId> [signal]\n")
+            return 1i64
+        }
+        let job_id = argv[1]
+        let signal = "SIGTERM"
+        if argv.len() > 2u64 {
+            signal = argv[2]
+        }
+        let job = try {
+            cave.runtime.stop_job(job_id, .Some(signal.clone()))?
+        } catch {
+            e => {
+                write_stderr("cave-tools jobs: ${bsqlite.error_text(e)}\n")
+                return 1i64
+            },
+        }
+        match job {
+            .Some(j) => {
+                if j.state == cave.storage.JobKilled {
+                    write_stdout("${j.job_id} killed (sent ${signal} to process group ${j.pid}).\n")
+                } else {
+                    write_stdout("${j.job_id} already finished (state: ${j.state}).\n")
+                }
+                0i64
+            },
+            .None => {
+                write_stderr("Unknown job: ${job_id}\n")
+                1i64
+            },
+        }
+    } else if sub == "log" {
+        if argv.len() < 2u64 || argv[1] == "" {
+            write_stderr("Usage: cave-tools jobs log <jobId> [lines]\n")
+            return 1i64
+        }
+        let job_id = argv[1]
+        let job = try {
+            cave.runtime.get_job_info(job_id)?
+        } catch {
+            e => {
+                write_stderr("cave-tools jobs: ${bsqlite.error_text(e)}\n")
+                return 1i64
+            },
+        }
+        let record = match job {
+            .Some(j) => j,
+            .None => {
+                write_stderr("Unknown job: ${job_id}\n")
+                return 1i64
+            },
+        }
+        let wanted = 100.0
+        if argv.len() > 2u64 {
+            let number = js_to_number(argv[2])
+            if number != 0.0 && !std.f64.is_nan(number) {
+                wanted = std.f64.max(1.0, number)
+            }
+        }
+        let tail = cave.runtime.tail_file_bytes(record.log_path, 262144i64)
+        let lines = tail.split("\n")
+        let text = tail
+        if lines.len().to_f64() > wanted {
+            let count = wanted.to_i64()
+            if count < 1i64 {
+                count = 1i64
+            }
+            if count > lines.len().to_i64() {
+                count = lines.len().to_i64()
+            }
+            text = std.text.join(lines.slice((lines.len() - count.to_u64()), lines.len()), "\n")
+        }
+        write_stdout(text)
+        0i64
+    } else {
+        let jobs = try {
+            cave.storage.list_jobs(.None)?
+        } catch {
+            e => {
+                write_stderr("cave-tools jobs: ${bsqlite.error_text(e)}\n")
+                return 1i64
+            },
+        }
+        if jobs.len() == 0u64 {
+            write_stdout("No background jobs recorded.\n")
+            return 0i64
+        }
+        for i in 0..jobs.len() {
+            let listed = jobs[i].clone()
+            let job = listed.clone()
+            let info = try {
+                std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Ok(cave.runtime.get_job_info(listed.job_id)?)
+            } catch {
+                _ => std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Err(bsqlite.Error.Mismatch),
+            }
+            match info {
+                .Ok(v) => match v {
+                    .Some(j) => job = j,
+                    .None => (),
+                },
+                .Err(_) => (),
+            }
+            let end = now_ms()
+            match job.ended_at {
+                .Some(ended) => end = ended,
+                .None => (),
+            }
+            let secs = cave.statusline.js_math_round((end - job.started_at).to_f64() / 1000.0)
+            let command = cave.compression.redact_secrets(job.command)
+            command = CliRx.rx(RX_WS).replace_all(command, " ")
+            command = cave.jsre.trim(command)
+            let short = command.clone()
+            if utf16_length_js(command) > 80i64 {
+                short = "${utf16_slice_js(command, 0i64, 77i64)}..."
+            }
+            let state = job.state
+            if job.state == cave.storage.JobExited {
+                let exit = "?"
+                match job.exit_code {
+                    .Some(code) => exit = std.text.show(code),
+                    .None => (),
+                }
+                state = "exited(${exit})"
+            }
+            write_stdout("${job.job_id}  ${pad_end_js(state, 10)} ${pad_end_js("${std.text.show(secs)}s", 7)} pid=${job.pid}  ${short}\n")
+            write_stdout("  log: ${job.log_path}\n")
+        }
+        0i64
+    }
+}
+
+// utf16_length_js counts JavaScript string length units.
+pub fn utf16_length_js(value: str) -> i64 {
+    cave.runtime.utf16_length(value)
+}
+
+// utf16_encode encodes a str as UTF-16 code units.
+pub fn utf16_encode(value: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for cp in value.chars() {
+        if cp > 0xFFFFu32 {
+            let v = cp - 0x10000u32
+            out.push(((0xD800u32 + (v >> 10u32))).to_u16())
+            out.push(((0xDC00u32 + (v & 0x3FFu32))).to_u16())
+        } else {
+            out.push(cp.to_u16())
+        }
+    }
+    out
+}
+
+// utf16_decode decodes UTF-16 code units, replacing unpaired surrogates with
+// U+FFFD like Go's utf16.Decode.
+pub fn utf16_decode(units: Vec<u16>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < units.len() && units[i + 1u64] >= 0xDC00u16 && units[i + 1u64] <= 0xDFFFu16 {
+            let cp = 0x10000u32 + ((u.to_u32() - 0xD800u32) << 10u32) + (units[i + 1u64].to_u32() - 0xDC00u32)
+            push_scalar(mut out, cp)
+            i += 2u64
+            continue
+        }
+        if u >= 0xD800u16 && u <= 0xDFFFu16 {
+            push_scalar(mut out, 0xFFFDu32)
+        } else {
+            push_scalar(mut out, u.to_u32())
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    let encoded = ""
+    std.text.push_scalar(mut encoded, cp)
+    out.push_str(encoded)
+}
+
+// utf16_slice_js mirrors String.prototype.slice(start, end) code-unit slicing.
+pub fn utf16_slice_js(value: str, start: i64, end: i64) -> str {
+    let units = utf16_encode(value)
+    let begin: u64 = if start < 0 { 0u64 } else { start.to_u64() }
+    let final: u64 = if end < 0 { 0u64 } else { end.to_u64() }
+    let from = std.num.min<u64>(begin, units.len())
+    let to = std.num.min<u64>(final, units.len())
+    if from >= to {
+        return ""
+    }
+    utf16_decode(units.slice(from, to))
+}
+
+// pad_end_js mirrors String.prototype.padEnd, which counts UTF-16 units.
+pub fn pad_end_js(value: str, width: i64) -> str {
+    let units = utf16_length_js(value)
+    if units >= width {
+        return value.clone()
+    }
+    "${value}${std.text.repeat(" ", (width - units).to_u64())}"
+}
+
+// run_bins_command implements `bins`.
+pub fn run_bins_command(ctx: cave.runtime.CallContext) -> i64 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys } {
+    let resolution = cave.runtime.ensure_bins_with_log(ctx, cave.runtime.EnsureBinsOptions {}, { message =>
+        write_stdout("${message}\n")
+    })
+    write_stdout("binDir: ${cave.runtime.bin_dir(ctx)}\n")
+    write_stdout("rg: ${bins_display(resolution.rg)}\n")
+    write_stdout("fd: ${bins_display(resolution.fd)}\n")
+    if resolution.rg.len() > 0u64 {
+        return 0i64
+    }
+    1i64
+}
+
+// bins_display renders the empty-resolution sentinel.
+pub fn bins_display(path: str) -> str {
+    if path.len() == 0u64 {
+        return "(missing)"
+    }
+    path.clone()
+}
+
+// run_daemon_command implements `daemon [start|stop|status]`.
+pub fn run_daemon_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 needs { std.sys.Stdio, CliHost } {
+    let sub = if argv.len() > 0u64 { argv[0].clone() } else { "status" }
+    if sub == "start" {
+        try {
+            CliHost.start_daemon()?
+        } catch {
+            e => {
+                write_stderr("daemon failed: ${cli_error_message(e)}\n")
+                return 1i64
+            },
+        }
+        return 0i64
+    }
+    if sub == "stop" || sub == "status" {
+        let control = if sub == "stop" {
+            try {
+                std.Result<DaemonControl, CliError>.Ok(CliHost.daemon_stop()?)
+            } catch {
+                e => std.Result<DaemonControl, CliError>.Err(e),
+            }
+        } else {
+            try {
+                std.Result<DaemonControl, CliError>.Ok(CliHost.daemon_status()?)
+            } catch {
+                e => std.Result<DaemonControl, CliError>.Err(e),
+            }
+        }
+        match control {
+            .Ok(c) => {
+                write_stdout(c.text)
+                c.code
+            },
+            .Err(e) => {
+                write_stderr("daemon ${sub}: ${cli_error_message(e)}\n")
+                1i64
+            },
+        }
+    } else {
+        write_stderr("Usage: cave-tools daemon [start|stop|status]\n")
+        2i64
+    }
+}

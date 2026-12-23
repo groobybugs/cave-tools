@@ -1,0 +1,1656 @@
+namespace cave.tools.applypatch
+
+// Port of go/internal/tools/applypatch.
+
+priv struct ApError {
+    message: str,
+}
+
+priv struct ApUpdateChunk {
+    old_lines: Vec<str>,
+    new_lines: Vec<str>,
+    change_context: Option<str>,
+    is_end_of_file: bool,
+}
+
+priv struct ApHunk {
+    kind: str,
+    path: str,
+    contents: str,
+    move_path: Option<str>,
+    chunks: Vec<ApUpdateChunk>,
+}
+
+priv struct ApPlannedChange {
+    kind: str,
+    path: str,
+    target: str,
+    content: str,
+    move_path: str,
+    move_target: str,
+    source_bytes: Vec<u8>,
+    bom: bool,
+}
+
+priv struct ApUpdateBucket {
+    source_bytes: Vec<u8>,
+    bom: bool,
+    decoded_text: str,
+    first_path: str,
+    move_path: Option<str>,
+}
+
+priv struct ApReplacement {
+    start: i64,
+    old_len: i64,
+    new_lines: Vec<str>,
+    seq: i64,
+}
+
+priv struct ApHeader {
+    file_path: str,
+    move_path: Option<str>,
+    next_idx: i64,
+}
+
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__apply_patch",
+        description: "Apply a multi-file add/update/delete/move patch. All ops are verified before writing; a write-time error may leave partial state.",
+        input_schema: r#"{
+		"type": "object",
+		"properties": {
+			"patchText": {
+				"type": "string"
+			}
+		},
+		"required": ["patchText"]
+	}"#,
+    }
+}
+
+priv fn ap_ok(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+    }
+}
+
+priv fn ap_err(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text("Error: ${text}"))],
+        is_error: true,
+    }
+}
+
+priv fn ap_verification_error(reason: str) -> ApError {
+    ApError { message: "apply_patch verification failed: ${reason}" }
+}
+
+priv fn ap_lowercase_first(s: str) -> str {
+    if s.len() == 0 {
+        return s.clone()
+    }
+    let b0 = s.byte(0)
+    if b0 >= 65u8 && b0 <= 90u8 {
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        out.push_byte(b0 + 32u8)
+        out.push_bytes(s[1..s.len()])
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    s.clone()
+}
+
+priv fn ap_errno_text(code: i32) -> str {
+    match code {
+        1 => "operation not permitted",
+        2 => "no such file or directory",
+        5 => "input/output error",
+        13 => "permission denied",
+        16 => "device or resource busy",
+        17 => "file exists",
+        20 => "not a directory",
+        21 => "is a directory",
+        22 => "invalid argument",
+        28 => "no space left on device",
+        30 => "read-only file system",
+        32 => "broken pipe",
+        36 => "file name too long",
+        38 => "function not implemented",
+        39 => "directory not empty",
+        40 => "too many levels of symbolic links",
+        _ => "unknown error",
+    }
+}
+
+priv fn ap_io_msg(kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => "no such file or directory",
+        std.sys.IoKind.NotDir => "not a directory",
+        std.sys.IoKind.Denied => "permission denied",
+        std.sys.IoKind.Exists => "file exists",
+        std.sys.IoKind.IsDir => "is a directory",
+        std.sys.IoKind.NotEmpty => "directory not empty",
+        std.sys.IoKind.Invalid => "invalid argument",
+        std.sys.IoKind.Other { code } => ap_errno_text(code),
+        _ => ap_lowercase_first(kind.message()),
+    }
+}
+
+priv fn ap_read_file(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.FsSys } fails { ApError } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, .Read)?)
+    } catch {
+        e => .Err(e),
+    }
+    let fd = match opened {
+        .Ok(v) => v,
+        .Err(e) => fail ApError { message: "open ${path}: ${ap_io_msg(e.kind)}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let cap: u64 = 4096u64
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        e => .Err(e),
+    }
+    match stat_res {
+        .Ok(info) => {
+            if info.kind == std.sys.FileKind.File && info.len > cap {
+                cap = info.len
+            }
+        },
+        .Err(_) => (),
+    }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_res: Result<(), std.sys.IoError> = try {
+        loop {
+            let n = std.sys.Fs.read_some(fd, mut buf)?
+            if n == 0u64 {
+                break
+            }
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match read_res {
+        .Err(e) => fail ApError { message: "read ${path}: ${ap_io_msg(e.kind)}" },
+        .Ok(_) => (),
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn ap_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { ApError } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(path)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail ApError { message: "stat ${path}: ${ap_io_msg(e.kind)}" },
+    }
+}
+
+priv fn ap_remove(path: str) needs { std.sys.Fs } fails { ApError } {
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(path)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail ApError { message: "remove ${path}: ${ap_io_msg(e.kind)}" },
+    }
+}
+
+priv fn ap_normalize_unicode(value: str) -> str {
+    let src: [u8] = value
+    let n = src.len()
+    let ascii = true
+    let ai: u64 = 0
+    while ai < n {
+        if src[ai] >= 128u8 {
+            ascii = false
+            break
+        }
+        ai += 1
+    }
+    if ascii {
+        return value.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        let d = std.text.decode_char(value, pos)
+        let cp = d.c
+        if cp == 0x2018u32 || cp == 0x2019u32 || cp == 0x201au32 || cp == 0x201bu32 {
+            out.push_byte(39u8)
+        } else if cp == 0x201cu32 || cp == 0x201du32 || cp == 0x201eu32 || cp == 0x201fu32 {
+            out.push_byte(34u8)
+        } else if cp == 0x2010u32 || cp == 0x2011u32 || cp == 0x2012u32 || cp == 0x2013u32 || cp == 0x2014u32 || cp == 0x2015u32 {
+            out.push_byte(45u8)
+        } else if cp == 0x2026u32 {
+            out.push_str("...")
+        } else if cp == 0x00a0u32 {
+            out.push_byte(32u8)
+        } else {
+            out.push_str(std.text.from_scalar(cp))
+        }
+        pos += d.len
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ap_try_match(lines: [str], pattern: [str], start_index: i64, mode: i64, eof: bool) -> i64 {
+    let plen = pattern.len().to_i64()
+    let llen = lines.len().to_i64()
+    if eof {
+        let from_end = llen - plen
+        if from_end >= start_index {
+            let matches = true
+            if plen > 0 {
+                for j in 0..pattern.len() {
+                    if !ap_lines_match(lines[(from_end + j.to_i64()).to_u64()], pattern[j], mode) {
+                        matches = false
+                        break
+                    }
+                }
+            }
+            if matches {
+                return from_end
+            }
+        }
+    }
+    let mut_i = start_index
+    while mut_i <= llen - plen {
+        let matches = true
+        for j in 0..pattern.len() {
+            if !ap_lines_match(lines[(mut_i + j.to_i64()).to_u64()], pattern[j], mode) {
+                matches = false
+                break
+            }
+        }
+        if matches {
+            return mut_i
+        }
+        mut_i += 1
+    }
+    -1
+}
+
+priv fn ap_lines_match(a: str, b: str, mode: i64) -> bool {
+    if mode == 0 {
+        return a == b
+    }
+    if mode == 1 {
+        return cave.jsre.trim_end(a) == cave.jsre.trim_end(b)
+    }
+    if mode == 2 {
+        return cave.jsre.trim(a) == cave.jsre.trim(b)
+    }
+    ap_normalize_unicode(cave.jsre.trim(a)) == ap_normalize_unicode(cave.jsre.trim(b))
+}
+
+priv fn ap_seek_sequence(lines: [str], pattern: [str], start_index: i64, eof: bool) -> i64 {
+    if pattern.is_empty() {
+        return -1
+    }
+    let exact = ap_try_match(lines, pattern, start_index, 0, eof)
+    if exact != -1 {
+        return exact
+    }
+    let rstrip = ap_try_match(lines, pattern, start_index, 1, eof)
+    if rstrip != -1 {
+        return rstrip
+    }
+    let trimmed = ap_try_match(lines, pattern, start_index, 2, eof)
+    if trimmed != -1 {
+        return trimmed
+    }
+    ap_try_match(lines, pattern, start_index, 3, eof)
+}
+
+// ap_line_end returns the end offset of line idx in content without copying.
+priv fn ap_line_end(b: [u8], starts: [u64], idx: u64, n: u64) -> u64 {
+    if idx + 1u64 < starts.len() {
+        starts[idx + 1u64] - 1u64
+    } else if n > 0u64 && b[n - 1u64] == 10u8 {
+        n - 1u64
+    } else {
+        n
+    }
+}
+
+priv fn ap_eq_ranges(a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64) -> bool {
+    if a1 - a0 != b1 - b0 {
+        return false
+    }
+    let i: u64 = 0
+    let len = a1 - a0
+    while i < len {
+        if a[a0 + i] != b[b0 + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ap_trim_end_range(s: str, start: u64, end: u64) -> u64 {
+    let pos = start
+    let last = start
+    while pos < end {
+        let d = std.text.decode_char(s, pos)
+        if !cave.jsre.is_space(d.c) {
+            last = pos + d.len
+        }
+        pos += d.len
+    }
+    last
+}
+
+priv fn ap_trim_start_range(s: str, start: u64, end: u64) -> u64 {
+    let pos = start
+    while pos < end {
+        let d = std.text.decode_char(s, pos)
+        if !cave.jsre.is_space(d.c) {
+            break
+        }
+        pos += d.len
+    }
+    pos
+}
+
+priv fn ap_str_trim_end_len(s: str) -> u64 {
+    ap_trim_end_range(s, 0u64, s.len())
+}
+
+priv fn ap_str_trim_start(s: str) -> u64 {
+    ap_trim_start_range(s, 0u64, s.len())
+}
+
+priv fn ap_line_matches_range(
+    content: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    other: str,
+    mode: i64,
+) -> bool {
+    let ob: [u8] = other
+    if mode == 0 {
+        return ap_eq_ranges(b, start, end, ob, 0u64, ob.len())
+    }
+    if mode == 1 {
+        let le = ap_trim_end_range(content, start, end)
+        let oe = ap_str_trim_end_len(other)
+        return ap_eq_ranges(b, start, le, ob, 0u64, oe)
+    }
+    if mode == 2 {
+        let ls = ap_trim_start_range(content, start, end)
+        let le = ap_trim_end_range(content, ls, end)
+        let os = ap_str_trim_start(other)
+        let oe = ap_trim_end_range(other, os, other.len())
+        return ap_eq_ranges(b, ls, le, ob, os, oe)
+    }
+    let line_text = content[start..end].clone()
+    ap_normalize_unicode(cave.jsre.trim(line_text)) == ap_normalize_unicode(cave.jsre.trim(other))
+}
+
+priv fn ap_try_match_index(
+    content: str,
+    b: [u8],
+    starts: [u64],
+    pattern: [str],
+    start_index: i64,
+    mode: i64,
+    eof: bool,
+) -> i64 {
+    let plen = pattern.len().to_i64()
+    let llen = starts.len().to_i64()
+    let n = b.len()
+    if eof {
+        let from_end = llen - plen
+        if from_end >= start_index {
+            let matches = true
+            if plen > 0 {
+                let j: u64 = 0
+                while j < pattern.len() {
+                    let li = (from_end + j.to_i64()).to_u64()
+                    let ls = starts[li]
+                    let le = ap_line_end(b, starts, li, n)
+                    if !ap_line_matches_range(content, b, ls, le, pattern[j], mode) {
+                        matches = false
+                        break
+                    }
+                    j += 1u64
+                }
+            }
+            if matches {
+                return from_end
+            }
+        }
+    }
+    let mut_i = start_index
+    while mut_i <= llen - plen {
+        let matches = true
+        let j: u64 = 0
+        while j < pattern.len() {
+            let li = (mut_i + j.to_i64()).to_u64()
+            let ls = starts[li]
+            let le = ap_line_end(b, starts, li, n)
+            if !ap_line_matches_range(content, b, ls, le, pattern[j], mode) {
+                matches = false
+                break
+            }
+            j += 1u64
+        }
+        if matches {
+            return mut_i
+        }
+        mut_i += 1
+    }
+    -1
+}
+
+priv fn ap_seek_sequence_index(content: str, starts: [u64], pattern: [str], start_index: i64, eof: bool) -> i64 {
+    if pattern.is_empty() {
+        return -1
+    }
+    let b: [u8] = content
+    let exact = ap_try_match_index(content, b, starts, pattern, start_index, 0, eof)
+    if exact != -1 {
+        return exact
+    }
+    let rstrip = ap_try_match_index(content, b, starts, pattern, start_index, 1, eof)
+    if rstrip != -1 {
+        return rstrip
+    }
+    let trimmed = ap_try_match_index(content, b, starts, pattern, start_index, 2, eof)
+    if trimmed != -1 {
+        return trimmed
+    }
+    ap_try_match_index(content, b, starts, pattern, start_index, 3, eof)
+}
+
+priv fn ap_parse_patch_header(lines: [str], start_idx: i64) -> Option<ApHeader> {
+    if start_idx < 0 || start_idx >= lines.len().to_i64() {
+        return .None
+    }
+    let line = lines[start_idx.to_u64()]
+    if line.starts_with("*** Add File:") {
+        let file_path = cave.jsre.trim(line[13..])
+        if file_path.is_empty() {
+            return .None
+        }
+        return .Some(ApHeader { file_path: file_path, move_path: .None, next_idx: start_idx + 1 })
+    }
+    if line.starts_with("*** Delete File:") {
+        let file_path = cave.jsre.trim(line[16..])
+        if file_path.is_empty() {
+            return .None
+        }
+        return .Some(ApHeader { file_path: file_path, move_path: .None, next_idx: start_idx + 1 })
+    }
+    if line.starts_with("*** Update File:") {
+        let file_path = cave.jsre.trim(line[16..])
+        let mut_next = start_idx + 1
+        let mut_move: Option<str> = .None
+        if mut_next < lines.len().to_i64() && lines[mut_next.to_u64()].starts_with("*** Move to:") {
+            let target = cave.jsre.trim(lines[mut_next.to_u64()][12..])
+            if target.is_empty() {
+                return .None
+            }
+            mut_move = .Some(target)
+            mut_next += 1
+        }
+        if file_path.is_empty() {
+            return .None
+        }
+        return .Some(ApHeader { file_path: file_path, move_path: mut_move, next_idx: mut_next })
+    }
+    .None
+}
+
+priv fn ap_invalid_hunk_line(index: i64, line: str) -> ApError {
+    ApError { message: "Invalid hunk at line ${index + 1}: '${line}' is not a valid hunk line. Lines inside a hunk must start with ' ' (context), '-' (removed), or '+' (added)." }
+}
+
+priv fn ap_parse_update_file_chunks(lines: [str], start_idx: i64) -> (Vec<ApUpdateChunk>, i64) fails { ApError } {
+    let chunks = Vec.new<ApUpdateChunk>()
+    let mut_i = start_idx
+    let n = lines.len().to_i64()
+
+    if mut_i < n && !lines[mut_i.to_u64()].starts_with("***") && !lines[mut_i.to_u64()].starts_with("@@") {
+        let old_lines = Vec.new<str>()
+        let new_lines = Vec.new<str>()
+        let is_end_of_file = false
+        while mut_i < n && !lines[mut_i.to_u64()].starts_with("***") {
+            let line = lines[mut_i.to_u64()]
+            if line.starts_with(" ") {
+                let content = line[1..].clone()
+                old_lines.push(content.clone())
+                new_lines.push(content)
+            } else if line.starts_with("-") {
+                old_lines.push(line[1..].clone())
+            } else if line.starts_with("+") {
+                new_lines.push(line[1..].clone())
+            } else if !cave.jsre.trim(line).is_empty() {
+                fail ap_invalid_hunk_line(mut_i, line)
+            }
+            mut_i += 1
+        }
+        if mut_i < n && cave.jsre.trim(lines[mut_i.to_u64()]) == "*** End of File" {
+            is_end_of_file = true
+            mut_i += 1
+        }
+        chunks.push(ApUpdateChunk {
+            old_lines: old_lines,
+            new_lines: new_lines,
+            change_context: .None,
+            is_end_of_file: is_end_of_file,
+        })
+        return (chunks, mut_i)
+    }
+
+    while mut_i < n && !lines[mut_i.to_u64()].starts_with("***") {
+        let line = lines[mut_i.to_u64()]
+        if line.starts_with("@@") {
+            let context_line = cave.jsre.trim(line[2..])
+            mut_i += 1
+            let old_lines = Vec.new<str>()
+            let new_lines = Vec.new<str>()
+            let is_end_of_file = false
+            while mut_i < n && !lines[mut_i.to_u64()].starts_with("@@") && !lines[mut_i.to_u64()].starts_with("***") {
+                let change_line = lines[mut_i.to_u64()]
+                if change_line.starts_with(" ") {
+                    let content = change_line[1..].clone()
+                    old_lines.push(content.clone())
+                    new_lines.push(content)
+                } else if change_line.starts_with("-") {
+                    old_lines.push(change_line[1..].clone())
+                } else if change_line.starts_with("+") {
+                    new_lines.push(change_line[1..].clone())
+                } else if !cave.jsre.trim(change_line).is_empty() {
+                    fail ap_invalid_hunk_line(mut_i, change_line)
+                }
+                mut_i += 1
+            }
+            if mut_i < n && cave.jsre.trim(lines[mut_i.to_u64()]) == "*** End of File" {
+                is_end_of_file = true
+                mut_i += 1
+            }
+            let change_context = if context_line.is_empty() { Option<str>.None } else { Option<str>.Some(context_line) }
+            chunks.push(ApUpdateChunk {
+                old_lines: old_lines,
+                new_lines: new_lines,
+                change_context: change_context,
+                is_end_of_file: is_end_of_file,
+            })
+        } else if cave.jsre.trim(line).is_empty() {
+            mut_i += 1
+        } else {
+            fail ApError { message: "Invalid hunk at line ${mut_i + 1}: '${line}' is not a valid hunk header. Every line in an update hunk must start with '@@' or '*** '." }
+        }
+    }
+    (chunks, mut_i)
+}
+
+priv fn ap_parse_add_file_content(lines: [str], start_idx: i64) -> (str, i64) fails { ApError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let mut_i = start_idx
+    let n = lines.len().to_i64()
+    while mut_i < n && !lines[mut_i.to_u64()].starts_with("***") {
+        let line = lines[mut_i.to_u64()]
+        if line.starts_with("+") {
+            out.push_str(line[1..])
+            out.push_byte(10u8)
+        } else if !cave.jsre.trim(line).is_empty() {
+            fail ApError { message: "Invalid Add File line at line ${mut_i + 1}: expected a line starting with '+', got '${cave.jsre.trim(line)}'" }
+        }
+        mut_i += 1
+    }
+    let mut_content = std.text.from_utf8_lossy(out.view_of())
+    if mut_content.ends_with("\n") {
+        mut_content = mut_content[0..mut_content.len() - 1u64].clone()
+    }
+    (mut_content, mut_i)
+}
+
+priv fn ap_all_js_space(value: str) -> bool {
+    let src: [u8] = value
+    let n = src.len()
+    let pos: u64 = 0
+    while pos < n {
+        let d = std.text.decode_char(value, pos)
+        if !cave.jsre.is_space(d.c) {
+            return false
+        }
+        pos += d.len
+    }
+    true
+}
+
+priv fn ap_strip_heredoc(input: str) -> str {
+    let mut_i: u64 = 0
+    if input.starts_with("cat") {
+        let mut_j: u64 = 3
+        if mut_j >= input.len() {
+            return input.clone()
+        }
+        let d0 = std.text.decode_char(input, mut_j)
+        if !cave.jsre.is_space(d0.c) {
+            return input.clone()
+        }
+        while mut_j < input.len() {
+            let d = std.text.decode_char(input, mut_j)
+            if !cave.jsre.is_space(d.c) {
+                break
+            }
+            mut_j += d.len
+        }
+        mut_i = mut_j
+    }
+    if !input[mut_i..].starts_with("<<") {
+        return input.clone()
+    }
+    mut_i += 2
+    let src: [u8] = input
+    let n = src.len()
+    if mut_i < n && (src[mut_i] == 39u8 || src[mut_i] == 34u8) {
+        mut_i += 1
+    }
+    let delim_start = mut_i
+    while mut_i < n {
+        let c = src[mut_i]
+        if c == 95u8 || (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) {
+            mut_i += 1
+            continue
+        }
+        break
+    }
+    if mut_i == delim_start {
+        return input.clone()
+    }
+    let delim = input[delim_start..mut_i].clone()
+    if mut_i < n && (src[mut_i] == 39u8 || src[mut_i] == 34u8) {
+        mut_i += 1
+    }
+    let mut_j = mut_i
+    let newline: i64 = -1
+    while mut_j < n {
+        let d = std.text.decode_char(input, mut_j)
+        if d.c == 10u32 {
+            newline = mut_j.to_i64()
+            mut_j += d.len
+            break
+        }
+        if !cave.jsre.is_space(d.c) {
+            break
+        }
+        mut_j += d.len
+    }
+    if newline < 0 {
+        return input.clone()
+    }
+    let body_start = (newline + 1).to_u64()
+    let needle = "\n${delim}"
+    let needle_len = needle.len()
+    let needle_bytes: [u8] = needle
+    let mut_k = body_start
+    while mut_k + needle_len <= n {
+        let matched = true
+        for j in 0..needle_len {
+            if src[mut_k + j] != needle_bytes[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let rest = input[mut_k + needle_len..].clone()
+            if ap_all_js_space(rest) {
+                return input[body_start..mut_k].clone()
+            }
+        }
+        mut_k += 1
+    }
+    input.clone()
+}
+
+priv fn ap_parse_patch(patch_text: str) -> Vec<ApHunk> fails { ApError } {
+    let normalized = patch_text.replace("\r\n", "\n")
+    let trimmed = cave.jsre.trim(normalized)
+    let cleaned = ap_strip_heredoc(trimmed)
+    let lines = cleaned.split("\n")
+    let begin_idx: i64 = -1
+    let end_idx: i64 = -1
+    for i in 0..lines.len() {
+        if begin_idx == -1 && cave.jsre.trim(lines[i]) == "*** Begin Patch" {
+            begin_idx = i.to_i64()
+        }
+        if end_idx == -1 && cave.jsre.trim(lines[i]) == "*** End Patch" {
+            end_idx = i.to_i64()
+        }
+    }
+    if begin_idx == -1 || end_idx == -1 || begin_idx >= end_idx {
+        fail ApError { message: "Invalid patch format: missing Begin/End markers" }
+    }
+    let hunks = Vec.new<ApHunk>()
+    let mut_i = begin_idx + 1
+    while mut_i < end_idx {
+        let line = lines[mut_i.to_u64()]
+        let trimmed_line = cave.jsre.trim(line)
+        if trimmed_line.is_empty() {
+            mut_i += 1
+            continue
+        }
+        if trimmed_line.starts_with("*** Environment ID:") {
+            mut_i += 1
+            continue
+        }
+        let header = match ap_parse_patch_header(lines.view_of(), mut_i) {
+            .Some(h) => h,
+            .None => fail ApError { message: "Invalid hunk at line ${mut_i + 1}: '${trimmed_line}' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'" },
+        }
+        if line.starts_with("*** Add File:") {
+            let (content, next) = ap_parse_add_file_content(lines.view_of(), header.next_idx)?
+            let chunks = Vec.new<ApUpdateChunk>()
+            hunks.push(ApHunk { kind: "add", path: header.file_path, contents: content, move_path: .None, chunks: chunks })
+            mut_i = next
+        } else if line.starts_with("*** Delete File:") {
+            let chunks = Vec.new<ApUpdateChunk>()
+            hunks.push(ApHunk { kind: "delete", path: header.file_path, contents: "", move_path: .None, chunks: chunks })
+            mut_i = header.next_idx
+        } else if line.starts_with("*** Update File:") {
+            let (chunks, next) = ap_parse_update_file_chunks(lines.view_of(), header.next_idx)?
+            hunks.push(ApHunk { kind: "update", path: header.file_path, contents: "", move_path: header.move_path, chunks: chunks })
+            mut_i = next
+        } else {
+            fail ApError { message: "Invalid hunk at line ${mut_i + 1}: '${trimmed_line}' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'" }
+        }
+    }
+    hunks
+}
+
+priv fn ap_compute_replacements(
+    original_text: str,
+    starts: [u64],
+    file_path: str,
+    chunks: [ApUpdateChunk],
+) -> Vec<ApReplacement> fails { ApError } {
+    let replacements = Vec.new<ApReplacement>()
+    let b: [u8] = original_text
+    let n = b.len()
+    let mut_line_index: i64 = 0
+    for chunk in chunks {
+        if chunk.change_context is .Some(ctx_str) {
+            let one = Vec.new<str>()
+            one.push(ctx_str.clone())
+            let context_idx = ap_seek_sequence_index(original_text, starts, one.view_of(), mut_line_index, false)
+            if context_idx == -1 {
+                fail ApError { message: "Failed to find context '${ctx_str}' in ${file_path}" }
+            }
+            mut_line_index = context_idx + 1
+        }
+        if chunk.old_lines.is_empty() {
+            let mut_insertion_idx = starts.len().to_i64()
+            if starts.len() > 0u64 {
+                let last = starts.len() - 1u64
+                let ls = starts[last]
+                let le = ap_line_end(b, starts, last, n)
+                if ls == le {
+                    mut_insertion_idx = starts.len().to_i64() - 1
+                }
+            }
+            replacements.push(ApReplacement {
+                start: mut_insertion_idx,
+                old_len: 0,
+                new_lines: chunk.new_lines.clone(),
+                seq: replacements.len().to_i64(),
+            })
+            continue
+        }
+        let pattern = Vec.new<str>()
+        for l in chunk.old_lines {
+            pattern.push(l.clone())
+        }
+        let new_slice = Vec.new<str>()
+        for l in chunk.new_lines {
+            new_slice.push(l.clone())
+        }
+        let mut_found = ap_seek_sequence_index(original_text, starts, pattern.view_of(), mut_line_index, chunk.is_end_of_file)
+        if mut_found == -1 && pattern.len() > 0u64 && pattern[pattern.len() - 1u64] == "" {
+            pattern.truncate(pattern.len() - 1u64)
+            if new_slice.len() > 0u64 && new_slice[new_slice.len() - 1u64] == "" {
+                new_slice.truncate(new_slice.len() - 1u64)
+            }
+            mut_found = ap_seek_sequence_index(original_text, starts, pattern.view_of(), mut_line_index, chunk.is_end_of_file)
+        }
+        if mut_found != -1 {
+            let old_len = pattern.len().to_i64()
+            replacements.push(ApReplacement {
+                start: mut_found,
+                old_len: old_len,
+                new_lines: new_slice,
+                seq: replacements.len().to_i64(),
+            })
+            mut_line_index = mut_found + old_len
+        } else {
+            fail ApError { message: "Failed to find expected lines in ${file_path}:\n${ap_join(chunk.old_lines.view_of(), "\n")}" }
+        }
+    }
+    replacements.sort_by { (a: ApReplacement, b: ApReplacement) -> std.Ordering =>
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else if a.seq < b.seq { .Less } else if a.seq > b.seq { .Greater } else { .Equal }
+    }
+    replacements
+}
+
+priv fn ap_join(items: [str], sep: str) -> str {
+    if items.is_empty() {
+        return ""
+    }
+    let total: u64 = 0
+    for item in items {
+        total += item.len()
+    }
+    if items.len() > 1u64 {
+        total += sep.len() * (items.len() - 1u64)
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push_str(sep)
+        }
+        out.push_str(items[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn ap_emit_output_slice(
+    mut out: std.bytes.Bytes,
+    bytes: [u8],
+    wrote_any: bool,
+    last_empty: bool,
+) -> (bool, bool) {
+    let _ = last_empty
+    if wrote_any {
+        out.push_byte(10u8)
+    }
+    out.push_bytes(bytes)
+    (true, bytes.len() == 0u64)
+}
+
+// ap_render_new_contents applies the sorted replacements to line ranges in one
+// streaming pass, writing each surviving line once into the output buffer.
+priv fn ap_render_new_contents(
+    original_text: str,
+    starts: [u64],
+    replacements: [ApReplacement],
+    cap: u64,
+) -> str {
+    let b: [u8] = original_text
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let wrote_any = false
+    let last_empty = true
+    let cursor: u64 = 0
+    for item in replacements {
+        let start = item.start.to_u64()
+        while cursor < start && cursor < starts.len() {
+            let ls = starts[cursor]
+            let le = ap_line_end(b, starts, cursor, n)
+            let (w, e) = ap_emit_output_slice(mut out, b[ls..le], wrote_any, last_empty)
+            wrote_any = w
+            last_empty = e
+            cursor += 1u64
+        }
+        for new_line in item.new_lines {
+            let lb: [u8] = new_line
+            let (w, e) = ap_emit_output_slice(mut out, lb, wrote_any, last_empty)
+            wrote_any = w
+            last_empty = e
+        }
+        let next_cursor = start + item.old_len.to_u64()
+        if next_cursor > cursor {
+            cursor = next_cursor
+        }
+    }
+    while cursor < starts.len() {
+        let ls = starts[cursor]
+        let le = ap_line_end(b, starts, cursor, n)
+        let (w, e) = ap_emit_output_slice(mut out, b[ls..le], wrote_any, last_empty)
+        wrote_any = w
+        last_empty = e
+        cursor += 1u64
+    }
+    if wrote_any && !last_empty {
+        out.push_byte(10u8)
+    }
+    out.into_str_lossy()
+}
+
+priv fn ap_derive_new_contents(file_path: str, chunks: [ApUpdateChunk], original_text: str) -> str fails { ApError } {
+    let b: [u8] = original_text
+    let n = b.len()
+    let newlines = std.bytes.count_byte(b, 10u8)
+    let starts = Vec.with_capacity<u64>(newlines + 1u64)
+    let scan: u64 = 0
+    let line_start: u64 = 0
+    while scan < n {
+        let nl = std.bytes.find_byte(b, scan, n, 10u8)
+        if nl >= n {
+            break
+        }
+        starts.push(line_start)
+        line_start = nl + 1u64
+        scan = nl + 1u64
+    }
+    if line_start < n {
+        starts.push(line_start)
+    }
+    let replacements = ap_compute_replacements(original_text, starts.view_of(), file_path, chunks)?
+    ap_render_new_contents(original_text, starts.view_of(), replacements.view_of(), n)
+}
+
+priv fn ap_write_update_payload(
+    ctx: cave.runtime.CallContext,
+    change: ApPlannedChange,
+    payload: str,
+) -> () needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { ApError } {
+    let written: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+        .Ok(cave.runtime.write_if_unchanged(ctx, change.target, change.source_bytes.view_of(), payload)?)
+    } catch {
+        e => .Err(e),
+    }
+    match written {
+        .Err(e) => fail ApError { message: e.message },
+        .Ok(_) => (),
+    }
+    cave.compression.invalidate_file_cache(ctx, change.target)
+    cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cave.runtime.get_cwd(ctx), change.path))
+    cave.compression.record_edit(ctx, change.target)
+}
+
+priv fn ap_ensure_update_bucket(
+    move existing: Option<ApUpdateBucket>,
+    canonical: str,
+    chunks: [ApUpdateChunk],
+    first_path: str,
+    move_path: Option<str>,
+) -> ApUpdateBucket needs { std.sys.Fs, std.sys.FsSys } fails { ApError } {
+    match existing {
+        .None => {
+            let read: Result<Vec<u8>, ApError> = try {
+                .Ok(ap_read_file(canonical)?)
+            } catch {
+                e => .Err(e),
+            }
+            let source_bytes = match read {
+                .Ok(v) => v,
+                .Err(e) => fail ap_verification_error("Failed to read file to update: ${canonical} (${e.message})"),
+            }
+            let decoded: Result<(str, bool), cave.runtime.RuntimeError> = try {
+                .Ok(cave.runtime.decode_utf8_preserve_bom(source_bytes.view_of())?)
+            } catch {
+                e => .Err(e),
+            }
+            let pair = match decoded {
+                .Ok(v) => v,
+                .Err(_) => fail ap_verification_error("File is not valid UTF-8: ${canonical}"),
+            }
+            let derived: Result<str, ApError> = try {
+                .Ok(ap_derive_new_contents(canonical, chunks, pair.0)?)
+            } catch {
+                e => .Err(e),
+            }
+            let text = match derived {
+                .Ok(v) => v,
+                .Err(e) => fail ap_verification_error(e.message),
+            }
+            ApUpdateBucket {
+                source_bytes: source_bytes,
+                bom: pair.1,
+                decoded_text: text,
+                first_path: first_path.clone(),
+                move_path: move_path.clone(),
+            }
+        },
+        .Some(existing_bucket) => {
+            let derived: Result<str, ApError> = try {
+                .Ok(ap_derive_new_contents(canonical, chunks, existing_bucket.decoded_text)?)
+            } catch {
+                e => .Err(e),
+            }
+            let text = match derived {
+                .Ok(v) => v,
+                .Err(e) => fail ap_verification_error(e.message),
+            }
+            let mut_bucket = move existing_bucket
+            mut_bucket.decoded_text = text
+            if move_path is .Some(mp) {
+                mut_bucket.move_path = .Some(mp.clone())
+            }
+            mut_bucket
+        },
+    }
+}
+
+priv fn ap_plan_patch(ctx: cave.runtime.CallContext, hunks: [ApHunk]) -> Vec<ApPlannedChange>
+    needs { std.sys.Fs, std.sys.FsSys }
+    fails { ApError } {
+    let changes = Vec.new<ApPlannedChange>()
+    let update_buckets = Map.new<str, ApUpdateBucket>()
+    let bucket_order = Vec.new<str>()
+    let add_by_path = Map.new<str, bool>()
+    let delete_by_path = Map.new<str, bool>()
+    let update_in_place = Map.new<str, bool>()
+    let move_sources = Map.new<str, bool>()
+    let move_destinations = Map.new<str, bool>()
+
+    for item in hunks {
+        if item.kind == "add" {
+            let resolved: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+                .Ok(cave.runtime.resolve_mutation_target(ctx, item.path)?)
+            } catch {
+                e => .Err(e),
+            }
+            let target = match resolved {
+                .Ok(t) => t,
+                .Err(e) => fail ApError { message: e.message },
+            }
+            let canonical = target.canonical
+            if add_by_path.contains(canonical) {
+                fail ap_verification_error("Patch adds ${canonical}: already added by patch")
+            }
+            if delete_by_path.contains(canonical) {
+                fail ap_verification_error("Patch adds ${canonical}: already deleted by patch")
+            }
+            if update_in_place.contains(canonical) {
+                fail ap_verification_error("Patch adds ${canonical}: already updated by patch")
+            }
+            if move_destinations.contains(canonical) {
+                fail ap_verification_error("Patch adds ${canonical}: already a move destination")
+            }
+            if move_sources.contains(canonical) {
+                fail ap_verification_error("Patch adds ${canonical}: already a move source")
+            }
+            if update_buckets.contains(canonical) {
+                fail ap_verification_error("Patch adds same path as a planned update: ${canonical}")
+            }
+            if target.existed {
+                let stat_res: Result<std.sys.Stat, ApError> = try {
+                    .Ok(ap_stat(canonical)?)
+                } catch {
+                    e => .Err(e),
+                }
+                let info = match stat_res {
+                    .Ok(v) => v,
+                    .Err(e) => fail ap_verification_error("Failed to read file for add: ${canonical} (${e.message})"),
+                }
+                if info.kind == std.sys.FileKind.Dir {
+                    fail ap_verification_error("Cannot write file over directory: ${canonical}")
+                }
+            }
+            add_by_path.insert(canonical.clone(), true)
+            let mut_content = item.contents.clone()
+            if !mut_content.ends_with("\n") && !mut_content.is_empty() {
+                mut_content = "${mut_content}\n"
+            }
+            changes.push(ApPlannedChange {
+                kind: "add",
+                path: item.path.clone(),
+                target: canonical,
+                content: mut_content,
+                move_path: "",
+                move_target: "",
+                source_bytes: Vec.new<u8>(),
+                bom: false,
+            })
+            continue
+        }
+
+        if item.kind == "delete" {
+            let resolved: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+                .Ok(cave.runtime.resolve_mutation_target(ctx, item.path)?)
+            } catch {
+                e => .Err(e),
+            }
+            let target = match resolved {
+                .Ok(t) => t,
+                .Err(e) => fail ApError { message: e.message },
+            }
+            let canonical = target.canonical
+            if add_by_path.contains(canonical) {
+                fail ap_verification_error("Patch adds and deletes same path: ${canonical}")
+            }
+            if delete_by_path.contains(canonical) {
+                fail ap_verification_error("Patch deletes same path more than once: ${canonical}")
+            }
+            if update_buckets.contains(canonical) {
+                fail ap_verification_error("Patch updates and deletes same path: ${canonical}")
+            }
+            if move_sources.contains(canonical) {
+                fail ap_verification_error("Patch moves and deletes same path: ${canonical}")
+            }
+            if move_destinations.contains(canonical) {
+                fail ap_verification_error("Patch deletes a path that is also a move destination: ${canonical}")
+            }
+            if !target.existed {
+                fail ap_verification_error("Failed to read file for deletion: ${canonical}")
+            }
+            let stat_res: Result<std.sys.Stat, ApError> = try {
+                .Ok(ap_stat(canonical)?)
+            } catch {
+                e => .Err(e),
+            }
+            let info = match stat_res {
+                .Ok(v) => v,
+                .Err(e) => fail ap_verification_error("Failed to read file for deletion: ${canonical} (${e.message})"),
+            }
+            if info.kind == std.sys.FileKind.Dir {
+                fail ap_verification_error("Cannot delete directory with Delete File: ${canonical}")
+            }
+            delete_by_path.insert(canonical.clone(), true)
+            changes.push(ApPlannedChange {
+                kind: "delete",
+                path: item.path.clone(),
+                target: canonical,
+                content: "",
+                move_path: "",
+                move_target: "",
+                source_bytes: Vec.new<u8>(),
+                bom: false,
+            })
+            continue
+        }
+
+        let resolved: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+            .Ok(cave.runtime.resolve_mutation_target(ctx, item.path)?)
+        } catch {
+            e => .Err(e),
+        }
+        let target = match resolved {
+            .Ok(t) => t,
+            .Err(e) => fail ApError { message: e.message },
+        }
+        let canonical = target.canonical
+        if add_by_path.contains(canonical) {
+            fail ap_verification_error("Patch adds and updates same path: ${canonical}")
+        }
+        if delete_by_path.contains(canonical) {
+            fail ap_verification_error("Patch updates and deletes same path: ${canonical}")
+        }
+        if move_sources.contains(canonical) {
+            if !update_buckets.contains(canonical) {
+                fail ap_verification_error("Patch updates another move's source: ${canonical}")
+            }
+        }
+        let has_move_path = match item.move_path {
+            .Some(mp) => !mp.is_empty(),
+            .None => false,
+        }
+        if has_move_path && move_destinations.contains(canonical) {
+            fail ap_verification_error("Patch moves a path that is also a move destination: ${canonical}")
+        }
+        if !target.existed {
+            fail ap_verification_error("Failed to read file to update: ${canonical}")
+        }
+
+        if has_move_path {
+            let move_path_str = match item.move_path {
+                .Some(mp) => mp,
+                .None => "",
+            }
+            let resolved_move: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+                .Ok(cave.runtime.resolve_mutation_target(ctx, move_path_str)?)
+            } catch {
+                e => .Err(e),
+            }
+            let move_target = match resolved_move {
+                .Ok(t) => t,
+                .Err(e) => fail ap_verification_error(e.message),
+            }
+            if move_target.canonical == canonical {
+                fail ap_verification_error("Move source and destination resolve to same path: ${canonical}")
+            }
+            if move_destinations.contains(move_target.canonical) {
+                fail ap_verification_error("Patch moves multiple sources to same destination: ${move_target.canonical}")
+            }
+            if move_sources.contains(move_target.canonical) {
+                fail ap_verification_error("Patch move destination is also a move source: ${move_target.canonical}")
+            }
+            if add_by_path.contains(move_target.canonical) {
+                fail ap_verification_error("Patch move destination is also added: ${move_target.canonical}")
+            }
+            if update_in_place.contains(move_target.canonical) {
+                fail ap_verification_error("Patch move destination is also updated: ${move_target.canonical}")
+            }
+            if delete_by_path.contains(move_target.canonical) {
+                fail ap_verification_error("Patch move destination is also deleted: ${move_target.canonical}")
+            }
+            if move_target.existed {
+                let stat_res: Result<std.sys.Stat, ApError> = try {
+                    .Ok(ap_stat(move_target.canonical)?)
+                } catch {
+                    e => .Err(e),
+                }
+                let info = match stat_res {
+                    .Ok(v) => v,
+                    .Err(e) => fail ap_verification_error("Failed to read move destination: ${move_target.canonical} (${e.message})"),
+                }
+                if info.kind == std.sys.FileKind.Dir {
+                    fail ap_verification_error("Cannot write file over directory: ${move_target.canonical}")
+                }
+            }
+            let had_existing = update_buckets.contains(canonical)
+            if update_buckets.get_view(canonical) is .Some(existing_view) {
+                if existing_view.move_path is .Some(prev_mp) {
+                    if !prev_mp.is_empty() && prev_mp != move_path_str {
+                        fail ap_verification_error("Patch moves same source to different destinations: ${canonical}")
+                    }
+                }
+            }
+            let existing_bucket = match update_buckets.remove(canonical.clone()) {
+                .Some(v) => Option<ApUpdateBucket>.Some(v),
+                .None => Option<ApUpdateBucket>.None,
+            }
+            move_sources.insert(canonical.clone(), true)
+            move_destinations.insert(move_target.canonical.clone(), true)
+            let bucket = ap_ensure_update_bucket(move existing_bucket, canonical, item.chunks.view_of(), item.path, item.move_path)?
+            if !had_existing {
+                bucket_order.push(canonical.clone())
+            }
+            update_buckets.insert(canonical.clone(), bucket)
+            continue
+        }
+
+        if move_destinations.contains(canonical) {
+            fail ap_verification_error("Patch updates a path that is also a move destination: ${canonical}")
+        }
+        update_in_place.insert(canonical.clone(), true)
+        let had_existing = update_buckets.contains(canonical)
+        let existing_bucket = match update_buckets.remove(canonical.clone()) {
+            .Some(v) => Option<ApUpdateBucket>.Some(v),
+            .None => Option<ApUpdateBucket>.None,
+        }
+        let bucket = ap_ensure_update_bucket(move existing_bucket, canonical, item.chunks.view_of(), item.path, .None)?
+        if !had_existing {
+            bucket_order.push(canonical.clone())
+        }
+        update_buckets.insert(canonical.clone(), bucket)
+    }
+
+    for canonical in bucket_order {
+        let bucket = match update_buckets.remove(canonical.clone()) {
+            .Some(v) => v,
+            .None => fail ApError { message: "internal: missing update bucket" },
+        }
+        if bucket.move_path is .Some(mp) {
+            if !mp.is_empty() {
+                let resolved_move: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+                    .Ok(cave.runtime.resolve_mutation_target(ctx, mp)?)
+                } catch {
+                    e => .Err(e),
+                }
+                let move_target = match resolved_move {
+                    .Ok(t) => t,
+                    .Err(e) => fail ApError { message: e.message },
+                }
+                if move_target.canonical == canonical {
+                    fail ap_verification_error("Move source and destination resolve to same path: ${canonical}")
+                }
+                changes.push(ApPlannedChange {
+                    kind: "move",
+                    path: bucket.first_path,
+                    target: canonical.clone(),
+                    move_path: mp,
+                    move_target: move_target.canonical,
+                    source_bytes: bucket.source_bytes,
+                    content: bucket.decoded_text,
+                    bom: bucket.bom,
+                })
+                continue
+            }
+        }
+        changes.push(ApPlannedChange {
+            kind: "update",
+            path: bucket.first_path,
+            target: canonical.clone(),
+            content: bucket.decoded_text,
+            move_path: "",
+            move_target: "",
+            source_bytes: bucket.source_bytes,
+            bom: bucket.bom,
+        })
+    }
+    changes
+}
+
+priv fn ap_apply_planned_changes(ctx: cave.runtime.CallContext, changes: [ApPlannedChange]) -> ()
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    fails { ApError } {
+    let cwd = cave.runtime.get_cwd(ctx)
+    for change in changes {
+        if change.kind == "add" {
+            let written: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+                .Ok(cave.runtime.locked_write(ctx, change.target, change.content)?)
+            } catch {
+                e => .Err(e),
+            }
+            match written {
+                .Err(e) => fail ApError { message: e.message },
+                .Ok(_) => (),
+            }
+            cave.compression.invalidate_file_cache(ctx, change.target)
+            cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
+            cave.compression.record_edit(ctx, change.target)
+            continue
+        }
+        if change.kind == "delete" {
+            ap_remove(change.target)?
+            cave.compression.invalidate_file_cache(ctx, change.target)
+            cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
+            continue
+        }
+        if change.kind == "update" {
+            if change.bom {
+                let payload = cave.runtime.join_bom(change.content, true)
+                ap_write_update_payload(ctx, change, payload)?
+            } else {
+                let b: [u8] = change.content
+                let n = b.len()
+                let at: u64 = 0
+                while at + 3u64 <= n && b[at] == 0xEFu8 && b[at + 1u64] == 0xBBu8 && b[at + 2u64] == 0xBFu8 {
+                    at += 3u64
+                }
+                if at == 0u64 {
+                    ap_write_update_payload(ctx, change, change.content)?
+                } else {
+                    let payload = change.content[at..n].clone()
+                    ap_write_update_payload(ctx, change, payload)?
+                }
+            }
+            continue
+        }
+        let payload = cave.runtime.join_bom(change.content, change.bom)
+        let current = ap_read_file(change.target)?
+        if !cave.runtime.same_bytes(current.view_of(), change.source_bytes.view_of()) {
+            fail ApError { message: "File changed after it was read: ${change.target}" }
+        }
+        let written: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+            .Ok(cave.runtime.locked_write(ctx, change.move_target, payload)?)
+        } catch {
+            e => .Err(e),
+        }
+        match written {
+            .Err(e) => fail ApError { message: e.message },
+            .Ok(_) => (),
+        }
+        ap_remove(change.target)?
+        cave.compression.invalidate_file_cache(ctx, change.target)
+        cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
+        cave.compression.invalidate_file_cache(ctx, change.move_target)
+        cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.move_path))
+        cave.compression.record_edit(ctx, change.move_target)
+    }
+}
+
+priv fn ap_relativize(ctx: cave.runtime.CallContext, absolute: str) -> str needs { std.sys.FsSys } {
+    let cwd = cave.runtime.get_cwd(ctx)
+    let mut_rel = std.path.relative(cwd, absolute)
+    if mut_rel == "." {
+        mut_rel = ""
+    }
+    if !mut_rel.is_empty() && !mut_rel.starts_with("..") {
+        return cave.runtime.to_posix_path(mut_rel)
+    }
+    cave.runtime.to_posix_path(absolute)
+}
+
+priv fn ap_js_truthy_string(value: view std.json.Value) -> str {
+    match value {
+        std.json.Value.Null => "",
+        std.json.Value.Str { value: s } => s.clone(),
+        std.json.Value.Bool { value: b } => if b { "true" } else { "" },
+        std.json.Value.Number { value: num } => {
+            let parsed = ap_parse_number(num.text)
+            if parsed == 0.0 {
+                ""
+            } else {
+                ap_format_go_g(parsed)
+            }
+        },
+        std.json.Value.List { .. } => ap_go_fmt_value(value),
+        std.json.Value.Object { .. } => ap_go_fmt_value(value),
+    }
+}
+
+priv fn ap_parse_number(text: str) -> f64 {
+    let parsed: Result<f64, std.Malformed> = try {
+        .Ok(std.num.parse_f64(text)?)
+    } catch {
+        e => .Err(e),
+    }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => {
+            if text.starts_with("-") { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+        },
+    }
+}
+
+// ap_go_fmt_value mirrors fmt.Sprintf("%v", value) for the JSON shapes Go can hold.
+priv fn ap_go_fmt_value(value: view std.json.Value) -> str {
+    match value {
+        std.json.Value.Null => "<nil>",
+        std.json.Value.Bool { value: b } => if b { "true" } else { "false" },
+        std.json.Value.Str { value: s } => s.clone(),
+        std.json.Value.Number { value: num } => ap_format_go_g(ap_parse_number(num.text)),
+        std.json.Value.List { .. } => {
+            let b = std.bytes.Bytes.with_capacity(16)
+            b.push_byte(91u8)
+            let n = value.len()
+            for i in 0..n {
+                if i > 0u64 {
+                    b.push_byte(32u8)
+                }
+                if value.at_view(i) is .Some(item) {
+                    b.push_str(ap_go_fmt_value(item))
+                }
+            }
+            b.push_byte(93u8)
+            std.text.from_utf8_lossy(b.view_of())
+        },
+        std.json.Value.Object { keys, values } => {
+            let order = Vec.new<i64>()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                order.push(i.to_i64())
+            }
+            order.sort_by { (a: i64, b: i64) -> std.Ordering =>
+                let ka = keys[a.to_u64()]
+                let kb = keys[b.to_u64()]
+                if ka < kb { .Less } else if ka > kb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            }
+            let b = std.bytes.Bytes.with_capacity(32)
+            b.push_str("map[")
+            for oi in 0..order.len() {
+                if oi > 0u64 {
+                    b.push_byte(32u8)
+                }
+                let idx = order[oi].to_u64()
+                b.push_str(keys[idx])
+                b.push_byte(58u8)
+                b.push_str(ap_go_fmt_value(values[idx]))
+            }
+            b.push_byte(93u8)
+            std.text.from_utf8_lossy(b.view_of())
+        },
+    }
+}
+
+// ap_format_go_g mirrors strconv.FormatFloat(value, 'g', -1, 64).
+priv fn ap_format_go_g(value: f64) -> str {
+    if std.f64.is_nan(value) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(value) {
+        if value > 0.0 {
+            return "+Inf"
+        }
+        return "-Inf"
+    }
+    let raw = ""
+    std.text.push_f64_shortest_compact(mut raw, value)
+    let n = raw.len()
+    let neg = n > 0u64 && raw.byte(0) == 45u8
+    let start = if neg { 1u64 } else { 0u64 }
+    let mut_e = n
+    let mut_dot = n
+    let mut_i = start
+    while mut_i < n {
+        let c = raw.byte(mut_i)
+        if c == 0x65u8 || c == 0x45u8 {
+            mut_e = mut_i
+            break
+        }
+        if c == 0x2eu8 {
+            mut_dot = mut_i
+        }
+        mut_i += 1
+    }
+    let int_len: i64 = if mut_dot < mut_e { (mut_dot - start).to_i64() } else { (mut_e - start).to_i64() }
+    let exp10: i64 = if mut_e < n { std.num.parse_i64(raw[mut_e + 1u64..]) ?? 0i64 } else { 0i64 }
+    let digits_buf = std.bytes.Bytes.with_capacity(mut_e - start)
+    for j in start..mut_e {
+        let c = raw.byte(j)
+        if c != 0x2eu8 {
+            digits_buf.push_byte(c)
+        }
+    }
+    let digits_raw = std.text.from_utf8_lossy(digits_buf.view_of())
+    let db: [u8] = digits_raw
+    let mut_p: i64 = int_len + exp10
+    let mut_first: u64 = 0
+    while mut_first < db.len() && db[mut_first] == 48u8 {
+        mut_first += 1
+        mut_p -= 1
+    }
+    let mut_last = db.len()
+    while mut_last > mut_first && db[mut_last - 1u64] == 48u8 {
+        mut_last -= 1
+    }
+    let digits_buf2 = std.bytes.Bytes.with_capacity(mut_last - mut_first)
+    for j in mut_first..mut_last {
+        digits_buf2.push_byte(db[j])
+    }
+    let digits = std.text.from_utf8_lossy(digits_buf2.view_of())
+    let out = std.bytes.Bytes.with_capacity(32)
+    if neg {
+        out.push_byte(45u8)
+    }
+    if digits.is_empty() {
+        out.push_byte(48u8)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    let exp_val: i64 = mut_p - 1
+    if exp_val < -4 || exp_val >= 6 {
+        out.push_byte(digits.byte(0))
+        if digits.len() > 1u64 {
+            out.push_byte(46u8)
+            out.push_bytes(std.bytes.of_str(digits).view_of()[1..])
+        }
+        out.push_byte(101u8)
+        if exp_val < 0 {
+            out.push_byte(45u8)
+        } else {
+            out.push_byte(43u8)
+        }
+        let abs_exp: u64 = if exp_val < 0 { (-exp_val).to_u64() } else { exp_val.to_u64() }
+        if abs_exp < 10u64 {
+            out.push_byte(48u8)
+        }
+        out.push_u64(abs_exp)
+    } else if mut_p <= 0 {
+        out.push_str("0.")
+        let mut_k: i64 = 0
+        while mut_k < -mut_p {
+            out.push_byte(48u8)
+            mut_k += 1
+        }
+        out.push_str(digits)
+    } else if mut_p >= digits.len().to_i64() {
+        out.push_str(digits)
+        let mut_k = digits.len().to_i64()
+        while mut_k < mut_p {
+            out.push_byte(48u8)
+            mut_k += 1
+        }
+    } else {
+        let pu = mut_p.to_u64()
+        out.push_bytes(std.bytes.of_str(digits).view_of()[0..pu])
+        out.push_byte(46u8)
+        out.push_bytes(std.bytes.of_str(digits).view_of()[pu..])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    fails { cave.runtime.RuntimeError } {
+    let patch_text = ""
+    if args.is_object() {
+        if args.get_view("patchText") is .Some(v) {
+            patch_text = ap_js_truthy_string(v)
+        }
+    }
+    if cave.jsre.trim(patch_text).is_empty() {
+        return ap_err("patchText is required")
+    }
+    let parsed: Result<Vec<ApHunk>, ApError> = try {
+        .Ok(ap_parse_patch(patch_text)?)
+    } catch {
+        e => .Err(e),
+    }
+    let hunks = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return ap_err("apply_patch verification failed: ${e.message}"),
+    }
+    if hunks.is_empty() {
+        return ap_err("patch rejected: empty patch")
+    }
+    let planned: Result<Vec<ApPlannedChange>, ApError> = try {
+        .Ok(ap_plan_patch(ctx, hunks.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    let changes = match planned {
+        .Ok(v) => v,
+        .Err(e) => return ap_err(e.message),
+    }
+    let applied: Result<(), ApError> = try {
+        ap_apply_planned_changes(ctx, changes.view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match applied {
+        .Ok(_) => (),
+        .Err(e) => return ap_err("apply_patch apply failed: ${e.message}"),
+    }
+    let summaries = Vec.new<str>()
+    for change in changes {
+        if change.kind == "add" {
+            summaries.push("A ${ap_relativize(ctx, change.target)}")
+        } else if change.kind == "delete" {
+            summaries.push("D ${ap_relativize(ctx, change.target)}")
+        } else if change.kind == "move" {
+            summaries.push("M ${ap_relativize(ctx, change.move_target)}")
+        } else {
+            summaries.push("M ${ap_relativize(ctx, change.target)}")
+        }
+    }
+    ap_ok("Success. Updated the following files:\n${ap_join(summaries.view_of(), "\n")}")
+}

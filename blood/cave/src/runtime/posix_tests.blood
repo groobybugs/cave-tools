@@ -1,0 +1,120 @@
+namespace cave.runtime
+
+// Tests for the POSIX ownership/access FFI and MkdirAll-with-mode port.
+
+test "posix uid, stat, lstat, fstat and access" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("rt-posix")?
+        defer dir.close_quiet()
+        let uid = current_uid()
+        let plain = std.path.join(dir.path(), "plain")
+        std.sys.write_text(plain, "x")?
+        let plain_os = std.path.OsPath.from_str(plain)
+        assert owner_uid(plain_os) == .Some(uid)
+        assert owner_uid_nofollow(plain_os) == .Some(uid)
+        let fd = std.sys.Fs.open(plain, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert fd_owner_uid(fd) == .Some(uid)
+
+        // access(2): a 0644 file is readable but not executable.
+        assert can_access(plain_os, R_OK)
+        assert !can_access(plain_os, X_OK)
+        assert can_access(plain_os, F_OK)
+        assert !can_access(std.path.OsPath.from_str("${dir.path()}/missing"), F_OK)
+
+        // A symlink: follow sees the target, nofollow the link itself.
+        let link = std.path.join(dir.path(), "link")
+        std.sys.Fs.symlink("/", link)?
+        let link_os = std.path.OsPath.from_str(link)
+        assert owner_uid(link_os) == .Some(0u32)
+        assert owner_uid_nofollow(link_os) == .Some(uid)
+
+        // Dangling link: stat fails, lstat succeeds.
+        let dangling = std.path.join(dir.path(), "dangling")
+        std.sys.Fs.symlink(std.path.join(dir.path(), "gone"), dangling)?
+        let dangling_os = std.path.OsPath.from_str(dangling)
+        assert owner_uid(dangling_os) == .None
+        assert owner_uid_nofollow(dangling_os) == .Some(uid)
+
+        // Lossless bytes: accents, emoji, BOM and CRLF in a file name.
+        let odd = std.path.join(dir.path(), "héllo 😀\u{feff}\r\n")
+        std.sys.write_text(odd, "y")?
+        assert owner_uid(std.path.OsPath.from_str(odd)) == .Some(uid)
+    }
+}
+
+test "mkdir_all_mode honours the mode" {
+    provide { std.sys.Host, std.sys.FsSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("rt-mkdir-mode")?
+        defer dir.close_quiet()
+        let private = std.path.join(dir.path(), "private/a/b")
+        mkdir_all_mode(private, 0o700u32)?
+        let st = std.sys.Fs.stat(private)?
+        assert (st.mode & 0o777u16) == 0o700u16
+        let parent = std.path.join(dir.path(), "private/a")
+        assert (std.sys.Fs.stat(parent)?.mode & 0o777u16) == 0o700u16
+        // Existing directory: no failure, no mode change.
+        mkdir_all_mode(private, 0o700u32)?
+        assert (std.sys.Fs.stat(private)?.mode & 0o777u16) == 0o700u16
+
+        // A file in the way fails.
+        let blocked = std.path.join(dir.path(), "blocked")
+        std.sys.write_text(blocked, "f")?
+        let ok = try { mkdir_all_mode(std.path.join(blocked, "sub"), 0o700u32)?; true } catch { std.sys.IoError { .. } => false }
+        assert !ok
+
+    }
+}
+
+test "mkdir_all_mode matches std MkdirAll for 0777" {
+    provide { std.sys.Host, std.sys.FsSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("rt-mkdir-std")?
+        defer dir.close_quiet()
+        let via_std = std.path.join(dir.path(), "std/a/b")
+        let via_mine = std.path.join(dir.path(), "mine/a/b")
+        std.sys.Fs.make_dir_all(via_std)?
+        mkdir_all_mode(via_mine, 0o777u32)?
+        assert (std.sys.Fs.stat(via_std)?.mode & 0o777u16) == (std.sys.Fs.stat(via_mine)?.mode & 0o777u16)
+    }
+}
+
+test "mkdir_all_mode accepts a symlink to a directory" {
+    provide { std.sys.Host, std.sys.FsSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("rt-mkdir-link")?
+        defer dir.close_quiet()
+        let target = std.path.join(dir.path(), "target")
+        std.sys.Fs.make_dir_all(target)?
+        let link = std.path.join(dir.path(), "dirlink")
+        let linked = try { std.sys.Fs.symlink(target, link)?; true } catch { std.sys.IoError { .. } => false }
+        assert linked
+        let made = try { mkdir_all_mode(link, 0o700u32)?; true } catch { std.sys.IoError { .. } => false }
+        assert made
+        assert std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(link))?.kind == std.sys.FileKind.Dir
+    }
+}
+
+test "chmod_path changes file and directory modes and reports ENOENT" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("rt-chmod-path")?
+        defer dir.close_quiet()
+        let file = std.path.join(dir.path(), "f")
+        std.sys.write_text(file, "x")?
+        chmod_path(file, 0o600u32)?
+        assert (std.sys.Fs.stat(file)?.mode & 0o777u16) == 0o600u16
+        chmod_path(file, 0o640u32)?
+        assert (std.sys.Fs.stat(file)?.mode & 0o777u16) == 0o640u16
+        chmod_path(file, 0o755u32)?
+        assert (std.sys.Fs.stat(file)?.mode & 0o777u16) == 0o755u16
+
+        let sub = std.path.join(dir.path(), "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        chmod_path(sub, 0o700u32)?
+        assert (std.sys.Fs.stat(sub)?.mode & 0o777u16) == 0o700u16
+
+        let missing = std.path.join(dir.path(), "missing")
+        let enoent = try { chmod_path(missing, 0o600u32)?; false } catch { e => e.code == std.os.ENOENT }
+        assert enoent
+        let nul_err = try { chmod_path("a\u{0}b", 0o600u32)?; -1i32 } catch { e => e.code }
+        assert nul_err == std.os.EINVAL
+    }
+}

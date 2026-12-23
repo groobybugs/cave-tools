@@ -1,0 +1,195 @@
+namespace cave.tools.bashstart
+
+priv fn bs_args(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+priv fn bs_text(r: cave.types.ToolResult) -> str {
+    match r.content[0] {
+        .Text(t) => t.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn bs_field(text: str, key: str) -> str {
+    let marker = "${key}: "
+    let at = text.find(marker) ?? 0u64
+    if at == 0u64 {
+        return ""
+    }
+    let start = at + marker.len()
+    let bytes: [u8] = text
+    let end = std.bytes.find_byte(bytes, start, bytes.len(), 10u8)
+    text[start..end].clone()
+}
+
+priv fn bs_wait_reaped(pid: i64) needs { cave.runtime.JobPids, std.sys.ProcSys, std.sys.Clock } {
+    let deadline = std.time.wall_ns() + 5000000000i64
+    loop {
+        cave.runtime.JobPids.reap()
+        if !cave.runtime.is_process_alive(pid) {
+            return
+        }
+        if std.time.wall_ns() >= deadline {
+            return
+        }
+        cave.runtime.sleep_ms(10)
+    }
+}
+
+
+priv fn bs_test_fake_supervisor(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = cave.storage.filepath_join(dir, "fake-supervisor")
+    cave.runtime.write_file_mode(path, std.bytes.of_str("#!/bin/sh\nprintf '%s' \"$$$$\" > \"$4.launch\"\n"), 0o755u32)?
+    path
+}
+
+priv fn bs_write_result(job_id: str, exit_code: i64, ended_at: i64) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let result = cave.runtime.DurableJobResult {
+        version: 1,
+        job_id: job_id.clone(),
+        ended_at: ended_at,
+        exit_code: .Some(exit_code),
+        signal: .None,
+    }
+    let path = cave.runtime.result_path_for(job_id)
+    std.sys.write_text(path, cave.runtime.durable_result_json(result))?
+}
+
+test "bashstart metadata and argument validation" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-bashstart-meta")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            provide { cave.storage.StorageState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live } {
+                let def = definition()
+                assert def.name == "cave__bash_start"
+                assert def.annotations == ""
+                assert def.description == "Start a long command (builds, tests, installs) detached when parallelizing or surviving restarts and its final output should be compressed; returns a jobId and log path immediately. Use cave__bash (timeout<=600s) when waiting sequentially without parallel work, or native background shell for servers/watchers. Continue other work when notifications are enabled; otherwise poll cave__bash_status with jobId and wait<=300 (returns on exit). Stop with cave__bash_stop; never sleep-poll."
+                assert def.input_schema.contains("\"required\":[\"command\",\"description\"]")
+
+                let ctx = cave.runtime.local_context("bs-test")
+                let alias = handle(ctx, bs_args(r#"{"cmd":"echo no","description":"d","__sessionId":"s"}"#))?
+                assert alias.is_error
+                assert bs_text(alias) == "Missing required key \"command\". Use \"command\", not \"cmd\"; aliases are not accepted."
+
+                let missing_dir = handle(ctx, bs_args(r#"{"command":"echo hi","description":"d","workdir":"/definitely/not/here"}"#))?
+                assert missing_dir.is_error
+                assert bs_text(missing_dir) == "Path not found or not a directory: /definitely/not/here. Check that workdir exists and is a directory."
+            }
+        }
+    }
+}
+
+test "bashstart starts jobs and redacts fallback description" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-bashstart-start")?
+        defer tmp.close_quiet()
+        let home = cave.storage.filepath_join(tmp.path(), "home")
+        let data = cave.storage.filepath_join(tmp.path(), "data")
+        let claude = cave.storage.filepath_join(tmp.path(), "claude")
+        let work = cave.storage.filepath_join(tmp.path(), "work")
+        let fake_supervisor = bs_test_fake_supervisor(tmp.path())?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        std.sys.Fs.make_dir_all(work)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Env.Test.set("CAVE_TOOLS_TEST_JOB_EXECUTABLE", fake_supervisor)
+            provide { cave.storage.StorageState.Live, cave.runtime.JobPids.Live, cave.compression.State.Live } {
+                let ctx = cave.runtime.local_context("bs-test")
+
+                let secret_args = std.json.object()
+                secret_args.push("command", std.json.Value.Str { value: "echo 'Authorization: Bearer sk-live-abcdefghijklmnop'" })
+                secret_args.push("description", std.json.Value.Str { value: "" })
+                let secret_result = handle(ctx, secret_args.finish())?
+                let secret_text = bs_text(secret_result)
+                assert !secret_result.is_error
+                assert secret_text.starts_with("Background job started: echo 'Authorization: Bearer [REDACTED:Bearer token]'\n")
+                assert !secret_text.contains("sk-live-abcdefghijklmnop")
+                let secret_job = bs_field(secret_text, "jobId")
+                let secret_pid = std.num.parse_i64(bs_field(secret_text, "pid")) ?? 0i64
+                let secret_log = bs_field(secret_text, "logPath")
+                assert std.sys.Fs.read_text(secret_log)?.contains("sk-live-abcdefghijklmnop")
+                bs_write_result(secret_job, 0i64, 1004500i64)?
+                let secret_record = cave.runtime.wait_for_job(secret_job, 5000)?
+                assert secret_record is .Some(_)
+                let .Some(secret_done) = secret_record else { fail std.Malformed { at: 0u64 } }
+                assert secret_done.state == cave.storage.JobExited
+                bs_wait_reaped(secret_pid)
+
+                let job_args = std.json.object()
+                job_args.push("command", std.json.Value.Str { value: "echo hello-bg" })
+                job_args.push("description", std.json.Value.Str { value: "fast echo job" })
+                job_args.push("__sessionId", std.json.Value.Str { value: "test-jobs" })
+                let started = handle(ctx, job_args.finish())?
+                assert !started.is_error
+                let text = bs_text(started)
+                assert text.starts_with("Background job started: fast echo job\n")
+                let job_id = bs_field(text, "jobId")
+                let pid = std.num.parse_i64(bs_field(text, "pid")) ?? 0i64
+                let log_path = bs_field(text, "logPath")
+                assert job_id.len() > 1u64 && pid > 0i64
+                assert text.contains("Poll with cave__bash_status { \"jobId\": \"${job_id}\", \"wait\": 300 } \u{2014} wait returns on exit.")
+                assert std.sys.Fs.read_text(log_path)?.contains("# cave-job ${job_id}")
+                bs_write_result(job_id, 0i64, 1004500i64)?
+                let record = cave.runtime.wait_for_job(job_id, 5000)?
+                assert record is .Some(_)
+                let .Some(done) = record else { fail std.Malformed { at: 0u64 } }
+                assert done.state == cave.storage.JobExited
+                assert done.exit_code is .Some(_)
+                let .Some(code) = done.exit_code else { fail std.Malformed { at: 0u64 } }
+                assert code == 0i64
+                bs_wait_reaped(pid)
+
+                // Missing command with no cmd alias starts "undefined" like Go.
+                let missing_cmd = std.json.object()
+                missing_cmd.push("description", std.json.Value.Str { value: "missing command" })
+                let missing_result = handle(ctx, missing_cmd.finish())?
+                assert !missing_result.is_error
+                let missing_text = bs_text(missing_result)
+                assert missing_text.starts_with("Background job started: missing command\n")
+                let missing_id = bs_field(missing_text, "jobId")
+                let missing_pid = std.num.parse_i64(bs_field(missing_text, "pid")) ?? 0i64
+                bs_write_result(missing_id, 127i64, 1004500i64)?
+                let missing_record = cave.runtime.wait_for_job(missing_id, 5000)?
+                assert missing_record is .Some(_)
+                let .Some(missing_done) = missing_record else { fail std.Malformed { at: 0u64 } }
+                assert missing_done.state == cave.storage.JobExited
+                bs_wait_reaped(missing_pid)
+
+                // Existing workdir changes the job cwd.
+                let work_args = std.json.object()
+                work_args.push("command", std.json.Value.Str { value: "pwd" })
+                work_args.push("description", std.json.Value.Str { value: "workdir job" })
+                work_args.push("workdir", std.json.Value.Str { value: work.clone() })
+                let work_result = handle(ctx, work_args.finish())?
+                assert !work_result.is_error
+                let work_text = bs_text(work_result)
+                let work_id = bs_field(work_text, "jobId")
+                let work_pid = std.num.parse_i64(bs_field(work_text, "pid")) ?? 0i64
+                bs_write_result(work_id, 0i64, 1004500i64)?
+                let work_record = cave.runtime.wait_for_job(work_id, 5000)?
+                assert work_record is .Some(_)
+                let .Some(work_done) = work_record else { fail std.Malformed { at: 0u64 } }
+                assert work_done.state == cave.storage.JobExited
+                assert work_done.workdir is .Some(_)
+                let .Some(stored_dir) = work_done.workdir else { fail std.Malformed { at: 0u64 } }
+                assert stored_dir == work
+                bs_wait_reaped(work_pid)
+            }
+        }
+    }
+}

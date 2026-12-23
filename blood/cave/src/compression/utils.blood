@@ -1,0 +1,1247 @@
+namespace cave.compression
+
+// Port of go/internal/compression/utils.go text transforms and regex state.
+
+// StatsRegex compiles each regex lazily on first use and caches it for the
+// life of the process. Cheap byte checks reject inputs that cannot match, and
+// ASCII patterns with exact byte semantics use direct matchers instead.
+priv struct StatsRegexCache {
+    digits_run: Option<cave.jsre.Regexp> = .None,
+    ansi: Option<cave.jsre.Regexp> = .None,
+    env_assign_prefix: Option<cave.jsre.Regexp> = .None,
+    between_tags: Option<cave.jsre.Regexp> = .None,
+    space_run: Option<cave.jsre.Regexp> = .None,
+}
+
+priv fn st_is_ascii_letter(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn st_is_ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn st_is_js_ascii_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8
+}
+
+priv fn st_starts_with_at(s: str, at: u64, prefix: str) -> bool {
+    if at > s.len() || prefix.len() > s.len() - at {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if s.byte(at + i) != prefix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn st_is_task_id_style_scan(key: str) -> bool {
+    let n = key.len()
+    if n == 7u64 {
+        return st_starts_with_at(key, 0u64, "TASK_ID")
+    }
+    if n >= 8u64 && key.ends_with("TASK_ID") {
+        return key.byte(n - 8u64) == 95u8
+    }
+    false
+}
+
+priv fn st_is_run_marker_scan(line: str) -> bool {
+    if !line.starts_with("[... ") {
+        return false
+    }
+    let i: u64 = 5u64
+    let digits: u64 = 0
+    while i < line.len() && st_is_ascii_digit(line.byte(i)) {
+        i += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 {
+        return false
+    }
+    st_starts_with_at(line, i, " similar lines omitted")
+}
+
+priv fn st_env_name_eq_scan(tok: str) -> bool {
+    let bytes: [u8] = tok
+    if bytes.len() < 2u64 {
+        return false
+    }
+    let c0 = bytes[0]
+    if !(st_is_ascii_letter(c0) || c0 == 95u8) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == 61u8 {
+            return true
+        }
+        if !(st_is_ascii_letter(c) || st_is_ascii_digit(c) || c == 95u8) {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn st_drive_path_scan(tok: str) -> bool {
+    if tok.len() < 3u64 {
+        return false
+    }
+    let b0 = tok.byte(0u64)
+    let b1 = tok.byte(1u64)
+    let b2 = tok.byte(2u64)
+    st_is_ascii_letter(b0) && b1 == 58u8 && (b2 == 47u8 || b2 == 92u8)
+}
+
+pub shareable service StatsRegex {
+    fn strip_ansi(text: str) -> str
+    fn mask_digit_runs(line: str) -> str
+    fn has_letter(line: str) -> bool
+    fn is_run_marker(line: str) -> bool
+    fn is_task_id_style(key: str) -> bool
+    fn is_unknown_subagent_candidate(key: str) -> bool
+    fn env_assign_prefix_end(s: str) -> Option<u64>
+    fn is_drive_path(tok: str) -> bool
+    fn is_env_name_eq(tok: str) -> bool
+    fn replace_between_tags(text: str) -> str
+    fn replace_space_runs(text: str) -> str
+}
+
+pub layer StatsRegex.Live(): StatsRegex {
+    let cell: std.sync.Shared<std.sync.Mutex<StatsRegexCache>> =
+        std.sync.Shared.new_mutex<StatsRegexCache>(StatsRegexCache {})
+
+    fn strip_ansi(text: str) -> str {
+        let maybe = false
+        let bytes: [u8] = text
+        for i in 0..bytes.len() {
+            let c = bytes[i]
+            if c == 27u8 || c >= 128u8 {
+                maybe = true
+                break
+            }
+        }
+        if !maybe {
+            return text.clone()
+        }
+        std.sync.Shared.with_mutex<StatsRegexCache, str>(cell, |mut cache: StatsRegexCache| -> str {
+            if cache.ansi is .None {
+                cache.ansi = .Some(cave.jsre.must_compile(r#"[\u001b\u009b](?:[@-Z\\-_]|\[[0-9;]*[ -/]*[@-~]|[@-_][0-9;]*[@-~]?|[@-_]|[0-9;]*m)"#, "g"))
+            }
+            let .Some(re) = cache.ansi else { return text.clone() }
+            re.replace_all(text, "")
+        })
+    }
+
+    fn mask_digit_runs(line: str) -> str {
+        let bytes: [u8] = line
+        let ascii = true
+        let has_digit = false
+        for i in 0..bytes.len() {
+            let c = bytes[i]
+            if c >= 128u8 {
+                ascii = false
+                break
+            }
+            if c >= 48u8 && c <= 57u8 {
+                has_digit = true
+            }
+        }
+        if ascii {
+            if !has_digit {
+                return line.clone()
+            }
+            let out = std.bytes.Bytes.with_capacity(line.len())
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                let c = bytes[i]
+                if c >= 48u8 && c <= 57u8 {
+                    out.push_byte(35u8)
+                    while i < bytes.len() && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+                        i += 1u64
+                    }
+                    continue
+                }
+                out.push_byte(c)
+                i += 1u64
+            }
+            return out.to_str() ?? ""
+        }
+        std.sync.Shared.with_mutex<StatsRegexCache, str>(cell, |mut cache: StatsRegexCache| -> str {
+            if cache.digits_run is .None {
+                cache.digits_run = .Some(cave.jsre.must_compile(r#"\d+"#, "g"))
+            }
+            let .Some(re) = cache.digits_run else { return line.clone() }
+            re.replace_all(line, "#")
+        })
+    }
+
+    fn has_letter(line: str) -> bool {
+        let bytes: [u8] = line
+        for i in 0..bytes.len() {
+            if st_is_ascii_letter(bytes[i]) {
+                return true
+            }
+        }
+        false
+    }
+
+    fn is_run_marker(line: str) -> bool {
+        st_is_run_marker_scan(line)
+    }
+
+    fn is_task_id_style(key: str) -> bool {
+        st_is_task_id_style_scan(key)
+    }
+
+    fn is_unknown_subagent_candidate(key: str) -> bool {
+        key.contains("SUBAGENT") || key.starts_with("CLAUDE_CODE_")
+    }
+
+    fn env_assign_prefix_end(s: str) -> Option<u64> {
+        if s.len() == 0u64 {
+            return .None
+        }
+        let b0 = s.byte(0u64)
+        if !(st_is_ascii_letter(b0) || b0 == 95u8) || !s.contains("=") {
+            return .None
+        }
+        std.sync.Shared.with_mutex<StatsRegexCache, Option<u64>>(cell, |mut cache: StatsRegexCache| -> Option<u64> {
+            if cache.env_assign_prefix is .None {
+                cache.env_assign_prefix = .Some(cave.jsre.must_compile(r#"^(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:'[^']*'|"[^"]*"|\S*)\s+)"#, ""))
+            }
+            let .Some(re) = cache.env_assign_prefix else { return .None }
+            match cave.jsre.find_index(re, s) {
+                .Some(index) => {
+                    if index.len() >= 2u64 && index[0] == 0 {
+                        .Some(index[1].to_u64())
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        })
+    }
+
+    fn is_drive_path(tok: str) -> bool {
+        st_drive_path_scan(tok)
+    }
+
+    fn is_env_name_eq(tok: str) -> bool {
+        st_env_name_eq_scan(tok)
+    }
+
+    fn replace_between_tags(text: str) -> str {
+        let bytes: [u8] = text
+        let ascii = true
+        let has_gt = false
+        let has_lt = false
+        for i in 0..bytes.len() {
+            let c = bytes[i]
+            if c >= 128u8 {
+                ascii = false
+                break
+            }
+            if c == 62u8 { has_gt = true }
+            if c == 60u8 { has_lt = true }
+        }
+        if ascii && (!has_gt || !has_lt) {
+            return text.clone()
+        }
+        std.sync.Shared.with_mutex<StatsRegexCache, str>(cell, |mut cache: StatsRegexCache| -> str {
+            if cache.between_tags is .None {
+                cache.between_tags = .Some(cave.jsre.must_compile(r#">\s+<"#, "g"))
+            }
+            let .Some(re) = cache.between_tags else { return text.clone() }
+            re.replace_all(text, "><")
+        })
+    }
+
+    fn replace_space_runs(text: str) -> str {
+        let bytes: [u8] = text
+        let ascii = true
+        let has_run = false
+        for i in 0..bytes.len() {
+            let c = bytes[i]
+            if c >= 128u8 {
+                ascii = false
+                break
+            }
+            if i + 1u64 < bytes.len() && st_is_js_ascii_space(c) && st_is_js_ascii_space(bytes[i + 1u64]) {
+                has_run = true
+                break
+            }
+        }
+        if ascii && !has_run {
+            return text.clone()
+        }
+        std.sync.Shared.with_mutex<StatsRegexCache, str>(cell, |mut cache: StatsRegexCache| -> str {
+            if cache.space_run is .None {
+                cache.space_run = .Some(cave.jsre.must_compile(r#"\s{2,}"#, "g"))
+            }
+            let .Some(re) = cache.space_run else { return text.clone() }
+            re.replace_all(text, " ")
+        })
+    }
+}
+
+// ----- pure string helpers -----
+
+// StripAnsi removes SGR, cursor, screen and C1 control sequences.
+pub fn strip_ansi(text: str) -> str needs { StatsRegex } {
+    StatsRegex.strip_ansi(text)
+}
+
+// CollapseBlankLines caps runs of blank lines at one.
+pub fn collapse_blank_lines(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let changed: bool = false
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let (units, width) = st_blank_line_run(text, i)
+        if units >= 3u64 {
+            if !changed {
+                out.push_bytes(text[0..i])
+                changed = true
+            }
+            out.push_byte(10u8)
+            out.push_byte(10u8)
+            i += width
+            continue
+        }
+        if !changed {
+            if width == 0u64 {
+                i += 1u64
+            } else {
+                i += width
+            }
+            continue
+        }
+        if width == 0u64 {
+            out.push_byte(text.byte(i))
+            i += 1u64
+            continue
+        }
+        out.push_bytes(text[i..i + width])
+        i += width
+    }
+    if !changed {
+        return text.clone()
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn st_blank_line_run(text: str, start: u64) -> (u64, u64) {
+    let units: u64 = 0
+    let width: u64 = 0
+    let n = text.len()
+    while start + width < n {
+        let at = start + width
+        if text.byte(at) == 10u8 {
+            units += 1u64
+            width += 1u64
+            continue
+        }
+        if text.byte(at) == 13u8 && at + 1u64 < n && text.byte(at + 1u64) == 10u8 {
+            units += 1u64
+            width += 2u64
+            continue
+        }
+        break
+    }
+    (units, width)
+}
+
+// CollapseRepeatedLines elides digit-masked repeated runs.
+pub fn collapse_repeated_lines(text: str) -> str needs { StatsRegex } {
+    let lines = text.split("\n")
+    let out: Vec<str> = Vec.with_capacity<str>(lines.len())
+    let collapsed: bool = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let key = StatsRegex.mask_digit_runs(lines[i])
+        let j: u64 = i + 1u64
+        while j < lines.len() && StatsRegex.mask_digit_runs(lines[j]) == key {
+            j += 1u64
+        }
+        let run_len = j - i
+        out.push(lines[i].clone())
+        if run_len >= ST_RUN_LENGTH_MIN.to_u64() &&
+            StatsRegex.has_letter(lines[i]) &&
+            cave.jsre.trim(lines[i]) != "" &&
+            !StatsRegex.is_run_marker(lines[i]) &&
+            !lines[i].starts_with(ST_RUN_MARKER_PREFIX) {
+            out.push("[... ${run_len - 1u64} similar lines omitted (cave: run-length) ...]")
+            collapsed = true
+        } else {
+            for k in i + 1u64..j {
+                out.push(lines[k].clone())
+            }
+        }
+        i = j
+    }
+    if !collapsed {
+        return text.clone()
+    }
+    let result = std.text.join(out, "\n")
+    if cave.runtime.utf16_length(result) < cave.runtime.utf16_length(text) {
+        return result
+    }
+    text.clone()
+}
+
+// ----- JS number and slice helpers -----
+
+priv fn st_js_to_integer_or_infinity(value: f64) -> f64 {
+    if std.f64.is_nan(value) {
+        return 0.0
+    }
+    if std.f64.is_infinite(value) {
+        return value
+    }
+    std.f64.trunc(value)
+}
+
+priv fn st_js_slice_bounds(n: u64, start: f64, end: Option<f64>) -> (u64, u64) {
+    let relative_start = st_js_to_integer_or_infinity(start)
+    let begin: f64 = if relative_start == std.f64.NEG_INFINITY {
+        0.0
+    } else if relative_start < 0.0 {
+        std.f64.max(n.to_f64() + relative_start, 0.0)
+    } else {
+        std.f64.min(relative_start, n.to_f64())
+    }
+
+    let final: f64 = n.to_f64()
+    if end is .Some(end_value) {
+        let relative_end = st_js_to_integer_or_infinity(end_value)
+        if relative_end == std.f64.NEG_INFINITY {
+            final = 0.0
+        } else if relative_end < 0.0 {
+            final = std.f64.max(n.to_f64() + relative_end, 0.0)
+        } else {
+            final = std.f64.min(relative_end, n.to_f64())
+        }
+    }
+    if final < begin {
+        final = begin
+    }
+    (begin.to_u64(), final.to_u64())
+}
+
+priv fn st_js_array_slice(lines: Vec<str>, start: f64, end: Option<f64>) -> Vec<str> {
+    let (begin, final) = st_js_slice_bounds(lines.len(), start, end)
+    let out: Vec<str> = Vec.with_capacity<str>(final - begin)
+    for i in begin..final {
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+// js_string_slice mirrors JavaScript String.prototype.slice over UTF-16 code units.
+priv fn st_js_string_slice(s: str, start: f64, end: Option<f64>) -> str {
+    let ascii = true
+    for i in 0..s.len() {
+        if s.byte(i) >= 128u8 {
+            ascii = false
+            break
+        }
+    }
+    if ascii {
+        let (begin, final) = st_js_slice_bounds(s.len(), start, end)
+        return s[begin..final].clone()
+    }
+    let (begin, final) = st_js_slice_bounds(cave.runtime.utf16_length(s).to_u64(), start, end)
+    let out = ""
+    let units: u64 = 0
+    for cp in s.chars() {
+        if units >= final {
+            break
+        }
+        let width: u64 = if cp > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if begin < final && units < final && units + width > begin {
+            if units >= begin && units + width <= final {
+                std.text.push_scalar(mut out, cp)
+            } else {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+            }
+        }
+        units += width
+    }
+    out
+}
+
+// TruncateLines keeps head and tail lines around a truncation marker.
+pub fn truncate_lines(text: str, max_lines: f64, head_lines: f64, tail_lines: f64) -> str {
+    let lines = text.split("\n")
+    if lines.len().to_f64() <= max_lines {
+        return text.clone()
+    }
+    let head = st_js_array_slice(lines, 0.0, .Some(head_lines))
+    let tail_start = -tail_lines
+    let tail = st_js_array_slice(lines, tail_start, .None)
+    let omitted = lines.len().to_f64() - head_lines - tail_lines
+    let joined: Vec<str> = Vec.with_capacity<str>(head.len() + 1u64 + tail.len())
+    for line in head {
+        joined.push(line.clone())
+    }
+    joined.push("\n... (${cave.jsval.js_number_to_string(omitted)} lines truncated) ...\n")
+    for line in tail {
+        joined.push(line.clone())
+    }
+    std.text.join(joined, "\n")
+}
+
+// TruncateLongOutput applies the global 500/200/100 safety net.
+pub fn truncate_long_output(text: str) -> str {
+    truncate_lines(text, ST_GLOBAL_MAX_LINES, ST_GLOBAL_HEAD_LINES, ST_GLOBAL_TAIL_LINES)
+}
+
+// TruncateChars applies a character cap after the line budget.
+pub fn truncate_chars(text: str, max_chars: f64, head_lines: f64, tail_lines: f64) -> str {
+    let text_len = cave.runtime.utf16_length(text)
+    if text_len.to_f64() <= max_chars {
+        return text.clone()
+    }
+    let keep = std.f64.max(0.0, max_chars - ST_CHAR_MARKER_RESERVE)
+    let ratio: f64 = 0.5
+    if head_lines + tail_lines > 0.0 {
+        ratio = head_lines / (head_lines + tail_lines)
+    }
+    let head_budget = std.f64.floor(keep * ratio)
+    let tail_budget = keep - head_budget
+    let lines = text.split("\n")
+    let n = lines.len()
+
+    let h: u64 = 0
+    let used: f64 = 0.0
+    let head_break_len: i64 = -1
+    while h < n {
+        let line_len = cave.runtime.utf16_length(lines[h])
+        if !(used + (line_len + 1i64).to_f64() <= head_budget) {
+            head_break_len = line_len
+            break
+        }
+        used += (line_len + 1i64).to_f64()
+        h += 1u64
+    }
+    let t: u64 = n
+    used = 0.0
+    let tail_break_len: i64 = -1
+    while t > h {
+        let line_len = cave.runtime.utf16_length(lines[t - 1u64])
+        if !(used + (line_len + 1i64).to_f64() <= tail_budget) {
+            tail_break_len = line_len
+            break
+        }
+        used += (line_len + 1i64).to_f64()
+        t -= 1u64
+    }
+
+    let head_lines_out: Vec<str> = Vec.with_capacity<str>(h)
+    for i in 0..h {
+        head_lines_out.push(lines[i].clone())
+    }
+    let head = std.text.join(head_lines_out, "\n")
+
+    let tail_lines_out: Vec<str> = Vec.with_capacity<str>(n - t)
+    for i in t..n {
+        tail_lines_out.push(lines[i].clone())
+    }
+    let tail = std.text.join(tail_lines_out, "\n")
+
+    if h == 0u64 {
+        let mut_line_len = head_break_len
+        if mut_line_len < 0i64 {
+            mut_line_len = cave.runtime.utf16_length(lines[0])
+        }
+        if mut_line_len.to_f64() > max_chars {
+            head = st_js_string_slice(lines[0], 0.0, .Some(head_budget))
+        }
+    }
+    if t == n {
+        let mut_line_len = tail_break_len
+        if mut_line_len < 0i64 {
+            mut_line_len = cave.runtime.utf16_length(lines[n - 1u64])
+        }
+        if mut_line_len.to_f64() > max_chars {
+            let start = -tail_budget
+            tail = st_js_string_slice(lines[n - 1u64], start, .None)
+        }
+    }
+
+    let dropped = text_len.to_f64() - cave.runtime.utf16_length(head).to_f64() - cave.runtime.utf16_length(tail).to_f64()
+    let marker = "... (${cave.jsval.js_number_to_string(dropped)} chars truncated) ..."
+    let parts: Vec<str> = Vec.with_capacity<str>(3u64)
+    if head != "" {
+        parts.push(head)
+    }
+    parts.push(marker)
+    if tail != "" {
+        parts.push(tail)
+    }
+    std.text.join(parts, "\n")
+}
+
+// ----- budget formatting helpers -----
+
+// ReductionPercent is savedChars as a percentage of raw + dedup baseline.
+pub fn reduction_percent(raw_chars: i64, saved_chars: i64, dedup_saved_chars: i64 = 0) -> f64 {
+    let baseline = raw_chars + dedup_saved_chars
+    if baseline <= 0 {
+        return 0.0
+    }
+    (saved_chars.to_f64() / baseline.to_f64()) * 100.0
+}
+
+// EfficiencyMeter renders the filled/empty bar meter.
+pub fn efficiency_meter(percent: f64, width: i64 = 24) -> str {
+    let clamped = std.f64.max(0.0, std.f64.min(100.0, percent))
+    let filled = std.f64.round((clamped / 100.0) * width.to_f64()).to_i64()
+    let empty = width - filled
+    let out = ""
+    if filled > 0 {
+        out.push(std.text.repeat("█", filled.to_u64()))
+    }
+    if empty > 0 {
+        out.push(std.text.repeat("░", empty.to_u64()))
+    }
+    out
+}
+
+// ----- JSON compaction -----
+
+priv fn st_is_json_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8
+}
+
+priv fn st_is_json_hex(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+}
+
+priv const ST_JSON_BEGIN_VALUE: u8 = 0
+priv const ST_JSON_BEGIN_VALUE_OR_EMPTY: u8 = 1
+priv const ST_JSON_BEGIN_STRING_OR_EMPTY: u8 = 2
+priv const ST_JSON_BEGIN_STRING: u8 = 3
+priv const ST_JSON_END_VALUE: u8 = 4
+priv const ST_JSON_END_TOP: u8 = 5
+priv const ST_JSON_IN_STRING: u8 = 6
+priv const ST_JSON_IN_STRING_ESC: u8 = 7
+priv const ST_JSON_IN_STRING_ESC_U: u8 = 8
+priv const ST_JSON_IN_STRING_ESC_U1: u8 = 9
+priv const ST_JSON_IN_STRING_ESC_U12: u8 = 10
+priv const ST_JSON_IN_STRING_ESC_U123: u8 = 11
+priv const ST_JSON_NEG: u8 = 12
+priv const ST_JSON_1: u8 = 13
+priv const ST_JSON_0: u8 = 14
+priv const ST_JSON_DOT: u8 = 15
+priv const ST_JSON_DOT0: u8 = 16
+priv const ST_JSON_E: u8 = 17
+priv const ST_JSON_E_SIGN: u8 = 18
+priv const ST_JSON_E0: u8 = 19
+priv const ST_JSON_T: u8 = 20
+priv const ST_JSON_TR: u8 = 21
+priv const ST_JSON_TRU: u8 = 22
+priv const ST_JSON_F: u8 = 23
+priv const ST_JSON_FA: u8 = 24
+priv const ST_JSON_FAL: u8 = 25
+priv const ST_JSON_FALS: u8 = 26
+priv const ST_JSON_N: u8 = 27
+priv const ST_JSON_NU: u8 = 28
+priv const ST_JSON_NUL: u8 = 29
+
+priv const ST_JSON_PARSE_OBJECT_KEY: u8 = 0
+priv const ST_JSON_PARSE_OBJECT_VALUE: u8 = 1
+priv const ST_JSON_PARSE_ARRAY_VALUE: u8 = 2
+priv const ST_JSON_MAX_NESTING_DEPTH: u64 = 10000
+
+// st_is_valid_json mirrors Go encoding/json.Valid (the check utils.go's
+// isValidJSON uses): its scanner state machine and 10000 nesting cap.
+priv fn st_is_valid_json(text: str) -> bool {
+    let state: u8 = ST_JSON_BEGIN_VALUE
+    let stack: Vec<u8> = Vec.new<u8>()
+    let depth: u64 = 0
+    let end_top: bool = false
+    let n = text.len()
+    let i: u64 = 0
+    while i <= n {
+        let c: u8 = if i < n { text.byte(i) } else { 32u8 }
+        let again = true
+        while again {
+            again = false
+            if state == ST_JSON_BEGIN_VALUE {
+                if st_is_json_space(c) {
+                    // skip
+                } else if c == 123u8 {
+                    if depth < stack.len() {
+                        stack[depth] = ST_JSON_PARSE_OBJECT_KEY
+                    } else {
+                        stack.push(ST_JSON_PARSE_OBJECT_KEY)
+                    }
+                    depth += 1u64
+                    if depth > ST_JSON_MAX_NESTING_DEPTH {
+                        return false
+                    }
+                    state = ST_JSON_BEGIN_STRING_OR_EMPTY
+                } else if c == 91u8 {
+                    if depth < stack.len() {
+                        stack[depth] = ST_JSON_PARSE_ARRAY_VALUE
+                    } else {
+                        stack.push(ST_JSON_PARSE_ARRAY_VALUE)
+                    }
+                    depth += 1u64
+                    if depth > ST_JSON_MAX_NESTING_DEPTH {
+                        return false
+                    }
+                    state = ST_JSON_BEGIN_VALUE_OR_EMPTY
+                } else if c == 34u8 {
+                    state = ST_JSON_IN_STRING
+                } else if c == 45u8 {
+                    state = ST_JSON_NEG
+                } else if c == 48u8 {
+                    state = ST_JSON_0
+                } else if c >= 49u8 && c <= 57u8 {
+                    state = ST_JSON_1
+                } else if c == 116u8 {
+                    state = ST_JSON_T
+                } else if c == 102u8 {
+                    state = ST_JSON_F
+                } else if c == 110u8 {
+                    state = ST_JSON_N
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_BEGIN_VALUE_OR_EMPTY {
+                if st_is_json_space(c) {
+                    // skip
+                } else if c == 93u8 {
+                    state = ST_JSON_END_VALUE
+                    again = true
+                } else {
+                    state = ST_JSON_BEGIN_VALUE
+                    again = true
+                }
+            } else if state == ST_JSON_BEGIN_STRING_OR_EMPTY {
+                if st_is_json_space(c) {
+                    // skip
+                } else if c == 125u8 {
+                    stack[depth - 1u64] = ST_JSON_PARSE_OBJECT_VALUE
+                    state = ST_JSON_END_VALUE
+                    again = true
+                } else {
+                    state = ST_JSON_BEGIN_STRING
+                    again = true
+                }
+            } else if state == ST_JSON_BEGIN_STRING {
+                if st_is_json_space(c) {
+                    // skip
+                } else if c == 34u8 {
+                    state = ST_JSON_IN_STRING
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_END_VALUE {
+                if depth == 0u64 {
+                    state = ST_JSON_END_TOP
+                    end_top = true
+                    again = true
+                } else if st_is_json_space(c) {
+                    // skip
+                } else {
+                    let top = stack[depth - 1u64]
+                    if top == ST_JSON_PARSE_OBJECT_KEY {
+                        if c == 58u8 {
+                            stack[depth - 1u64] = ST_JSON_PARSE_OBJECT_VALUE
+                            state = ST_JSON_BEGIN_VALUE
+                        } else {
+                            return false
+                        }
+                    } else if top == ST_JSON_PARSE_OBJECT_VALUE {
+                        if c == 44u8 {
+                            stack[depth - 1u64] = ST_JSON_PARSE_OBJECT_KEY
+                            state = ST_JSON_BEGIN_STRING
+                        } else if c == 125u8 {
+                            depth -= 1u64
+                            if depth == 0u64 {
+                                state = ST_JSON_END_TOP
+                                end_top = true
+                            } else {
+                                state = ST_JSON_END_VALUE
+                            }
+                        } else {
+                            return false
+                        }
+                    } else {
+                        if c == 44u8 {
+                            state = ST_JSON_BEGIN_VALUE
+                        } else if c == 93u8 {
+                            depth -= 1u64
+                            if depth == 0u64 {
+                                state = ST_JSON_END_TOP
+                                end_top = true
+                            } else {
+                                state = ST_JSON_END_VALUE
+                            }
+                        } else {
+                            return false
+                        }
+                    }
+                }
+            } else if state == ST_JSON_END_TOP {
+                if !st_is_json_space(c) {
+                    return false
+                }
+            } else if state == ST_JSON_IN_STRING {
+                if c == 34u8 {
+                    state = ST_JSON_END_VALUE
+                } else if c == 92u8 {
+                    state = ST_JSON_IN_STRING_ESC
+                } else if c < 32u8 {
+                    return false
+                }
+            } else if state == ST_JSON_IN_STRING_ESC {
+                if c == 98u8 || c == 102u8 || c == 110u8 || c == 114u8 || c == 116u8 ||
+                    c == 92u8 || c == 47u8 || c == 34u8 {
+                    state = ST_JSON_IN_STRING
+                } else if c == 117u8 {
+                    state = ST_JSON_IN_STRING_ESC_U
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_IN_STRING_ESC_U {
+                if st_is_json_hex(c) {
+                    state = ST_JSON_IN_STRING_ESC_U1
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_IN_STRING_ESC_U1 {
+                if st_is_json_hex(c) {
+                    state = ST_JSON_IN_STRING_ESC_U12
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_IN_STRING_ESC_U12 {
+                if st_is_json_hex(c) {
+                    state = ST_JSON_IN_STRING_ESC_U123
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_IN_STRING_ESC_U123 {
+                if st_is_json_hex(c) {
+                    state = ST_JSON_IN_STRING
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_NEG {
+                if c == 48u8 {
+                    state = ST_JSON_0
+                } else if c >= 49u8 && c <= 57u8 {
+                    state = ST_JSON_1
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_1 {
+                if c >= 48u8 && c <= 57u8 {
+                    // stay
+                } else {
+                    state = ST_JSON_0
+                    again = true
+                }
+            } else if state == ST_JSON_0 {
+                if c == 46u8 {
+                    state = ST_JSON_DOT
+                } else if c == 101u8 || c == 69u8 {
+                    state = ST_JSON_E
+                } else {
+                    state = ST_JSON_END_VALUE
+                    again = true
+                }
+            } else if state == ST_JSON_DOT {
+                if c >= 48u8 && c <= 57u8 {
+                    state = ST_JSON_DOT0
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_DOT0 {
+                if c >= 48u8 && c <= 57u8 {
+                    // stay
+                } else if c == 101u8 || c == 69u8 {
+                    state = ST_JSON_E
+                } else {
+                    state = ST_JSON_END_VALUE
+                    again = true
+                }
+            } else if state == ST_JSON_E {
+                if c == 43u8 || c == 45u8 {
+                    state = ST_JSON_E_SIGN
+                } else {
+                    state = ST_JSON_E_SIGN
+                    again = true
+                }
+            } else if state == ST_JSON_E_SIGN {
+                if c >= 48u8 && c <= 57u8 {
+                    state = ST_JSON_E0
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_E0 {
+                if c >= 48u8 && c <= 57u8 {
+                    // stay
+                } else {
+                    state = ST_JSON_END_VALUE
+                    again = true
+                }
+            } else if state == ST_JSON_T {
+                if c == 114u8 {
+                    state = ST_JSON_TR
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_TR {
+                if c == 117u8 {
+                    state = ST_JSON_TRU
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_TRU {
+                if c == 101u8 {
+                    state = ST_JSON_END_VALUE
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_F {
+                if c == 97u8 {
+                    state = ST_JSON_FA
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_FA {
+                if c == 108u8 {
+                    state = ST_JSON_FAL
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_FAL {
+                if c == 115u8 {
+                    state = ST_JSON_FALS
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_FALS {
+                if c == 101u8 {
+                    state = ST_JSON_END_VALUE
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_N {
+                if c == 117u8 {
+                    state = ST_JSON_NU
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_NU {
+                if c == 108u8 {
+                    state = ST_JSON_NUL
+                } else {
+                    return false
+                }
+            } else if state == ST_JSON_NUL {
+                if c == 108u8 {
+                    state = ST_JSON_END_VALUE
+                } else {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    end_top
+}
+
+priv fn st_strip_json_insignificant_whitespace(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let in_string: bool = false
+    let escaped: bool = false
+    for i in 0..input.len() {
+        let c = input.byte(i)
+        if in_string {
+            out.push_byte(c)
+            if escaped {
+                escaped = false
+            } else if c == 92u8 {
+                escaped = true
+            } else if c == 34u8 {
+                in_string = false
+            }
+            continue
+        }
+        if c == 34u8 {
+            in_string = true
+            out.push_byte(c)
+        } else if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            // drop insignificant whitespace outside strings
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// CompactJSON minifies valid object/array JSON, or returns None when the input
+// is not JSON or is already compact.
+pub fn compact_json(text: str) -> Option<str> {
+    let text_len = cave.runtime.utf16_length(text)
+    if text_len.to_f64() > ST_MAX_STRUCTURED_INPUT_BYTES {
+        return .None
+    }
+    let trimmed = cave.jsre.trim_start(text)
+    if !trimmed.starts_with("{") && !trimmed.starts_with("[") {
+        return .None
+    }
+    if !st_is_valid_json(text) {
+        return .None
+    }
+    let compact = st_strip_json_insignificant_whitespace(text)
+    if cave.runtime.utf16_length(compact) < text_len {
+        return .Some(compact)
+    }
+    .None
+}
+
+// CompactJSONL minifies valid JSON Lines, or returns None when any line is not
+// JSON or the result is not smaller.
+pub fn compact_jsonl(text: str) -> Option<str> {
+    let text_len = cave.runtime.utf16_length(text)
+    if text_len.to_f64() > ST_MAX_STRUCTURED_INPUT_BYTES {
+        return .None
+    }
+    let lines = text.split("\n")
+    let out: Vec<str> = Vec.with_capacity<str>(lines.len())
+    for raw in lines {
+        let line = cave.jsre.trim(raw)
+        if line == "" {
+            continue
+        }
+        if !st_is_valid_json(line) {
+            return .None
+        }
+        out.push(st_strip_json_insignificant_whitespace(line))
+    }
+    if out.len() == 0u64 {
+        return .None
+    }
+    let compact = std.text.join(out, "\n")
+    if cave.runtime.utf16_length(compact) < text_len {
+        return .Some(compact)
+    }
+    .None
+}
+
+// ExtractStructuredData chooses compacted JSON/JSONL or whitespace-only XML
+// compaction.
+pub fn extract_structured_data(text: str, command_hint: str) -> str needs { StatsRegex } {
+    let _ = command_hint
+    if compact_json(text) is .Some(compacted) {
+        return compacted
+    }
+    if compact_jsonl(text) is .Some(compacted) {
+        return compacted
+    }
+    if st_js_trim(text).starts_with("<") {
+        let tag_collapsed = StatsRegex.replace_between_tags(text)
+        return StatsRegex.replace_space_runs(tag_collapsed)
+    }
+    text.clone()
+}
+
+// ----- rtk token helpers -----
+
+// st_js_trim mirrors JS String.prototype.trim in O(trimmed whitespace) by
+// scanning from both ends, avoiding a full pass over large command strings.
+priv fn st_js_trim(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let d = std.text.decode_char(s, start)
+        if !cave.jsre.is_space(d.c) {
+            break
+        }
+        start += d.len
+    }
+    let end: u64 = n
+    while end > start {
+        let mut_rstart = end - 1u64
+        while mut_rstart > start && (s.byte(mut_rstart) & 192u8) == 128u8 {
+            mut_rstart -= 1u64
+        }
+        let d = std.text.decode_char(s, mut_rstart)
+        if !cave.jsre.is_space(d.c) {
+            break
+        }
+        end = mut_rstart
+    }
+    s[start..end].clone()
+}
+
+priv fn st_js_trim_start(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let d = std.text.decode_char(s, start)
+        if !cave.jsre.is_space(d.c) {
+            break
+        }
+        start += d.len
+    }
+    s[start..n].clone()
+}
+
+priv fn st_is_quote_byte(c: u8) -> bool {
+    c == 34u8 || c == 39u8 || c == 96u8
+}
+
+priv fn st_ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+priv fn st_equals_fold_ascii(s: str, at: u64, want: str) -> bool {
+    if at + want.len() > s.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if st_ascii_lower(s.byte(at + i)) != want.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn st_js_space_at(s: str, i: u64) -> bool {
+    let d = std.text.decode_char(s, i)
+    cave.jsre.is_space(d.c)
+}
+
+// st_match_rtk_token matches /^(?:["'`]rtk(?:\.exe)?["'`]|rtk(?:\.exe)?)(?=\s|$)/i
+// by hand (RE2 has no lookahead) and returns the matched byte length.
+priv fn st_match_rtk_token(s: str) -> (u64, bool) {
+    let quoted: bool = false
+    let rest_start: u64 = 0
+    if s != "" && st_is_quote_byte(s.byte(0)) {
+        quoted = true
+        rest_start = 1u64
+    }
+    let rest_len = s.len() - rest_start
+    if rest_len < 3u64 || !st_equals_fold_ascii(s, rest_start, "rtk") {
+        return (0u64, false)
+    }
+    let mut_name_len: u64 = 3u64
+    if rest_len >= mut_name_len + 4u64 && st_equals_fold_ascii(s, rest_start + mut_name_len, ".exe") {
+        mut_name_len += 4u64
+    }
+    let mut_end: u64 = mut_name_len
+    if quoted {
+        let close_at = rest_start + mut_end
+        if close_at >= s.len() || !st_is_quote_byte(s.byte(close_at)) {
+            return (0u64, false)
+        }
+        mut_end += 1u64
+        mut_end += 1u64 // the opening quote
+    }
+    let absolute_end = mut_end
+    if absolute_end < s.len() && !st_js_space_at(s, absolute_end) {
+        return (0u64, false)
+    }
+    (absolute_end, true)
+}
+
+// StripLeadingRtk peels exactly one leading `rtk` argv token, including an
+// optional quote pair and ENV=value prefixes.
+pub fn strip_leading_rtk(command: str) -> (str, bool) needs { StatsRegex } {
+    let s = st_js_trim(command)
+    if s == "" {
+        return (command.clone(), false)
+    }
+    let mut_s = s
+    if mut_s.len() >= 2u64 && st_is_quote_byte(mut_s.byte(0)) && mut_s.byte(mut_s.len() - 1u64) == mut_s.byte(0) {
+        mut_s = st_js_trim(mut_s[1u64..mut_s.len() - 1u64].clone())
+    }
+    let prefix = ""
+    let rest = mut_s.clone()
+    loop {
+        match StatsRegex.env_assign_prefix_end(rest) {
+            .Some(end) => {
+                if end == 0u64 {
+                    break
+                }
+                prefix.push(rest[0..end].clone())
+                rest = rest[end..rest.len()].clone()
+            },
+            .None => break,
+        }
+    }
+    let (token_len, ok) = st_match_rtk_token(rest)
+    if !ok {
+        return (command.clone(), false)
+    }
+    let after = st_js_trim_start(rest[token_len..rest.len()].clone())
+    let rebuilt = st_js_trim("${prefix}${after}")
+    if rebuilt == "" {
+        return (command.clone(), false)
+    }
+    (rebuilt, true)
+}
+
+// is_path_token reports whether a passthrough token looks like a path.
+priv fn st_is_path_token(tok: str) -> bool needs { StatsRegex } {
+    if tok.starts_with("~") || tok.starts_with("/") || tok.starts_with("\\") {
+        return true
+    }
+    if StatsRegex.is_drive_path(tok) {
+        return true
+    }
+    tok.contains("/") || tok.contains("\\")
+}
+
+// redact_passthrough_token clips and redacts one passthrough token.
+priv fn st_redact_passthrough_token(tok: str) -> str needs { StatsRegex, State } {
+    let clipped = tok.clone()
+    if cave.runtime.utf16_length(tok) > ST_RTK_TOKEN_MAX_LEN {
+        clipped = cave.runtime.truncate_utf16(tok, ST_RTK_TOKEN_MAX_LEN)
+    }
+    if st_is_path_token(tok) {
+        return "<path>"
+    }
+    cave.compression.redact_secrets(clipped)
+}
+
+// passthrough_prefix renders the first two non-ENV tokens of a command.
+priv fn st_passthrough_prefix(command: str) -> str needs { StatsRegex, State } {
+    let tokens: Vec<str> = Vec.with_capacity<str>(2u64)
+    for part in cave.jsre.split_ws(st_js_trim(command)) {
+        if part == "" {
+            continue
+        }
+        if StatsRegex.is_env_name_eq(part) {
+            continue
+        }
+        tokens.push(st_redact_passthrough_token(part))
+        if tokens.len() == 2u64 {
+            break
+        }
+    }
+    std.text.join(tokens, " ")
+}

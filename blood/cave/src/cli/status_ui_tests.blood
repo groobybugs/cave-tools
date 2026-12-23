@@ -1,0 +1,204 @@
+namespace cave.cli
+
+// Port of go/internal/cli/status_ui_test.go expectations.
+
+fn status_sample() -> StatusRenderInput {
+    StatusRenderInput {
+        rtk_available: true,
+        reduction_pct: 48.2,
+        hit_rate_pct: 82.1,
+        cache_hits: 410,
+        cache_misses: 90,
+        files_tracked: 12,
+        rtk_rewrites: 12,
+        rtk_already_wrapped: 3,
+        rtk_passthrough: 40,
+        total_calls: 128,
+        raw_chars: 4800000,
+        compressed_chars: 2400000,
+        compression_saved_chars: 2400000,
+        dedup_saved_chars: 900000,
+        saved_chars: 3300000,
+        tokens_saved: 825000,
+        live_sessions: 2,
+        ended_sessions: 5,
+        last_update: 0,
+        has_data: true,
+        budgets: [
+            cave.statusline.BudgetEntry { name: "bash", value: cave.statusline.Budget { max_lines: 200.0, head_lines: 80.0, tail_lines: 40.0 } },
+            cave.statusline.BudgetEntry { name: "read", value: cave.statusline.Budget { max_lines: 200.0, head_lines: 80.0, tail_lines: 40.0 } },
+        ],
+        by_tool: [
+            cave.statusline.ToolBreakdown { name: "bash", calls: 40, raw_chars: 1000000, saved_chars: 620000 },
+            cave.statusline.ToolBreakdown { name: "read", calls: 55, raw_chars: 800000, saved_chars: 300000 },
+            cave.statusline.ToolBreakdown { name: "longtoolname", calls: 3, raw_chars: 100, saved_chars: 50 },
+        ],
+        rtk_gain: .Some(RtkGainSummary {
+            total_commands: 10362,
+            total_input: 99500000,
+            total_output: 12000000,
+            total_saved: 87500000,
+            avg_savings_pct: 87.9,
+            total_time_ms: 30000000,
+            avg_time_ms: 2900,
+        }),
+    }
+}
+
+fn empty_status_sample() -> StatusRenderInput {
+    StatusRenderInput {
+        rtk_available: false,
+        last_update: 0,
+        has_data: false,
+        budgets: [cave.statusline.BudgetEntry { name: "bash", value: cave.statusline.Budget { max_lines: 200.0, head_lines: 80.0, tail_lines: 40.0 } }],
+    }
+}
+
+// verbose_golden is the byte-exact output of dist/status-ui.js for
+// status_sample() with verbose=true, NO_COLOR=1 and CAVE_TOOLS_ASCII=1.
+const VERBOSE_GOLDEN: str = "
+  +-------------------------------------------------------+
+  |  *  cave-tools · status                               |
+  |                                                       |
+  |  825k        48%         128         82%              |
+  |  ----        ---         ---         ---              |
+  |  tokens      compress    calls       cache hit        |
+  |                                                       |
+  |  ###########-----------  48.2%                        |
+  |                                                       |
+  |  2 live · 5 ended · updated —                         |
+  |  RTK  ● online                                        |
+  +-------------------------------------------------------+
+
+  by tool
+  ----------------------------------------------------
+  #  tool         calls    saved    avg%  impact
+  ----------------------------------------------------
+  1  bash            40     155k     62%  ##########
+  2  read            55      75k     38%  #####-----
+  3  longtooln        3       13     50%  ----------
+  ----------------------------------------------------
+
+  rtk gain  · shell compression (separate layer)
+  ----------------------------------------------------
+  87.5M tok saved  87.9%  10k cmds
+  ###################---  87.9%
+  in 99.5M → out 12M
+  ----------------------------------------------------
+
+  health
+  rewrites 12  ·  wrapped 3  ·  pass 40
+  dedup 410 hits  ·  225k tok avoided
+  files tracked 12
+
+  budgets
+  bash         max=200  head=80  tail=40
+  read         max=200  head=80  tail=40
+
+  detail
+  raw chars      4.8M
+  trimmed chars  2.4M
+  saved chars    2.4M
+  dedup chars    900k
+  cache          410 hit / 90 miss
+
+"
+
+test "render verbose status matches the TS golden" {
+    provide { std.sys.Host, CliRx.Live, CliFixtures.Live, CliHost.Probe } {
+        provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        std.sys.Env.Test.set("CAVE_TOOLS_ASCII", "1")
+        let input = status_sample()
+        input.verbose = true
+        let want = "${VERBOSE_GOLDEN}\nsearch: built-in search in use (rg: bgrep, fd: bfd)"
+        assert render_status_cli(input) == want
+        }
+    }
+}
+
+test "empty status shows the no-data notice and RTK pill" {
+    provide { std.sys.Host, CliRx.Live, CliFixtures.Live, CliHost.Probe } {
+        provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        std.sys.Env.Test.set("CAVE_TOOLS_ASCII", "1")
+        let out = render_status_cli(empty_status_sample())
+        assert std.text.contains(out, "No session data yet")
+        assert std.text.contains(out, "offline")
+        assert std.text.contains(out, "RTK")
+        assert std.text.contains(out, "search: built-in search in use (rg: bgrep, fd: bfd)")
+        }
+    }
+}
+
+test "format_compact matches the JS formatter" {
+    provide { std.sys.Host, CliFixtures.Live, CliHost.Probe } {
+        assert format_compact(87525037, 1) == "87.5M"
+        assert format_compact(1200, 1) == "1.2k"
+        assert format_compact(999, 1) == "999"
+        assert format_compact(1000, 1) == "1k"
+        assert format_compact(10000, 1) == "10k"
+        assert format_compact(-1500000, 1) == "-1.5M"
+        assert format_compact(0, 0) == "0"
+    }
+}
+
+test "colored meter respects ascii and color" {
+    provide { std.sys.Host, CliFixtures.Live, CliHost.Probe } {
+        provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CAVE_TOOLS_ASCII", "1")
+        assert colored_meter(0.0, 10, false) == "----------"
+        assert colored_meter(100.0, 10, false) == "##########"
+        std.sys.Env.Test.set("CAVE_TOOLS_ASCII", "")
+        assert colored_meter(50.0, 10, false) == "█████░░░░░"
+        let colored = colored_meter(50.0, 10, true)
+        assert std.text.starts_with(colored, STYLE_AMBER)
+        assert std.text.ends_with(colored, STYLE_RESET)
+        assert colored_meter(std.f64.NAN, 10, false) == ""
+        }
+    }
+}
+
+test "age string rounds like the Go renderer" {
+    let now = 1700000000000i64
+    assert age_string_at(0, now) == "—"
+    assert age_string_at(-5, now) == "—"
+    assert age_string_at(now - 1000, now) == "1s ago"
+    assert age_string_at(now - 30000, now) == "30s ago"
+    assert age_string_at(now - 90000, now) == "2m ago"
+    assert age_string_at(now - 7200000, now) == "2h ago"
+}
+
+test "pad and visible length use utf16 units" {
+    provide { CliRx.Live } {
+        assert pad("abc", 5) == "abc  "
+        assert pad("abc", 5, true) == "  abc"
+        assert pad("abcdef", 3) == "abcdef"
+        let colored = "${STYLE_RED}abc${STYLE_RESET}"
+        assert visible_len(colored) == 3
+        assert pad(colored, 5) == "${colored}  "
+        assert pad("😀", 3) == "😀 "
+        assert pad_end_js("😀", 3) == "😀 "
+        assert utf16_length_js("a😀b") == 4
+        assert utf16_slice_js("a😀b", 0, 2) == "a\u{fffd}"
+        assert utf16_slice_js("a😀b", 1, 3) == "😀"
+        assert utf16_slice_js("a😀b", 0, 3) == "a😀"
+    }
+}
+
+test "js number to string covers exponent thresholds" {
+    assert js_number_to_string(0.0) == "0"
+    assert js_number_to_string(1.5) == "1.5"
+    assert js_number_to_string(1e21) == "1e+21"
+    assert js_number_to_string(1e-7) == "1e-7"
+    assert js_number_to_string(-2.5) == "-2.5"
+}
+
+test "js slice counts utf16 units" {
+    assert js_slice("abcdef", 3) == "abc"
+    assert js_slice("a😀b", 1) == "a"
+    assert js_slice("a😀b", 2) == "a😀"
+    assert js_slice("a😀b", 3) == "a😀"
+    assert js_slice("abc", 0) == ""
+    assert js_slice("abc", 99) == "abc"
+}

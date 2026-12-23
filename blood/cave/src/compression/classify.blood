@@ -1,0 +1,197 @@
+namespace cave.compression
+
+// OutputPolicy values (Go's named string type OutputPolicy).
+// port of go/internal/compression/classify.go:OutputPolicy
+
+// PolicyPassthrough leaves interactive or streaming output untouched.
+pub const PolicyPassthrough: str = "passthrough"
+// PolicyVerbatim keeps output text but only trims it by budget.
+pub const PolicyVerbatim: str = "verbatim"
+// PolicyCompressible may be compressed aggressively.
+pub const PolicyCompressible: str = "compressible"
+
+priv const CLASSIFY_PASSTHROUGH_PATTERNS: [str; 29] = [
+    r#"^auth\s+login\b"#,
+    r#"^auth\s+logout\b"#,
+    r#"^auth\s+status\b"#,
+    r#"^gh\s+auth\b"#,
+    r#"^npm\s+login\b"#,
+    r#"^pnpm\s+login\b"#,
+    r#"^yarn\s+login\b"#,
+    r#"^ssh\s"#,
+    r#"^scp\s"#,
+    r#"^rsync\s"#,
+    r#"^docker\s+exec\b"#,
+    r#"^kubectl\s+exec\b"#,
+    r#"\bvim\s"#,
+    r#"\bnano\s"#,
+    r#"\bless\s"#,
+    r#"\bmore\s"#,
+    r#"\bman\s"#,
+    r#"^git\s+commit\b"#,
+    r#"^npm\s+run\s+dev\b"#,
+    r#"^pnpm\s+dev\b"#,
+    r#"^pnpm\s+run\s+dev\b"#,
+    r#"^yarn\s+dev\b"#,
+    r#"^cargo\s+watch\b"#,
+    r#"^next\s+dev\b"#,
+    r#"^vite\b"#,
+    r#"^vitepress\b"#,
+    r#"^astro\s+dev\b"#,
+    r#"^nuxt\s+dev\b"#,
+    r#"^webpack\s+serve\b"#,
+]
+
+priv const CLASSIFY_VERBATIM_PATTERNS: [str; 13] = [
+    r#"^curl\s"#,
+    r#"^wget\s"#,
+    r#"^gh\s+api\b"#,
+    r#"^glab\s+api\b"#,
+    r#"^jq\s"#,
+    r#"^yq\s"#,
+    r#"\bcat\s"#,
+    r#"\bhead\s"#,
+    r#"\btail\s"#,
+    r#"^docker\s+inspect\b"#,
+    r#"^kubectl\s+get\b"#,
+    r#"^terraform\s+show\b"#,
+    // No \b before "--": a space then "-" is not a word boundary.
+    r#"^aws\s.*\s--output(?:\s+|=)json\b"#,
+]
+
+// Necessary ASCII-lowercased literal pieces of each pattern, used only to
+// prove a pattern cannot match before compiling it. Matches still go through
+// the compiled regex, so the result is unchanged.
+priv const CLASSIFY_PASSTHROUGH_PREFIX: [str; 29] = [
+    "auth", "auth", "auth", "gh", "npm", "pnpm", "yarn", "ssh", "scp", "rsync",
+    "docker", "kubectl", "", "", "", "", "", "git", "npm", "pnpm",
+    "pnpm", "yarn", "cargo", "next", "vite", "vitepress", "astro", "nuxt", "webpack",
+]
+priv const CLASSIFY_PASSTHROUGH_NEED1: [str; 29] = [
+    "login", "logout", "status", "auth", "login", "login", "login", "", "", "",
+    "exec", "exec", "vim", "nano", "less", "more", "man", "commit", "run", "dev",
+    "run", "dev", "watch", "dev", "", "", "dev", "dev", "serve",
+]
+priv const CLASSIFY_PASSTHROUGH_NEED2: [str; 29] = [
+    "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "", "dev", "",
+    "dev", "", "", "", "", "", "", "", "",
+]
+priv const CLASSIFY_VERBATIM_PREFIX: [str; 13] = [
+    "curl", "wget", "gh", "glab", "jq", "yq", "", "", "",
+    "docker", "kubectl", "terraform", "aws",
+]
+priv const CLASSIFY_VERBATIM_NEED1: [str; 13] = [
+    "", "", "api", "api", "", "", "cat", "head", "tail",
+    "inspect", "get", "show", "--output",
+]
+priv const CLASSIFY_VERBATIM_NEED2: [str; 13] = [
+    "", "", "", "", "", "", "", "", "",
+    "", "", "", "json",
+]
+
+priv fn classify_cache_ready(mut st: StateData) {
+    if st.classify_passthrough.len() == 0u64 {
+        let i: u64 = 0u64
+        while i < 29u64 {
+            st.classify_passthrough.push(.None)
+            i += 1u64
+        }
+        i = 0u64
+        while i < 13u64 {
+            st.classify_verbatim.push(.None)
+            i += 1u64
+        }
+    }
+}
+
+priv fn classify_precheck(
+    prefix: str,
+    need1: str,
+    need2: str,
+    low: str,
+) -> bool {
+    if prefix.len() > 0u64 && !low.starts_with(prefix) {
+        return false
+    }
+    if need1.len() > 0u64 && !low.contains(need1) {
+        return false
+    }
+    if need2.len() > 0u64 && !low.contains(need2) {
+        return false
+    }
+    true
+}
+
+priv fn classify_command_with_state(mut st: StateData, command: str) -> str {
+    classify_cache_ready(mut st)
+    let trimmed = cave.jsre.trim(command)
+    let bytes: [u8] = trimmed
+    let ascii = true
+    for i in 0..bytes.len() {
+        if bytes[i] >= 128u8 {
+            ascii = false
+            break
+        }
+    }
+    let low = if ascii { std.text.lower(trimmed.clone()) } else { "" }
+    let i: u64 = 0u64
+    while i < 29u64 {
+        let check = if ascii {
+            classify_precheck(
+                CLASSIFY_PASSTHROUGH_PREFIX[i],
+                CLASSIFY_PASSTHROUGH_NEED1[i],
+                CLASSIFY_PASSTHROUGH_NEED2[i],
+                low,
+            )
+        } else {
+            true
+        }
+        if check {
+            if st.classify_passthrough[i] is .None {
+                st.classify_passthrough[i] = .Some(cave.jsre.must_compile(CLASSIFY_PASSTHROUGH_PATTERNS[i], "i"))
+            }
+            let hit = match st.classify_passthrough[i] {
+                .Some(re) => cave.jsre.is_match(re, trimmed),
+                .None => false,
+            }
+            if hit {
+                return PolicyPassthrough
+            }
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 13u64 {
+        let check = if ascii {
+            classify_precheck(
+                CLASSIFY_VERBATIM_PREFIX[j],
+                CLASSIFY_VERBATIM_NEED1[j],
+                CLASSIFY_VERBATIM_NEED2[j],
+                low,
+            )
+        } else {
+            true
+        }
+        if check {
+            if st.classify_verbatim[j] is .None {
+                st.classify_verbatim[j] = .Some(cave.jsre.must_compile(CLASSIFY_VERBATIM_PATTERNS[j], "i"))
+            }
+            let hit = match st.classify_verbatim[j] {
+                .Some(re) => cave.jsre.is_match(re, trimmed),
+                .None => false,
+            }
+            if hit {
+                return PolicyVerbatim
+            }
+        }
+        j += 1u64
+    }
+    PolicyCompressible
+}
+
+// classifyCommand picks the output policy for a shell command.
+// port of go/internal/compression/classify.go:classifyCommand
+pub fn classify_command(command: str) -> str needs { State } {
+    State.classify_command(command)
+}

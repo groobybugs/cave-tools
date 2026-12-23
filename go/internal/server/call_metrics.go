@@ -37,6 +37,7 @@ const fallbackCallMetricVersion = "0.7.0"
 const (
 	callMetricRuntimeTS     = "ts"
 	callMetricRuntimeGo     = "go"
+	callMetricRuntimeBlood  = "blood"
 	callMetricRuntimeHook   = "hook"
 	callMetricEventCall     = "call"
 	callMetricEventRegister = "register"
@@ -49,7 +50,8 @@ var (
 		"codex": true, "opencode": true, "cursor": true, "claude": true, "unknown": true,
 	}
 	callMetricRuntimes = map[string]bool{
-		callMetricRuntimeTS: true, callMetricRuntimeGo: true, callMetricRuntimeHook: true,
+		callMetricRuntimeTS: true, callMetricRuntimeGo: true,
+		callMetricRuntimeBlood: true, callMetricRuntimeHook: true,
 	}
 	callMetricEvents = map[string]bool{
 		callMetricEventCall: true, callMetricEventRegister: true,

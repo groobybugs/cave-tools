@@ -1,0 +1,582 @@
+namespace cave.mcp
+
+// Method result builders and handlers: initialize, discover, ping, tools/list, tools/call, Tasks.
+
+pub fn build_tools_array_json(tools: Vec<cave.types.ToolDefinition>) -> std.Option<str> {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte(0x5bu8)
+    for i in 0..tools.len() {
+        if i > 0u64 { out.push_byte(0x2cu8) }
+        if !cave.types.push_tool_definition(mut out, tools[i]) { return .None }
+    }
+    out.push_byte(0x5du8)
+    .Some(std.bytes.to_str(out.view_of()) ?? "[]")
+}
+
+pub fn normalize_bool_cap_node(raw_cap: str, key: str) -> str {
+    if raw_cap == "" { return "{}" }
+    let b = str_bytes_pub(raw_cap)
+    let topt = parse_jtree(b, 1000u64)
+    if topt.is_none() { return "{}" }
+    let t = topt ?? unreachable_tree(b)
+    let root = jtree_root(t)
+    if t.nodes[root].kind != J_OBJ { return "{}" }
+    if key == "resources" {
+        let lc = j_find_key(t, root, "listChanged")
+        let sub = j_find_key(t, root, "subscribe")
+        let lc_t = lc != J_NONE && t.nodes[lc].kind == J_BOOL && j_raw_str(t, lc) == "true"
+        let sub_t = sub != J_NONE && t.nodes[sub].kind == J_BOOL && j_raw_str(t, sub) == "true"
+        if lc_t && sub_t { return "{\"listChanged\":true,\"subscribe\":true}" }
+        if lc_t { return "{\"listChanged\":true}" }
+        if sub_t { return "{\"subscribe\":true}" }
+        return "{}"
+    }
+    let lc = j_find_key(t, root, "listChanged")
+    if lc != J_NONE && t.nodes[lc].kind == J_BOOL && j_raw_str(t, lc) == "true" {
+        return "{\"listChanged\":true}"
+    }
+    "{}"
+}
+
+pub fn build_capabilities_json(cap_json: str, tasks_enabled: bool, strip_extensions: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(0x7bu8)
+    let wrote = false
+
+    // Parse custom capabilities (if provided) for field lookup.
+    let has_custom = cap_json != ""
+    let cb = str_bytes_pub(cap_json)
+    let ct = if has_custom { parse_jtree(cb, 1000u64) ?? unreachable_tree(cb) } else { unreachable_tree(cb) }
+    let croot = if has_custom { jtree_root(ct) } else { J_NONE }
+    let custom_obj = croot != J_NONE && ct.nodes[croot].kind == J_OBJ
+
+    // 1. experimental (map omitempty)
+    if custom_obj {
+        let ex = j_find_key(ct, croot, "experimental")
+        if ex != J_NONE && ct.nodes[ex].kind == J_OBJ && j_obj_len(ct, ex) > 0u64 {
+            out.push_str("\"experimental\":")
+            cave.types.push_value_go(mut out, jnode_to_value(ct, ex), false)
+            wrote = true
+        }
+    }
+
+    // 2. extensions (map omitempty, merged with tasks extension unless stripped)
+    let ext_ob = std.json.object()
+    if custom_obj && !strip_extensions {
+        let exts = j_find_key(ct, croot, "extensions")
+        if exts != J_NONE && ct.nodes[exts].kind == J_OBJ {
+            let cnt = j_obj_len(ct, exts)
+            for i in 0..cnt {
+                let kidx = j_key_at(ct, exts, i)
+                let key = decode_json_string(ct.src.view_of()[ct.nodes[kidx].start..ct.nodes[kidx].end])
+                ext_ob.push(key, jnode_to_value(ct, ct.nodes[kidx].val_node))
+            }
+        }
+    }
+    if !strip_extensions && tasks_enabled {
+        ext_ob.push(TASKS_EXTENSION, std.json.object().finish())
+    }
+    let ext_val = ext_ob.finish()
+    if ext_val.len() > 0u64 {
+        if wrote { out.push_byte(0x2cu8) }
+        wrote = true
+        out.push_str("\"extensions\":")
+        cave.types.push_value_go(mut out, ext_val, false)
+    }
+
+    // 3. completions, 4. logging, 5. prompts, 6. resources, 7. tools
+    if custom_obj {
+        let comp = j_find_key(ct, croot, "completions")
+        if comp != J_NONE && ct.nodes[comp].kind == J_OBJ {
+            if wrote { out.push_byte(0x2cu8) }
+            wrote = true
+            out.push_str("\"completions\":{}")
+        }
+        let lg = j_find_key(ct, croot, "logging")
+        if lg != J_NONE && ct.nodes[lg].kind == J_OBJ {
+            if wrote { out.push_byte(0x2cu8) }
+            wrote = true
+            out.push_str("\"logging\":{}")
+        }
+        let pr = j_find_key(ct, croot, "prompts")
+        if pr != J_NONE && ct.nodes[pr].kind == J_OBJ {
+            if wrote { out.push_byte(0x2cu8) }
+            wrote = true
+            out.push_str("\"prompts\":")
+            out.push_str(normalize_bool_cap_node(j_raw_str(ct, pr), "prompts"))
+        }
+        let rs = j_find_key(ct, croot, "resources")
+        if rs != J_NONE && ct.nodes[rs].kind == J_OBJ {
+            if wrote { out.push_byte(0x2cu8) }
+            wrote = true
+            out.push_str("\"resources\":")
+            out.push_str(normalize_bool_cap_node(j_raw_str(ct, rs), "resources"))
+        }
+        let tl = j_find_key(ct, croot, "tools")
+        if tl != J_NONE && ct.nodes[tl].kind == J_OBJ {
+            if wrote { out.push_byte(0x2cu8) }
+            wrote = true
+            out.push_str("\"tools\":")
+            out.push_str(normalize_bool_cap_node(j_raw_str(ct, tl), "tools"))
+        }
+    } else {
+        if wrote { out.push_byte(0x2cu8) }
+        wrote = true
+        out.push_str("\"tools\":{}")
+    }
+    out.push_byte(0x7du8)
+    std.bytes.to_str(out.view_of()) ?? "{\"tools\":{}}"
+}
+
+pub fn build_initialize_result_json(negotiated: str, server_name: str, version: str, instructions: str, cap_json: str, tasks_enabled: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"capabilities\":")
+    out.push_str(build_capabilities_json(cap_json, tasks_enabled, true))
+    if instructions != "" {
+        out.push_str(",\"instructions\":")
+        cave.types.push_go_json_str(mut out, instructions)
+    }
+    out.push_str(",\"protocolVersion\":")
+    cave.types.push_go_json_str(mut out, negotiated)
+    out.push_str(",\"serverInfo\":{\"name\":")
+    cave.types.push_go_json_str(mut out, server_name)
+    out.push_str(",\"version\":")
+    cave.types.push_go_json_str(mut out, version)
+    out.push_str("}}")
+    std.bytes.to_str(out.view_of()) ?? "{}"
+}
+
+pub fn build_discover_result_json(server_name: str, version: str, instructions: str, cap_json: str, tasks_enabled: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"resultType\":\"complete\",\"_meta\":")
+    push_server_info_meta(mut out, server_name, version)
+    out.push_str(",\"ttlMs\":0,\"cacheScope\":\"public\",\"supportedVersions\":")
+    out.push_str(SUPPORTED_VERSIONS_JSON)
+    out.push_str(",\"capabilities\":")
+    out.push_str(build_capabilities_json(cap_json, tasks_enabled, false))
+    if instructions != "" {
+        out.push_str(",\"instructions\":")
+        cave.types.push_go_json_str(mut out, instructions)
+    }
+    out.push_byte(0x7du8)
+    std.bytes.to_str(out.view_of()) ?? "{}"
+}
+
+pub fn build_tools_list_result_json(tools_array_json: str, is_modern: bool, uses_new: bool, server_name: str, version: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(tools_array_json.len() + 128u64)
+    out.push_byte(0x7bu8)
+    if uses_new {
+        out.push_str("\"_meta\":")
+        push_server_info_meta(mut out, server_name, version)
+        out.push_byte(0x2cu8)
+    }
+    if is_modern {
+        out.push_str("\"resultType\":\"complete\",\"ttlMs\":0,\"cacheScope\":\"public\",")
+    }
+    out.push_str("\"tools\":")
+    out.push_str(tools_array_json)
+    out.push_byte(0x7du8)
+    std.bytes.to_str(out.view_of()) ?? "{\"tools\":[]}"
+}
+
+pub fn wire_id_json(id_kind: u8, id_num: i64, id_str: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(24)
+    push_wire_id(mut out, id_kind, id_num, id_str)
+    std.bytes.to_str(out.view_of()) ?? "null"
+}
+
+pub fn response_ok_json(id_kind: u8, id_num: i64, id_str: str, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + 48u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_wire_id(mut out, id_kind, id_num, id_str)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_byte(0x7du8)
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn response_error_json(id_kind: u8, id_num: i64, id_str: str, code: i64, message: str, data_json: str, method: str) -> str {
+    let msg = normalize_method_error_message(code, method, message)
+    let out = std.bytes.Bytes.with_capacity(message.len() + data_json.len() + 96u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_wire_id(mut out, id_kind, id_num, id_str)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    cave.types.push_go_json_str(mut out, msg)
+    if data_json != "" {
+        out.push_str(",\"data\":")
+        match cave.types.compact_raw_json(data_json, false) {
+            .Some(c) => out.push_str(c),
+            .None => out.push_str("null"),
+        }
+    }
+    out.push_str("}}")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn zod_arguments_message(received: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("[\n  {\n    \"expected\": \"record\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"arguments\"\n    ],\n    \"message\": \"Invalid input: expected record, received ")
+    out.push_str(received)
+    out.push_str("\"\n  }\n]")
+    std.bytes.to_str(out.view_of()) ?? "[]"
+}
+
+// decode arguments shape per index.go decodeCallArgumentsDetailed -> (ok, has_args, error_received)
+pub fn decode_arguments_shape(params_raw: str) -> (bool, bool, str) {
+    if params_raw == "" { return (true, false, "") }
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return (true, false, "") }
+    let t = topt ?? unreachable_tree(pb)
+    let proot = jtree_root(t)
+    if t.nodes[proot].kind != J_OBJ { return (true, false, "") }
+    let aidx = j_find_key(t, proot, "arguments")
+    if aidx == J_NONE { return (true, false, "") }
+    let raw = j_raw_str(t, aidx)
+    let b = str_bytes_pub(raw)
+    let p = 0u64
+    while p < b.len() && is_json_space(b[p]) { p = p + 1u64 }
+    if p >= b.len() { return (true, false, "") }
+    let c = b[p]
+    if c == 0x6eu8 { return (false, true, "null") }
+    if c == 0x5bu8 { return (false, true, "array") }
+    if c == 0x22u8 { return (false, true, "string") }
+    if c == 0x74u8 || c == 0x66u8 { return (false, true, "boolean") }
+    if c == 0x7bu8 { return (true, true, "") }
+    (false, true, "number")
+}
+
+pub fn arguments_value(params_raw: str) -> std.json.Value {
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return std.json.object().finish() }
+    let t = topt ?? unreachable_tree(pb)
+    let proot = jtree_root(t)
+    let aidx = j_find_key(t, proot, "arguments")
+    if aidx == J_NONE { return std.json.object().finish() }
+    let raw = j_raw_str(t, aidx)
+    std.json.Value.parse(raw) ?? std.json.object().finish()
+}
+
+pub fn params_meta_value(params_raw: str) -> std.json.Value {
+    if params_raw == "" { return std.json.Value.Null }
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return std.json.Value.Null }
+    let t = topt ?? unreachable_tree(pb)
+    let proot = jtree_root(t)
+    if t.nodes[proot].kind != J_OBJ { return std.json.Value.Null }
+    let midx = j_find_key(t, proot, "_meta")
+    if midx == J_NONE || t.nodes[midx].kind != J_OBJ { return std.json.Value.Null }
+    jnode_to_value(t, midx)
+}
+
+pub fn initialize_client_name(params_raw: str) -> str {
+    if params_raw == "" { return "" }
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return "" }
+    let t = topt ?? unreachable_tree(pb)
+    let proot = jtree_root(t)
+    if t.nodes[proot].kind != J_OBJ { return "" }
+    let ci = j_find_key(t, proot, "clientInfo")
+    if ci == J_NONE || t.nodes[ci].kind != J_OBJ { return "" }
+    j_string_field(t, ci, "name")
+}
+
+pub fn tool_name_of_params(params_raw: str) -> str {
+    if params_raw == "" { return "" }
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return "" }
+    let t = topt ?? unreachable_tree(pb)
+    let proot = jtree_root(t)
+    j_string_field(t, proot, "name")
+}
+
+pub fn task_id_of_params(params_raw: str) -> str {
+    if params_raw == "" { return "" }
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return "" }
+    let t = topt ?? unreachable_tree(pb)
+    let proot = jtree_root(t)
+    j_string_field(t, proot, "taskId")
+}
+
+pub fn request_protocol_version_of(params_raw: str, fallback: str) -> str {
+    if params_raw == "" { return fallback.clone() }
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return fallback.clone() }
+    let t = topt ?? unreachable_tree(pb)
+    let proot = jtree_root(t)
+    if t.nodes[proot].kind != J_OBJ { return fallback.clone() }
+    let midx = j_find_key(t, proot, "_meta")
+    if midx == J_NONE || t.nodes[midx].kind != J_OBJ { return fallback.clone() }
+    let pv = j_find_key(t, midx, META_KEY_PROTOCOL_VERSION)
+    if pv != J_NONE && t.nodes[pv].kind == J_STR { return j_str_value(t, pv) }
+    fallback.clone()
+}
+
+pub struct CallOutcomeData {
+    pub is_err: bool,
+    pub code: i64,
+    pub message: str,
+    pub data_json: str,
+    pub result: cave.types.ToolResult,
+}
+
+pub fn outcome_err(code: i64, message: str, data_json: str) -> CallOutcomeData {
+    CallOutcomeData { is_err: true, code, message: message.clone(), data_json: data_json.clone(), result: cave.types.ToolResult { content: [] } }
+}
+
+// execute_tool_call_for_request mirrors index.go callToolForRequest. Consumes
+// flag_ref and out_ref handles passed in (released via ctx cleanup).
+pub fn execute_tool_call_for_request(
+    lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
+    params_raw: str,
+    req_key: str,
+    move flag_ref: std.sync.Shared<std.sync.WaitFlag>,
+    move out_ref: std.sync.Sink<cave.runtime.OutputItem>,
+    kill_on_cancel: bool,
+) -> CallOutcomeData needs { cave.runtime.Posix, std.sys.Clock, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, std.sys.Fs, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, std.os.Libc, cave.daemon.DaemonClients } {
+    let ctx = build_call_context(lock, params_raw, req_key, flag_ref, out_ref, kill_on_cancel)
+    let has_pt = ctx.has_progress_token
+    defer close_call_ctx(move ctx)
+    let outcome = run_tool_core_with_ctx(lock, params_raw, ctx)
+    if has_pt {
+        let _ = cave.runtime.close_progress(req_key)
+    }
+    outcome
+}
+
+// execute_tool_call_for_request_with_handler runs a probe handler in-process
+// (bench/probe seams that do not fork). Production workers use ToolDispatch.
+pub fn execute_tool_call_for_request_with_handler(
+    lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
+    params_raw: str,
+    req_key: str,
+    move flag_ref: std.sync.Shared<std.sync.WaitFlag>,
+    move out_ref: std.sync.Sink<cave.runtime.OutputItem>,
+    kill_on_cancel: bool,
+    handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>,
+) -> CallOutcomeData needs { cave.runtime.Posix, std.sys.Clock, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, std.sys.Fs, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
+    let ctx = build_call_context(lock, params_raw, req_key, flag_ref, out_ref, kill_on_cancel)
+    let has_pt = ctx.has_progress_token
+    defer close_call_ctx(move ctx)
+    let outcome = run_tool_core_with_handler(lock, params_raw, ctx, handler)
+    if has_pt {
+        let _ = cave.runtime.close_progress(req_key)
+    }
+    outcome
+}
+
+fn build_call_context(
+    lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
+    params_raw: str,
+    req_key: str,
+    move flag_ref: std.sync.Shared<std.sync.WaitFlag>,
+    move out_ref: std.sync.Sink<cave.runtime.OutputItem>,
+    kill_on_cancel: bool,
+) -> CallContext needs { cave.runtime.Posix, std.sys.Clock, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState } {
+    let pt_pair = progress_token_from_params(params_raw)
+    let has_pt = pt_pair.0
+    if has_pt {
+        let prog_sink = std.sync.Sink.share(out_ref)
+        let _ = cave.runtime.open_progress(req_key.clone(), pt_pair.1.clone(), move prog_sink)
+    }
+    let progress_key = if has_pt { req_key.clone() } else { "" }
+    let rctx = cave.runtime.with_progress_key(cave.runtime.local_context(session_id_from_params(params_raw)), progress_key)
+    rctx.cancel_key = req_key.clone()
+    rctx.kill_on_cancel = kill_on_cancel
+    CallContext {
+        runtime: rctx,
+        tool_name: tool_name_of_params(params_raw),
+        session_id: session_id_from_params(params_raw),
+        meta: params_meta_value(params_raw),
+        has_args: decode_arguments_shape(params_raw).1,
+        protocol_version: request_protocol_version_of(params_raw, Shared.with_mutex(lock) { s => s.init_protocol_version.clone() }),
+        request_id_json: "",
+        has_progress_token: pt_pair.0,
+        progress_token_json: pt_pair.1,
+        flag: flag_ref,
+        out: out_ref,
+    }
+}
+
+pub fn run_tool_core_with_ctx(
+    lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
+    params_raw: str,
+    ctx: CallContext,
+) -> CallOutcomeData needs { cave.runtime.Posix, std.sys.Clock, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Env, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, ToolDispatch, std.os.Libc, cave.daemon.DaemonClients } {
+    let (shape_ok, has_args, received) = decode_arguments_shape(params_raw)
+    if !shape_ok {
+        return outcome_err(-32603i64, zod_arguments_message(received), "")
+    }
+    let name = tool_name_of_params(params_raw)
+    let args_val = if has_args { arguments_value(params_raw) } else { std.json.Value.Null }
+    let (production, version) = Shared.with_mutex(lock) { s => (s.real_dispatch, s.version.clone()) }
+    if production {
+        let attempt = cave.server.try_daemon_first(cave.server.DAEMON_OP_CALL, params_raw.clone(), args_val.clone(), ctx.runtime.clone(), version)
+        if attempt.sent {
+            if attempt.failed {
+                return outcome_err(attempt.error_code, attempt.error_message, "")
+            }
+            return CallOutcomeData { is_err: false, code: 0i64, message: "", data_json: "", result: attempt.result }
+        }
+    }
+    let exists = Shared.with_mutex(lock) { s => s.tool_names.contains(name) }
+    if !exists && !production {
+        return outcome_err(-32603i64, "Unknown tool: $name", "")
+    }
+    let res: std.Result<cave.types.ToolResult, ToolError> = ToolDispatch.call(ctx, name, has_args, args_val)
+    match res {
+        .Ok(r) => CallOutcomeData { is_err: false, code: 0i64, message: "", data_json: "", result: r },
+        .Err(e) => CallOutcomeData { is_err: true, code: e.code, message: e.message, data_json: e.data_json, result: cave.types.ToolResult { content: [] } },
+    }
+}
+
+fn run_tool_core_with_handler(
+    lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
+    params_raw: str,
+    ctx: CallContext,
+    handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>,
+) -> CallOutcomeData needs { cave.runtime.Posix, std.sys.Clock, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Env, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
+    let (shape_ok, has_args, received) = decode_arguments_shape(params_raw)
+    if !shape_ok {
+        return outcome_err(-32603i64, zod_arguments_message(received), "")
+    }
+    let name = tool_name_of_params(params_raw)
+    let exists = Shared.with_mutex(lock) { s => s.tool_names.contains(name) }
+    if !exists {
+        return outcome_err(-32603i64, "Unknown tool: $name", "")
+    }
+    let args_val = if has_args { arguments_value(params_raw) } else { std.json.Value.Null }
+    let res: std.Result<cave.types.ToolResult, ToolError> = handler(ctx, args_val)
+    match res {
+        .Ok(r) => CallOutcomeData { is_err: false, code: 0i64, message: "", data_json: "", result: r },
+        .Err(e) => CallOutcomeData { is_err: true, code: e.code, message: e.message, data_json: e.data_json, result: cave.types.ToolResult { content: [] } },
+    }
+}
+
+pub fn direct_tool_outcome_result_json(outcome: CallOutcomeData, is_modern_meta: bool, uses_new: bool, server_name: str, version: str) -> str {
+    if outcome.is_err { return "" }
+    let rt = if is_modern_meta { "complete" } else { "" }
+    let merged = cave.types.merge_server_info_meta(outcome.result.meta, server_name, version, uses_new)
+    cave.types.encode_mcp_call_result(outcome.result, rt, merged)
+}
+
+pub fn direct_tool_outcome_response(id_kind: u8, id_num: i64, id_str: str, outcome: CallOutcomeData, is_modern_meta: bool, uses_new: bool, server_name: str, version: str) -> str {
+    if outcome.is_err {
+        return response_error_json(id_kind, id_num, id_str, outcome.code, outcome.message, outcome.data_json, "tools/call")
+    }
+    // Go's jsonrpc2 write drops a response whose result fails encoding/json
+    // (non-finite float64 in tool _meta); return empty so the caller skips it.
+    if cave.types.nonfinite_go_json_error(outcome.result.meta) != "" {
+        return ""
+    }
+    response_ok_json(id_kind, id_num, id_str, direct_tool_outcome_result_json(outcome, is_modern_meta, uses_new, server_name, version))
+}
+
+pub fn empty_task_wire() -> TaskWire {
+    TaskWire {
+        task_id: "", status: TASK_WORKING, created_at: "", last_updated_at: "",
+        job_id: "", has_ttl: false, ttl_ms: 0i64, poll_interval_ms: 0i64,
+        result_json: "", has_error: false, err_code: -32603i64, err_message: "",
+    }
+}
+
+pub fn unknown_task_resp(id_kind: u8, id_num: i64, id_str: str, task_id: str) -> str {
+    response_error_json(id_kind, id_num, id_str, -32602i64, "Unknown task: $task_id", "", "")
+}
+
+// job_task_snapshot_only resolves job-backed capability tasks (jobTaskSnapshot in job_tasks.go).
+pub fn job_task_snapshot_only(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, task_id: str, session_id: str, jobs_dir: str) -> (bool, TaskWire, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, JobTaskHost } {
+    let (job_ok, job_id, key_err) = job_id_from_task_id_fs(jobs_dir, task_id, session_id)
+    if key_err != "" { return (false, empty_task_wire(), key_err) }
+    if !job_ok { return (false, empty_task_wire(), "") }
+    let job_opt = try { JobTaskHost.get_job(job_id)? } catch {
+        e => return (false, empty_task_wire(), e.message.clone()),
+    }
+    let job = match job_opt {
+        .Some(j) => j,
+        .None => return (false, empty_task_wire(), ""),
+    }
+    if job.session_id != session_id { return (false, empty_task_wire(), "") }
+    let status_json = if job.state == "exited" {
+        match (try { JobTaskHost.job_status_result(job)? } catch { e => return (false, empty_task_wire(), e.message.clone()) }) {
+            r => encode_stored_tool_result(r),
+        }
+    } else {
+        ""
+    }
+    let now2 = core_now_ns(lock)
+    let w = job_record_task_wire_pure(task_id, job, now2, status_json)
+    (true, w, "")
+}
+
+pub fn snapshot_task_for(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, task_id: str, session_id: str, jobs_dir: str) -> (bool, TaskWire, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, JobTaskHost } {
+    let now_ns = core_now_ns(lock)
+    match snapshot_mem_task_for(lock, task_id, session_id, now_ns) {
+        .Some(w) => return (true, w, ""),
+        .None => (),
+    }
+    job_task_snapshot_only(lock, task_id, session_id, jobs_dir)
+}
+
+pub fn tasks_method_response(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, method: str, params_raw: str, id_kind: u8, id_num: i64, id_str: str, uses_new: bool, jobs_dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, JobTaskHost, cave.runtime.CancelState } {
+    let server_name = Shared.with_mutex(lock) { s => s.server_name.clone() }
+    let version = Shared.with_mutex(lock) { s => s.version.clone() }
+    let task_id = task_id_of_params(params_raw)
+    let session_id = session_id_from_params(params_raw)
+
+    if method == "tasks/get" || method == "tasks/update" {
+        let (ok, w, herr) = snapshot_task_for(lock, task_id, session_id, jobs_dir)
+        if herr != "" { return response_error_json(id_kind, id_num, id_str, -32603i64, herr, "", method) }
+        if !ok { return unknown_task_resp(id_kind, id_num, id_str, task_id) }
+        if method == "tasks/get" {
+            return response_ok_json(id_kind, id_num, id_str, encode_task_result(w, "complete", uses_new, server_name, version))
+        }
+        return response_ok_json(id_kind, id_num, id_str, encode_ack_result(uses_new, server_name, version))
+    }
+
+    // tasks/cancel
+    let now_ns = core_now_ns(lock)
+    let (mem_found, _) = cancel_mem_task(lock, task_id, session_id, now_ns)
+    if mem_found {
+        return response_ok_json(id_kind, id_num, id_str, encode_ack_result(uses_new, server_name, version))
+    }
+    let (job_ok, job_id, key_err) = job_id_from_task_id_fs(jobs_dir, task_id, session_id)
+    if key_err != "" { return response_error_json(id_kind, id_num, id_str, -32603i64, key_err, "", method) }
+    if !job_ok { return unknown_task_resp(id_kind, id_num, id_str, task_id) }
+    let job_opt = try { JobTaskHost.get_job(job_id)? } catch {
+        e => return response_error_json(id_kind, id_num, id_str, -32603i64, e.message, "", method),
+    }
+    let job = match job_opt {
+        .Some(j) => j,
+        .None => return unknown_task_resp(id_kind, id_num, id_str, task_id),
+    }
+    if job.session_id != session_id { return unknown_task_resp(id_kind, id_num, id_str, task_id) }
+    if job.state == "running" {
+        let stopped = try { JobTaskHost.stop_job(job_id)? } catch {
+            e => return response_error_json(id_kind, id_num, id_str, -32603i64, e.message, "", method),
+        }
+        if !stopped { return unknown_task_resp(id_kind, id_num, id_str, task_id) }
+    }
+    response_ok_json(id_kind, id_num, id_str, encode_ack_result(uses_new, server_name, version))
+}
+
+// bash_start_task_response mirrors callBashStartAsTask after running the start tool once.
+pub fn bash_start_task_response(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, outcome: CallOutcomeData, session_id: str, is_modern_meta: bool, uses_new: bool, id_kind: u8, id_num: i64, id_str: str, jobs_dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, JobTaskHost } {
+    let server_name = Shared.with_mutex(lock) { s => s.server_name.clone() }
+    let version = Shared.with_mutex(lock) { s => s.version.clone() }
+    let bt = cave.server.call_bash_start_as_task(lock, outcome, session_id, jobs_dir)
+    match bt.direct {
+        .Some(direct) => return direct_tool_outcome_response(id_kind, id_num, id_str, direct, is_modern_meta, uses_new, server_name, version),
+        .None => (),
+    }
+    response_ok_json(id_kind, id_num, id_str, encode_task_result(bt.wire, "task", uses_new, server_name, version))
+}

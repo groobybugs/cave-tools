@@ -1,0 +1,166 @@
+namespace cave.compression
+
+// Port of go/internal/compression/utils.go budget table and budgeting entry
+// points.
+
+// SavePendingStats writes every pending statistics bucket snapshot and
+// pending read-registry entry to storage. It is cheap when nothing is pending,
+// safe from parallel tasks, and never holds the StatsState mutex during disk
+// work. The server, daemon and CLI call it after each tool call, matching Go's
+// background persistStats write after every statistics change. Storage
+// failures are ignored, matching Go's `_ = storage.UpsertSessionStats(...)`.
+pub fn save_pending_stats() needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    while !StatsState.try_begin_save() {
+        std.time.sleep(std.time.millis(1))
+    }
+    defer StatsState.end_save()
+    let (snapshots, read_paths, local_version) = StatsState.take_pending_with_local()
+    if snapshots.len() == 0u64 && read_paths.len() == 0u64 {
+        return
+    }
+    let ok = st_persist_batch(snapshots, read_paths)
+    if ok {
+        match local_version {
+            .Some(version) => StatsState.mark_local_persisted(version),
+            .None => (),
+        }
+    }
+}
+
+// st_persist_batch writes every pending snapshot and read-registry entry
+// through one database connection, matching Go's cached openDB() per command.
+priv fn st_persist_batch(
+    snapshots: Vec<cave.storage.PersistedStats>,
+    read_paths: Vec<(str, str)>,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try {
+        cave.storage.open_db()?
+    }
+    let db = match opened {
+        .Ok(opened_db) => opened_db,
+        .Err(_) => return false,
+    }
+    defer bsqlite.Database.close(move db)
+    let ok = true
+    let i: u64 = 0u64
+    while i < snapshots.len() {
+        let timer = std.time.Timer.start()
+        loop {
+            let attempt: Result<bool, bsqlite.Error> = try {
+                let _ = db.transaction(|mut tx: bsqlite.Database| -> bool {
+                    cave.storage.upsert_session_with_db(mut tx, snapshots[i], .None)?
+                    true
+                })?
+                true
+            }
+            match attempt {
+                .Ok(_) => break,
+                .Err(e) => {
+                    if e == bsqlite.Error.Busy && timer.elapsed_ns() < 5000000000u64 {
+                        std.time.sleep(std.time.nanos(200000u64))
+                        continue
+                    }
+                    ok = false
+                    break
+                },
+            }
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < read_paths.len() {
+        let at_ms = std.time.wall_ns() / 1000000
+        let registered: Result<bool, bsqlite.Error> = try {
+            cave.storage.register_read_path_at(mut db, read_paths[j].0, .Some(read_paths[j].1.clone()), at_ms)?
+            true
+        }
+        match registered {
+            .Ok(_) => (),
+            .Err(_) => ok = false,
+        }
+        j += 1u64
+    }
+    ok
+}
+
+priv fn st_count_lines(text: str) -> i64 {
+    let n: i64 = 1
+    for i in 0..text.len() {
+        if text.byte(i) == 10u8 {
+            n += 1
+        }
+    }
+    n
+}
+
+// GetBudget returns one tool's budget or the 100/50/50 default.
+pub fn get_budget(tool_name: str) -> cave.storage.BudgetConfig needs { StatsState } {
+    StatsState.get_budget(tool_name)
+}
+
+// SetBudget replaces one tool's budget. max_chars is stored only when TS treats
+// it as truthy (0/NaN disable it, +/-Infinity and negatives are kept).
+pub fn set_budget(
+    ctx: cave.runtime.CallContext,
+    tool_name: str,
+    max_lines: f64,
+    head_lines: f64,
+    tail_lines: f64,
+    max_chars: Option<f64>,
+) needs { StatsState } {
+    StatsState.set_budget(ctx, tool_name, max_lines, head_lines, tail_lines, max_chars)
+}
+
+// GetAllBudgets returns a copy of the budget table.
+pub fn get_all_budgets() -> Map<str, cave.storage.BudgetConfig> needs { StatsState } {
+    StatsState.get_all_budgets()
+}
+
+// GetAllBudgetEntries returns budgets in JS Object.entries order: integer keys
+// ascending first, then string keys in insertion order.
+pub fn get_all_budget_entries() -> Vec<BudgetEntry> needs { StatsState } {
+    StatsState.get_all_budget_entries()
+}
+
+// FitsBudget reports whether text already fits a tool's budget.
+pub fn fits_budget(text: str, tool_name: str, max_bytes: i64 = BUDGET_FAST_PATH_MAX_BYTES) -> bool needs { StatsState } {
+    if text.len().to_i64() > max_bytes {
+        return false
+    }
+    let budget = get_budget(tool_name)
+    if budget.max_chars is .Some(limit) {
+        if st_js_number_truthy(limit) && cave.runtime.utf16_length(text).to_f64() > limit {
+            return false
+        }
+    }
+    st_count_lines(text).to_f64() <= budget.max_lines
+}
+
+// BudgetedText applies ANSI stripping, blank-line collapse, line truncation,
+// the global cap and the optional char cap.
+pub fn budgeted_text(text: str, tool_name: str) -> str needs { StatsState, StatsRegex } {
+    if fits_budget(text, tool_name) {
+        return text.clone()
+    }
+    let budget = get_budget(tool_name)
+    let stripped = strip_ansi(text)
+    let collapsed = collapse_blank_lines(stripped)
+    let truncated = truncate_lines(collapsed, budget.max_lines, budget.head_lines, budget.tail_lines)
+    let capped = truncate_long_output(truncated)
+    if budget.max_chars is .Some(limit) {
+        if st_js_number_truthy(limit) {
+            return truncate_chars(capped, limit, budget.head_lines, budget.tail_lines)
+        }
+    }
+    capped
+}
+
+// ApplyBudget budgets text and records the tool's savings.
+pub fn apply_budget(ctx: cave.runtime.CallContext, text: str, tool_name: str) -> str
+    needs { StatsState, StatsRegex } {
+    let raw_length = cave.runtime.utf16_length(text)
+    let result = budgeted_text(text, tool_name)
+    let result_length = cave.runtime.utf16_length(result)
+    StatsState.record_budget_savings(ctx, tool_name, raw_length, result_length)
+    result
+}

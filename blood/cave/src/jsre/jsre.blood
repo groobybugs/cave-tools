@@ -1,0 +1,818 @@
+namespace cave.jsre
+
+pub struct Error {
+    pub message: str,
+}
+
+pub const JS_WHITESPACE_CLASS: str = r#"\t\n\v\f\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}"#
+pub const JS_NON_WHITESPACE_CLASS: str = r#"\x{0}-\x{8}\x{e}-\x{1f}\x{21}-\x{9f}\x{a1}-\x{167f}\x{1681}-\x{1fff}\x{200b}-\x{2027}\x{202a}-\x{202e}\x{2030}-\x{205e}\x{2060}-\x{2fff}\x{3001}-\x{fefe}\x{ff00}-\x{10ffff}"#
+pub const JS_LINE_TERMINATORS: str = r#"\n\r\x{2028}\x{2029}"#
+pub const JS_ANY_CLASS: str = r#"[\x{0}-\x{10ffff}]"#
+pub const JS_NEVER_CLASS: str = r#"[^\x{0}-\x{10ffff}]"#
+
+fn js_err(msg: str) -> Error {
+    Error { message: msg.clone() }
+}
+
+fn go_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    out.push_byte('"')
+    let sb: [u8] = s
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        let (r, w) = decode_scalar_at(s, i)
+        if r == 34 || r == 92 {
+            out.push_byte(92u8)
+            out.push_byte(r.to_u8())
+        } else if in_u32_ranges(PRINT_RANGES, r) {
+            out.push_bytes(sb[i..i + w])
+        } else {
+            match r {
+                7 => out.push_str("\\a"),
+                8 => out.push_str("\\b"),
+                12 => out.push_str("\\f"),
+                10 => out.push_str("\\n"),
+                13 => out.push_str("\\r"),
+                9 => out.push_str("\\t"),
+                11 => out.push_str("\\v"),
+                _ => {
+                    if r < 0x20 || r == 0x7F {
+                        out.push_str("\\x")
+                        push_hex_digits_u32(mut out, r, 2, true)
+                    } else if r < 0x10000 {
+                        out.push_str("\\u")
+                        push_hex_digits_u32(mut out, r, 4, true)
+                    } else {
+                        out.push_str("\\U")
+                        push_hex_digits_u32(mut out, r, 8, true)
+                    }
+                },
+            }
+        }
+        i += w
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+fn starts_with_at(s: str, at: u64, prefix: str) -> bool {
+    let n: u64 = s.len()
+    let pn: u64 = prefix.len()
+    if at > n || pn > n - at { return false }
+    let i: u64 = 0
+    while i < pn {
+        if s.byte(at + i) != prefix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+fn is_digit_b(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn is_alpha_b(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn is_hex_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        if !is_digit_b(c) && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') { return false }
+        i += 1
+    }
+    true
+}
+
+fn fixed_hex(src: str, start: u64, count: u64) -> str fails { Error } {
+    if start + count > src.len() {
+        fail js_err("jsre: truncated escape: ${go_quote(src)}")
+    }
+    let sb: [u8] = src
+    let hb: [u8] = sb[start..start + count]
+    let k: u64 = 0
+    while k < hb.len() {
+        let c: u8 = hb[k]
+        if !is_digit_b(c) && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+            fail js_err("jsre: bad hex escape: ${go_quote(src)}")
+        }
+        k += 1
+    }
+    std.text.from_utf8_lossy(hb)
+}
+
+fn flag_prefix(flags: str, js_source: str) -> (str, bool) fails { Error } {
+    let prefix = ""
+    let unicode_mode: bool = false
+    let n: u64 = flags.len()
+    let i: u64 = 0
+    while i < n {
+        let (r, w) = decode_scalar_at(flags, i)
+        if r == 'g' {
+            // Global is expressed by find-all/replace-all helpers.
+        } else if r == 'i' || r == 'm' || r == 's' {
+            prefix.push("(?")
+            std.text.push_scalar(mut prefix, r)
+            prefix.push(")")
+        } else if r == 'u' {
+            unicode_mode = true
+        } else {
+            let fl: str = flags[i..i + w].clone()
+            fail js_err("jsre: unsupported flag ${go_quote(fl)} in ${go_quote(js_source)}")
+        }
+        i += w
+    }
+    (prefix, unicode_mode)
+}
+
+// translate_escape ports jsre.translateEscape; epos points just after '\'.
+// Returns the next index to scan (one past the escape's last byte).
+priv fn translate_escape(mut out: std.bytes.Bytes, js_source: str, epos: u64, in_class: bool, unicode_mode: bool) -> u64 fails { Error } {
+    let c: u8 = js_source.byte(epos)
+    if c == 's' || c == 'S' {
+        let set = if c == 's' { JS_WHITESPACE_CLASS } else { JS_NON_WHITESPACE_CLASS }
+        if in_class {
+            out.push_str(set)
+        } else {
+            out.push_byte('[')
+            out.push_str(set)
+            out.push_byte(']')
+        }
+        return epos + 1
+    }
+    if c == 'b' {
+        if in_class {
+            out.push_str(r#"\x{8}"#)
+        } else {
+            out.push_str(r#"\b"#)
+        }
+        return epos + 1
+    }
+    if c == 'B' {
+        if in_class {
+            fail js_err("jsre: \\B inside a character class: ${go_quote(js_source)}")
+        }
+        out.push_str(r#"\B"#)
+        return epos + 1
+    }
+    if c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 'n' || c == 'r' || c == 't' || c == 'f' || c == 'v' {
+        out.push_byte(92u8)
+        out.push_byte(c)
+        return epos + 1
+    }
+    if c == '0' {
+        if epos + 1 < js_source.len() && is_digit_b(js_source.byte(epos + 1)) {
+            fail js_err("jsre: octal escapes are not supported: ${go_quote(js_source)}")
+        }
+        out.push_str(r#"\x{0}"#)
+        return epos + 1
+    }
+    if c >= '1' && c <= '9' {
+        fail js_err("jsre: backreferences are not supported: ${go_quote(js_source)}")
+    }
+    if c == 'k' {
+        fail js_err("jsre: named backreferences are not supported: ${go_quote(js_source)}")
+    }
+    if c == 'u' {
+        if epos + 2 < js_source.len() && js_source.byte(epos + 1) == '{' {
+            if !unicode_mode {
+                fail js_err("jsre: \\u{...} needs the u flag: ${go_quote(js_source)}")
+            }
+            let search_from: u64 = epos + 2
+            let end_rel: i64 = -1
+            let p: u64 = search_from
+            while p < js_source.len() {
+                if js_source.byte(p) == '}' {
+                    end_rel = p.to_i64() - search_from.to_i64()
+                    break
+                }
+                p += 1
+            }
+            if end_rel < 0 {
+                fail js_err("jsre: unterminated \\u{...}: ${go_quote(js_source)}")
+            }
+            let end_pos: u64 = search_from + end_rel.to_u64()
+            let hex: str = js_source[search_from..end_pos].clone()
+            if !is_hex_str(hex) {
+                fail js_err("jsre: bad \\u{...}: ${go_quote(js_source)}")
+            }
+            out.push_str("\\x{")
+            out.push_str(hex)
+            out.push_byte('}')
+            return end_pos + 1
+        }
+        let hex = fixed_hex(js_source, epos + 1, 4)?
+        out.push_str("\\x{")
+        out.push_str(hex)
+        out.push_byte('}')
+        return epos + 5
+    }
+    if c == 'x' {
+        let hex = fixed_hex(js_source, epos + 1, 2)?
+        out.push_str("\\x{")
+        out.push_str(hex)
+        out.push_byte('}')
+        return epos + 3
+    }
+    if c == 'c' {
+        if epos + 1 >= js_source.len() || !is_alpha_b(js_source.byte(epos + 1)) {
+            fail js_err("jsre: bad control escape: ${go_quote(js_source)}")
+        }
+        out.push_str("\\x{")
+        push_hex_digits_u32(mut out, (js_source.byte(epos + 1) % 32u8).to_u32(), 8, false)
+        out.push_byte('}')
+        return epos + 2
+    }
+    if c == '/' {
+        out.push_byte('/')
+        return epos + 1
+    }
+    if is_digit_b(c) || is_alpha_b(c) {
+        let ch: str = js_source[epos..epos + 1].clone()
+        fail js_err("jsre: unsupported escape \\${ch}: ${go_quote(js_source)}")
+    }
+    out.push_byte(92u8)
+    out.push_byte(c)
+    epos + 1
+}
+
+// translate rewrites a JavaScript regex source into an equivalent RE2 pattern,
+// byte-for-byte identical to go/internal/jsre.Translate.
+pub fn translate(js_source: str, flags: str) -> str fails { Error } {
+    let (prefix, unicode_mode) = flag_prefix(flags, js_source)?
+    let out = std.bytes.Bytes.with_capacity(js_source.len() + 64)
+    out.push_str(prefix)
+    let in_class: bool = false
+    let dot_all: bool = flags.contains("s")
+    let n: u64 = js_source.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = js_source.byte(i)
+        if c == 92u8 {
+            if i + 1 >= n {
+                fail js_err("jsre: trailing backslash in ${go_quote(js_source)}")
+            }
+            i = translate_escape(mut out, js_source, i + 1, in_class, unicode_mode)?
+            continue
+        }
+        if in_class {
+            if c == ']' {
+                in_class = false
+                out.push_byte(']')
+            } else {
+                out.push_byte(c)
+            }
+            i += 1
+            continue
+        }
+        if c == '[' {
+            if starts_with_at(js_source, i, "[]") {
+                out.push_str(JS_NEVER_CLASS)
+                i += 2
+            } else if starts_with_at(js_source, i, "[^]") {
+                out.push_str(JS_ANY_CLASS)
+                i += 3
+            } else {
+                in_class = true
+                out.push_byte('[')
+                i += 1
+            }
+            continue
+        }
+        if c == '.' {
+            if dot_all {
+                out.push_str("(?s:.)")
+            } else {
+                out.push_str(r#"[^\n\r\x{2028}\x{2029}]"#)
+            }
+            i += 1
+            continue
+        }
+        if c == '(' {
+            let rest: str = js_source[i..n].clone()
+            if starts_with_at(js_source, i, "(?<=") || starts_with_at(js_source, i, "(?<!") {
+                fail js_err("jsre: lookbehind is not supported: ${go_quote(rest)}")
+            }
+            if starts_with_at(js_source, i, "(?=") || starts_with_at(js_source, i, "(?!") {
+                fail js_err("jsre: lookahead is not supported: ${go_quote(rest)}")
+            }
+            if starts_with_at(js_source, i, "(?<") {
+                fail js_err("jsre: named groups are not supported: ${go_quote(rest)}")
+            }
+            out.push_byte('(')
+            i += 1
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    if in_class {
+        fail js_err("jsre: unterminated character class in ${go_quote(js_source)}")
+    }
+    out.to_str() ?? ""
+}
+
+// Regexp wraps a compiled JavaScript pattern using Blood regex's linear-time,
+// leftmost-first ordered PikeVM engine (Dialect.Default parsed in Unicode mode
+// with Runtime budgets, translated from Go's jsre RE2 output).
+pub struct Regexp {
+    pike: regex.Pike,
+    num_subexp: u64,
+    names: Vec<str>,
+    translated: str,
+}
+
+fn compile_inner_err(js_source: str, why: str) -> Error {
+    Error { message: "jsre: ${go_quote(js_source)}: ${why}" }
+}
+
+// compile translates js_source and flags and compiles the pattern.
+// Supported flags are g (no-op), i, m, s and u; others are rejected.
+pub fn compile(js_source: str, flags: str) -> Regexp fails { Error } {
+    let translated = translate(js_source, flags)?
+    let norm = normalize_re2_for_blood(translated)?
+    let parsed = try {
+        regex.parse_runtime(norm.pattern)?
+    } catch {
+        regex.Refused { why } => fail compile_inner_err(js_source, why),
+    }
+    let p = try {
+        regex.pike_from_parsed(parsed)?
+    } catch {
+        regex.Refused { why } => fail compile_inner_err(js_source, why),
+    }
+    Regexp {
+        pike: p,
+        num_subexp: norm.num_subexp,
+        names: move norm.names,
+        translated: move translated,
+    }
+}
+
+fn must_compile_trap() -> Regexp {
+    assert false
+}
+
+// must_compile is compile for pattern tables that must not fail at startup;
+// it traps (like Go's panic) when compile fails.
+pub fn must_compile(js_source: str, flags: str) -> Regexp {
+    try {
+        compile(js_source, flags)?
+    } catch {
+        Error { .. } => must_compile_trap(),
+    }
+}
+
+fn rune_byte_width(d: [u8], pos: u64) -> u64 {
+    if pos >= d.len() { return 0 }
+    let b0: u8 = d[pos]
+    if b0 < 0x80 { return 1 }
+    if b0 < 0xE0 { return 2 }
+    if b0 < 0xF0 { return 3 }
+    4
+}
+
+fn pair_vec(lo: u64, hi: u64) -> Vec<i64> {
+    let v: Vec<i64> = Vec.new<i64>()
+    v.push(lo.to_i64())
+    v.push(hi.to_i64())
+    v
+}
+
+fn capture_indices(cap: regex.Captures, num_subexp: u64) -> Vec<i64> {
+    let v: Vec<i64> = Vec.new<i64>()
+    for g in 0..=num_subexp {
+        match cap.group(g) {
+            .Some((lo, hi)) => {
+                v.push(lo.to_i64())
+                v.push(hi.to_i64())
+            },
+            .None => {
+                v.push(-1)
+                v.push(-1)
+            },
+        }
+    }
+    v
+}
+
+pub fn Regexp.num_subexp(re: Regexp) -> u64 { re.num_subexp }
+
+pub fn num_subexp(re: Regexp) -> u64 { re.num_subexp }
+
+pub fn Regexp.string(re: Regexp) -> str { re.translated.clone() }
+
+pub fn string(re: Regexp) -> str { re.translated.clone() }
+
+pub fn Regexp.is_match(re: Regexp, s: str) -> bool {
+    let w = re.pike.work()
+    let d: [u8] = s
+    regex.captures_bytes(re.pike, mut w, d, 0) is .Some
+}
+
+pub fn is_match(re: Regexp, s: str) -> bool { re.is_match(s) }
+
+pub fn Regexp.match_string(re: Regexp, s: str) -> bool { re.is_match(s) }
+
+pub fn match_string(re: Regexp, s: str) -> bool { re.is_match(s) }
+
+pub fn Regexp.find_index(re: Regexp, s: str) -> Option<Vec<i64>> {
+    let w = re.pike.work()
+    let d: [u8] = s
+    match regex.captures_bytes(re.pike, mut w, d, 0) {
+        .Some(cap) => {
+            match cap.group(0) {
+                .Some((lo, hi)) => .Some(pair_vec(lo, hi)),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn find_index(re: Regexp, s: str) -> Option<Vec<i64>> { re.find_index(s) }
+
+pub fn Regexp.find_submatch_index(re: Regexp, s: str) -> Option<Vec<i64>> {
+    let w = re.pike.work()
+    let d: [u8] = s
+    match regex.captures_bytes(re.pike, mut w, d, 0) {
+        .Some(cap) => .Some(capture_indices(cap, re.num_subexp)),
+        .None => .None,
+    }
+}
+
+pub fn find_submatch_index(re: Regexp, s: str) -> Option<Vec<i64>> { re.find_submatch_index(s) }
+
+fn find_all_indices_common(re: Regexp, s: str, n: i64, with_sub: bool) -> Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = Vec.new<Vec<i64>>()
+    let limit: i64 = if n < 0 { s.len().to_i64() + 1 } else { n }
+    if limit <= 0 { return out }
+    let end_pos: i64 = s.len().to_i64()
+    let d: [u8] = s
+    let w = re.pike.work()
+    let pos: i64 = 0
+    let prev_end: i64 = -1
+    let i: i64 = 0
+    while i < limit && pos <= end_pos {
+        let cap_o = regex.captures_bytes(re.pike, mut w, d, pos.to_u64())
+        let .Some(cap) = cap_o else { break }
+        let (m0u, m1u) = cap.group(0) ?? (0, 0)
+        let m0: i64 = m0u.to_i64()
+        let m1: i64 = m1u.to_i64()
+        let accept: bool = true
+        if m1 == pos {
+            if m0 == prev_end { accept = false }
+            let width: u64 = rune_byte_width(d, pos.to_u64())
+            if width > 0 {
+                pos += width.to_i64()
+            } else {
+                pos = end_pos + 1
+            }
+        } else {
+            pos = m1
+        }
+        prev_end = m1
+        if accept {
+            if with_sub {
+                out.push(capture_indices(cap, re.num_subexp))
+            } else {
+                out.push(pair_vec(m0u, m1u))
+            }
+            i += 1
+        }
+        continue
+    }
+    out
+}
+
+pub fn Regexp.find_all_index(re: Regexp, s: str, n: i64 = -1) -> Vec<Vec<i64>> {
+    find_all_indices_common(re, s, n, false)
+}
+
+pub fn find_all_index(re: Regexp, s: str, n: i64 = -1) -> Vec<Vec<i64>> {
+    re.find_all_index(s, n)
+}
+
+pub fn Regexp.find_all_submatch_index(re: Regexp, s: str, n: i64 = -1) -> Vec<Vec<i64>> {
+    find_all_indices_common(re, s, n, true)
+}
+
+pub fn find_all_submatch_index(re: Regexp, s: str, n: i64 = -1) -> Vec<Vec<i64>> {
+    re.find_all_submatch_index(s, n)
+}
+
+// Go string-returning convenience methods used by callers in go/internal.
+
+pub fn Regexp.find_string(re: Regexp, s: str) -> str {
+    match re.find_index(s) {
+        .Some(ix) => s[ix[0].to_u64()..ix[1].to_u64()].clone(),
+        .None => "",
+    }
+}
+
+pub fn find_string(re: Regexp, s: str) -> str { re.find_string(s) }
+
+pub fn Regexp.find_all_string(re: Regexp, s: str, n: i64 = -1) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let rows = find_all_indices_common(re, s, n, false)
+    for row in rows {
+        out.push(s[row[0].to_u64()..row[1].to_u64()].clone())
+    }
+    out
+}
+
+pub fn find_all_string(re: Regexp, s: str, n: i64 = -1) -> Vec<str> { re.find_all_string(s, n) }
+
+pub fn Regexp.find_string_submatch(re: Regexp, s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let ix = match re.find_submatch_index(s) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    for g in 0..=re.num_subexp {
+        let lo: i64 = ix[g * 2]
+        if lo >= 0 {
+            let hi: i64 = ix[g * 2 + 1]
+            out.push(s[lo.to_u64()..hi.to_u64()].clone())
+        } else {
+            out.push("")
+        }
+    }
+    out
+}
+
+pub fn find_string_submatch(re: Regexp, s: str) -> Vec<str> { re.find_string_submatch(s) }
+
+pub fn Regexp.find_all_string_submatch(re: Regexp, s: str, n: i64 = -1) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let rows = find_all_indices_common(re, s, n, true)
+    for row in rows {
+        let parts: Vec<str> = Vec.new<str>()
+        for g in 0..=re.num_subexp {
+            let lo: i64 = row[g * 2]
+            if lo >= 0 {
+                let hi: i64 = row[g * 2 + 1]
+                parts.push(s[lo.to_u64()..hi.to_u64()].clone())
+            } else {
+                parts.push("")
+            }
+        }
+        out.push(parts)
+    }
+    out
+}
+
+pub fn find_all_string_submatch(re: Regexp, s: str, n: i64 = -1) -> Vec<Vec<str>> {
+    re.find_all_string_submatch(s, n)
+}
+
+// Replacement template expansion (Go regexp.expand / extract).
+
+fn tpl_is_go_word_rune(c: u32) -> bool {
+    if c < 128 {
+        return c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    }
+    in_u32_ranges(LETTER_RANGES, c) || in_u32_ranges(DIGIT_RANGES, c)
+}
+
+// extract_template returns (name_start, name_end, num, rest_pos, ok) after '$'.
+fn extract_template(tpl: str, start: u64) -> (u64, u64, i64, u64, bool) {
+    let n: u64 = tpl.len()
+    if start >= n { return (0, 0, 0, start, false) }
+    let p: u64 = start
+    let brace: bool = false
+    if tpl.byte(p) == '{' {
+        brace = true
+        p += 1
+    }
+    let name_start: u64 = p
+    while p < n {
+        let (r, w) = decode_scalar_at(tpl, p)
+        if !tpl_is_go_word_rune(r) { break }
+        p += w
+    }
+    if p == name_start {
+        return (0, 0, 0, start, false)
+    }
+    let name_end: u64 = p
+    if brace {
+        if p >= n || tpl.byte(p) != '}' {
+            return (0, 0, 0, start, false)
+        }
+        p += 1
+    }
+    let num: i64 = 0
+    let k: u64 = name_start
+    while k < name_end {
+        let b: u8 = tpl.byte(k)
+        if b < '0' || b > '9' || num >= 100000000 {
+            num = -1
+            break
+        }
+        num = num * 10 + (b - '0').to_i64()
+        k += 1
+    }
+    if tpl.byte(name_start) == '0' && name_end - name_start > 1 {
+        num = -1
+    }
+    (name_start, name_end, num, p, true)
+}
+
+fn tpl_key_eq(tpl: str, ns: u64, ne: u64, name: str) -> bool {
+    let len: u64 = ne - ns
+    if name.len() != len { return false }
+    let i: u64 = 0
+    while i < len {
+        if tpl.byte(ns + i) != name.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+fn expand_template_into(mut out: std.bytes.Bytes, tpl: str, src_bytes: [u8], cap: regex.Captures, names: [str]) {
+    let tb: [u8] = tpl
+    let n: u64 = tpl.len()
+    let at: u64 = 0
+    while at < n {
+        let dollar: u64 = at
+        while dollar < n && tb[dollar] != 36u8 {
+            dollar += 1
+        }
+        if dollar >= n {
+            out.push_bytes(tb[at..n])
+            return
+        }
+        if dollar > at {
+            out.push_bytes(tb[at..dollar])
+        }
+        let after_d: u64 = dollar + 1
+        if after_d < n && tb[after_d] == 36u8 {
+            out.push_byte(36u8)
+            at = after_d + 1
+            continue
+        }
+        let (ns, ne, num, rest_pos, ok) = extract_template(tpl, after_d)
+        if !ok {
+            out.push_byte(36u8)
+            at = after_d
+            continue
+        }
+        at = rest_pos
+        if num >= 0 {
+            let idx: u64 = num.to_u64()
+            match cap.group(idx) {
+                .Some((lo, hi)) => {
+                    if hi <= src_bytes.len() && lo <= hi { out.push_bytes(src_bytes[lo..hi]) }
+                },
+                .None => (),
+            }
+        } else {
+            for gi in 1..names.len() {
+                if tpl_key_eq(tpl, ns, ne, names[gi]) {
+                    match cap.group(gi) {
+                        .Some((lo, hi)) => {
+                            if hi <= src_bytes.len() && lo <= hi {
+                                out.push_bytes(src_bytes[lo..hi])
+                                break
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+        }
+        continue
+    }
+}
+
+fn replace_all_mode(re: Regexp, s: str, repl: str, literal: bool) -> str {
+    let end_pos: u64 = s.len()
+    let src_b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(s.len() + 64)
+    let w = re.pike.work()
+    let last_match_end: u64 = 0
+    let search_pos: u64 = 0
+    while search_pos <= end_pos {
+        let cap_o = regex.captures_bytes(re.pike, mut w, src_b, search_pos)
+        let .Some(cap) = cap_o else { break }
+        let (m0, m1) = cap.group(0) ?? (0, 0)
+        if m0 >= last_match_end && m0 <= end_pos {
+            out.push_bytes(src_b[last_match_end..m0])
+        }
+        if m1 > last_match_end || m0 == 0 {
+            if literal {
+                out.push_str(repl)
+            } else {
+                expand_template_into(mut out, repl, src_b, cap, re.names.view_of())
+            }
+        }
+        last_match_end = m1
+        let width: u64 = rune_byte_width(src_b, search_pos)
+        if search_pos + width > m1 {
+            search_pos += width
+        } else if search_pos + 1 > m1 {
+            search_pos += 1
+        } else {
+            search_pos = m1
+        }
+        continue
+    }
+    if last_match_end <= end_pos {
+        out.push_bytes(src_b[last_match_end..end_pos])
+    }
+    out.to_str() ?? ""
+}
+
+// replace_all replaces all matches using Go's ReplaceAllString $ template rules
+// ($1, ${1}, $name, ${name}, $$, $0, leading-zero and multi-digit group rules).
+pub fn Regexp.replace_all(re: Regexp, s: str, repl: str) -> str {
+    replace_all_mode(re, s, repl, false)
+}
+
+pub fn replace_all(re: Regexp, s: str, repl: str) -> str { re.replace_all(s, repl) }
+
+pub fn Regexp.replace_all_string(re: Regexp, s: str, repl: str) -> str {
+    replace_all_mode(re, s, repl, false)
+}
+
+pub fn replace_all_string(re: Regexp, s: str, repl: str) -> str { re.replace_all_string(s, repl) }
+
+pub fn Regexp.replace_all_literal_string(re: Regexp, s: str, repl: str) -> str {
+    replace_all_mode(re, s, repl, true)
+}
+
+pub fn replace_all_literal_string(re: Regexp, s: str, repl: str) -> str {
+    re.replace_all_literal_string(s, repl)
+}
+
+// replace_all_func replaces each match with f(match_text), inserted literally
+// (no $ expansion), matching Go's ReplaceAllStringFunc.
+pub fn Regexp.replace_all_func(re: Regexp, s: str, f: (str) -> str) -> str {
+    let end_pos: u64 = s.len()
+    let src_b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(s.len() + 64)
+    let w = re.pike.work()
+    let last_match_end: u64 = 0
+    let search_pos: u64 = 0
+    while search_pos <= end_pos {
+        let cap_o = regex.captures_bytes(re.pike, mut w, src_b, search_pos)
+        let .Some(cap) = cap_o else { break }
+        let (m0, m1) = cap.group(0) ?? (0, 0)
+        if m0 >= last_match_end && m0 <= end_pos {
+            out.push_bytes(src_b[last_match_end..m0])
+        }
+        if m1 > last_match_end || m0 == 0 {
+            let rep = f(s[m0..m1].clone())
+            out.push_str(rep)
+        }
+        last_match_end = m1
+        let width: u64 = rune_byte_width(src_b, search_pos)
+        if search_pos + width > m1 {
+            search_pos += width
+        } else if search_pos + 1 > m1 {
+            search_pos += 1
+        } else {
+            search_pos = m1
+        }
+        continue
+    }
+    if last_match_end <= end_pos {
+        out.push_bytes(src_b[last_match_end..end_pos])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn replace_all_func(re: Regexp, s: str, f: (str) -> str) -> str {
+    re.replace_all_func(s, f)
+}
+
+// split ports Go regexp.Regexp.Split exactly.
+pub fn Regexp.split(re: Regexp, s: str, n: i64 = -1) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if n == 0 { return out }
+    if !re.translated.is_empty() && s.is_empty() {
+        out.push("")
+        return out
+    }
+    let matches = re.find_all_index(s, n)
+    let beg: i64 = 0
+    let end: i64 = 0
+    for m in matches {
+        if n > 0 && out.len().to_i64() >= n - 1 { break }
+        end = m[0]
+        if m[1] != 0 {
+            out.push(s[beg.to_u64()..end.to_u64()].clone())
+        }
+        beg = m[1]
+    }
+    if end != s.len().to_i64() {
+        out.push(s[beg.to_u64()..s.len()].clone())
+    }
+    out
+}
+
+pub fn split(re: Regexp, s: str, n: i64 = -1) -> Vec<str> { re.split(s, n) }

@@ -1,0 +1,833 @@
+namespace cave.runtime
+
+// JSON-lines probe helpers for go/parityblood/cancel. Not part of library API.
+
+priv struct CpItem {
+    ctx: CallContext,
+    command: str,
+    options: RunCommandOptions,
+    cancel: bool,
+    cancel_before: bool,
+    kill_on_cancel: bool,
+    delay_ms: i64,
+    ready_file: str,
+}
+
+priv struct CpRunOut {
+    result: RunCommandResult,
+    elapsed_ms: i64,
+    error: str,
+    cancel: bool,
+}
+
+priv fn cp_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cp_wait_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock } {
+    if path == "" {
+        return
+    }
+    let deadline = std.sys.Clock.now() + 10000000000u64
+    while !cp_file_exists(path) && std.sys.Clock.now() < deadline {
+        std.time.sleep(std.time.nanos(2000000u64))
+    }
+}
+
+priv fn cp_sleep_ms(ms: i64) needs { std.tasks.Tasks } {
+    if ms <= 0i64 {
+        return
+    }
+    let _ = try {
+        std.tasks.sleep(std.time.nanos((ms * 1000000i64).to_u64()))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}
+
+priv fn cp_make_ctx(h: CancelHandle, base: CallContext, kill_on_cancel: bool) -> CallContext {
+    let call = CallContext {
+        session_id: base.session_id.clone(),
+        cwd: base.cwd.clone(),
+        env: base.env.clone(),
+        client_id: base.client_id.clone(),
+        client_pid: base.client_pid,
+        session_namespace: base.session_namespace.clone(),
+        has_call: base.has_call,
+        kill_on_cancel: base.kill_on_cancel,
+        cancelled: base.cancelled,
+        cancel_after_ms: base.cancel_after_ms,
+        progress_enabled: base.progress_enabled,
+        disable_bin_download: base.disable_bin_download,
+    }
+    let attached = h.attach(background_context())
+    let derived = run_with_context(attached, call, { c => c.clone() })
+    let cloned = derived.clone()
+    if kill_on_cancel {
+        with_kill_on_cancel(cloned)
+    } else {
+        cloned
+    }
+}
+
+priv fn cp_exec_cancel(item: CpItem) -> CpRunOut
+    needs { CancelState, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, cave.runtime.PosixFfi, std.os.Libc } {
+    let h = new_cancel()
+    let ctx = cp_make_ctx(h, item.ctx, item.kill_on_cancel)
+    let start = std.sys.Clock.now()
+    let outcome: Result<RunCommandResult, RuntimeError> = .Ok(RunCommandResult {})
+    if item.cancel_before {
+        let _ = h.cancel()
+        outcome = try {
+            Result<RunCommandResult, RuntimeError>.Ok(rt_run_command_with_env_impl(ctx, item.command, item.options, item.ctx.env)?)
+        } catch {
+            e => Result<RunCommandResult, RuntimeError>.Err(e),
+        }
+    } else if item.cancel {
+        scope {
+            let watcher = fork {
+                cp_wait_file(item.ready_file)
+                if item.delay_ms > 0 {
+                    cp_sleep_ms(item.delay_ms)
+                }
+                let _ = h.cancel()
+            }
+            let r: Result<RunCommandResult, RuntimeError> = try {
+                Result<RunCommandResult, RuntimeError>.Ok(rt_run_command_with_env_impl(ctx, item.command, item.options, item.ctx.env)?)
+            } catch {
+                e => Result<RunCommandResult, RuntimeError>.Err(e),
+            }
+            let _ = std.tasks.Task.join_ok(move watcher)
+            outcome = r
+        }
+    } else {
+        outcome = try {
+            Result<RunCommandResult, RuntimeError>.Ok(rt_run_command_with_env_impl(ctx, item.command, item.options, item.ctx.env)?)
+        } catch {
+            e => Result<RunCommandResult, RuntimeError>.Err(e),
+        }
+    }
+    let elapsed_ms = (std.sys.Clock.now() - start) / 1000000u64
+    let _ = h.close()
+    match outcome {
+        .Ok(r) => CpRunOut { result: r, elapsed_ms: elapsed_ms.to_i64(), error: "", cancel: item.cancel || item.cancel_before },
+        .Err(e) => CpRunOut { result: RunCommandResult {}, elapsed_ms: elapsed_ms.to_i64(), error: e.message, cancel: item.cancel || item.cancel_before },
+    }
+}
+
+priv fn cp_parse_item(el: std.json.DocNode) -> CpItem {
+    let base = rt_pp_arg_ctx(el, "ctx")
+    let opts = rt_pp_run_options(el)
+    CpItem {
+        ctx: base,
+        command: rt_pp_arg_str(el, "command"),
+        options: opts,
+        cancel: rt_pp_arg_bool(el, "cancel", true),
+        cancel_before: rt_pp_arg_bool(el, "cancel_before", false),
+        kill_on_cancel: rt_pp_arg_bool(el, "kill_on_cancel", true),
+        delay_ms: rt_pp_arg_i64_def(el, "delay_ms", 0),
+        ready_file: rt_pp_arg_str(el, "ready_file"),
+    }
+}
+
+priv fn cp_parse_items(root: std.json.DocNode) -> Vec<CpItem> {
+    let out = Vec.new<CpItem>()
+    match root.get("items") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                loop {
+                    let nxt = it.next(arr)
+                    match nxt {
+                        .None => break,
+                        .Some(el) => out.push(cp_parse_item(el)),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn cp_push_run_out(mut b: std.bytes.Bytes, out: CpRunOut) {
+    b.push_str("{\"result\":")
+    b.push_str(rt_pp_run_result_json(out.result))
+    b.push_str(",\"elapsed_ms\":")
+    b.push_str(rt_pp_i64_str(out.elapsed_ms))
+    b.push_str(",\"error\":")
+    std.json.push_str(mut b, out.error)
+    b.push_str(",\"cancel\":")
+    b.push_str(rt_pp_bool_str(out.cancel))
+    b.push_byte(125u8)
+}
+
+priv fn cp_run_cancel_json(root: std.json.DocNode) -> str
+    needs { CancelState, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, cave.runtime.PosixFfi, std.os.Libc } {
+    let item = cp_parse_item(root)
+    let out = cp_exec_cancel(item)
+    let b = std.bytes.Bytes.new()
+    cp_push_run_out(mut b, out)
+    let count = cancel_state_count()
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_str("{\"run\":")
+    prefix.push_bytes(b.view_of())
+    prefix.push_str(",\"state_count_after\":")
+    prefix.push_str(rt_pp_i64_str(count.to_i64()))
+    prefix.push_str(",\"state_count_hits_zero\":")
+    prefix.push_str(rt_pp_bool_str(count == 0u64))
+    prefix.push_byte(125u8)
+    rt_pp_bstr(prefix)
+}
+
+priv fn cp_run_parallel_json(root: std.json.DocNode) -> str
+    needs { CancelState, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, cave.runtime.PosixFfi, std.os.Libc } {
+    let items = cp_parse_items(root)
+    let start = std.sys.Clock.now()
+    let outs = std.tasks.par_map<CpItem, CpRunOut>(items, { item: CpItem => cp_exec_cancel(item) })
+    let elapsed_ms = (std.sys.Clock.now() - start) / 1000000u64
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"items\":[")
+    for i in 0..outs.len() {
+        if i > 0 {
+            b.push_byte(44u8)
+        }
+        cp_push_run_out(mut b, outs[i].clone())
+    }
+    b.push_str("],\"elapsed_ms\":")
+    b.push_str(rt_pp_i64_str(elapsed_ms.to_i64()))
+    let count = cancel_state_count()
+    b.push_str(",\"state_count_after\":")
+    b.push_str(rt_pp_i64_str(count.to_i64()))
+    b.push_str(",\"state_count_hits_zero\":")
+    b.push_str(rt_pp_bool_str(count == 0u64))
+    b.push_byte(125u8)
+    rt_pp_bstr(b)
+}
+
+priv fn cp_cancel_flow_json(root: std.json.DocNode) -> str
+    needs { CancelState, std.sys.Clock, std.tasks.Tasks } {
+    let h = new_cancel()
+    let attached = h.attach(background_context())
+    let derived = run_with_context(attached.clone(), CallContext { cwd: "/tmp", has_call: true }, { c => c.clone() })
+    let cloned = attached.clone()
+    let before = !is_cancelled(attached) && !is_cancelled(derived) && !is_cancelled(cloned)
+
+    let timeout_ms = rt_pp_arg_i64_def(root, "timeout_ms", 30)
+    let t0 = std.sys.Clock.now()
+    let timed_out_wait = wait_cancel_ms(attached, timeout_ms)
+    let timeout_elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+
+    let started = std.sys.Clock.now()
+    let woke = false
+    scope {
+        let canceller = fork {
+            cp_sleep_ms(30i64)
+            let _ = h.cancel()
+        }
+        woke = wait_cancel_ms(attached, 1000i64)
+        let _ = std.tasks.Task.join_ok(move canceller)
+    }
+    let wait_elapsed_ms = (std.sys.Clock.now() - started) / 1000000u64
+    let during = is_cancelled(attached) && is_cancelled(derived) && is_cancelled(cloned) && h.is_cancelled()
+
+    let closed = h.close()
+    let late_cancel = h.cancel()
+    let after_release_cancelled = is_cancelled(attached) && is_cancelled(derived) && is_cancelled(cloned)
+    let close_again = h.close()
+    let state_after = cancel_state_count()
+
+    let custom_key = rt_pp_arg_str(root, "custom_key")
+    let registered = register_cancel_key(custom_key)
+    let duplicate_register = register_cancel_key(custom_key)
+    let custom_before = is_cancelled_key(custom_key)
+    let custom_cancel = cancel_key(custom_key)
+    let custom_after = is_cancelled_key(custom_key)
+    let custom_release = release_cancel_key(custom_key)
+    let custom_release_again = release_cancel_key(custom_key)
+    let custom_after_release = is_cancelled_key(custom_key)
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"before\":")
+    b.push_str(rt_pp_bool_str(before))
+    b.push_str(",\"timed_out_wait\":")
+    b.push_str(rt_pp_bool_str(timed_out_wait))
+    b.push_str(",\"timeout_elapsed_ms\":")
+    b.push_str(rt_pp_i64_str(timeout_elapsed_ms.to_i64()))
+    b.push_str(",\"woke\":")
+    b.push_str(rt_pp_bool_str(woke))
+    b.push_str(",\"wait_elapsed_ms\":")
+    b.push_str(rt_pp_i64_str(wait_elapsed_ms.to_i64()))
+    b.push_str(",\"during\":")
+    b.push_str(rt_pp_bool_str(during))
+    b.push_str(",\"closed\":")
+    b.push_str(rt_pp_bool_str(closed))
+    b.push_str(",\"late_cancel\":")
+    b.push_str(rt_pp_bool_str(late_cancel))
+    b.push_str(",\"after_release_cancelled\":")
+    b.push_str(rt_pp_bool_str(after_release_cancelled))
+    b.push_str(",\"close_again\":")
+    b.push_str(rt_pp_bool_str(close_again))
+    b.push_str(",\"state_after\":")
+    b.push_str(rt_pp_i64_str(state_after.to_i64()))
+    b.push_str(",\"registered\":")
+    b.push_str(rt_pp_bool_str(registered))
+    b.push_str(",\"duplicate_register\":")
+    b.push_str(rt_pp_bool_str(duplicate_register))
+    b.push_str(",\"custom_before\":")
+    b.push_str(rt_pp_bool_str(custom_before))
+    b.push_str(",\"custom_cancel\":")
+    b.push_str(rt_pp_bool_str(custom_cancel))
+    b.push_str(",\"custom_after\":")
+    b.push_str(rt_pp_bool_str(custom_after))
+    b.push_str(",\"custom_release\":")
+    b.push_str(rt_pp_bool_str(custom_release))
+    b.push_str(",\"custom_release_again\":")
+    b.push_str(rt_pp_bool_str(custom_release_again))
+    b.push_str(",\"custom_after_release\":")
+    b.push_str(rt_pp_bool_str(custom_after_release))
+    b.push_str(",\"state_after_custom\":")
+    b.push_str(rt_pp_i64_str(cancel_state_count().to_i64()))
+    b.push_byte(125u8)
+    rt_pp_bstr(b)
+}
+
+priv fn cp_cancel_notice_json(root: std.json.DocNode) -> str
+    needs { CancelState, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, cave.runtime.PosixFfi, std.os.Libc } {
+    let item = cp_parse_item(root)
+    let h = new_cancel()
+    let ctx = cp_make_ctx(h, item.ctx, true)
+    let ready = rt_pp_arg_str(root, "ready_file")
+    let outcome: Result<RunCommandResult, RuntimeError> = .Ok(RunCommandResult {})
+    let cancel_at = 0u64
+    let done_at = 0u64
+    scope {
+        let child_ctx = ctx.clone()
+        let child_env = item.ctx.env.clone()
+        let worker = fork {
+            let r: Result<RunCommandResult, RuntimeError> = try {
+                Result<RunCommandResult, RuntimeError>.Ok(rt_run_command_with_env_impl(child_ctx, item.command.clone(), item.options, child_env)?)
+            } catch {
+                e => Result<RunCommandResult, RuntimeError>.Err(e),
+            }
+            r
+        }
+        cp_wait_file(ready)
+        cancel_at = std.sys.Clock.now()
+        let _ = h.cancel()
+        outcome = std.tasks.Task.join_ok(move worker)
+        done_at = std.sys.Clock.now()
+    }
+    let notice_ms = ((done_at - cancel_at) / 1000000u64).to_i64()
+    let _ = h.close()
+    let b = std.bytes.Bytes.new()
+    match outcome {
+        .Ok(r) => {
+            b.push_str("{\"result\":")
+            b.push_str(rt_pp_run_result_json(r))
+            b.push_str(",\"error\":\"\"")
+        },
+        .Err(e) => {
+            b.push_str("{\"result\":")
+            b.push_str(rt_pp_run_result_json(RunCommandResult {}))
+            b.push_str(",\"error\":")
+            std.json.push_str(mut b, e.message)
+        },
+    }
+    b.push_str(",\"cancel_to_exit_ms\":")
+    b.push_str(rt_pp_i64_str(notice_ms))
+    let count = cancel_state_count()
+    b.push_str(",\"state_count_after\":")
+    b.push_str(rt_pp_i64_str(count.to_i64()))
+    b.push_byte(125u8)
+    rt_pp_bstr(b)
+}
+
+priv fn cp_bench_json(root: std.json.DocNode) -> str
+    needs { CancelState, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env, cave.runtime.PosixFfi, std.os.Libc } {
+    let op = rt_pp_arg_str(root, "op")
+    let iters = rt_pp_arg_i64_def(root, "iters", 1)
+    let n = if iters < 1i64 { 1u64 } else { iters.to_u64() }
+    let ctx = rt_pp_arg_ctx(root, "ctx")
+    let call = rt_pp_arg_ctx(root, "call")
+    let env = rt_pp_arg_map(root, "env")
+    let lines = rt_pp_arg_strings(root, "lines")
+    let raw = rt_pp_arg_str(root, "raw")
+    let stdout = rt_pp_arg_str(root, "stdout")
+    let stderr = rt_pp_arg_str(root, "stderr")
+    let name = rt_pp_arg_str(root, "name")
+    let key = rt_pp_arg_str(root, "key")
+    let session_id = rt_pp_arg_str(root, "session_id")
+    let command = rt_pp_arg_str(root, "command")
+    let options = rt_pp_run_options(root)
+    let number = rt_pp_arg_i64_def(root, "number", 0).to_i32()
+    let pid = rt_pp_arg_i64_def(root, "pid", 0)
+    let signal = rt_pp_arg_str(root, "signal")
+    let enabled = rt_pp_arg_bool(root, "enabled", true)
+    let stdout_truncated = rt_pp_arg_bool(root, "stdout_truncated", false)
+    let stderr_truncated = rt_pp_arg_bool(root, "stderr_truncated", false)
+    let max_lines = rt_pp_arg_i64_def(root, "max_lines", 0)
+    let max_bytes = rt_pp_arg_i64_def(root, "max_bytes", 0)
+    let ns_arg = rt_pp_arg_i64_def(root, "ns", 0).to_u64()
+    let ms_arg = rt_pp_arg_i64_def(root, "ms", 0)
+    let log_path = rt_pp_arg_str(root, "log_path")
+    let result_path = rt_pp_arg_str(root, "result_path")
+    let worker_path = rt_pp_arg_str(root, "worker_path")
+    let job_id = rt_pp_arg_str(root, "job_id")
+    let executable = rt_pp_arg_str(root, "executable")
+
+    let acc: i64 = 0
+    let custom_ns: i64 = -1
+    let start = std.sys.Clock.now()
+    if op == "compact_output" {
+        for _ in 0..n {
+            let r = compact_output(stdout, stderr)
+            acc += r.len().to_i64()
+        }
+    } else if op == "capture_notice" {
+        for _ in 0..n {
+            match capture_notice(stdout_truncated, stderr_truncated) {
+                .Some(s) => acc += s.len().to_i64(),
+                .None => acc += 1,
+            }
+        }
+    } else if op == "tail_utf8_safe" {
+        for _ in 0..n {
+            let r = tail_utf8_safe(raw, max_lines, max_bytes)
+            acc += r.len().to_i64()
+        }
+    } else if op == "env_slice" {
+        for _ in 0..n {
+            let v = env_slice(env)
+            acc += v.len().to_i64()
+        }
+    } else if op == "default_shell" {
+        for _ in 0..n {
+            acc += default_shell(ctx).len().to_i64()
+        }
+    } else if op == "signal_from_name" {
+        for _ in 0..n {
+            match signal_from_name(name) {
+                .Some(v) => acc += v.to_i64(),
+                .None => acc += 1,
+            }
+        }
+    } else if op == "signal_name" {
+        for _ in 0..n {
+            acc += signal_name(number).len().to_i64()
+        }
+    } else if op == "is_process_alive" {
+        for _ in 0..n {
+            if is_process_alive(pid) { acc += 1 } else { acc += 2 }
+        }
+    } else if op == "kill_process_group" {
+        for _ in 0..n {
+            if kill_process_group(pid, signal) { acc += 1 } else { acc += 2 }
+        }
+    } else if op == "run_command" {
+        for _ in 0..n {
+            let res = try {
+                Result<RunCommandResult, RuntimeError>.Ok(run_command(ctx, command, options)?)
+            } catch {
+                e => Result<RunCommandResult, RuntimeError>.Err(e),
+            }
+            match res {
+                .Ok(r) => acc += r.stdout.len().to_i64() + r.stderr.len().to_i64(),
+                .Err(e) => acc += e.message.len().to_i64(),
+            }
+        }
+    } else if op == "background_context" {
+        for _ in 0..n {
+            let c = background_context()
+            if c.has_call { acc += 1 } else { acc += 2 }
+        }
+    } else if op == "run_with_context" {
+        for _ in 0..n {
+            let r = run_with_context(ctx, call, { c => c.cwd.len().to_i64() + c.env.len().to_i64() })
+            acc += r
+        }
+    } else if op == "get_context" {
+        for _ in 0..n {
+            match get_context(ctx) {
+                .Some(c) => acc += c.cwd.len().to_i64() + c.env.len().to_i64(),
+                .None => acc += 1,
+            }
+        }
+    } else if op == "get_cwd" {
+        for _ in 0..n {
+            acc += get_cwd(ctx).len().to_i64()
+        }
+    } else if op == "get_env" {
+        for _ in 0..n {
+            let m = get_env(ctx)
+            acc += m.len().to_i64()
+        }
+    } else if op == "get_env_var" {
+        for _ in 0..n {
+            match get_env_var(ctx, name) {
+                .Some(v) => acc += v.len().to_i64(),
+                .None => acc += 1,
+            }
+        }
+    } else if op == "get_client_id" {
+        for _ in 0..n {
+            acc += get_client_id(ctx).len().to_i64()
+        }
+    } else if op == "local_context" {
+        for _ in 0..n {
+            let c = local_context(session_id)
+            acc += c.session_id.len().to_i64() + c.env.len().to_i64()
+        }
+    } else if op == "with_kill_on_cancel" {
+        for _ in 0..n {
+            let c = with_kill_on_cancel(ctx)
+            if c.kill_on_cancel { acc += 1 } else { acc += 2 }
+        }
+    } else if op == "with_progress_reporter" {
+        for _ in 0..n {
+            let c = with_progress_reporter(ctx, enabled)
+            if c.progress_enabled { acc += 1 } else { acc += 2 }
+        }
+    } else if op == "progress_reporter_from" {
+        for _ in 0..n {
+            if progress_reporter_from(ctx) { acc += 1 } else { acc += 2 }
+        }
+    } else if op == "cached_env_from_environ" {
+        for _ in 0..n {
+            let m = cached_env_from_environ(lines)
+            acc += m.len().to_i64()
+        }
+    } else if op == "env_from_environ" {
+        for _ in 0..n {
+            let m = env_from_environ(lines)
+            acc += m.len().to_i64()
+        }
+    } else if op == "cancel_context" {
+        for _ in 0..n {
+            let c = cancel_context(ctx)
+            if c.cancelled { acc += 1 } else { acc += 2 }
+        }
+    } else if op == "is_cancelled" {
+        for _ in 0..n {
+            if is_cancelled(ctx) { acc += 1 } else { acc += 2 }
+        }
+    } else if op == "new_cancel" {
+        for _ in 0..n {
+            let h = new_cancel()
+            acc += h.key.len().to_i64()
+            let _ = h.close()
+        }
+    } else if op == "cancel_handle" {
+        for _ in 0..n {
+            let h = cancel_handle(key)
+            acc += h.key.len().to_i64()
+        }
+    } else if op == "register_cancel_key" {
+        for _ in 0..n {
+            if register_cancel_key(key) { acc += 1 } else { acc += 2 }
+            let _ = release_cancel_key(key)
+        }
+    } else if op == "cancel_key" {
+        let _ = register_cancel_key(key)
+        let _ = cancel_key(key)
+        for _ in 0..n {
+            if cancel_key(key) { acc += 1 } else { acc += 2 }
+        }
+        let _ = release_cancel_key(key)
+    } else if op == "is_cancelled_key" {
+        let _ = register_cancel_key(key)
+        for _ in 0..n {
+            if is_cancelled_key(key) { acc += 1 } else { acc += 2 }
+        }
+        let _ = release_cancel_key(key)
+    } else if op == "release_cancel_key" {
+        for _ in 0..n {
+            let _ = register_cancel_key(key)
+            if release_cancel_key(key) { acc += 1 } else { acc += 2 }
+        }
+    } else if op == "cancel_state_count" {
+        for _ in 0..n {
+            acc += cancel_state_count().to_i64()
+        }
+    } else if op == "handle_cancel" {
+        let h = cancel_handle(key)
+        let _ = register_cancel_key(key)
+        for _ in 0..n {
+            if h.cancel() { acc += 1 } else { acc += 2 }
+        }
+        let _ = release_cancel_key(key)
+    } else if op == "handle_is_cancelled" {
+        let h = cancel_handle(key)
+        let _ = register_cancel_key(key)
+        for _ in 0..n {
+            if h.is_cancelled() { acc += 1 } else { acc += 2 }
+        }
+        let _ = release_cancel_key(key)
+    } else if op == "handle_close" {
+        for _ in 0..n {
+            let h = new_cancel()
+            if h.close() { acc += 1 } else { acc += 2 }
+        }
+    } else if op == "handle_attach" {
+        let h = new_cancel()
+        for _ in 0..n {
+            let c = h.attach(ctx)
+            acc += c.env.len().to_i64() + c.cwd.len().to_i64()
+        }
+        let _ = h.close()
+    } else if op == "release_cancel" {
+        let h = new_cancel()
+        let c = h.attach(ctx)
+        for _ in 0..n {
+            if release_cancel(c) { acc += 1 } else { acc += 2 }
+        }
+        let _ = h.close()
+    } else if op == "wait_cancel_ns" {
+        for _ in 0..n {
+            if wait_cancel_ns(ctx, ns_arg) { acc += 1 } else { acc += 2 }
+        }
+    } else if op == "wait_cancel_ms" {
+        for _ in 0..n {
+            if wait_cancel_ms(ctx, ms_arg) { acc += 1 } else { acc += 2 }
+        }
+    } else if op == "background_start_wait" {
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open(log_path, std.sys.OpenHow.Append)?)
+        } catch {
+            e => Result<std.os.Fd, std.sys.IoError>.Err(e),
+        }
+        match fd_res {
+            .Ok(fd) => {
+                let raw_fd = fd.borrow().raw_fd().to_i64()
+                for _ in 0..n {
+                    let h = start_background_command(ctx, command, StartBackgroundOptions {
+                        cwd: options.cwd.clone(),
+                        shell: "",
+                        log_fd: raw_fd,
+                    })
+                    let (code, sig) = h.wait()
+                    match code {
+                        .Some(c) => acc += c,
+                        .None => acc += 1,
+                    }
+                    match sig {
+                        .Some(s) => acc += s.len().to_i64(),
+                        .None => (),
+                    }
+                }
+                std.sys.Fs.close_quiet(move fd)
+            },
+            .Err(_) => { acc = -2 },
+        }
+    } else if op == "durable_start_wait" {
+        for _ in 0..n {
+            let opts = StartDurableBackgroundOptions {
+                cwd: options.cwd.clone(),
+                shell: "/bin/sh",
+                worker_path: worker_path.clone(),
+                job_id: job_id.clone(),
+                log_path: log_path.clone(),
+                result_path: result_path.clone(),
+                executable: executable.clone(),
+            }
+            let h = start_durable_background_command(ctx, command, opts)
+            let (code, sig) = h.wait()
+            match code {
+                .Some(c) => acc += c,
+                .None => acc += 1,
+            }
+            match sig {
+                .Some(s) => acc += s.len().to_i64(),
+                .None => (),
+            }
+        }
+    } else if op == "background_wait" {
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open(log_path, std.sys.OpenHow.Append)?)
+        } catch {
+            e => Result<std.os.Fd, std.sys.IoError>.Err(e),
+        }
+        match fd_res {
+            .Ok(fd) => {
+                let raw_fd = fd.borrow().raw_fd().to_i64()
+                let h = start_background_command(ctx, command, StartBackgroundOptions {
+                    cwd: options.cwd.clone(),
+                    shell: "",
+                    log_fd: raw_fd,
+                })
+                let _ = h.wait()
+                let t0 = std.sys.Clock.now()
+                for _ in 0..n {
+                    let (code, sig) = h.wait()
+                    match code { .Some(c) => acc += c, .None => acc += 1 }
+                    match sig { .Some(s) => acc += s.len().to_i64(), .None => () }
+                }
+                custom_ns = (std.sys.Clock.now() - t0).to_i64()
+                std.sys.Fs.close_quiet(move fd)
+            },
+            .Err(_) => { acc = -2 },
+        }
+    } else if op == "background_on_close" {
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open(log_path, std.sys.OpenHow.Append)?)
+        } catch {
+            e => Result<std.os.Fd, std.sys.IoError>.Err(e),
+        }
+        match fd_res {
+            .Ok(fd) => {
+                let raw_fd = fd.borrow().raw_fd().to_i64()
+                let h = start_background_command(ctx, command, StartBackgroundOptions {
+                    cwd: options.cwd.clone(),
+                    shell: "",
+                    log_fd: raw_fd,
+                })
+                let _ = h.wait()
+                let t0 = std.sys.Clock.now()
+                for _ in 0..n {
+                    h.on_close({ code, sig => {
+                        match code { .Some(c) => acc += c, .None => acc += 1 }
+                        match sig { .Some(s) => acc += s.len().to_i64(), .None => () }
+                    }})
+                }
+                custom_ns = (std.sys.Clock.now() - t0).to_i64()
+                std.sys.Fs.close_quiet(move fd)
+            },
+            .Err(_) => { acc = -2 },
+        }
+    } else {
+        acc = -1
+    }
+    let elapsed = if custom_ns >= 0i64 { custom_ns.to_u64() } else { std.sys.Clock.now() - start }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ns\":")
+    b.push_u64(elapsed)
+    b.push_str(",\"iters\":")
+    b.push_u64(n)
+    b.push_str(",\"value\":")
+    b.push_i64(acc)
+    b.push_byte(125u8)
+    rt_pp_bstr(b)
+}
+
+priv fn cp_dispatch(fn_name: str, root: std.json.DocNode) -> str
+    needs { CancelState, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.tasks.Tasks, cave.runtime.PosixFfi, std.os.Libc }
+    fails { RuntimeError } {
+    if fn_name == "run_cancel" {
+        return cp_run_cancel_json(root)
+    }
+    if fn_name == "run_parallel" {
+        return cp_run_parallel_json(root)
+    }
+    if fn_name == "cancel_flow" {
+        return cp_cancel_flow_json(root)
+    }
+    if fn_name == "run_cancel_notice" {
+        return cp_cancel_notice_json(root)
+    }
+    if fn_name == "bench" {
+        return cp_bench_json(root)
+    }
+    fail RuntimeError { message: "unknown cancel probe fn: ${fn_name}" }
+}
+
+priv fn cp_handle_line(line: [u8]) -> str
+    needs { CancelState, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.tasks.Tasks, cave.runtime.PosixFfi, std.os.Libc } {
+    let doc = try {
+        std.json.Doc.parse_bytes(line)?
+    } catch {
+        std.json.Bad { .. } => return "{\"ok\":false,\"error\":\"invalid request json\"}",
+    }
+    let root = doc.root()
+    let fn_name = rt_pp_arg_str(root, "fn")
+    let args_node = match root.get("args") {
+        .Some(a) => a,
+        .None => root,
+    }
+    let r = try {
+        Result<str, RuntimeError>.Ok(cp_dispatch(fn_name, args_node)?)
+    } catch {
+        e => Result<str, RuntimeError>.Err(e),
+    }
+    match r {
+        .Ok(res) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"ok\":true,\"result\":")
+            b.push_bytes(res)
+            b.push_byte(125u8)
+            rt_pp_bstr(b)
+        },
+        .Err(e) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"ok\":false,\"error\":")
+            std.json.push_str(mut b, e.message)
+            b.push_byte(125u8)
+            rt_pp_bstr(b)
+        },
+    }
+}
+
+priv fn cp_durable_worker(args: Vec<str>) -> u8 needs { std.sys.Fs } {
+    if args.len() < 6 {
+        return 2u8
+    }
+    let content = "job=${args[1]} log=${args[2]} shell=${args[4]} command=${args[5]}"
+    let r = try {
+        std.sys.write_text(args[3], content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if r { 0u8 } else { 1u8 }
+}
+
+pub fn cancel_probe_main() -> u8
+    needs { CancelState, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, cave.runtime.PosixFfi, std.os.Libc } {
+    if std.sys.Env.var("PARITY_DURABLE_WORKER") is .Some(v) {
+        if v == "1" {
+            return cp_durable_worker(std.os.args())
+        }
+    }
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let read_more = true
+    while read_more {
+        chunk.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if line.len() > 0 {
+                let out = cp_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+            }
+            read_more = false
+            break
+        }
+        let cb: [u8] = chunk.view_of()
+        let at: u64 = 0
+        while at < cb.len() {
+            let nl = std.bytes.find_byte(cb, at, cb.len(), 10u8)
+            line.push_bytes(cb[at..nl])
+            if nl < cb.len() {
+                let out = cp_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+                line.clear()
+            }
+            at = if nl < cb.len() { nl + 1 } else { cb.len() }
+        }
+    }
+    0u8
+}

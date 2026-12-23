@@ -1,0 +1,197 @@
+namespace cave.runtime
+
+/// The detached worker's Linux process birth identity. A reused PID is never
+/// mistaken for the job or signalled.
+pub struct JobIdentity {
+    pub version: i64 = 0,
+    pub job_id: str = "",
+    pub pid: i64 = 0,
+    pub start_time: str = "",
+}
+
+/// Returns the process-identity sidecar path for a job.
+pub fn identity_path_for(job_id: str) -> str needs { std.sys.Env } {
+    cave.storage.filepath_join(cave.storage.jobs_dir(), "${job_id}.identity.json")
+}
+
+/// Linux records a birth identity in /proc; other platforms (Go's !linux)
+/// have none, so liveness falls back to the plain PID check.
+pub fn process_identity_supported() -> bool {
+    std.os.target() == std.os.Os.Linux
+}
+
+// ascii_fields is strings.Fields for the whitespace /proc and shell output use.
+priv fn ascii_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let space = b == 32u8 || (b >= 9u8 && b <= 13u8)
+        if space {
+            if i > start { out.push(s[start..i].clone()) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if i > start { out.push(s[start..i].clone()) }
+    out
+}
+
+/// Reads field 22 (starttime) of /proc/<pid>/stat, the kernel's birth identity
+/// for the process. Zombies and unreadable/malformed entries answer None.
+pub fn read_process_birth_identity(pid: i64) -> Option<str> needs { std.sys.Fs } {
+    if pid <= 0 { return .None }
+    let path = "/proc/${pid}/stat"
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    let bytes: [u8] = text
+    let close_paren = match std.bytes.rfind_byte(bytes, 41u8) {
+        .Some(at) => at,
+        .None => return .None,
+    }
+    if close_paren + 2u64 >= bytes.len() { return .None }
+    let fields = ascii_fields(text[close_paren + 2u64..])
+    // fields[0] is field 3 (state); field 22 is at index 22-3 = 19.
+    if fields.len() <= 19u64 { return .None }
+    let state = fields[0]
+    if state == "Z" || state == "X" || state == "x" { return .None }
+    let start_time = fields[19]
+    if start_time.len() == 0u64 { return .None }
+    let digits: [u8] = start_time
+    for i in 0..digits.len() {
+        if digits[i] < 48u8 || digits[i] > 57u8 { return .None }
+    }
+    .Some(start_time.clone())
+}
+
+priv fn json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b / 16u8))
+            out.push_byte(hex_digit_lower(b % 16u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn hex_digit_lower(b: u8) -> u8 {
+    if b < 10u8 { 48u8 + b } else { 87u8 + b }
+}
+
+/// Encodes an identity sidecar exactly like Go's json.Marshal of jobIdentity
+/// plus the newline the writer appends.
+pub fn job_identity_json(record: JobIdentity) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":")
+    let version = ""
+    std.text.push_i64(mut version, record.version)
+    out.push_str(version)
+    out.push_str(",\"jobId\":")
+    json_string(mut out, record.job_id)
+    out.push_str(",\"pid\":")
+    let pid_text = ""
+    std.text.push_i64(mut pid_text, record.pid)
+    out.push_str(pid_text)
+    out.push_str(",\"startTime\":")
+    json_string(mut out, record.start_time)
+    out.push_str("}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses and validates an identity sidecar; None for a missing, malformed or
+/// mismatched record.
+pub fn read_job_identity(job_id: str) -> Option<JobIdentity> needs { std.sys.Fs, std.sys.Env } {
+    let path = identity_path_for(job_id)
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    let parsed = std.json.Value.parse_bytes(std.bytes.of_str(text)) ?? std.json.Value.Null
+    if !parsed.is_object() { return .None }
+    let version = match parsed.get_view("version") { .Some(v) => v.as_f64() ?? -1.0, .None => return .None }
+    let pid = match parsed.get_view("pid") { .Some(v) => v.as_f64() ?? 0.0, .None => return .None }
+    let recorded_job = match parsed.get_view("jobId") { .Some(v) => v.as_str() ?? "", .None => return .None }
+    let start_time = match parsed.get_view("startTime") { .Some(v) => v.as_str() ?? "", .None => return .None }
+    if version != 1.0 || recorded_job != job_id || pid <= 0.0 || start_time == "" { return .None }
+    .Some(JobIdentity {
+        version: 1,
+        job_id: job_id.clone(),
+        pid: pid.to_i64(),
+        start_time: start_time.clone(),
+    })
+}
+
+/// Records pid's birth identity when the platform supports it. Best effort:
+/// jobs remain recoverable through the completion sidecar.
+pub fn persist_job_identity(job_id: str, pid: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if pid <= 0 || !process_identity_supported() { return }
+    let start_time = match read_process_birth_identity(pid) {
+        .Some(t) => t,
+        .None => return,
+    }
+    let record = JobIdentity { version: 1, job_id: job_id.clone(), pid: pid, start_time: start_time }
+    let data = job_identity_json(record)
+    let path = identity_path_for(job_id)
+    let temp_path = "${path}.${std.sys.Process.pid()}.tmp"
+    let wrote = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp_path), .ReadWriteCreateTrunc, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(data))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        let _ = try { std.sys.Fs.remove(temp_path)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+    let renamed = try { std.sys.Fs.rename(temp_path, path)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        let _ = try { std.sys.Fs.remove(temp_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Removes the identity sidecar, ignoring a missing file.
+pub fn remove_job_identity(job_id: str) needs { std.sys.Fs, std.sys.Env } {
+    let path = identity_path_for(job_id)
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether the job's recorded PID still belongs to the worker we started. On
+/// Linux an absent, mismatched or unreadable identity is dead, so PID reuse
+/// cannot keep a stale row running.
+pub fn job_process_alive(job_id: str, pid: i64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys } {
+    if pid <= 0 { return false }
+    if !process_identity_supported() { return is_process_alive(pid) }
+    let record = match read_job_identity(job_id) {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if record.pid != pid { return false }
+    let current = match read_process_birth_identity(pid) {
+        .Some(t) => t,
+        .None => return false,
+    }
+    current == record.start_time
+}
+
+/// Validates ownership immediately before signalling. Without a birth
+/// identity (non-Linux) normal cancellation keeps working through the
+/// PID/process-group path.
+pub fn can_signal_job_process(job_id: str, pid: i64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys } {
+    if pid <= 0 { return false }
+    if !process_identity_supported() { return true }
+    job_process_alive(job_id, pid)
+}

@@ -1,0 +1,50 @@
+namespace cave.cli
+
+// Port of go/internal/cli/cli_platform_unix.go (Linux and macOS lanes).
+
+// is_windows_platform tells join_command_args whether it is running on win32.
+pub fn is_windows_platform() -> bool {
+    false
+}
+
+// raw_exit_code is the child exit event: 128+n on signal, else the exit code.
+pub fn raw_exit_code(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128i64 + number.to_i64(),
+        .Unknown => 1i64,
+    }
+}
+
+// node_spawn_message mirrors Node's child_process error message for a spawn
+// failure.
+pub fn node_spawn_message(shell: str, err: std.sys.IoError) -> str {
+    if err.kind is std.sys.IoKind.NotFound {
+        return "spawn ${shell} ENOENT"
+    }
+    io_error_text(err)
+}
+
+// io_error_text is the message Go's error interface would print. Blood's
+// IoError carries an IoKind instead of the OS strerror text, so the mapping is
+// by kind (see REPORT.md).
+pub fn io_error_text(err: std.sys.IoError) -> str {
+    let kind = match err.kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .Exists => "file exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "resource temporarily unavailable",
+        .Other { code } => "errno ${code}",
+    }
+    if err.path.len() > 0u64 {
+        return "${err.path}: ${kind}"
+    }
+    kind
+}

@@ -1,0 +1,114 @@
+namespace cave.compression
+
+// Consecutive identical-line run-length elision.
+//
+// Adapted from caveman engine/compressors/repetition.go
+// (https://github.com/JuliusBrussee/caveman) — MIT License
+// Copyright (c) 2026 Julius Brussee
+//
+// Default: exact-match only (minRun=3). Digit-masked comparison is opt-in
+// (MaskDigits: true) so request IDs / counters are not over-collapsed.
+// Marker lines are never themselves collapsed (idempotent on re-entry).
+
+// CollapseRepetitionOptions tunes CollapseRepetition.
+// port of go/internal/compression/repetition.go:CollapseRepetitionOptions
+@derive(Copy)
+pub struct CollapseRepetitionOptions {
+    // MaskDigits collapses lines that differ only in digit runs. Default false.
+    pub mask_digits: bool = false
+    // MinRun is the minimum consecutive identical lines to collapse. None means 3.
+    pub min_run: Option<i64> = .None
+}
+
+// port of go/internal/compression/repetition.go:defaultMinRun
+priv const REPETITION_DEFAULT_MIN_RUN: i64 = 3
+
+// port of go/internal/compression/repetition.go:markerPrefix
+priv const REPETITION_MARKER_PREFIX: str = "… "
+
+priv const REPETITION_MARKER_RE_SOURCE: str = r#"^… \d+ identical lines elided …$"#
+priv const REPETITION_DIGITS_RE_SOURCE: str = r#"\d+"#
+
+priv fn repetition_regexes() -> RepetitionRegexes {
+    RepetitionRegexes {
+        marker: cave.jsre.must_compile(REPETITION_MARKER_RE_SOURCE, ""),
+        digits: cave.jsre.must_compile(REPETITION_DIGITS_RE_SOURCE, "g"),
+    }
+}
+
+// RepetitionMarker renders the elision marker for elided lines.
+// port of go/internal/compression/repetition.go:repetitionMarker
+pub fn repetition_marker(elided: i64) -> str {
+    "… ${elided} identical lines elided …"
+}
+
+// IsRepetitionMarker reports whether line already is an elision marker.
+// port of go/internal/compression/repetition.go:isRepetitionMarker
+pub fn is_repetition_marker(line: str) -> bool needs { State } {
+    State.is_repetition_marker(line)
+}
+
+priv fn is_repetition_marker_re(line: str, re: cave.jsre.Regexp) -> bool {
+    cave.jsre.is_match(re, line) ||
+        (line.starts_with(REPETITION_MARKER_PREFIX) && line.ends_with(" identical lines elided …"))
+}
+
+// lineKey normalizes a line for comparison, optionally masking digit runs.
+// port of go/internal/compression/repetition.go:lineKey
+priv fn line_key(line: str, mask_digits: bool, digits_re: cave.jsre.Regexp) -> str {
+    if mask_digits {
+        return cave.jsre.replace_all(digits_re, line, "#")
+    }
+    line.clone()
+}
+
+priv fn collapse_repetition_with_regexes(text: str, min_run: i64, mask_digits: bool, rs: RepetitionRegexes) -> str {
+    let lines = text.split("\n")
+    let out: Vec<str> = Vec.with_capacity<str>(lines.len() + 1u64)
+    let collapsed: bool = false
+
+    let i: u64 = 0
+    let n: u64 = lines.len()
+    while i < n {
+        let current = lines[i].clone()
+        let key = line_key(lines[i], mask_digits, rs.digits)
+        let j: u64 = i + 1u64
+        while j < n && line_key(lines[j], mask_digits, rs.digits) == key {
+            j += 1u64
+        }
+        let run_len: i64 = (j - i).to_i64()
+        out.push(current.clone())
+        if run_len >= min_run &&
+            cave.jsre.trim(current) != "" &&
+            !is_repetition_marker_re(current, rs.marker) {
+            out.push(repetition_marker(run_len - 1i64))
+            collapsed = true
+        } else {
+            let k: u64 = i + 1u64
+            while k < j {
+                out.push(lines[k].clone())
+                k += 1u64
+            }
+        }
+        i = j
+    }
+
+    if !collapsed {
+        return text.clone()
+    }
+    let result = std.text.join(out, "\n")
+    if cave.runtime.utf16_length(result) < cave.runtime.utf16_length(text) {
+        return result
+    }
+    text.clone()
+}
+
+// CollapseRepetition elides runs of identical lines using an elision marker.
+// port of go/internal/compression/repetition.go:collapseRepetition
+pub fn collapse_repetition(text: str, options: CollapseRepetitionOptions = CollapseRepetitionOptions {}) -> str needs { State } {
+    let min_run: i64 = match options.min_run {
+        .Some(v) => v,
+        .None => REPETITION_DEFAULT_MIN_RUN,
+    }
+    State.collapse_repetition(text, min_run, options.mask_digits)
+}

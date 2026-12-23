@@ -1,0 +1,60 @@
+namespace cave.tools.invalidate
+
+priv fn inv_result_text(r: cave.types.ToolResult) -> str {
+    match r.content[0] {
+        cave.types.Content.Text(t) => t.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn inv_test_list(vals: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..vals.len() {
+        std.buf.push(mut b, vals[i].clone())
+    }
+    std.json.Value.List { items: b }
+}
+
+test "invalidate definition and argument validation" {
+    provide { std.sys.Host, cave.compression.StatsState.Live } {
+        let def = definition()
+        assert def.name == "cave__invalidate"
+        assert def.annotations == r#"{"readOnlyHint":true}"#
+
+        let ctx = cave.runtime.CallContext { cwd: "/", has_call: true }
+        let empty = handle(ctx, std.json.Value.Null)?
+        assert empty.is_error
+        assert inv_result_text(empty) == "Error: `file_paths` must be a non-empty array"
+
+        let obj = std.json.object()
+        obj.push("file_paths", std.json.Value.Str { value: "/tmp/a" })
+        let nonarray = handle(ctx, obj.finish())?
+        assert nonarray.is_error
+
+        let arr = std.json.object()
+        let one = Vec.new<std.json.Value>()
+        one.push(std.json.Value.Str { value: "" })
+        let list = inv_test_list(one)
+        arr.push("file_paths", list)
+        let only_empty = handle(ctx, arr.finish())?
+        assert only_empty.is_error
+    }
+}
+
+test "invalidate filters and coerces entries" {
+    provide { std.sys.Host, cave.compression.StatsState.Live } {
+        let ctx = cave.runtime.CallContext { cwd: "/", has_call: true }
+        let obj = std.json.object()
+        let vals = Vec.new<std.json.Value>()
+        vals.push(std.json.Value.Str { value: "" })
+        vals.push(std.json.Value.Str { value: "a.txt" })
+        vals.push(std.json.Value.Number { value: std.json.Number { text: "1" } })
+        vals.push(std.json.Value.Bool { value: true })
+        vals.push(std.json.Value.Null)
+        let list = inv_test_list(vals)
+        obj.push("file_paths", list)
+        let result = handle(ctx, obj.finish())?
+        assert !result.is_error
+        assert inv_result_text(result) == "Invalidated cache for 4 file(s)"
+    }
+}

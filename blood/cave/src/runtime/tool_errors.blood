@@ -1,0 +1,1752 @@
+namespace cave.runtime
+
+// Port of go/internal/runtime/tool_errors.go.
+// Privacy-safe persistent log of tool error outcomes (best-effort).
+
+pub const TOOL_ERROR_RETENTION_DAYS: i64 = 7
+pub const TOOL_ERROR_MAX_ROWS: i64 = 5000
+pub const TOOL_ERROR_QUEUE_CAP: i64 = 256
+
+priv const TE_FLUSH_BATCH: u64 = 50
+priv const TE_MAX_FLUSH_FAILURES: i64 = 5
+priv const TE_SESSION_HASH_LEN: u64 = 16
+priv const TE_FILE_HASH_LEN: u64 = 16
+
+pub const TOOL_ERROR_SOFT: str = "soft"
+pub const TOOL_ERROR_THROWN: str = "thrown"
+
+pub const REASON_INVALID_ARGS: str = "invalid_args"
+pub const REASON_NOT_FOUND: str = "not_found"
+pub const REASON_UNREADABLE: str = "unreadable"
+pub const REASON_STALE_HASH: str = "stale_hash"
+pub const REASON_STALE_RANGE: str = "stale_range"
+pub const REASON_STALE_WRITE: str = "stale_write"
+pub const REASON_NOT_UNIQUE: str = "not_unique"
+pub const REASON_OVERLAP: str = "overlap"
+pub const REASON_CONFLICT: str = "conflict"
+pub const REASON_EXEC_FAILED: str = "exec_failed"
+pub const REASON_UPSTREAM: str = "upstream"
+pub const REASON_INTERNAL: str = "internal"
+pub const REASON_UNKNOWN: str = "unknown"
+
+pub struct ToolErrorRecord {
+    pub id: str = "",
+    pub created_at: i64 = 0,
+    pub tool: str = "",
+    pub outcome: str = "soft",
+    pub reason_code: str = "unknown",
+    pub elapsed_ms: i64 = 0,
+    pub mode: str = "",
+    pub operation: Option<str> = .None,
+    pub batch_index: Option<i64> = .None,
+    pub agent: str = "",
+    pub session_hash: str = "",
+    pub file_hash: Option<str> = .None,
+    pub arg_keys: Vec<str> = Vec.new<str>(),
+    pub arg_types: Map<str, str> = Map.new<str, str>(),
+    pub arg_count: i64 = 0,
+    pub unknown_arg_count: i64 = 0,
+    pub error_kind: Option<str> = .None,
+}
+
+priv struct QueuedError {
+    record: ToolErrorRecord = ToolErrorRecord {},
+    store_dir: str = "",
+}
+
+pub struct ArgSummary {
+    pub keys: Vec<str> = Vec.new<str>(),
+    pub types: Map<str, str> = Map.new<str, str>(),
+    pub count: i64 = 0,
+    pub unknown_count: i64 = 0,
+}
+
+pub struct ThrownError {
+    pub name: str = "",
+    pub message: str = "",
+}
+
+pub struct ObserveToolCallOptions {
+    pub tool: str = "",
+    pub args: std.json.Value = .Null,
+    pub schema_props: Vec<str> = Vec.new<str>(),
+    pub session_id: str = "",
+    pub started_at: i64 = 0,
+    pub env: Map<str, str> = Map.new<str, str>(),
+    pub batch_index: Option<i64> = .None,
+    pub result: std.json.Value = .Null,
+    pub thrown: Option<ThrownError> = .None,
+}
+
+pub struct ToolErrorCounts {
+    pub total: i64 = 0,
+    pub by_code: Map<str, i64> = Map.new<str, i64>(),
+    pub by_tool: Map<str, i64> = Map.new<str, i64>(),
+    pub by_code_order: Vec<str> = Vec.new<str>(),
+    pub by_tool_order: Vec<str> = Vec.new<str>(),
+}
+
+priv const TE_RE_ERROR_PREFIX: u64 = 0
+priv const TE_RE_BATCH_INDEX: u64 = 1
+priv const TE_RE_BATCH_REMAINDER: u64 = 2
+priv const TE_RE_TERMINAL_HANDLE: u64 = 3
+priv const TE_RE_REDACT_BASE: u64 = 4
+priv const TE_REDACT_COUNT: u64 = 13
+
+priv const TE_REDACT_REPLACEMENTS: [str; 13] = [
+    r#"${1}[REDACTED:Bearer token]"#,
+    r#"${1}[REDACTED:Authorization header]"#,
+    r#"[REDACTED:AWS key]"#,
+    r#"${1}[REDACTED:API key param]"#,
+    r#"${1}[REDACTED:Private key block]${3}"#,
+    r#"[REDACTED:GitHub token]"#,
+    r#"[REDACTED:GitLab PAT]"#,
+    r#"[REDACTED:OpenAI key]"#,
+    r#"[REDACTED:Anthropic key]"#,
+    r#"[REDACTED:npm token]"#,
+    r#"[REDACTED:JWT]"#,
+    r#"${1}[REDACTED:Database URL]${3}"#,
+    r#"${1}[REDACTED:Generic long secret]${3}"#,
+]
+
+priv struct TeRegexCache {
+    ready: bool = false,
+    items: Vec<cave.jsre.Regexp> = Vec.new<cave.jsre.Regexp>(),
+}
+
+priv fn te_compile_regexes(mut cache: TeRegexCache) {
+    if cache.ready {
+        return
+    }
+    cache.items.push(cave.jsre.must_compile(r#"^\s*error\s*:\s*"#, "i"))
+    cache.items.push(cave.jsre.must_compile(r#"^edits\[(\d+)\]:"#, ""))
+    cache.items.push(cave.jsre.must_compile(r#"^edits\[\d+\]:\s*"#, ""))
+    cache.items.push(cave.jsre.must_compile(r#"^[A-Za-z0-9_.:-]+$"#, ""))
+    cache.items.push(cave.jsre.must_compile(r#"(bearer\s+)([a-zA-Z0-9\-_.]{8,})"#, "gi"))
+    cache.items.push(cave.jsre.must_compile(r#"(authorization:\s*(?:basic|bearer|token)\s+)([^\s\r\n\[]+)"#, "gi"))
+    cache.items.push(cave.jsre.must_compile(r#"(AKIA[0-9A-Z]{16})"#, "g"))
+    cache.items.push(cave.jsre.must_compile(r#"((?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|token|password|passwd|pwd|secret)\s*[=:]\s*)([^\s\r\n,;&"'\[]+)"#, "gi"))
+    cache.items.push(cave.jsre.must_compile(r#"(-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----)([\s\S]*?)(-----END\s+(?:RSA\s+)?PRIVATE\s+KEY-----)"#, "g"))
+    cache.items.push(cave.jsre.must_compile(r#"(gh[pousr]_[a-zA-Z0-9]{20,})"#, "g"))
+    cache.items.push(cave.jsre.must_compile(r#"(glpat-[A-Za-z0-9_\-]{20,})"#, "g"))
+    cache.items.push(cave.jsre.must_compile(r#"(sk-[A-Za-z0-9]{20,})"#, "g"))
+    cache.items.push(cave.jsre.must_compile(r#"(sk-ant-[A-Za-z0-9_\-]{20,})"#, "g"))
+    cache.items.push(cave.jsre.must_compile(r#"(npm_[A-Za-z0-9]{10,})"#, "g"))
+    cache.items.push(cave.jsre.must_compile(r#"(eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*)"#, "g"))
+    cache.items.push(cave.jsre.must_compile(r#"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s]*:)([^\s]+)(@)"#, "g"))
+    cache.items.push(cave.jsre.must_compile(r#"((?:key|token|secret|password|credential|auth)\s*[=:]\s*['"]?)([a-zA-Z0-9+/=\-_]{32,})(['"]?)"#, "gi"))
+    cache.ready = true
+}
+
+priv struct TeState {
+    known_tools: Map<str, bool> = Map.new<str, bool>(),
+    subagent_detector_enabled: bool = false,
+    auto_flush_disabled: bool = false,
+    queue: Vec<QueuedError> = Vec.new<QueuedError>(),
+    flush_scheduled: bool = false,
+    consecutive_failures: i64 = 0,
+    store_dead: bool = false,
+    sink_busy: bool = false,
+}
+
+pub shareable service ToolErrorsState {
+    fn known_has(name: str) -> bool
+    fn set_known_tools(names: [str])
+    fn set_subagent_detector(enabled: bool)
+    fn subagent_detector_enabled() -> bool
+    fn set_auto_flush_disabled(disabled: bool)
+    fn regex_error_prefix_replace(text: str) -> str
+    fn regex_batch_index_group(text: str) -> Option<str>
+    fn regex_batch_remainder(text: str) -> str
+    fn regex_terminal_handle_shape(s: str) -> bool
+    fn regex_redact(input: str) -> str
+    fn queue_len() -> i64
+    fn enqueue(record: QueuedError)
+    fn front_dir() -> str
+    fn dequeue_batch(dir: str) -> Vec<QueuedError>
+    fn restore_batch(batch: Vec<QueuedError>)
+    fn clear_queue()
+    fn store_is_dead() -> bool
+    fn mark_flush_scheduled() -> bool
+    fn clear_flush_scheduled()
+    fn register_failure() -> bool
+    fn reset_failures()
+    fn reset_state()
+    fn sink_try_acquire() -> bool
+    fn sink_unlock()
+}
+
+pub layer ToolErrorsState.Live(): ToolErrorsState {
+    let state_cell: std.sync.Shared<std.sync.Mutex<TeState>> = std.sync.Shared.new_mutex<TeState>(TeState {})
+    let regex_cell: std.sync.Shared<std.sync.Mutex<TeRegexCache>> = std.sync.Shared.new_mutex<TeRegexCache>(TeRegexCache {})
+
+    fn known_has(name: str) -> bool {
+        std.sync.Shared.with_mutex<TeState, bool>(state_cell, |mut s: TeState| -> bool {
+            s.known_tools.contains(name)
+        })
+    }
+    fn set_known_tools(names: [str]) {
+        std.sync.Shared.with_mutex<TeState, ()>(state_cell, |mut s: TeState| {
+            s.known_tools.clear()
+            for i in 0..names.len() {
+                s.known_tools.insert(names[i].clone(), true)
+            }
+        })
+    }
+    fn set_subagent_detector(enabled: bool) {
+        std.sync.Shared.with_mutex<TeState, ()>(state_cell, |mut s: TeState| {
+            s.subagent_detector_enabled = enabled
+        })
+    }
+    fn subagent_detector_enabled() -> bool {
+        std.sync.Shared.with_mutex<TeState, bool>(state_cell, |mut s: TeState| -> bool {
+            s.subagent_detector_enabled
+        })
+    }
+    fn set_auto_flush_disabled(disabled: bool) {
+        std.sync.Shared.with_mutex<TeState, ()>(state_cell, |mut s: TeState| {
+            s.auto_flush_disabled = disabled
+        })
+    }
+    fn regex_error_prefix_replace(text: str) -> str {
+        regex_cell.with_mutex(|mut cache: TeRegexCache| -> str {
+            te_compile_regexes(mut cache)
+            cache.items[TE_RE_ERROR_PREFIX].replace_all(text, "")
+        })
+    }
+    fn regex_batch_index_group(text: str) -> Option<str> {
+        regex_cell.with_mutex(|mut cache: TeRegexCache| -> Option<str> {
+            te_compile_regexes(mut cache)
+            let matched = cache.items[TE_RE_BATCH_INDEX].find_string_submatch(text)
+            if matched.len() >= 2u64 {
+                .Some(matched[1u64].clone())
+            } else {
+                .None
+            }
+        })
+    }
+    fn regex_batch_remainder(text: str) -> str {
+        regex_cell.with_mutex(|mut cache: TeRegexCache| -> str {
+            te_compile_regexes(mut cache)
+            cache.items[TE_RE_BATCH_REMAINDER].find_string(text)
+        })
+    }
+    fn regex_terminal_handle_shape(s: str) -> bool {
+        regex_cell.with_mutex(|mut cache: TeRegexCache| -> bool {
+            te_compile_regexes(mut cache)
+            cache.items[TE_RE_TERMINAL_HANDLE].is_match(s)
+        })
+    }
+    fn regex_redact(input: str) -> str {
+        regex_cell.with_mutex(|mut cache: TeRegexCache| -> str {
+            te_compile_regexes(mut cache)
+            let result = input.clone()
+            for i in 0..TE_REDACT_COUNT {
+                result = cache.items[TE_RE_REDACT_BASE + i].replace_all(result, TE_REDACT_REPLACEMENTS[i])
+            }
+            result
+        })
+    }
+    fn queue_len() -> i64 {
+        std.sync.Shared.with_mutex<TeState, i64>(state_cell, |mut s: TeState| -> i64 {
+            s.queue.len().to_i64()
+        })
+    }
+    fn enqueue(record: QueuedError) {
+        std.sync.Shared.with_mutex<TeState, ()>(state_cell, |mut s: TeState| {
+            if s.queue.len() >= TOOL_ERROR_QUEUE_CAP.to_u64() {
+                std.Vec.drop_front(mut s.queue, s.queue.len() - TOOL_ERROR_QUEUE_CAP.to_u64() + 1u64)
+            }
+            s.queue.push(record.clone())
+        })
+    }
+    fn front_dir() -> str {
+        std.sync.Shared.with_mutex<TeState, str>(state_cell, |mut s: TeState| -> str {
+            if s.queue.len() == 0u64 {
+                ""
+            } else {
+                s.queue[0u64].store_dir.clone()
+            }
+        })
+    }
+    fn dequeue_batch(dir: str) -> Vec<QueuedError> {
+        std.sync.Shared.with_mutex<TeState, Vec<QueuedError>>(state_cell, |mut s: TeState| -> Vec<QueuedError> {
+            let out = Vec.new<QueuedError>()
+            while out.len() < TE_FLUSH_BATCH && s.queue.len() > 0u64 && s.queue[0u64].store_dir == dir {
+                out.push(s.queue[0u64].clone())
+                std.Vec.drop_front(mut s.queue, 1u64)
+            }
+            out
+        })
+    }
+    fn restore_batch(batch: Vec<QueuedError>) {
+        std.sync.Shared.with_mutex<TeState, ()>(state_cell, |mut s: TeState| {
+            let next = Vec.new<QueuedError>()
+            for i in 0..batch.len() {
+                next.push(batch[i].clone())
+            }
+            for i in 0..s.queue.len() {
+                next.push(s.queue[i].clone())
+            }
+            if next.len() > TOOL_ERROR_QUEUE_CAP.to_u64() {
+                std.Vec.drop_front(mut next, next.len() - TOOL_ERROR_QUEUE_CAP.to_u64())
+            }
+            s.queue = move next
+        })
+    }
+    fn clear_queue() {
+        std.sync.Shared.with_mutex<TeState, ()>(state_cell, |mut s: TeState| {
+            s.queue.clear()
+        })
+    }
+    fn store_is_dead() -> bool {
+        std.sync.Shared.with_mutex<TeState, bool>(state_cell, |mut s: TeState| -> bool {
+            s.store_dead
+        })
+    }
+    fn mark_flush_scheduled() -> bool {
+        std.sync.Shared.with_mutex<TeState, bool>(state_cell, |mut s: TeState| -> bool {
+            if s.flush_scheduled || s.auto_flush_disabled {
+                return false
+            }
+            s.flush_scheduled = true
+            true
+        })
+    }
+    fn clear_flush_scheduled() {
+        std.sync.Shared.with_mutex<TeState, ()>(state_cell, |mut s: TeState| {
+            s.flush_scheduled = false
+        })
+    }
+    fn register_failure() -> bool {
+        std.sync.Shared.with_mutex<TeState, bool>(state_cell, |mut s: TeState| -> bool {
+            s.consecutive_failures += 1
+            if s.consecutive_failures >= TE_MAX_FLUSH_FAILURES {
+                s.store_dead = true
+                s.queue.clear()
+                return true
+            }
+            false
+        })
+    }
+    fn reset_failures() {
+        std.sync.Shared.with_mutex<TeState, ()>(state_cell, |mut s: TeState| {
+            s.consecutive_failures = 0
+        })
+    }
+    fn reset_state() {
+        std.sync.Shared.with_mutex<TeState, ()>(state_cell, |mut s: TeState| {
+            s.queue.clear()
+            s.flush_scheduled = false
+            s.consecutive_failures = 0
+            s.store_dead = false
+        })
+    }
+    fn sink_try_acquire() -> bool {
+        std.sync.Shared.with_mutex<TeState, bool>(state_cell, |mut s: TeState| -> bool {
+            if s.sink_busy {
+                false
+            } else {
+                s.sink_busy = true
+                true
+            }
+        })
+    }
+    fn sink_unlock() {
+        std.sync.Shared.with_mutex<TeState, ()>(state_cell, |mut s: TeState| {
+            s.sink_busy = false
+        })
+    }
+}
+
+priv fn te_json_str(input: view std.json.Value) -> Option<str> {
+    match input {
+        std.json.Value.Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn te_object_map(value: view std.json.Value) -> Map<str, std.json.Value> {
+    let out = Map.new<str, std.json.Value>()
+    match value {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                out.insert(keys[i].clone(), values[i].clone())
+            }
+        }
+        _ => (),
+    }
+    out
+}
+
+priv fn te_js_type(value: view std.json.Value) -> str {
+    match value {
+        std.json.Value.Null => "null",
+        std.json.Value.Bool { .. } => "boolean",
+        std.json.Value.Number { .. } => "number",
+        std.json.Value.Str { .. } => "string",
+        std.json.Value.List { .. } => "array",
+        std.json.Value.Object { .. } => "object",
+    }
+}
+
+priv fn te_strip_error_prefix(text: str) -> str needs { ToolErrorsState } {
+    ToolErrorsState.regex_error_prefix_replace(text)
+}
+
+pub fn set_known_tool_names(names: [str]) needs { ToolErrorsState } {
+    ToolErrorsState.set_known_tools(names)
+}
+
+pub fn sanitize_tool_name(name: std.json.Value) -> str needs { ToolErrorsState } {
+    match te_json_str(name) {
+        .Some(value) => {
+            if ToolErrorsState.known_has(value) {
+                value
+            } else {
+                "unknown_tool"
+            }
+        }
+        .None => "unknown_tool",
+    }
+}
+
+pub fn sanitize_mode(raw: std.json.Value) -> str {
+    match te_json_str(raw) {
+        .Some(value) => {
+            if value == "off" || value == "hint" || value == "enforce" || value == "strict" {
+                value
+            } else {
+                "default"
+            }
+        }
+        .None => "default",
+    }
+}
+
+priv fn te_env_string(env: Map<str, str>, key: str) -> str needs { std.sys.Env } {
+    match env.get_cloned_str(key) {
+        .Some(value) => value,
+        .None => std.sys.Env.var(key) ?? "",
+    }
+}
+
+pub fn is_tool_error_logging_enabled(env: Map<str, str>) -> bool needs { std.sys.Env } {
+    let raw = std.text.lower(cave.jsre.trim(te_env_string(env, "CAVE_TOOLS_ERROR_LOG")))
+    !(raw == "0" || raw == "false" || raw == "off" || raw == "no")
+}
+
+pub fn parse_batch_index(text: str) -> Option<i64> needs { ToolErrorsState } {
+    let trimmed = cave.jsre.trim_start(te_strip_error_prefix(text))
+    let digits = match ToolErrorsState.regex_batch_index_group(trimmed) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let max: u64 = 9007199254740991u64
+    let acc: u64 = 0u64
+    let b: [u8] = digits
+    for i in 0..b.len() {
+        let digit = b[i]
+        if digit < 48u8 || digit > 57u8 {
+            return .None
+        }
+        let next = acc * 10u64 + (digit.to_u64() - 48u64)
+        if next > max {
+            return .None
+        }
+        acc = next
+    }
+    .Some(acc.to_i64())
+}
+
+priv fn te_has_any(body: str, needles: [str]) -> bool {
+    for i in 0..needles.len() {
+        if body.contains(needles[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn te_starts_any(body: str, prefixes: [str]) -> bool {
+    for i in 0..prefixes.len() {
+        if body.starts_with(prefixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn classify_soft_reason_code(tool: str, text: str) -> str needs { ToolErrorsState } {
+    let t = cave.jsre.trim_start(te_strip_error_prefix(text))
+    if t == "" {
+        return REASON_UNKNOWN
+    }
+    let anchored = std.text.lower(t)
+    let batch = ToolErrorsState.regex_batch_remainder(anchored)
+    let body = if batch.len() > 0u64 {
+        anchored[batch.len()..anchored.len()].clone()
+    } else {
+        anchored.clone()
+    }
+    let is_bash = tool == "cave__bash" || tool == "cave__bash_status"
+    let is_net = tool == "cave__webfetch" || tool == "cave__websearch"
+
+    if body.starts_with("expected_hash mismatch") {
+        return REASON_STALE_HASH
+    }
+    if body.starts_with("expected_range_checksum mismatch") {
+        return REASON_STALE_RANGE
+    }
+    if body.starts_with("hash failed") {
+        return REASON_STALE_HASH
+    }
+    if body.starts_with("checksum failed") {
+        return REASON_STALE_RANGE
+    }
+    if body.starts_with("old_string is not unique") {
+        return REASON_NOT_UNIQUE
+    }
+    if body.starts_with("old_string not found") {
+        return REASON_NOT_FOUND
+    }
+    if body.starts_with("edits overlap") || body.starts_with("cannot mix move and range") {
+        return REASON_OVERLAP
+    }
+    if body.starts_with("file changed after it was read") {
+        return REASON_STALE_WRITE
+    }
+    if body.starts_with("expected_hash must be") ||
+        body.starts_with("expected_range_checksum must be") ||
+        body.starts_with("expected_hash must be hex") ||
+        body.starts_with("strict:") {
+        return REASON_INVALID_ARGS
+    }
+    if te_starts_any(body, [
+        "file not found",
+        "path not found",
+        "unknown job",
+        "unknown archive",
+        "no such file",
+        "no such directory",
+        "does not exist",
+        "not a directory",
+    ]) {
+        return REASON_NOT_FOUND
+    }
+
+    if is_bash && (body.contains("[exit:") ||
+        body.contains("[timed out") ||
+        body.contains("[killed by signal")) {
+        return REASON_EXEC_FAILED
+    }
+
+    if te_has_any(body, ["expected_hash mismatch", "hash failed"]) {
+        return REASON_STALE_HASH
+    }
+    if te_has_any(body, ["expected_range_checksum mismatch", "checksum failed"]) {
+        return REASON_STALE_RANGE
+    }
+    if te_has_any(body, ["changed after it was read"]) {
+        return REASON_STALE_WRITE
+    }
+    if te_has_any(body, ["is not unique"]) {
+        return REASON_NOT_UNIQUE
+    }
+    if te_has_any(body, ["overlap", "cannot mix move and range"]) {
+        return REASON_OVERLAP
+    }
+    if te_has_any(body, [
+        "not found",
+        "unknown job",
+        "unknown archive",
+        "no such file",
+        "no such directory",
+        "does not exist",
+        "not a directory",
+        "enoent",
+    ]) {
+        return REASON_NOT_FOUND
+    }
+    if te_has_any(body, [
+        "is required",
+        "must be a",
+        "must provide",
+        "must supply",
+        "invalid",
+        "malformed",
+        "missing",
+        "out of range",
+        "not a valid",
+        "cannot be empty",
+        "must not be empty",
+        "expected",
+        "file_paths",
+        "usage:",
+        "must be hex",
+        "must be integers",
+        "array is empty",
+        "strict proof",
+    ]) {
+        return REASON_INVALID_ARGS
+    }
+    if te_has_any(body, [
+        "not valid utf-8",
+        "is a directory",
+        "permission",
+        "denied",
+        "eacces",
+        "eperm",
+        "too large",
+        "binary",
+        "unsupported fetched",
+    ]) {
+        return REASON_UNREADABLE
+    }
+    if is_net && te_has_any(body, ["request failed", "http ", "status ", "cloudflare", "timed out", "network", "fetch"]) {
+        return REASON_UPSTREAM
+    }
+    if te_has_any(body, ["exit:", "timed out", "killed by signal", "non-zero", "command failed", "exited("]) {
+        return REASON_EXEC_FAILED
+    }
+    if te_has_any(body, ["already exists", "ambiguous", "multiple matches"]) {
+        return REASON_CONFLICT
+    }
+    if te_has_any(body, ["request failed", "cloudflare", "response too large", "network error"]) {
+        return REASON_UPSTREAM
+    }
+    REASON_UNKNOWN
+}
+
+pub fn normalize_thrown_kind(name: std.json.Value) -> str {
+    match te_json_str(name) {
+        .Some(value) => {
+            if value == "Error" ||
+                value == "TypeError" ||
+                value == "RangeError" ||
+                value == "SyntaxError" ||
+                value == "ReferenceError" ||
+                value == "CloudflareChallengeError" {
+                value
+            } else {
+                "Error"
+            }
+        }
+        .None => "Error",
+    }
+}
+
+pub fn classify_thrown_reason_code(tool: str, name: str, message: str) -> str {
+    let t = std.text.lower("${name} ${message}")
+    if t.contains("cloudflare") {
+        return REASON_UPSTREAM
+    }
+    if t.contains("unknown tool") {
+        return REASON_INTERNAL
+    }
+    if t.contains("changed after it was read") {
+        return REASON_STALE_WRITE
+    }
+    if t.contains("cannot read propert") ||
+        t.contains("cannot read property") ||
+        t.contains("undefined") ||
+        t.contains("not a function") ||
+        t.contains("missing") ||
+        t.contains("required") ||
+        t.contains("invalid") ||
+        t.contains("malformed") ||
+        t.contains("out of range") ||
+        t.contains("expected") {
+        return REASON_INVALID_ARGS
+    }
+    REASON_INTERNAL
+}
+
+priv fn te_js_string_less(a: str, b: str) -> bool {
+    let au = std.utf16.utf8_to_utf16(a)
+    let bu = std.utf16.utf8_to_utf16(b)
+    let n = std.num.min<u64>(au.len(), bu.len())
+    for i in 0..n {
+        if au[i] != bu[i] {
+            return au[i] < bu[i]
+        }
+    }
+    au.len() < bu.len()
+}
+
+priv fn te_js_sort_strings(mut values: Vec<str>) {
+    if values.len() < 2u64 {
+        return
+    }
+    values.sort_by({ (a: str, b: str) -> std.Ordering =>
+        if te_js_string_less(a, b) {
+            std.Ordering.Less
+        } else if te_js_string_less(b, a) {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+}
+
+pub fn summarize_args(args: std.json.Value, schema_props: [str]) -> ArgSummary {
+    let out = ArgSummary { keys: Vec.new<str>(), types: Map.new<str, str>(), count: 0, unknown_count: 0 }
+    if args.is_null() {
+        return out
+    }
+    let arg_map = te_object_map(args)
+    let allow = Map.new<str, bool>()
+    for i in 0..schema_props.len() {
+        allow.insert(schema_props[i].clone(), true)
+    }
+    for key in arg_map.keys_view() {
+        if key.starts_with("__") {
+            continue
+        }
+        out.count += 1
+    }
+    for i in 0..arg_map.len() {
+        let key = arg_map.keys_view()[i]
+        if key.starts_with("__") {
+            continue
+        }
+        if !allow.contains(key) {
+            out.unknown_count += 1
+            continue
+        }
+        out.keys.push(key.clone())
+        match arg_map.get_view(key) {
+            .Some(value) => out.types.insert(key.clone(), te_js_type(value)),
+            .None => (),
+        }
+    }
+    te_js_sort_strings(mut out.keys)
+    out
+}
+
+pub fn derive_operation(tool: str, args: std.json.Value) -> Option<str> {
+    if args.is_null() {
+        return .None
+    }
+    let arg_map = te_object_map(args)
+    if tool == "cave__edit" {
+        match arg_map.get_view("edits") {
+            .Some(v) => {
+                match v {
+                    std.json.Value.List { .. } => return .Some("batch"),
+                    _ => (),
+                }
+            }
+            .None => (),
+        }
+        match arg_map.get_view("delete") {
+            .Some(v) => {
+                if v.as_bool() ?? false {
+                    return .Some("delete")
+                }
+            }
+            .None => (),
+        }
+        match arg_map.get_view("insert_before") {
+            .Some(v) => {
+                if !v.is_null() {
+                    return .Some("move")
+                }
+            }
+            .None => (),
+        }
+        if arg_map.contains("start_line") || arg_map.contains("end_line") {
+            return .Some("range")
+        }
+        match arg_map.get_view("old_string") {
+            .Some(v) => {
+                if v.is_str() {
+                    return .Some("string")
+                }
+            }
+            .None => (),
+        }
+        return .Some("unknown")
+    }
+    if tool == "cave__read" {
+        if arg_map.contains("offset") || arg_map.contains("limit") {
+            return .Some("paged")
+        }
+        return .Some("full")
+    }
+    .None
+}
+
+pub fn session_hash_for(session_id: str) -> str {
+    let hex = sha256_hex(std.bytes.of_str(session_id))
+    hex[0..TE_SESSION_HASH_LEN].clone()
+}
+
+pub fn file_hash_for(args: std.json.Value) -> Option<str> {
+    if args.is_null() {
+        return .None
+    }
+    let arg_map = te_object_map(args)
+    let paths = Vec.new<str>()
+    for key in ["file_path", "path"] {
+        match arg_map.get_view(key) {
+            .Some(v) => match te_json_str(v) {
+                .Some(s) => {
+                    if s != "" {
+                        paths.push(s)
+                    }
+                }
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    match arg_map.get_view("file_paths") {
+        .Some(v) => match v {
+            std.json.Value.List { items } => {
+                for i in 0..items.len() {
+                    match te_json_str(items[i]) {
+                        .Some(s) => {
+                            if s != "" {
+                                paths.push(s)
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            _ => (),
+        },
+        .None => (),
+    }
+    match arg_map.get_view("edits") {
+        .Some(v) => match v {
+            std.json.Value.List { items } => {
+                for i in 0..items.len() {
+                    if items[i].is_null() {
+                        continue
+                    }
+                    let item_map = te_object_map(items[i])
+                    match item_map.get_view("file_path") {
+                        .Some(fv) => match te_json_str(fv) {
+                            .Some(s) => {
+                                if s != "" {
+                                    paths.push(s)
+                                }
+                            }
+                            .None => (),
+                        },
+                        .None => (),
+                    }
+                }
+            }
+            _ => (),
+        },
+        .None => (),
+    }
+    if paths.len() == 0u64 {
+        return .None
+    }
+    te_js_sort_strings(mut paths)
+    let joined = std.text.join(paths, "\n")
+    let hex = sha256_hex(std.bytes.of_str(joined))
+    .Some(hex[0..TE_FILE_HASH_LEN].clone())
+}
+
+// SetSubagentDetector installs the coarse subagent signal. Blood closures are
+// second-class, so the detector outcome is a boolean gate; the real
+// compression.IsSubagentContext integration is isolated in te_detect_subagent.
+pub fn set_subagent_detector(enabled: bool) needs { ToolErrorsState } {
+    ToolErrorsState.set_subagent_detector(enabled)
+}
+
+// Integration point: calls into compression.IsSubagentContext (not merged yet).
+priv fn te_detect_subagent(ctx: CallContext) -> bool needs { ToolErrorsState } {
+    let _ = ctx
+    ToolErrorsState.subagent_detector_enabled()
+}
+
+priv fn te_agent_hint(ctx: CallContext) -> str needs { ToolErrorsState } {
+    if te_detect_subagent(ctx) {
+        "subagent"
+    } else {
+        "unknown"
+    }
+}
+
+pub fn to_valid_utf8(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let n = bytes.len()
+    let i: u64 = 0
+    let invalid = false
+    while i < n {
+        let c = bytes[i]
+        if c < 0x80u8 {
+            out.push_byte(c)
+            i += 1u64
+            invalid = false
+            continue
+        }
+        let step: u64 = try {
+            std.bytes.utf8_step(bytes, i)?
+        } catch {
+            std.Malformed { .. } => 1u64,
+        }
+        if step == 1u64 {
+            i += 1u64
+            if !invalid {
+                invalid = true
+                out.push_bytes([0xefu8, 0xbfu8, 0xbdu8])
+            }
+            continue
+        }
+        invalid = false
+        out.push_bytes(bytes[i..i + step])
+        i += step
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn first_text(result: std.json.Value, max_chars: i64 = 1000) -> str {
+    let text = match result {
+        std.json.Value.Object { .. } => {
+            let obj = te_object_map(result)
+            match obj.get_view("content") {
+                .Some(content) => match content {
+                    std.json.Value.List { items } => {
+                        let found: str = for i in 0..items.len() {
+                            match items[i] {
+                                std.json.Value.Object { .. } => {
+                                    let block = te_object_map(items[i])
+                                    let is_text = match block.get_view("type") {
+                                        .Some(tv) => (te_json_str(tv) ?? "") == "text",
+                                        .None => false,
+                                    }
+                                    if is_text {
+                                        match block.get_view("text") {
+                                            .Some(sv) => match te_json_str(sv) {
+                                                .Some(s) => break s,
+                                                .None => (),
+                                            },
+                                            .None => (),
+                                        }
+                                    }
+                                }
+                                _ => (),
+                            }
+                        } else { "" }
+                        found
+                    }
+                    _ => "",
+                },
+                .None => "",
+            }
+        }
+        _ => "",
+    }
+    let limit = if max_chars < 0 { 0u64 } else { max_chars.to_u64() }
+    te_js_slice_utf16(text, limit)
+}
+
+priv fn te_js_slice_utf16(s: str, end: u64) -> str {
+    if end == 0u64 {
+        return ""
+    }
+    let units: u64 = 0u64
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if units >= end {
+            return s[0..i].clone()
+        }
+        let step = std.bytes.utf8_step(b, i) ?? 1u64
+        if step == 4u64 {
+            units += 2u64
+        } else {
+            units += 1u64
+        }
+        i += step
+    }
+    s.clone()
+}
+
+pub fn tool_errors_db_path() -> str needs { std.sys.Env } {
+    cave.storage.db_path()
+}
+
+priv fn te_now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000i64
+}
+
+@overflow(wrap)
+priv fn te_elapsed_ms(now: i64, started_at: i64) -> i64 {
+    now - started_at
+}
+
+@overflow(wrap)
+priv fn te_retention_cutoff(now: i64) -> i64 {
+    now - TOOL_ERROR_RETENTION_DAYS * 24i64 * 60i64 * 60i64 * 1000i64
+}
+
+priv fn te_push_go_json_str(mut out: std.bytes.Bytes, s: str) {
+    cave.types.push_json_str_opts(mut out, s, true)
+}
+
+priv fn te_json_str_array(items: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(items.len() * 8u64 + 2u64)
+    out.push_byte(91u8)
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        te_push_go_json_str(mut out, items[i])
+    }
+    out.push_byte(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn te_json_str_map(m: Map<str, str>) -> str {
+    let keys = m.keys()
+    keys.sort()
+    let out = std.bytes.Bytes.with_capacity(keys.len() * 16u64 + 2u64)
+    out.push_byte(123u8)
+    for i in 0..keys.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        te_push_go_json_str(mut out, keys[i])
+        out.push_byte(58u8)
+        te_push_go_json_str(mut out, m.get_cloned_str(keys[i]) ?? "")
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@derive(Copy)
+priv enum TeOpenError {
+    Busy,
+    Failed,
+}
+
+priv fn te_tighten_owned(path: str, expect_dir: bool, mode: u32) -> bool needs { std.sys.Fs } {
+    let info = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if info.kind == std.sys.FileKind.Symlink {
+        return false
+    }
+    if expect_dir {
+        if info.kind != std.sys.FileKind.Dir {
+            return false
+        }
+    } else {
+        if info.kind != std.sys.FileKind.File {
+            return false
+        }
+    }
+    let perm: u16 = info.mode & 0o777u16
+    let want: u16 = mode.to_u16() & 0o777u16
+    let extra: u16 = perm & (0o777u16 ^ want)
+    if extra != 0u16 {
+        let opened = try {
+            std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        defer std.sys.Fs.close_quiet(move opened)
+        try {
+            std.sys.set_file_mode(opened, want.to_u32())?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    true
+}
+
+priv fn te_path_exists_follow(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn te_make_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        cave.runtime.mkdir_all_mode(path, 0o700u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+const TE_SCHEMA_SQL: str = r#"
+      CREATE TABLE IF NOT EXISTS tool_errors (
+        id TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        tool TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        reason_code TEXT NOT NULL,
+        elapsed_ms INTEGER NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'unknown',
+        operation TEXT,
+        batch_index INTEGER,
+        agent TEXT NOT NULL DEFAULT 'unknown',
+        session_hash TEXT NOT NULL,
+        file_hash TEXT,
+        arg_keys TEXT NOT NULL DEFAULT '[]',
+        arg_types TEXT NOT NULL DEFAULT '{}',
+        arg_count INTEGER NOT NULL DEFAULT 0,
+        unknown_arg_count INTEGER NOT NULL DEFAULT 0,
+        error_kind TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_tool_errors_created_at ON tool_errors(created_at);
+      CREATE INDEX IF NOT EXISTS idx_tool_errors_tool ON tool_errors(tool);
+    "#
+
+priv fn te_open_logging_db(dir: str) -> bsqlite.Database needs { std.sys.Fs } fails { TeOpenError } {
+    if !te_make_dir(dir) {
+        fail TeOpenError.Failed
+    }
+    if !te_tighten_owned(dir, true, 0o700u32) {
+        fail TeOpenError.Failed
+    }
+    let path = rt_path_join2(dir, "cave-tools.db")
+    if !te_path_exists_follow(path) {
+        let created = try {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateNoFollow, 0o600u32)?
+        } catch {
+            std.sys.IoError { .. } => fail TeOpenError.Failed,
+        }
+        let fd_info = try {
+            std.sys.Fs.stat_fd(created)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move created)
+                fail TeOpenError.Failed
+            },
+        }
+        if fd_info.kind != std.sys.FileKind.File {
+            std.sys.Fs.close_quiet(move created)
+            fail TeOpenError.Failed
+        }
+        std.sys.Fs.close_quiet(move created)
+    }
+    if !te_tighten_owned(path, false, 0o600u32) {
+        fail TeOpenError.Failed
+    }
+    for sidecar in ["${path}-wal", "${path}-shm"] {
+        if te_path_exists_follow(sidecar) && !te_tighten_owned(sidecar, false, 0o600u32) {
+            fail TeOpenError.Failed
+        }
+    }
+    let opened = try {
+        bsqlite.Database.open_rw(path)?
+    } catch {
+        bsqlite.Error.Busy => fail TeOpenError.Busy,
+        _ => fail TeOpenError.Failed,
+    }
+    bsqlite.Database.set_busy_timeout(mut opened, std.time.millis(0))
+    let setup = try {
+        let _ = opened.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=0")?
+        let _ = opened.exec(TE_SCHEMA_SQL)?
+        true
+    } catch {
+        bsqlite.Error.Busy => {
+            bsqlite.Database.close(move opened)
+            fail TeOpenError.Busy
+        },
+        _ => {
+            bsqlite.Database.close(move opened)
+            fail TeOpenError.Failed
+        },
+    }
+    if !setup {
+        bsqlite.Database.close(move opened)
+        fail TeOpenError.Failed
+    }
+    for sidecar in ["${path}-wal", "${path}-shm"] {
+        if te_path_exists_follow(sidecar) {
+            let _ = te_tighten_owned(sidecar, false, 0o600u32)
+        }
+    }
+    opened
+}
+
+priv fn te_sink_acquire() needs { ToolErrorsState, std.sys.Clock } {
+    while !ToolErrorsState.sink_try_acquire() {
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+pub fn tool_result_is_error(result: std.json.Value) -> bool {
+    match result {
+        std.json.Value.Object { .. } => {
+            let obj = te_object_map(result)
+            match obj.get_view("isError") {
+                .Some(v) => v.as_bool() ?? false,
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+priv fn te_register_flush_failure() needs { ToolErrorsState } {
+    let _ = ToolErrorsState.register_failure()
+}
+
+priv fn te_flush_batch_insert(mut db: bsqlite.Database, batch: Vec<QueuedError>) -> i64 needs { std.sys.Fs } {
+    // Returns 0 on success, 1 on non-busy failure, 2 on busy.
+    let sql = r#"INSERT OR IGNORE INTO tool_errors (
+        id, created_at, tool, outcome, reason_code, elapsed_ms,
+        mode, operation, batch_index, agent, session_hash, file_hash,
+        arg_keys, arg_types, arg_count, unknown_arg_count, error_kind
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#
+    for i in 0..batch.len() {
+        let record = batch[i]
+        let operation: bsqlite.OwnedVal = match record.record.operation {
+            .Some(v) => bsqlite.OwnedVal.text(v),
+            .None => bsqlite.OwnedVal.Null,
+        }
+        let batch_index: bsqlite.OwnedVal = match record.record.batch_index {
+            .Some(v) => bsqlite.OwnedVal.Int(v),
+            .None => bsqlite.OwnedVal.Null,
+        }
+        let file_hash: bsqlite.OwnedVal = match record.record.file_hash {
+            .Some(v) => bsqlite.OwnedVal.text(v),
+            .None => bsqlite.OwnedVal.Null,
+        }
+        let error_kind: bsqlite.OwnedVal = match record.record.error_kind {
+            .Some(v) => bsqlite.OwnedVal.text(v),
+            .None => bsqlite.OwnedVal.Null,
+        }
+        let arg_keys = te_json_str_array(record.record.arg_keys.view_of())
+        let arg_types = te_json_str_map(record.record.arg_types)
+        let params: [bsqlite.OwnedVal] = [
+            bsqlite.OwnedVal.text(record.record.id),
+            bsqlite.OwnedVal.Int(record.record.created_at),
+            bsqlite.OwnedVal.text(record.record.tool),
+            bsqlite.OwnedVal.text(record.record.outcome),
+            bsqlite.OwnedVal.text(record.record.reason_code),
+            bsqlite.OwnedVal.Int(record.record.elapsed_ms),
+            bsqlite.OwnedVal.text(record.record.mode),
+            operation,
+            batch_index,
+            bsqlite.OwnedVal.text(record.record.agent),
+            bsqlite.OwnedVal.text(record.record.session_hash),
+            file_hash,
+            bsqlite.OwnedVal.text(arg_keys),
+            bsqlite.OwnedVal.text(arg_types),
+            bsqlite.OwnedVal.Int(record.record.arg_count),
+            bsqlite.OwnedVal.Int(record.record.unknown_arg_count),
+            error_kind,
+        ]
+        let res: std.Result<i64, bsqlite.Error> = try {
+            std.Result<i64, bsqlite.Error>.Ok(db.exec_params(sql, params)?)
+        } catch {
+            e => std.Result<i64, bsqlite.Error>.Err(e),
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(e) => {
+                if e == bsqlite.Error.Busy {
+                    return 2i64
+                }
+                return 1i64
+            }
+        }
+    }
+    0i64
+}
+
+pub fn prune_tool_errors(mut conn: bsqlite.Database, now_millis: Option<i64> = .None) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = match now_millis {
+        .Some(v) => v,
+        .None => te_now_ms(),
+    }
+    let cutoff = te_retention_cutoff(now)
+    let _ = conn.exec_params("DELETE FROM tool_errors WHERE created_at < ?", [bsqlite.OwnedVal.Int(cutoff)])?
+    let sql = "DELETE FROM tool_errors WHERE id NOT IN (SELECT id FROM tool_errors ORDER BY created_at DESC, rowid DESC LIMIT ${TOOL_ERROR_MAX_ROWS})"
+    let _ = conn.exec_params(sql, [])?
+    ()
+}
+
+priv fn te_flush_one_batch(now_millis: i64) -> bool needs { ToolErrorsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    te_sink_acquire()
+    defer ToolErrorsState.sink_unlock()
+
+    if ToolErrorsState.queue_len() <= 0i64 {
+        return true
+    }
+    if !is_tool_error_logging_enabled(Map.new<str, str>()) || ToolErrorsState.store_is_dead() {
+        ToolErrorsState.clear_queue()
+        return true
+    }
+    let dir = ToolErrorsState.front_dir()
+    let batch = ToolErrorsState.dequeue_batch(dir)
+
+    let conn = try {
+        te_open_logging_db(dir)?
+    } catch {
+        TeOpenError.Busy => {
+            ToolErrorsState.restore_batch(batch)
+            return false
+        },
+        TeOpenError.Failed => {
+            ToolErrorsState.restore_batch(batch)
+            te_register_flush_failure()
+            return true
+        },
+    }
+    defer bsqlite.Database.close(move conn)
+
+    let begin_res: std.Result<i64, bsqlite.Error> = try {
+        std.Result<i64, bsqlite.Error>.Ok(conn.exec_params("BEGIN", [])?)
+    } catch {
+        e => std.Result<i64, bsqlite.Error>.Err(e),
+    }
+    match begin_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            if e == bsqlite.Error.Busy {
+                ToolErrorsState.restore_batch(batch)
+                return false
+            }
+            te_register_flush_failure()
+            return true
+        }
+    }
+
+    let inserted = te_flush_batch_insert(mut conn, batch)
+    if inserted != 0i64 {
+        let _rollback: std.Result<i64, bsqlite.Error> = try {
+            std.Result<i64, bsqlite.Error>.Ok(conn.exec_params("ROLLBACK", [])?)
+        } catch {
+            e => std.Result<i64, bsqlite.Error>.Err(e),
+        }
+        if inserted == 2i64 {
+            ToolErrorsState.restore_batch(batch)
+            return false
+        }
+        te_register_flush_failure()
+        return true
+    }
+
+    let commit_res: std.Result<i64, bsqlite.Error> = try {
+        std.Result<i64, bsqlite.Error>.Ok(conn.exec_params("COMMIT", [])?)
+    } catch {
+        e => std.Result<i64, bsqlite.Error>.Err(e),
+    }
+    match commit_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            if e == bsqlite.Error.Busy {
+                ToolErrorsState.restore_batch(batch)
+                return false
+            }
+            te_register_flush_failure()
+            return true
+        }
+    }
+    ToolErrorsState.reset_failures()
+    let prune_res: std.Result<bool, bsqlite.Error> = try {
+        prune_tool_errors(mut conn, .Some(now_millis))?
+        std.Result<bool, bsqlite.Error>.Ok(true)
+    } catch {
+        e => std.Result<bool, bsqlite.Error>.Err(e),
+    }
+    match prune_res {
+        .Ok(_) => (),
+        .Err(_) => te_register_flush_failure(),
+    }
+    true
+}
+
+pub fn flush_tool_error_queue(max_batches: i64 = 8) needs { ToolErrorsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let i: i64 = 0i64
+    while i < max_batches {
+        if ToolErrorsState.queue_len() <= 0i64 {
+            return
+        }
+        if ToolErrorsState.store_is_dead() || !is_tool_error_logging_enabled(Map.new<str, str>()) {
+            ToolErrorsState.clear_queue()
+            return
+        }
+        if !te_flush_one_batch(te_now_ms()) {
+            return
+        }
+        i += 1i64
+    }
+}
+
+priv fn te_schedule_flush() needs { ToolErrorsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !ToolErrorsState.mark_flush_scheduled() {
+        return
+    }
+    ToolErrorsState.clear_flush_scheduled()
+    if !te_flush_one_batch(te_now_ms()) {
+        return
+    }
+    let more = ToolErrorsState.queue_len() > 0i64 &&
+        !ToolErrorsState.store_is_dead() &&
+        is_tool_error_logging_enabled(Map.new<str, str>())
+    if more {
+        te_schedule_flush()
+    }
+}
+
+priv fn te_new_uuid() -> str needs { std.sys.Random } {
+    let generated = try {
+        std.Uuid.v4()?
+    } catch {
+        std.os.Errno { .. } => std.Uuid.nil(),
+    }
+    if generated == std.Uuid.nil() {
+        return ""
+    }
+    std.Uuid.text(generated)
+}
+
+pub fn observe_tool_call(
+    ctx: CallContext,
+    opts: ObserveToolCallOptions,
+) needs { ToolErrorsState, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !is_tool_error_logging_enabled(opts.env) {
+        return
+    }
+    let has_thrown = opts.thrown is .Some(_)
+    let is_soft = !has_thrown && tool_result_is_error(opts.result)
+    if !has_thrown && !is_soft {
+        return
+    }
+    let now = te_now_ms()
+    let summary = summarize_args(opts.args, opts.schema_props.view_of())
+    let reason_code = ""
+    let error_kind: Option<str> = .None
+    let batch_index: Option<i64> = .None
+    if has_thrown {
+        let mut_name = "Error"
+        let mut_message = ""
+        match opts.thrown {
+            .Some(t) => {
+                if t.name != "" {
+                    mut_name = t.name.clone()
+                }
+                mut_message = t.message.clone()
+            }
+            .None => (),
+        }
+        let kind = normalize_thrown_kind(std.json.Value.Str { value: mut_name.clone() })
+        error_kind = .Some(kind)
+        reason_code = classify_thrown_reason_code(opts.tool, mut_name, mut_message)
+    } else {
+        let text = first_text(opts.result, 1000)
+        reason_code = classify_soft_reason_code(opts.tool, text)
+        batch_index = parse_batch_index(text)
+    }
+    let final_batch_index: Option<i64> = match opts.batch_index {
+        .Some(v) => std.Option<i64>.Some(v),
+        .None => batch_index,
+    }
+
+    let store_dir = cave.storage.cave_tools_data_dir()
+    let elapsed_raw = te_elapsed_ms(now, opts.started_at)
+    let elapsed = if elapsed_raw < 0i64 { 0i64 } else { elapsed_raw }
+    let mode_raw = te_env_string(opts.env, "CAVE_TOOLS_MODE")
+    let mode = sanitize_mode(std.json.Value.Str { value: mode_raw })
+    let operation = derive_operation(opts.tool, opts.args)
+    let agent = te_agent_hint(ctx)
+    let session_hash = session_hash_for(opts.session_id)
+    let file_hash = file_hash_for(opts.args)
+    let id = te_new_uuid()
+    let record = ToolErrorRecord {
+        id,
+        created_at: now,
+        tool: sanitize_tool_name(std.json.Value.Str { value: opts.tool.clone() }),
+        outcome: if has_thrown { TOOL_ERROR_THROWN } else { TOOL_ERROR_SOFT },
+        reason_code,
+        elapsed_ms: elapsed,
+        mode,
+        operation,
+        batch_index: final_batch_index,
+        agent,
+        session_hash,
+        file_hash,
+        arg_keys: summary.keys,
+        arg_types: summary.types,
+        arg_count: summary.count,
+        unknown_arg_count: summary.unknown_count,
+        error_kind,
+    }
+    ToolErrorsState.enqueue(QueuedError { record, store_dir })
+    te_schedule_flush()
+}
+
+priv fn te_cell(r: bsqlite.RowSet, row: u64, col: u64) -> view bsqlite.OwnedVal fails { bsqlite.Error } {
+    let .Some(cell) = r.cell(row, col) else { fail bsqlite.Error.Mismatch }
+    cell
+}
+
+priv fn te_val_i64(v: view bsqlite.OwnedVal) -> i64 fails { bsqlite.Error } {
+    match v {
+        bsqlite.OwnedVal.Int(x) => x,
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn te_val_opt_i64(v: view bsqlite.OwnedVal) -> Option<i64> fails { bsqlite.Error } {
+    match v {
+        bsqlite.OwnedVal.Null => .None,
+        bsqlite.OwnedVal.Int(x) => .Some(x),
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn te_val_str(v: view bsqlite.OwnedVal) -> str fails { bsqlite.Error } {
+    match v {
+        bsqlite.OwnedVal.Text(b) => std.text.from_utf8_lossy(b),
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn te_val_opt_str(v: view bsqlite.OwnedVal) -> Option<str> fails { bsqlite.Error } {
+    match v {
+        bsqlite.OwnedVal.Null => .None,
+        bsqlite.OwnedVal.Text(b) => .Some(std.text.from_utf8_lossy(b)),
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn te_row_i64(r: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { bsqlite.Error } {
+    te_val_i64(te_cell(r, row, col)?)?
+}
+
+priv fn te_row_opt_i64(r: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> fails { bsqlite.Error } {
+    te_val_opt_i64(te_cell(r, row, col)?)?
+}
+
+priv fn te_row_str(r: bsqlite.RowSet, row: u64, col: u64) -> str fails { bsqlite.Error } {
+    te_val_str(te_cell(r, row, col)?)?
+}
+
+priv fn te_row_opt_str(r: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { bsqlite.Error } {
+    te_val_opt_str(te_cell(r, row, col)?)?
+}
+
+priv fn te_row_to_record(r: bsqlite.RowSet, row: u64) -> ToolErrorRecord fails { bsqlite.Error } {
+    let arg_keys = Vec.new<str>()
+    let parsed_keys = std.json.Value.parse_bytes(std.bytes.of_str(te_row_str(r, row, 12u64)?)) ?? std.json.Value.Null
+    match parsed_keys {
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                if items[i].is_str() {
+                    arg_keys.push(items[i].as_str() ?? "")
+                }
+            }
+        }
+        _ => (),
+    }
+    let arg_types = Map.new<str, str>()
+    let parsed_types = std.json.Value.parse_bytes(std.bytes.of_str(te_row_str(r, row, 13u64)?)) ?? std.json.Value.Null
+    match parsed_types {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if values[i].is_str() {
+                    arg_types.insert(keys[i].clone(), values[i].as_str() ?? "")
+                }
+            }
+        }
+        _ => (),
+    }
+    let outcome = if te_row_str(r, row, 3u64)? == "thrown" { TOOL_ERROR_THROWN } else { TOOL_ERROR_SOFT }
+    let raw_reason = te_row_str(r, row, 4u64)?
+    let reason = if raw_reason == REASON_INVALID_ARGS ||
+        raw_reason == REASON_NOT_FOUND ||
+        raw_reason == REASON_UNREADABLE ||
+        raw_reason == REASON_STALE_HASH ||
+        raw_reason == REASON_STALE_RANGE ||
+        raw_reason == REASON_STALE_WRITE ||
+        raw_reason == REASON_NOT_UNIQUE ||
+        raw_reason == REASON_OVERLAP ||
+        raw_reason == REASON_CONFLICT ||
+        raw_reason == REASON_EXEC_FAILED ||
+        raw_reason == REASON_UPSTREAM ||
+        raw_reason == REASON_INTERNAL ||
+        raw_reason == REASON_UNKNOWN {
+        raw_reason
+    } else {
+        REASON_UNKNOWN
+    }
+    ToolErrorRecord {
+        id: te_row_str(r, row, 0u64)?,
+        created_at: te_row_i64(r, row, 1u64)?,
+        tool: te_row_str(r, row, 2u64)?,
+        outcome,
+        reason_code: reason,
+        elapsed_ms: te_row_i64(r, row, 5u64)?,
+        mode: te_row_str(r, row, 6u64)?,
+        operation: te_row_opt_str(r, row, 7u64)?,
+        batch_index: te_row_opt_i64(r, row, 8u64)?,
+        agent: te_row_str(r, row, 9u64)?,
+        session_hash: te_row_str(r, row, 10u64)?,
+        file_hash: te_row_opt_str(r, row, 11u64)?,
+        arg_keys,
+        arg_types,
+        arg_count: te_row_i64(r, row, 14u64)?,
+        unknown_arg_count: te_row_i64(r, row, 15u64)?,
+        error_kind: te_row_opt_str(r, row, 16u64)?,
+    }
+}
+
+priv fn te_try_query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Option<bsqlite.RowSet> needs { std.sys.Fs } {
+    let res: std.Result<bsqlite.RowSet, bsqlite.Error> = try {
+        std.Result<bsqlite.RowSet, bsqlite.Error>.Ok(db.query_params(sql, params)?)
+    } catch {
+        e => std.Result<bsqlite.RowSet, bsqlite.Error>.Err(e),
+    }
+    match res {
+        .Ok(rows) => .Some(rows),
+        .Err(_) => .None,
+    }
+}
+
+priv fn te_open_read_db() -> std.Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Env } {
+    let path = cave.storage.db_path()
+    let stat_res = try {
+        std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e),
+    }
+    let info = match stat_res {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if info.kind == std.sys.FileKind.Symlink || info.kind != std.sys.FileKind.File {
+        return .None
+    }
+    let open_res: std.Result<bsqlite.Database, bsqlite.Error> = try {
+        std.Result<bsqlite.Database, bsqlite.Error>.Ok(bsqlite.Database.open(path)?)
+    } catch {
+        e => std.Result<bsqlite.Database, bsqlite.Error>.Err(e),
+    }
+    let opened = match open_res {
+        .Ok(db) => db,
+        .Err(_) => return .None,
+    }
+    bsqlite.Database.set_busy_timeout(mut opened, std.time.millis(0))
+    let rows = match te_try_query(mut opened, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'tool_errors'", []) {
+        .Some(r) => r,
+        .None => {
+            bsqlite.Database.close(move opened)
+            return .None
+        },
+    }
+    if rows.len() == 0u64 {
+        bsqlite.Database.close(move opened)
+        return .None
+    }
+    let name = te_row_str(rows, 0u64, 0u64) ?? ""
+    if name == "" {
+        bsqlite.Database.close(move opened)
+        return .None
+    }
+    .Some(opened)
+}
+
+pub fn list_tool_errors(limit: i64 = 20) -> Vec<ToolErrorRecord> needs { std.sys.Fs, std.sys.Env } {
+    let n = if limit == 0i64 {
+        20i64
+    } else if limit < 1i64 {
+        1i64
+    } else if limit > 500i64 {
+        500i64
+    } else {
+        limit
+    }
+    let maybe = te_open_read_db()
+    let db = match move maybe {
+        .Some(v) => v,
+        .None => return Vec.new<ToolErrorRecord>(),
+    }
+    defer bsqlite.Database.close(move db)
+    let rows = match te_try_query(mut db, r#"SELECT id, created_at, tool, outcome, reason_code, elapsed_ms,
+        mode, operation, batch_index, agent, session_hash, file_hash,
+        arg_keys, arg_types, arg_count, unknown_arg_count, error_kind
+        FROM tool_errors ORDER BY created_at DESC, rowid DESC LIMIT ?"#, [bsqlite.OwnedVal.Int(n)]) {
+        .Some(r) => r,
+        .None => return Vec.new<ToolErrorRecord>(),
+    }
+    let out = Vec.with_capacity<ToolErrorRecord>(rows.len())
+    for i in 0..rows.len() {
+        match try {
+            std.Result<ToolErrorRecord, bsqlite.Error>.Ok(te_row_to_record(rows, i)?)
+        } catch {
+            e => std.Result<ToolErrorRecord, bsqlite.Error>.Err(e),
+        } {
+            .Ok(record) => out.push(record),
+            .Err(_) => return Vec.new<ToolErrorRecord>(),
+        }
+    }
+    out
+}
+
+pub fn count_tool_errors() -> ToolErrorCounts needs { std.sys.Fs, std.sys.Env } {
+    let out = ToolErrorCounts { total: 0, by_code: Map.new<str, i64>(), by_tool: Map.new<str, i64>() }
+    let maybe = te_open_read_db()
+    let db = match move maybe {
+        .Some(v) => v,
+        .None => return out,
+    }
+    defer bsqlite.Database.close(move db)
+    let count_rows = match te_try_query(mut db, "SELECT COUNT(*) AS n FROM tool_errors", []) {
+        .Some(r) => r,
+        .None => return out,
+    }
+    if count_rows.len() == 0u64 {
+        return out
+    }
+    out.total = te_row_i64(count_rows, 0u64, 0u64) ?? 0i64
+    match te_try_query(mut db, "SELECT reason_code AS k, COUNT(*) AS n FROM tool_errors GROUP BY reason_code", []) {
+        .Some(code_rows) => {
+            for i in 0..code_rows.len() {
+                let key = te_row_str(code_rows, i, 0u64) ?? ""
+                let count = te_row_i64(code_rows, i, 1u64) ?? 0i64
+                out.by_code.insert(key.clone(), count)
+                out.by_code_order.push(key)
+            }
+        }
+        .None => (),
+    }
+    match te_try_query(mut db, "SELECT tool AS k, COUNT(*) AS n FROM tool_errors GROUP BY tool", []) {
+        .Some(tool_rows) => {
+            for i in 0..tool_rows.len() {
+                let key = te_row_str(tool_rows, i, 0u64) ?? ""
+                let count = te_row_i64(tool_rows, i, 1u64) ?? 0i64
+                out.by_tool.insert(key.clone(), count)
+                out.by_tool_order.push(key)
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+pub fn reset_tool_error_state_for_tests() needs { ToolErrorsState, std.sys.Clock } {
+    te_sink_acquire()
+    ToolErrorsState.reset_state()
+    ToolErrorsState.sink_unlock()
+}
+
+pub fn tool_error_queue_depth_for_tests() -> i64 needs { ToolErrorsState } {
+    ToolErrorsState.queue_len()
+}
+
+pub fn set_auto_flush_disabled_for_tests(disabled: bool) needs { ToolErrorsState } {
+    ToolErrorsState.set_auto_flush_disabled(disabled)
+}

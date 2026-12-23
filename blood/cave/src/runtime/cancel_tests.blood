@@ -1,0 +1,131 @@
+namespace cave.runtime
+
+priv fn cx_test_sleep_ms(ms: i64) needs { std.tasks.Tasks } {
+    if ms <= 0i64 {
+        return
+    }
+    let _ = try {
+        std.tasks.sleep(std.time.nanos((ms * 1000000i64).to_u64()))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}
+
+test "cancel live state reaches clones and derived contexts" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, CancelState.Live, std.tasks.PoolTasks } {
+        let h = new_cancel()
+        let base = background_context()
+        let attached = h.attach(base)
+        let cloned = attached.clone()
+        let derived = run_with_context(attached, CallContext { session_id: "s", cwd: "/tmp", has_call: true }, { c => c.clone() })
+        assert !is_cancelled(attached)
+        assert !is_cancelled(cloned)
+        assert !is_cancelled(derived)
+        assert !h.is_cancelled()
+        assert h.cancel()
+        assert is_cancelled(attached)
+        assert is_cancelled(cloned)
+        assert is_cancelled(derived)
+        assert h.is_cancelled()
+        assert !is_cancelled_key("missing-key")
+        assert !cancel_key("missing-key")
+        // Cancellation after the call ends is safe and state is freed.
+        assert h.close()
+        assert !h.close()
+        assert !h.cancel()
+        assert is_cancelled(attached)
+        assert is_cancelled(cloned)
+        assert !release_cancel(cloned)
+        assert !is_cancelled_key(h.key)
+    }
+}
+
+test "cancel before during and wait from a parallel task" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, CancelState.Live, std.tasks.PoolTasks } {
+        let h = new_cancel()
+        let ctx = h.attach(background_context())
+        // Before call: already cancelled context stays cancelled for clones/derived.
+        let pre = cancel_context(ctx)
+        assert rt_is_cancelled_impl(pre)
+        assert rt_is_cancelled_impl(ctx)
+        assert h.close()
+
+        // During: another task cancels while wait_cancel_ms sleeps.
+        let h2 = new_cancel()
+        let ctx2 = h2.attach(background_context())
+        let start = std.sys.Clock.now()
+        let woke = false
+        scope {
+            let canceller = fork {
+                cx_test_sleep_ms(30i64)
+                let _ = h2.cancel()
+            }
+            woke = wait_cancel_ms(ctx2, 1000i64)
+            let _ = std.tasks.Task.join_ok(move canceller)
+        }
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1000000u64
+        assert woke
+        assert elapsed_ms < 250u64
+        assert is_cancelled(ctx2)
+        assert h2.close()
+
+        // Timeout without cancellation returns false and sleeps about the timeout.
+        let h3 = new_cancel()
+        let ctx3 = h3.attach(background_context())
+        let t0 = std.sys.Clock.now()
+        let timed = wait_cancel_ms(ctx3, 40i64)
+        let elapsed3 = (std.sys.Clock.now() - t0) / 1000000u64
+        assert !timed
+        assert elapsed3 >= 25u64
+        assert h3.close()
+
+        // No cancellation attached still waits the full timeout and is safe.
+        let bg = background_context()
+        assert !is_cancelled(bg)
+        let t1 = std.sys.Clock.now()
+        assert !wait_cancel_ms(bg, 25i64)
+        assert (std.sys.Clock.now() - t1) / 1000000u64 >= 15u64
+    }
+}
+
+test "process live cancel notices quickly, ignores after call, keeps timed_out false" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, CancelState.Live, std.tasks.PoolTasks, cave.runtime.Posix, std.os.Libc } {
+        let h = new_cancel()
+        let call = CallContext { cwd: "/tmp", has_call: true }
+        let base = run_with_context(h.attach(background_context()), call, { c => c.clone() })
+        let ctx = with_kill_on_cancel(base.clone())
+        let start = std.sys.Clock.now()
+        let result: Option<RunCommandResult> = .None
+        scope {
+            let canceller = fork {
+                cx_test_sleep_ms(40i64)
+                let _ = h.cancel()
+            }
+            let outcome = try {
+                std.Result<RunCommandResult, RuntimeError>.Ok(rt_run_command_impl(ctx, "sleep 5", RunCommandOptions { timeout: 0, force_kill_after_ms: 500 })?)
+            } catch {
+                e => std.Result<RunCommandResult, RuntimeError>.Err(e),
+            }
+            let _ = std.tasks.Task.join_ok(move canceller)
+            match outcome {
+                .Ok(r) => { result = .Some(r) },
+                .Err(e) => { fail e },
+            }
+        }
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1000000u64
+        let r = match result {
+            .Some(v) => v,
+            .None => RunCommandResult {},
+        }
+        assert !r.timed_out
+        assert r.signal == .Some("SIGTERM")
+        assert r.exit_code is .None
+        assert elapsed_ms >= 35u64
+        assert elapsed_ms < 250u64
+        assert h.close()
+        // Cancel after the call finished is harmless.
+        assert !h.cancel()
+        assert is_cancelled(ctx)
+    }
+}

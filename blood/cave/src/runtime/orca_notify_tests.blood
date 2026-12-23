@@ -1,0 +1,230 @@
+namespace cave.runtime
+
+priv fn orca_test_write_exec(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o755u32)?
+}
+
+priv fn orca_test_fake_script(capture: str, exit_code: i64) -> str {
+    "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s|%s|%s' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\" \"$8\" > '${capture}'\nexit ${exit_code}\n"
+}
+
+priv fn orca_test_try_remove(path: str) needs { std.sys.Fs } {
+    let removed = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = removed
+}
+
+test "orca pure helpers" {
+    provide { Posix, std.sys.Env.Test } {
+        assert orca_redact_secrets("Authorization: Bearer supersecret123456") == "Authorization: Bearer [REDACTED:Bearer token]"
+        assert orca_redact_secrets("AKIAABCDEFGHIJKLMNOP") == "[REDACTED:AWS key]"
+        assert orca_redact_secrets("ghp_ABCDEFGHIJKLMNOPQRSTUVWX") == "[REDACTED:GitHub token]"
+        assert orca_redact_secrets("postgres://user:secret@host/db") == "postgres://user:[REDACTED:Database URL]@host/db"
+        assert orca_redact_secrets("nothing here") == "nothing here"
+
+        std.sys.Env.Test.set("CAVE_TOOLS_ORCA_NOTIFY", "  TrUe ")
+        assert orca_notify_enabled()
+        std.sys.Env.Test.set("CAVE_TOOLS_ORCA_NOTIFY", "0")
+        assert !orca_notify_enabled()
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", " OFF ")
+        assert orca_output_mode() == "off"
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", " Failures ")
+        assert orca_output_mode() == "failures"
+        std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", "weird")
+        assert orca_output_mode() == "all"
+
+        assert orca_job_succeeded(.Some(0i64), .None)
+        assert orca_job_succeeded(.Some(0i64), .Some(""))
+        assert !orca_job_succeeded(.Some(1i64), .None)
+        assert !orca_job_succeeded(.None, .None)
+        assert !orca_job_succeeded(.Some(0i64), .Some("SIGKILL"))
+
+        assert valid_orca_terminal_handle("term_abc-123:foo.bar")
+        assert !valid_orca_terminal_handle("")
+        assert !valid_orca_terminal_handle("-leading")
+        assert !valid_orca_terminal_handle("has space")
+        assert !valid_orca_terminal_handle(r#"bad$handle"#)
+        assert !valid_orca_terminal_handle(std.text.repeat("a", 129u64))
+        assert valid_orca_terminal_handle(std.text.repeat("a", 128u64))
+
+        assert allowlisted_orca_command("/usr/bin/orca-ide") == "/usr/bin/orca-ide"
+        assert allowlisted_orca_command("  /usr/bin/ORCA-IDE.EXE  ") == "/usr/bin/ORCA-IDE.EXE"
+        assert allowlisted_orca_command("orca") == "orca"
+        assert allowlisted_orca_command("orca-dev.cmd") == "orca-dev.cmd"
+        assert allowlisted_orca_command("sh") == ""
+        assert allowlisted_orca_command("") == ""
+        assert allowlisted_orca_command("orca-ide.bat") == ""
+
+        assert orca_truncation_hint("job-1") == r#"... (truncated; call cave__bash_status { "jobId": "job-1" } for full output)"#
+        assert orca_truncation_hint("%s") == r#"... (truncated; call cave__bash_status { "jobId": "%s" } for full output)"#
+
+        let stripped = strip_job_log_header(["# cave-job j", "# command: printf x", "# started: now", "", "body1", "body2"])
+        assert stripped.len() == 2u64 && stripped[0] == "body1" && stripped[1] == "body2"
+        let fallback = strip_job_log_header(["# cave-job j", "# command: printf x", "# started: now", "body"])
+        assert fallback.len() == 1u64 && fallback[0] == "body"
+        let no_header = strip_job_log_header(["body1", "body2"])
+        assert no_header.len() == 2u64 && no_header[0] == "body1"
+
+        let (cut_text, cut) = truncate_orca_runes("a😀b", 2i64)
+        assert cut && cut_text == "a😀"
+        let (whole_text, whole_cut) = truncate_orca_runes("abc", 5i64)
+        assert !whole_cut && whole_text == "abc"
+        let (zero_text, zero_cut) = truncate_orca_runes("abc", 0i64)
+        assert zero_cut && zero_text == ""
+    }
+}
+
+test "orca tail reading and path scrubbing" {
+    provide { std.sys.Host, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("orca-tail")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let home = rt_path_join2(base, "home")
+        let data = rt_path_join2(base, "data")
+        let claude = rt_path_join2(base, "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            let log_path = rt_path_join2(base, "job.log")
+            let content = "# cave-job j1\n# command: printf x\n# started: now\n\nhello\r\nAuthorization: Bearer supersecret123456\nleak ${log_path} and ${data}\n\n"
+            std.sys.Fs.write(log_path, std.bytes.of_str(content))?
+            let (tail, truncated) = read_orca_tail(log_path)
+            assert !truncated
+            assert tail == "hello\nAuthorization: Bearer [REDACTED:Bearer token]\nleak [REDACTED:path] and [REDACTED:path]"
+
+            let (missing_tail, missing_cut) = read_orca_tail(rt_path_join2(base, "missing.log"))
+            assert missing_tail == "" && !missing_cut
+
+            let empty_path = rt_path_join2(base, "empty.log")
+            std.sys.Fs.write(empty_path, std.bytes.of_str(""))?
+            let (empty_tail, empty_cut) = read_orca_tail(empty_path)
+            assert empty_tail == "" && !empty_cut
+
+            let link_path = rt_path_join2(base, "link.log")
+            std.sys.Fs.symlink(log_path, link_path)?
+            let (link_tail, link_cut) = read_orca_tail(link_path)
+            assert link_tail == "" && !link_cut
+
+            let many_lines = ""
+            for i in 0..25u64 {
+                many_lines.push("line-${i}-")
+                many_lines.push(std.text.repeat("a", 300u64))
+                many_lines.push("\n")
+            }
+            let many_path = rt_path_join2(base, "many.log")
+            std.sys.Fs.write(many_path, std.bytes.of_str(many_lines))?
+            let (many_tail, many_cut) = read_orca_tail(many_path)
+            assert many_cut
+            assert std.text.char_count(many_tail) <= ORCA_TAIL_MAX_CHARS.to_u64()
+            assert many_tail.contains("line-24-")
+            assert !many_tail.contains("line-0-")
+
+            let big_path = rt_path_join2(base, "big.log")
+            std.sys.Fs.write(big_path, std.bytes.of_str("${std.text.repeat("z", 20000u64)}\n"))?
+            let (big_tail, big_cut) = read_orca_tail(big_path)
+            assert big_cut
+            assert std.text.char_count(big_tail) <= ORCA_TAIL_MAX_CHARS.to_u64()
+
+            assert scrub_orca_paths("a ${log_path} b ${data} c", log_path) == "a [REDACTED:path] b [REDACTED:path] c"
+        }
+    }
+}
+
+test "orca notification uses a fake executable and clean environment" {
+    provide { std.sys.Host, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("orca-notify")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let home = rt_path_join2(base, "home")
+        let data = rt_path_join2(base, "data")
+        let claude = rt_path_join2(base, "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Env.Test.set("CAVE_TOOLS_ORCA_NOTIFY", "")
+            std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY", "")
+            std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_MODE", "")
+            std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", "")
+            std.sys.Env.Test.set("ORCA_TERMINAL_HANDLE", "")
+            std.sys.Env.Test.set("ORCA_CLI_COMMAND", "")
+
+            let capture = rt_path_join2(base, "capture.txt")
+            let fake = rt_path_join2(base, "orca-ide")
+            orca_test_write_exec(fake, orca_test_fake_script(capture, 0i64))?
+            let fake_fail = rt_path_join2(base, "orca-dev")
+            orca_test_write_exec(fake_fail, orca_test_fake_script(capture, 9i64))?
+            let fake_sh = rt_path_join2(base, "sh")
+            orca_test_write_exec(fake_sh, orca_test_fake_script(capture, 0i64))?
+            let log_path = rt_path_join2(base, "job.log")
+            std.sys.Fs.write(log_path, std.bytes.of_str("output\n"))?
+
+            // Disabled by default: no capture and no real notification.
+            std.sys.Env.Test.set("ORCA_TERMINAL_HANDLE", "term_abc")
+            std.sys.Env.Test.set("ORCA_CLI_COMMAND", fake)
+            orca_test_try_remove(capture)
+            notify_orca_job_done("job-1", log_path, .Some(7i64), .None)
+            assert !std.sys.Fs.exists(capture)?
+
+            // Enabled with whitespace and true detection.
+            std.sys.Env.Test.set("CAVE_TOOLS_ORCA_NOTIFY", "  TrUe ")
+            notify_orca_job_done("job-1", log_path, .Some(7i64), .None)
+            assert std.sys.Fs.read_text(capture)? == "orchestration|send|--to|term_abc|--subject|cave job done|--body|cave job job-1 exited with exit code 7\noutput"
+
+            // Output mode off: header only.
+            orca_test_try_remove(capture)
+            std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", " OFF ")
+            notify_orca_job_done("job-out", log_path, .Some(3i64), .None)
+            assert std.sys.Fs.read_text(capture)? == "orchestration|send|--to|term_abc|--subject|cave job done|--body|cave job job-out exited with exit code 3"
+            std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", "")
+
+            // Failures mode suppresses exit 0 and sends a failure.
+            orca_test_try_remove(capture)
+            std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_MODE", " Failures ")
+            notify_orca_job_done("job-zero", log_path, .Some(0i64), .None)
+            assert !std.sys.Fs.exists(capture)?
+            notify_orca_job_done("job-seven", log_path, .Some(7i64), .None)
+            assert std.sys.Fs.read_text(capture)? == "orchestration|send|--to|term_abc|--subject|cave job done|--body|cave job job-seven exited with exit code 7\noutput"
+            std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY_MODE", "")
+
+            // CAVE_TOOLS_JOB_NOTIFY=off suppresses everything.
+            orca_test_try_remove(capture)
+            std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY", "  OfF ")
+            notify_orca_job_done("job-off", log_path, .Some(2i64), .None)
+            assert !std.sys.Fs.exists(capture)?
+            std.sys.Env.Test.set("CAVE_TOOLS_JOB_NOTIFY", "")
+
+            // Invalid handle and non-allowlisted command never run.
+            orca_test_try_remove(capture)
+            std.sys.Env.Test.set("ORCA_TERMINAL_HANDLE", "--bad")
+            notify_orca_job_done("job-bad", log_path, .Some(1i64), .None)
+            assert !std.sys.Fs.exists(capture)?
+            std.sys.Env.Test.set("ORCA_TERMINAL_HANDLE", "term_abc")
+            std.sys.Env.Test.set("ORCA_CLI_COMMAND", fake_sh)
+            notify_orca_job_done("job-bad", log_path, .Some(1i64), .None)
+            assert !std.sys.Fs.exists(capture)?
+
+            // Fail open when the allowlisted binary exits nonzero.
+            orca_test_try_remove(capture)
+            std.sys.Env.Test.set("ORCA_CLI_COMMAND", fake_fail)
+            notify_orca_job_done("job-failopen", log_path, .Some(4i64), .None)
+            assert std.sys.Fs.read_text(capture)? == "orchestration|send|--to|term_abc|--subject|cave job done|--body|cave job job-failopen exited with exit code 4\noutput"
+        }
+    }
+}

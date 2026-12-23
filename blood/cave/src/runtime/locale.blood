@@ -1,0 +1,934 @@
+// Collation parity with String.prototype.localeCompare.
+//
+// The default locale comes from ICU's POSIX environment precedence
+// (LC_ALL, LC_MESSAGES, LANG; "C"/"POSIX" and unset mean en_US_POSIX),
+// canonicalized to a BCP 47 tag. Comparisons use the collation weights
+// generated from golang.org/x/text/collate in locale_table.blood with the
+// default collator options that collate.New(language.Parse(tag)) selects:
+// primary, secondary and tertiary levels; quaternary and identity ignored.
+namespace cave.runtime
+
+priv const FLAG_CONTRACTION: u32 = 0x80000000u32
+priv const FLAG_SIMPLE_CE: u32 = 0x40000000u32
+priv const SIMPLE_PRIMARY_MASK: u32 = 0x001FFFFFu32
+priv const DEFAULT_SECONDARY: u32 = 0x20u32
+priv const DEFAULT_TERTIARY: u32 = 0x02u32
+
+// ---------------------------------------------------------------------------
+// Generated table access
+// ---------------------------------------------------------------------------
+
+priv fn find_base_ref(code: u32) -> Option<u32> {
+    let lo: u64 = 0
+    let hi: u64 = BASE_CODES.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let value: u32 = BASE_CODES[mid]
+        if value < code {
+            lo = mid + 1u64
+        } else if value > code {
+            hi = mid
+        } else {
+            return .Some(BASE_REFS[mid])
+        }
+    }
+    .None
+}
+
+priv fn find_delta_ref(start: u64, count: u64, code: u32) -> Option<u32> {
+    let lo: u64 = start
+    let hi: u64 = start + count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let value: u32 = DELTA_CODES[mid]
+        if value < code {
+            lo = mid + 1u64
+        } else if value > code {
+            hi = mid
+        } else {
+            return .Some(DELTA_REFS[mid])
+        }
+    }
+    .None
+}
+
+priv fn lookup_ref(tid: u64, code: u32) -> Option<u32> {
+    let start: u64 = DELTA_START[tid].to_u64()
+    let count: u64 = DELTA_COUNT[tid].to_u64()
+    if count > 0u64 {
+        let found = find_delta_ref(start, count, code)
+        if found is .Some(value) {
+            return .Some(value)
+        }
+    }
+    find_base_ref(code)
+}
+
+priv fn is_ideographic(code: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = IDEO_CODES.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if code < IDEO_CODES[mid] {
+            hi = mid
+        } else if code > IDEO_VALUES[mid] {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn implicit_primary(code: u32) -> u32 {
+    if is_ideographic(code) {
+        if (code >= 0x4E00u32 && code <= 0x9FFFu32) || (code >= 0xF900u32 && code <= 0xFAFFu32) {
+            return code + 0x10000u32
+        }
+        return code + 0x20000u32
+    }
+    code + 0x50000u32
+}
+
+priv fn nfd_ccc(code: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = CCC_CODES.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let value: u32 = CCC_CODES[mid]
+        if value < code {
+            lo = mid + 1u64
+        } else if value > code {
+            hi = mid
+        } else {
+            return CCC_VALUES[mid]
+        }
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Collation elements
+// ---------------------------------------------------------------------------
+
+priv fn pack_ce(p: u32, s: u32, t: u32, ccc: u32) -> u64 {
+    (p.to_u64() << 32u64) | (ccc.to_u64() << 24u64) | (s.to_u64() << 8u64) | t.to_u64()
+}
+
+priv fn ce_primary(ce: u64) -> u64 {
+    (ce >> 32u64) & 0x00FFFFFFu64
+}
+
+priv fn ce_secondary(ce: u64) -> u64 {
+    (ce >> 8u64) & 0x0FFFu64
+}
+
+priv fn ce_tertiary(ce: u64) -> u64 {
+    ce & 0xFFu64
+}
+
+priv fn ce_ccc(ce: u64) -> u64 {
+    (ce >> 24u64) & 0xFFu64
+}
+
+priv fn append_ref(mut elems: Vec<u64>, r: u32) {
+    if (r & FLAG_SIMPLE_CE) != 0u32 {
+        let p: u32 = r & SIMPLE_PRIMARY_MASK
+        elems.push(pack_ce(p, DEFAULT_SECONDARY, DEFAULT_TERTIARY, 0u32))
+        return
+    }
+    let count: u64 = (r & 0xFFu32).to_u64()
+    let offset: u64 = (r >> 8u32).to_u64()
+    for i in 0..count {
+        elems.push(ELEM_POOL[offset + i])
+    }
+}
+
+priv fn append_implicit(mut elems: Vec<u64>, code: u32) {
+    let p: u32 = implicit_primary(code)
+    elems.push(pack_ce(p, DEFAULT_SECONDARY, DEFAULT_TERTIARY, 0u32))
+}
+
+priv fn append_hangul(mut elems: Vec<u64>, tid: u64, code: u32) {
+    let s_index: u32 = code - 0xAC00u32
+    let l: u32 = 0x1100u32 + s_index / 588u32
+    let v: u32 = 0x1161u32 + (s_index % 588u32) / 28u32
+    let t: u32 = s_index % 28u32
+    append_jamo(mut elems, tid, l)
+    append_jamo(mut elems, tid, v)
+    if t > 0u32 {
+        append_jamo(mut elems, tid, 0x11A7u32 + t)
+    }
+}
+
+priv fn append_jamo(mut elems: Vec<u64>, tid: u64, code: u32) {
+    match lookup_ref(tid, code) {
+        .Some(r) => append_ref(mut elems, r),
+        .None => append_implicit(mut elems, code),
+    }
+}
+
+@derive(Copy)
+priv struct CTScan {
+    base: u64,
+    n: u64,
+    index: u64,
+    pindex: u64,
+    done: bool,
+}
+
+priv fn ct_scan(text: str, suffix_at: u64, mut scan: CTScan, p_start: u64) -> u64 {
+    let pr: u64 = p_start
+    let pos: u64 = p_start
+    let i: u64 = 0
+    let base: u64 = scan.base
+    let state_n: u64 = scan.n
+    let suffix_len: u64 = text.len() - suffix_at
+    while i < state_n && pos < suffix_len {
+        let e: u32 = CT_ENTRIES[base + i]
+        let l: u32 = e & 0xFFu32
+        let h: u32 = (e >> 8u32) & 0xFFu32
+        let nn: u32 = (e >> 16u32) & 0xFFu32
+        let ii: u32 = (e >> 24u32) & 0xFFu32
+        let c: u32 = text.byte(suffix_at + pos).to_u32()
+        if c >= l {
+            if c == l {
+                pos += 1u64
+                if ii != 0xFFu32 {
+                    scan.index = ii.to_u64()
+                    scan.pindex = pos
+                }
+                if nn != 0u32 {
+                    i = 0u64
+                    base = base + h.to_u64() + state_n
+                    state_n = nn.to_u64()
+                } else {
+                    scan.done = true
+                    return pos
+                }
+                continue
+            } else if nn == 0u32 && c <= h {
+                pos += 1u64
+                scan.done = true
+                scan.index = (c - l).to_u64() + ii.to_u64()
+                scan.pindex = pos
+                return pos
+            }
+        }
+        i += 1u64
+    }
+    pr
+}
+
+priv fn match_contraction(tid: u64, text: str, suffix_at: u64, r: u32, mut elems: Vec<u64>) -> u64 {
+    let index: u32 = r & 0x0FFFu32
+    let n: u32 = (r >> 12u32) & 0x0Fu32
+    let offset: u32 = (r >> 16u32) & 0x1FFFu32
+    let scan_state = CTScan {
+        base: index.to_u64(),
+        n: n.to_u64(),
+        index: 0u64,
+        pindex: 0u64,
+        done: false,
+    }
+    let p: u64 = ct_scan(text, suffix_at, mut scan_state, 0u64)
+    let buf: Vec<u8> = Vec.new<u8>()
+    let bufp: u64 = 0
+    let bufn: u64 = 0
+    let suffix_len: u64 = text.len() - suffix_at
+    let mut_pos: u64 = p
+    if !scan_state.done && mut_pos < suffix_len && text.byte(suffix_at + mut_pos) >= 0x80u8 {
+        let p0: u64 = mut_pos
+        let dec = std.text.decode_char(text, suffix_at + mut_pos)
+        let first_prop: u32 = nfd_ccc(dec.c)
+        mut_pos += dec.len
+        let lead: u32 = first_prop & 0xFFu32
+        let trail: u32 = (first_prop >> 8u32) & 0xFFu32
+        if lead != 0u32 {
+            let prev_cc: u32 = trail
+            let p0_cur: u64 = p0
+            while mut_pos < suffix_len && !scan_state.done && text.byte(suffix_at + mut_pos) >= 0x80u8 {
+                let d2 = std.text.decode_char(text, suffix_at + mut_pos)
+                let prop2: u32 = nfd_ccc(d2.c)
+                let lead2: u32 = prop2 & 0xFFu32
+                if lead2 == 0u32 || prev_cc >= lead2 {
+                    break
+                }
+                prev_cc = (prop2 >> 8u32) & 0xFFu32
+                let pp: u64 = ct_scan(text, suffix_at, mut scan_state, mut_pos)
+                if pp != mut_pos {
+                    for k in p0_cur..mut_pos {
+                        buf.push(text.byte(suffix_at + k))
+                    }
+                    bufn += mut_pos - p0_cur
+                    if scan_state.pindex == pp {
+                        bufp = bufn
+                    }
+                    mut_pos = pp
+                    p0_cur = pp
+                } else {
+                    mut_pos += d2.len
+                }
+            }
+        }
+    }
+    let contract_index: u64 = scan_state.index + offset.to_u64()
+    append_ref(mut elems, CONTRACT_REFS[contract_index])
+    if bufp > 0u64 {
+        let inter_bytes: [u8] = buf.view_of()[0..bufp]
+        let inter = std.text.from_utf8_slice(inter_bytes) ?? ""
+        let pos: u64 = 0
+        while pos < inter.len() {
+            pos = append_next_chunk(tid, inter, pos, mut elems)
+        }
+    }
+    scan_state.pindex
+}
+
+priv fn append_next_chunk(tid: u64, text: str, pos: u64, mut elems: Vec<u64>) -> u64 {
+    let dec = std.text.decode_char(text, pos)
+    let code: u32 = dec.c
+    let found = lookup_ref(tid, code)
+    if found is .Some(r) {
+        if (r & FLAG_CONTRACTION) != 0u32 {
+            let consumed: u64 = match_contraction(tid, text, pos + dec.len, r, mut elems)
+            return pos + dec.len + consumed
+        }
+        append_ref(mut elems, r)
+        return pos + dec.len
+    }
+    if code >= 0xAC00u32 && code <= 0xD7A3u32 {
+        append_hangul(mut elems, tid, code)
+    } else {
+        append_implicit(mut elems, code)
+    }
+    pos + dec.len
+}
+
+priv fn do_norm(mut elems: Vec<u64>, p: u64, ccc: u64, committed: u64) {
+    let n: u64 = elems.len()
+    let k: u64 = p
+    let insert: u64 = p - 1u64
+    while insert > committed && ccc < ce_ccc(elems[insert - 1u64]) {
+        insert -= 1u64
+    }
+    let block: Vec<u64> = Vec.with_capacity(k - insert)
+    for j in insert..k {
+        block.push(elems[j])
+    }
+    for j in 0..(n - k) {
+        elems[insert + j] = elems[k + j]
+    }
+    let block_len: u64 = block.len()
+    for j in 0..block_len {
+        elems[n - block_len + j] = block[j]
+    }
+}
+
+priv fn iter_next(tid: u64, text: str, mut elems: Vec<u64>, mut committed: u64, mut pos: u64) -> bool {
+    if committed == elems.len() && pos >= text.len() {
+        return false
+    }
+    if committed == elems.len() {
+        pos = append_next_chunk(tid, text, pos, mut elems)
+    }
+    let prev_ccc: u64 = ce_ccc(elems[elems.len() - 1u64])
+    if prev_ccc == 0u64 {
+        committed = elems.len()
+        return true
+    }
+    if ce_ccc(elems[committed]) == 0u64 {
+        committed += 1u64
+        while committed < elems.len() && ce_ccc(elems[committed]) == 0u64 {
+            committed += 1u64
+        }
+        return true
+    }
+    let prev: u64 = prev_ccc
+    while true {
+        if pos >= text.len() {
+            break
+        }
+        let p: u64 = elems.len()
+        pos = append_next_chunk(tid, text, pos, mut elems)
+        let ccc: u64 = ce_ccc(elems[p])
+        if ccc == 0u64 || elems.len() - committed > 30u64 {
+            committed = p
+            return true
+        }
+        if ccc < prev {
+            do_norm(mut elems, p, ccc, committed)
+        } else {
+            prev = ccc
+        }
+    }
+    let done: bool = elems.len() != committed
+    committed = elems.len()
+    done
+}
+
+priv fn collect_elems(tid: u64, text: str) -> Vec<u64> {
+    let elems: Vec<u64> = Vec.new<u64>()
+    let committed: u64 = 0
+    let pos: u64 = 0
+    while iter_next(tid, text, mut elems, mut committed, mut pos) {
+    }
+    elems
+}
+
+priv fn append_primary(mut key: Vec<u8>, p: u64) {
+    if p <= 0x7FFFu64 {
+        key.push((p >> 8u64).to_u8())
+        key.push((p & 0xFFu64).to_u8())
+    } else {
+        key.push(((p >> 16u64) | 0x80u64).to_u8())
+        key.push(((p >> 8u64) & 0xFFu64).to_u8())
+        key.push((p & 0xFFu64).to_u8())
+    }
+}
+
+priv fn collation_key_for_table(tid: u64, text: str) -> Vec<u8> {
+    let elems: Vec<u64> = collect_elems(tid, text)
+    let key: Vec<u8> = Vec.new<u8>()
+    for ce in elems.view_of() {
+        let p: u64 = ce_primary(ce)
+        if p > 0u64 {
+            append_primary(mut key, p)
+        }
+    }
+    key.push(0u8)
+    key.push(0u8)
+    for ce in elems.view_of() {
+        let s: u64 = ce_secondary(ce)
+        if s > 0u64 {
+            key.push((s >> 8u64).to_u8())
+            key.push((s & 0xFFu64).to_u8())
+        }
+    }
+    key.push(0u8)
+    key.push(0u8)
+    for ce in elems.view_of() {
+        let t: u64 = ce_tertiary(ce)
+        if t > 0u64 {
+            key.push(t.to_u8())
+        }
+    }
+    key
+}
+
+/// The collation key bytes x/text's Collator.KeyFromString would build for
+/// `tag` with the default options.
+pub fn collation_key(tag: str, text: str) -> Vec<u8> {
+    collation_key_for_table(table_index_for_tag(tag), text)
+}
+
+// ---------------------------------------------------------------------------
+// Locale name resolution (ICU / V8 default locale)
+// ---------------------------------------------------------------------------
+
+priv fn valid_language_subtag(value: str) -> bool {
+    let n: u64 = value.len()
+    if n < 2u64 || n > 8u64 {
+        return false
+    }
+    for i in 0..n {
+        let c: u8 = value.byte(i)
+        if !((c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_region_subtag(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 2u64 {
+        for i in 0..2u64 {
+            let c: u8 = value.byte(i)
+            if !((c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8)) {
+                return false
+            }
+        }
+        return true
+    }
+    if n == 3u64 {
+        for i in 0..3u64 {
+            let c: u8 = value.byte(i)
+            if c < 48u8 || c > 57u8 {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Turns a POSIX locale name into the BCP 47 tag V8 reports.
+pub fn canonical_locale(posix: str) -> str {
+    let base_end: u64 = posix.len()
+    for i in 0..posix.len() {
+        let c: u8 = posix.byte(i)
+        if c == 46u8 || c == 64u8 {
+            base_end = i
+            break
+        }
+    }
+    let base: str = posix[0..base_end].clone()
+    let at: Option<u64> = .None
+    for i in 0..posix.len() {
+        if posix.byte(i) == 64u8 {
+            at = .Some(i)
+        }
+    }
+    let variant: str = ""
+    if at is .Some(index) {
+        let rest: str = posix[index + 1u64..posix.len()].clone()
+        let dot: u64 = rest.len()
+        for i in 0..rest.len() {
+            if rest.byte(i) == 46u8 {
+                dot = i
+                break
+            }
+        }
+        variant = rest[0..dot].clone()
+        if variant == "nynorsk" {
+            variant = "NY"
+        }
+    }
+    let normalized_base: str = base
+    if normalized_base == "C" || normalized_base == "POSIX" {
+        normalized_base = "en_US_POSIX"
+    }
+    let parts: Vec<str> = normalized_base.split("_")
+    let lang: str = std.text.ascii_lower_str(parts[0])
+    if !valid_language_subtag(lang) {
+        return "und"
+    }
+    let tag: str = lang
+    if parts.len() > 1u64 && valid_region_subtag(parts[1]) {
+        tag.push("-")
+        tag.push(std.text.ascii_upper_str(parts[1]))
+    }
+    if !variant.is_empty() {
+        tag.push("-x-lvariant-")
+        tag.push(variant)
+    }
+    tag
+}
+
+fn resolve_locale_lookup(lookup: str -> Option<str>) -> str {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let found: Option<str> = lookup(key)
+        if found is .Some(value) {
+            if value == "C" || value == "POSIX" {
+                return canonical_locale("en_US_POSIX")
+            }
+            return canonical_locale(value)
+        }
+    }
+    canonical_locale("en_US_POSIX")
+}
+
+/// The collation locale the default ICU collator would use for the process
+/// environment, as a BCP 47-style tag ("en-US", "sv-SE", "und", ...).
+pub fn locale_tag() -> str needs { std.sys.Env } {
+    resolve_locale_lookup { key => std.sys.Env.var(key) }
+}
+
+priv fn str_is_alpha(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_is_digits(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_is_alnum(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        let alpha: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        let digit: bool = c >= 48u8 && c <= 57u8
+        if !alpha && !digit {
+            return false
+        }
+    }
+    true
+}
+
+priv struct ParsedTag {
+    valid: bool,
+    lang: str,
+    script: str,
+    reg: str,
+    co: str,
+    va: str,
+}
+
+priv fn empty_parsed_tag() -> ParsedTag {
+    ParsedTag { valid: false, lang: "", script: "", reg: "", co: "", va: "" }
+}
+
+priv fn canonical_language(raw: str) -> str {
+    let lang: str = std.text.ascii_lower_str(raw)
+    if lang == "und" {
+        return "und"
+    }
+    for i in 0..SUPPORTED_LANGS.len() {
+        if SUPPORTED_LANGS[i] == lang {
+            return lang
+        }
+    }
+    for i in 0..LANG_ALIAS_FROM.len() {
+        if LANG_ALIAS_FROM[i] == lang {
+            return LANG_ALIAS_TO[i].clone()
+        }
+    }
+    ""
+}
+
+priv fn parse_u_extension(parts: Vec<str>, start: u64, mut parsed: ParsedTag) -> u64 {
+    let i: u64 = start
+    while i < parts.len() {
+        let part: str = parts[i]
+        if part.len() == 1u64 {
+            break
+        }
+        if part.len() == 2u64 && str_is_alnum(part) {
+            let key: str = std.text.ascii_lower_str(part)
+            i += 1u64
+            let value: str = ""
+            while i < parts.len() && parts[i].len() != 1u64 && parts[i].len() != 2u64 && str_is_alnum(parts[i]) {
+                if value.is_empty() {
+                    value = std.text.ascii_lower_str(parts[i])
+                }
+                i += 1u64
+            }
+            if key == "co" {
+                parsed.co = value
+            } else if key == "va" {
+                parsed.va = value
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    i
+}
+
+priv fn title_case_ascii(value: str) -> str {
+    let out: str = ""
+    if value.is_empty() {
+        return out
+    }
+    std.text.push_scalar(mut out, std.text.ascii_upper(value.byte(0)).to_u32())
+    for i in 1..value.len() {
+        std.text.push_scalar(mut out, std.text.ascii_lower(value.byte(i)).to_u32())
+    }
+    out
+}
+
+priv fn parse_tag(tag: str) -> ParsedTag {
+    if tag.is_empty() {
+        return empty_parsed_tag()
+    }
+    let parts: Vec<str> = tag.split("-")
+    if parts.len() == 0u64 {
+        return empty_parsed_tag()
+    }
+    let raw_lang: str = parts[0]
+    if raw_lang.len() < 2u64 || raw_lang.len() > 3u64 || !str_is_alpha(raw_lang) {
+        return empty_parsed_tag()
+    }
+    let lang: str = canonical_language(raw_lang)
+    if lang.is_empty() {
+        return empty_parsed_tag()
+    }
+    let parsed = ParsedTag { valid: true, lang: lang, script: "", reg: "", co: "", va: "" }
+    let i: u64 = 1u64
+    while i < parts.len() {
+        let part: str = parts[i]
+        if part == "u" {
+            i = parse_u_extension(parts, i + 1u64, mut parsed)
+            continue
+        }
+        if part == "x" {
+            break
+        }
+        if part.len() == 1u64 {
+            return empty_parsed_tag()
+        }
+        if part.len() == 4u64 && str_is_alpha(part) && parsed.script.is_empty() && parsed.reg.is_empty() {
+            parsed.script = title_case_ascii(part)
+            i += 1u64
+            continue
+        }
+        let is_region: bool = (part.len() == 2u64 && str_is_alpha(part)) || (part.len() == 3u64 && str_is_digits(part))
+        if is_region && parsed.reg.is_empty() {
+            parsed.reg = std.text.ascii_upper_str(part)
+            i += 1u64
+            continue
+        }
+        if part.len() >= 4u64 && part.len() <= 8u64 && str_is_alnum(part) {
+            i += 1u64
+            continue
+        }
+        return empty_parsed_tag()
+    }
+    parsed
+}
+
+priv fn find_exact_tag(lang: str, script: str, reg: str, co: str, va: str) -> Option<u64> {
+    for i in 0..LOCALE_COUNT {
+        if LOCALE_LANG[i] == lang && LOCALE_SCRIPT[i] == script && LOCALE_REGION[i] == reg && LOCALE_CO[i] == co && LOCALE_VA[i] == va {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn try_tag_ext(lang: str, script: str, reg: str, co: str, va: str) -> Option<u64> {
+    if !script.is_empty() {
+        if !reg.is_empty() {
+            let found = find_exact_tag(lang, script, reg, co, va)
+            if found is .Some(index) {
+                return .Some(index)
+            }
+        }
+        let found = find_exact_tag(lang, script, "", co, va)
+        if found is .Some(index) {
+            return .Some(index)
+        }
+    }
+    if !reg.is_empty() {
+        let found = find_exact_tag(lang, "", reg, co, va)
+        if found is .Some(index) {
+            return .Some(index)
+        }
+    }
+    find_exact_tag(lang, "", "", co, va)
+}
+
+priv fn locale_index_for_parsed(parsed: ParsedTag) -> u64 {
+    if !parsed.valid || parsed.lang == "und" {
+        return 0
+    }
+    let lang: str = parsed.lang
+    let script: str = parsed.script
+    let reg: str = parsed.reg
+    if script.is_empty() && lang == "zh" {
+        if reg == "TW" || reg == "HK" || reg == "MO" {
+            script = "Hant"
+        } else {
+            script = "Hans"
+        }
+    }
+    if !parsed.co.is_empty() {
+        let found = try_tag_ext(lang, script, reg, parsed.co, parsed.va)
+        if found is .Some(index) {
+            return index
+        }
+        if !parsed.va.is_empty() {
+            let found2 = try_tag_ext(lang, script, reg, parsed.co, "")
+            if found2 is .Some(index) {
+                return index
+            }
+            let found3 = try_tag_ext(lang, script, reg, "", parsed.va)
+            if found3 is .Some(index) {
+                return index
+            }
+        }
+    } else if !parsed.va.is_empty() {
+        let found = try_tag_ext(lang, script, reg, "", parsed.va)
+        if found is .Some(index) {
+            return index
+        }
+    }
+    let found = try_tag_ext(lang, script, reg, "", "")
+    if found is .Some(index) {
+        return index
+    }
+    0
+}
+
+priv fn table_index_for_tag(tag: str) -> u64 {
+    if tag == "und" {
+        return 0
+    }
+    let parsed = parse_tag(tag)
+    let locale_index: u64 = locale_index_for_parsed(parsed)
+    LOCALE_TABLE[locale_index].to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Comparison and sorting
+// ---------------------------------------------------------------------------
+
+priv fn printable_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c < 0x20u8 || c > 0x7Eu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_fast_path(tag: str) -> bool {
+    if tag == "und" || tag == "en" {
+        return true
+    }
+    if tag.starts_with("en-") && !tag.contains("posix") {
+        return true
+    }
+    false
+}
+
+priv fn ascii_weight(c: u8) -> i64 {
+    if c < 128u8 {
+        let weight: i64 = ASCII_PRIMARY[c.to_u64()]
+        if weight >= 0 {
+            return weight
+        }
+    }
+    1000i64 + c.to_i64()
+}
+
+priv fn compare_i64(a: i64, b: i64) -> i64 {
+    if a < b {
+        return -1i64
+    }
+    if a > b {
+        return 1i64
+    }
+    0i64
+}
+
+priv fn upper_priority(c: u8) -> i64 {
+    if c >= 65u8 && c <= 90u8 {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn ascii_compare(a: str, b: str) -> i64 {
+    let shared: u64 = a.len()
+    if b.len() < shared {
+        shared = b.len()
+    }
+    for i in 0..shared {
+        let lw: i64 = ascii_weight(a.byte(i))
+        let rw: i64 = ascii_weight(b.byte(i))
+        if lw != rw {
+            return compare_i64(lw, rw)
+        }
+    }
+    if a.len() != b.len() {
+        return compare_i64(a.len().to_i64(), b.len().to_i64())
+    }
+    for i in 0..a.len() {
+        if a.byte(i) == b.byte(i) {
+            continue
+        }
+        return compare_i64(upper_priority(a.byte(i)), upper_priority(b.byte(i)))
+    }
+    0i64
+}
+
+priv fn compare_bytes(a: [u8], b: [u8]) -> i64 {
+    match std.bytes.cmp(a, b) {
+        .Less => -1i64,
+        .Equal => 0i64,
+        .Greater => 1i64,
+    }
+}
+
+/// Returns the sign of `a.localeCompare(b)` for an explicit locale tag.
+pub fn locale_compare_in(tag: str, a: str, b: str) -> i64 {
+    if a == b {
+        return 0i64
+    }
+    if ascii_fast_path(tag) && printable_ascii(a) && printable_ascii(b) {
+        return ascii_compare(a, b)
+    }
+    let tid: u64 = table_index_for_tag(tag)
+    let ka: Vec<u8> = collation_key_for_table(tid, a)
+    let kb: Vec<u8> = collation_key_for_table(tid, b)
+    compare_bytes(ka.view_of(), kb.view_of())
+}
+
+/// Returns the sign of `a.localeCompare(b)` for the process default locale.
+pub fn locale_compare(a: str, b: str) -> i64 needs { std.sys.Env } {
+    locale_compare_in(locale_tag(), a, b)
+}
+
+/// Sorts strings in locale order, stably, with the process default locale.
+pub fn sort_strings_locale(mut s: Vec<str>) needs { std.sys.Env } {
+    let tag: str = locale_tag()
+    sort_stable_by_locale_in(tag, mut s, { value => value })
+}
+
+/// Sorts strings in locale order, stably, for an explicit locale tag.
+pub fn sort_strings_locale_in(mut s: Vec<str>, tag: str) {
+    sort_stable_by_locale_in(tag, mut s, { value => value })
+}
+
+/// Sorts items by `name` in locale order, stably, with the process default locale.
+pub fn sort_stable_by_locale<T: ?Discard>(mut items: Vec<T>, name: T -> view str) needs { std.sys.Env } {
+    let tag: str = locale_tag()
+    sort_stable_by_locale_in(tag, mut items, name)
+}
+
+priv fn sort_stable_by_locale_in<T: ?Discard>(tag: str, mut items: Vec<T>, name: T -> view str) {
+    if items.len() < 2u64 {
+        return
+    }
+    let tid: u64 = table_index_for_tag(tag)
+    let keys: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(items.len())
+    for i in 0..items.len() {
+        keys.push(collation_key_for_table(tid, name(items[i])))
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(items.len())
+    for i in 0..items.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b => std.bytes.cmp(keys[a].view_of(), keys[b].view_of()) }
+    let dest_of_src: Vec<u64> = Vec.with_capacity<u64>(items.len())
+    for i in 0..items.len() {
+        dest_of_src.push(0u64)
+    }
+    for pos in 0..order.len() {
+        dest_of_src[order[pos]] = pos
+    }
+    for i in 0..items.len() {
+        while dest_of_src[i] != i {
+            let j: u64 = dest_of_src[i]
+            items.swap(i, j)
+            let a: u64 = dest_of_src[i]
+            let b: u64 = dest_of_src[j]
+            dest_of_src[i] = b
+            dest_of_src[j] = a
+        }
+    }
+}

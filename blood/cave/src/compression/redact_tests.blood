@@ -1,0 +1,257 @@
+namespace cave.compression
+
+test "redact secrets known shapes" {
+    provide { State.Live } {
+        let inputs: Vec<str> = [
+            "Authorization: Bearer sk-live-abc123xyz789secret",
+            "bearer abcdefgh12345678",
+            "authorization: Basic dXNlcjpwYXNz",
+            "api_key=AKIAIOSFODNN7EXAMPLE",
+            "id AKIAABCDEFGHIJKLMNOP x",
+            "export GH ghp_abcdefghijklmnopqrstuvwxyz0123456789 done",
+            "my key sk-ant-abcdefghijklmnopqrstuvwxyz12345 end",
+            "key sk-abcdefghijklmnopqrstuvwxyz12345 end",
+            "glpat-abcdefghijklmnopqrst",
+            "npm_abcdefghijklmnop",
+            "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij",
+            "postgres://user:s3cr3tp4ss@host:5432/db",
+            "postgresql://app:s3cret@db/x",
+            "mongodb+srv://u:pw1@c.example.net/db",
+            "redis://:pw@cache:6379",
+            "rediss://u:pw2@cache:6380",
+            "token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "password = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+            "client_secret: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\nMIIEow\n-----END PRIVATE KEY-----",
+            "nothing secret here",
+            "export GH [REDACTED:GitHub token] done",
+            "my key [REDACTED:Anthropic key] end",
+            "id [REDACTED:AWS key] x",
+            "token=[REDACTED:API key param]",
+        ]
+        let wants: Vec<str> = [
+            "Authorization: Bearer [REDACTED:Bearer token]",
+            "bearer [REDACTED:Bearer token]",
+            "authorization: Basic [REDACTED:Authorization header]",
+            "api_key=[REDACTED:AWS key]",
+            "id [REDACTED:AWS key] x",
+            "export GH [REDACTED:GitHub token] done",
+            "my key [REDACTED:Anthropic key] end",
+            "key [REDACTED:OpenAI key] end",
+            "[REDACTED:GitLab PAT]",
+            "[REDACTED:npm token]",
+            "jwt [REDACTED:JWT]",
+            "postgres://user:[REDACTED:Database URL]@host:5432/db",
+            "postgresql://app:[REDACTED:Database URL]@db/x",
+            "mongodb+srv://u:[REDACTED:Database URL]@c.example.net/db",
+            "redis://:[REDACTED:Database URL]@cache:6379",
+            "rediss://u:[REDACTED:Database URL]@cache:6380",
+            "token=[REDACTED:API key param]",
+            "password = \"[REDACTED:Generic long secret]\"",
+            "client_secret: '[REDACTED:Generic long secret]'",
+            "-----BEGIN RSA PRIVATE KEY-----[REDACTED:Private key block]-----END RSA PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----[REDACTED:Private key block]-----END PRIVATE KEY-----",
+            "nothing secret here",
+            "export GH [REDACTED:GitHub token] done",
+            "my key [REDACTED:Anthropic key] end",
+            "id [REDACTED:AWS key] x",
+            "token=[REDACTED:API key param]",
+        ]
+        for i in 0..inputs.len() {
+            let got = redact_secrets(inputs[i])
+            assert got == wants[i]
+            assert redact_secrets(got) == got
+        }
+    }
+}
+
+test "redact secrets JS whitespace" {
+    provide { State.Live } {
+        let inputs: Vec<str> = [
+            "Authorization: Bearer\u{00a0}abcdef123456",
+            "bearer\u{00a0}abcdefgh12345678",
+            "authorization: Basic\u{00a0}dXNlcjpwYXNz",
+            "Authorization:\u{feff}Bearer\u{00a0}abcdef123456",
+        ]
+        let wants: Vec<str> = [
+            "Authorization: Bearer\u{00a0}[REDACTED:Bearer token]",
+            "bearer\u{00a0}[REDACTED:Bearer token]",
+            "authorization: Basic\u{00a0}[REDACTED:Authorization header]",
+            "Authorization:\u{feff}Bearer\u{00a0}[REDACTED:Bearer token]",
+        ]
+        for i in 0..inputs.len() {
+            let got = redact_secrets(inputs[i])
+            assert got == wants[i]
+            assert redact_secrets(got) == got
+        }
+    }
+}
+
+test "redact secrets unicode case fold" {
+    provide { State.Live } {
+        assert redact_secrets("to\u{212a}en=abcdefgh") == "to\u{212a}en=[REDACTED:API key param]"
+        assert redact_secrets("pa\u{017f}sword=abcdefgh") == "pa\u{017f}sword=[REDACTED:API key param]"
+    }
+}
+
+test "redact secrets counter" {
+    provide { State.Live } {
+        reset_redaction_count()
+        assert redaction_count() == 0i64
+        let _ = redact_secrets("bearer abcdefgh bearer ijklmnop")
+        assert redaction_count() == 2i64
+
+        let first = redact_secrets("-----BEGIN PRIVATE KEY-----\nMIIEow\n-----END PRIVATE KEY-----")
+        let before = redaction_count()
+        let second = redact_secrets(first)
+        assert second == first
+        assert redaction_count() - before == 1i64
+        reset_redaction_count()
+        assert redaction_count() == 0i64
+    }
+}
+
+test "redact secrets parallel counter" {
+    provide { State.Live, std.tasks.PoolTasks } {
+        reset_redaction_count()
+        let items: Vec<str> = [
+            "bearer abcdefgh", "bearer abcdefgh", "bearer abcdefgh", "bearer abcdefgh",
+            "bearer abcdefgh", "bearer abcdefgh", "bearer abcdefgh", "bearer abcdefgh",
+        ]
+        let outs = std.tasks.par_map(items.view_of(), { s: str => redact_secrets(s) })
+        assert redaction_count() == 8i64
+        for out in outs {
+            assert out == "bearer [REDACTED:Bearer token]"
+        }
+    }
+}
+
+test "redact secrets edge and near miss cases" {
+    provide { State.Live } {
+        // Near misses: too short, wrong separator, unknown prefix, incomplete block.
+        let unchanged: Vec<str> = [
+            "bearer abcdefg",
+            "authorization: Basic",
+            "authorization: Digest abcdefgh",
+            "ghp_aaaaaaaaaaaaaaaaaaa",
+            "glpat-aaaaaaaaaaaaaaaaaaa",
+            "sk-aaaaaaaaaaaaaaaaaaa",
+            "sk-ant-aaaaaaaaaaaaaaaaaaa",
+            "npm_aaaaaaaaa",
+            "AKIAABCDEFGHIJKLMNO",
+            "eyJaaaaaaaaaa.bbbbbbbbbb",
+            "-----BEGIN PRIVATE KEY-----\nMIIEow",
+            "postgres://user@host/db",
+            "sqlite://user:pw@host/db",
+            "api-key abcdefgh",
+            "password=",
+            "key=",
+            "key=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sk-live-abc123xyz789secret",
+            "not a bearer",
+            "",
+        ]
+        for s in unchanged {
+            assert redact_secrets(s) == s
+        }
+
+        // Minimum lengths at each boundary.
+        assert redact_secrets("ghp_aaaaaaaaaaaaaaaaaaaa") == "[REDACTED:GitHub token]"
+        assert redact_secrets("glpat-aaaaaaaaaaaaaaaaaaaa") == "[REDACTED:GitLab PAT]"
+        assert redact_secrets("sk-aaaaaaaaaaaaaaaaaaaa") == "[REDACTED:OpenAI key]"
+        assert redact_secrets("sk-ant-aaaaaaaaaaaaaaaaaaaa") == "[REDACTED:Anthropic key]"
+        assert redact_secrets("npm_aaaaaaaaaa") == "[REDACTED:npm token]"
+        assert redact_secrets("AKIAABCDEFGHIJKLMNOP") == "[REDACTED:AWS key]"
+
+        // Overlap/order: earlier rules win, then later rules can see the result.
+        let multi = "bearer abcdefgh AKIAIOSFODNN7EXAMPLE token=ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        assert redact_secrets(multi) == "bearer [REDACTED:Bearer token] [REDACTED:AWS key] token=[REDACTED:API key param]"
+        // Private key block containing a token: the block rule replaces the
+        // body, so the inner token is no longer seen.
+        assert redact_secrets("-----BEGIN PRIVATE KEY-----\ntoken=abcdefgh\n-----END PRIVATE KEY-----") == "-----BEGIN PRIVATE KEY-----[REDACTED:Private key block]-----END PRIVATE KEY-----"
+
+        // Multi-line / embedded JSON / log lines.
+        let json = "{\"api_key\":\"AKIAIOSFODNN7EXAMPLE\",\"note\":\"Authorization: Bearer abcdefgh\"}"
+        assert redact_secrets(json) == "{\"api_key\":\"[REDACTED:AWS key]\",\"note\":\"Authorization: Bearer [REDACTED:Bearer token]\"}"
+        let multiline = "prefix line\ntoken=abcdefgh\npassword = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nsuffix line"
+        assert redact_secrets(multiline) == "prefix line\ntoken=[REDACTED:API key param]\npassword = \"[REDACTED:Generic long secret]\"\nsuffix line"
+
+        // JS whitespace variants around separators (fallback to full regex).
+        assert redact_secrets("key\u{00a0}=\u{00a0}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == "key\u{00a0}=\u{00a0}[REDACTED:Generic long secret]"
+        assert redact_secrets("key\u{feff}=\u{feff}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == "key\u{feff}=\u{feff}[REDACTED:Generic long secret]"
+        assert redact_secrets("key\u{2028}=\u{2029}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == "key\u{2028}=\u{2029}[REDACTED:Generic long secret]"
+        assert redact_secrets("key\u{2029}=\u{2028}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == "key\u{2029}=\u{2028}[REDACTED:Generic long secret]"
+
+        // Non-ASCII and emoji around matches.
+        assert redact_secrets("😀 中文 token=ghp_abcdefghijklmnopqrstuvwxyz0123456789 中文 😀") == "😀 中文 token=[REDACTED:API key param] 中文 😀"
+        assert redact_secrets("😀中文 AKIAIOSFODNN7EXAMPLE") == "😀中文 [REDACTED:AWS key]"
+        assert redact_secrets("中文-----BEGIN PRIVATE KEY-----\nMIIEow\n-----END PRIVATE KEY-----") == "中文-----BEGIN PRIVATE KEY-----[REDACTED:Private key block]-----END PRIVATE KEY-----"
+
+        // Longer generic secrets and multiple rules on one line.
+        assert redact_secrets("key=${std.text.repeat("a", 1680u64)}") == "key=[REDACTED:Generic long secret]"
+        assert redact_secrets("key=${std.text.repeat("a", 3000u64)}") == "key=[REDACTED:Generic long secret]"
+        let two = "key=${std.text.repeat("a", 32u64)} token=${std.text.repeat("b", 32u64)}"
+        assert redact_secrets(two) == "key=[REDACTED:Generic long secret] token=[REDACTED:API key param]"
+
+        // A match with an unchanged replacement still counts and stays idempotent.
+        let already = "-----BEGIN PRIVATE KEY-----[REDACTED:Private key block]-----END PRIVATE KEY-----"
+        assert redact_secrets(already) == already
+
+        // Late secret in a long multi-line payload.
+        let lines: Vec<str> = Vec.new<str>()
+        for _ in 0..5000u64 {
+            lines.push("ordinary log line")
+        }
+        lines.push("token=ghp_abcdefghijklmnopqrstuvwxyz0123456789")
+        let late = std.text.join(lines, "\n")
+        let late_out = redact_secrets(late)
+        assert std.text.ends_with(late_out, "token=[REDACTED:API key param]")
+    }
+}
+
+test "redact secrets random cases match simple reference" {
+    provide { State.Live } {
+        // Deterministic LCG corpus of 120 made-up mixed inputs.
+        let pieces: Vec<str> = [
+            "bearer abcdefgh",
+            "Authorization: Basic dXNlcjpwYXNz",
+            "AKIAIOSFODNN7EXAMPLE",
+            "api-key=abcdefgh",
+            "api_key=abcdefgh",
+            "apikey=abcdefgh",
+            "access-key=abcdefgh",
+            "secret_key=abcdefgh",
+            "token=abcdefgh",
+            "password=abcdefgh",
+            "secret=abcdefgh",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "glpat-abcdefghijklmnopqrst",
+            "sk-abcdefghijklmnopqrstuvwxyz12345",
+            "sk-ant-abcdefghijklmnopqrstuvwxyz12345",
+            "npm_abcdefghijklmnop",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij",
+            "postgres://user:s3cr3tp4ss@host:5432/db",
+            "key=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "-----BEGIN PRIVATE KEY-----\nMIIEow\n-----END PRIVATE KEY-----",
+            "[REDACTED:Bearer token]",
+            "[REDACTED:Generic long secret]",
+        ]
+        let x: u64 = 88172645463325252u64
+        for i in 0..120u64 {
+            x = x ^ (x << 13u64)
+            x = x ^ (x >> 7u64)
+            x = x ^ (x << 17u64)
+            let pick = (x >> 33u64) % pieces.len()
+            x = x ^ (x << 13u64)
+            x = x ^ (x >> 7u64)
+            x = x ^ (x << 17u64)
+            let f2 = (x >> 33u64) % pieces.len()
+            let input = "pre-${i} ${pieces[pick]} mid ${pieces[f2]} post"
+            let once = redact_secrets(input)
+            let twice = redact_secrets(once)
+            assert twice == once
+            assert !std.text.contains(once, "sk-live-abc123xyz789secret")
+        }
+    }
+}

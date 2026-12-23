@@ -1,0 +1,1468 @@
+namespace cave.tools.edit
+
+// Port of go/internal/tools/edit.
+
+priv const ED_OPERATION_KEYS: [str; 9] = [
+    "old_string", "new_string", "replace_all", "start_line", "end_line",
+    "content", "delete", "insert_before", "expected_range_checksum",
+]
+
+priv struct EdStrEdit {
+    old_string: str,
+    new_string: str,
+    replace_all: bool,
+}
+
+priv struct EdRangeEdit {
+    index: i64,
+    start_line: i64,
+    end_line: i64,
+    content: str,
+    expected_range_checksum: Option<str>,
+}
+
+priv struct EdMoveEdit {
+    index: i64,
+    start_line: i64,
+    end_line: i64,
+    insert_before: i64,
+    expected_range_checksum: Option<str>,
+}
+
+priv struct EdBatchItem {
+    index: i64,
+    edit: std.json.Value,
+}
+
+priv struct EdBatchGroup {
+    path: str,
+    items: Vec<EdBatchItem>,
+}
+
+priv struct EdLoadedFile {
+    file_path: str,
+    content: str,
+    source_bytes: Vec<u8>,
+    bom: bool,
+    items: Vec<EdBatchItem>,
+}
+
+priv struct EdPlan {
+    file_path: str,
+    source_bytes: Vec<u8>,
+    bom: bool,
+    updated: str,
+    item_count: i64,
+}
+
+priv struct EdLoadResult {
+    content: str,
+    source_bytes: Vec<u8>,
+    bom: bool,
+    failure: Option<cave.types.ToolResult>,
+}
+
+priv struct EdApplyResult {
+    content: str,
+    failure: Option<cave.types.ToolResult>,
+}
+
+priv struct EdCanonicalClash {
+    fp: str,
+    index: i64,
+}
+
+@derive(Copy)
+priv struct EdInterval {
+    s: i64,
+    e: i64,
+    i: i64,
+    seq: i64,
+}
+
+priv struct EdStrItem {
+    index: i64,
+    edit: EdStrEdit,
+}
+
+priv struct EdSpanItem {
+    start: i64,
+    end: i64,
+    replacement: str,
+    seq: i64,
+}
+
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__edit",
+        description: "Edit a file; always supply file_path explicitly (never inferred from prior reads). String edit: {file_path, old_string, new_string}; empty new_string deletes. Or use inclusive 1-based lines from cave__read line_numbers=true (start_line/end_line + content, delete, or insert_before to move). expected_hash/expected_range_checksum reject stale edits; strict mode requires one for range/move. Batch via edits[] with a top-level file_path default or explicit per-item paths; order ranges high→low.",
+        input_schema: r#"{
+		"type": "object",
+		"properties": {
+			"file_path": {
+				"type": "string",
+				"description": "Required for single edits; default target for batch items"
+			},
+			"old_string": {
+				"type": "string",
+				"description": "Exact unique text to replace; include context if ambiguous. Not combinable with range/move"
+			},
+			"new_string": {
+				"type": "string",
+				"description": "Replacement text; an explicit empty string deletes the match"
+			},
+			"replace_all": {
+				"type": "boolean",
+				"description": "Replace all, not just a unique match"
+			},
+			"start_line": {
+				"type": "integer"
+			},
+			"end_line": {
+				"type": "integer",
+				"description": "start_line-1 with content inserts before start_line"
+			},
+			"content": {
+				"type": "string",
+				"description": "New range body, no line prefixes; empty deletes"
+			},
+			"delete": {
+				"type": "boolean",
+				"description": "When true, delete the range regardless of content"
+			},
+			"insert_before": {
+				"type": "integer",
+				"description": "Move range before this line (lineCount+1 = end); takes precedence over content/delete"
+			},
+			"expected_hash": {
+				"type": "string",
+				"description": "File sha256 or ≥8-char prefix"
+			},
+			"expected_range_checksum": {
+				"type": "string",
+				"description": "range_checksum of the edited span"
+			},
+			"edits": {
+				"type": "array",
+				"minItems": 1,
+				"items": {
+					"type": "object",
+					"properties": {
+						"file_path": {"type": "string"},
+						"old_string": {"type": "string"},
+						"new_string": {"type": "string"},
+						"replace_all": {"type": "boolean"},
+						"start_line": {"type": "integer"},
+						"end_line": {"type": "integer"},
+						"content": {"type": "string"},
+						"delete": {"type": "boolean"},
+						"insert_before": {"type": "integer"},
+						"expected_hash": {"type": "string"},
+						"expected_range_checksum": {"type": "string"}
+					},
+					"anyOf": [
+				{"required": ["old_string", "new_string"], "properties": {"old_string": {"minLength": 1}}},
+				{"required": ["start_line", "end_line", "content"]},
+				{"required": ["start_line", "end_line", "delete"], "properties": {"delete": {"const": true}}},
+				{"required": ["start_line", "end_line", "insert_before"]}
+			]
+				},
+				"description": "Non-empty batch; each item needs a target and an edit mode"
+			}
+		}
+	}"#,
+    }
+}
+
+priv fn ed_ok(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+    }
+}
+
+priv fn ed_err(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text("Error: ${text}"))],
+        is_error: true,
+    }
+}
+
+priv fn ed_arg_exists(args: view std.json.Value, key: str) -> bool {
+    match args {
+        std.json.Value.Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn ed_arg_nonnull(args: view std.json.Value, key: str) -> Option<std.json.Value> {
+    match args {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key && !values[i].is_null() {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn ed_arg_present(args: view std.json.Value, key: str) -> bool {
+    match args {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key {
+                    return !values[i].is_null()
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn ed_arg_true(args: view std.json.Value, key: str) -> bool {
+    match args {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key {
+                    return match values[i] {
+                        std.json.Value.Bool { value: b } => b,
+                        _ => false,
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn ed_arg_is_str(args: view std.json.Value, key: str) -> bool {
+    match args {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key {
+                    return values[i].is_str()
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn ed_arg_str(args: view std.json.Value, key: str) -> str {
+    match args {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key {
+                    match values[i] {
+                        std.json.Value.Str { value: s } => return s.clone(),
+                        _ => return "",
+                    }
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+priv fn ed_arg_number(args: view std.json.Value, key: str) -> Option<f64> {
+    match args {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key {
+                    match values[i] {
+                        std.json.Value.Number { value: num } => {
+                            return ed_parse_number(num.text)
+                        },
+                        _ => return .None,
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn ed_is_number(v: view std.json.Value) -> bool {
+    v.is_number()
+}
+
+priv fn ed_check_field_types(raw: view std.json.Value, label: str) -> Option<cave.types.ToolResult> {
+    let prefix = if label.is_empty() { "" } else { "${label}: " }
+    let num_keys: [str; 3] = ["start_line", "end_line", "insert_before"]
+    for key in num_keys {
+        if raw.get_view(key) is .Some(v) {
+            if !v.is_null() && !ed_is_number(v) {
+                return .Some(ed_err("${prefix}${key} must be a number"))
+            }
+        }
+    }
+    let bool_keys: [str; 2] = ["replace_all", "delete"]
+    for key in bool_keys {
+        if raw.get_view(key) is .Some(v) {
+            if !v.is_null() && !v.is_bool() {
+                return .Some(ed_err("${prefix}${key} must be a boolean"))
+            }
+        }
+    }
+    let str_keys: [str; 3] = ["content", "old_string", "file_path"]
+    for key in str_keys {
+        if raw.get_view(key) is .Some(v) {
+            if !v.is_null() && !v.is_str() {
+                return .Some(ed_err("${prefix}${key} must be a string"))
+            }
+        }
+    }
+    .None
+}
+
+priv fn ed_has_proof_value(v: view std.json.Value) -> bool {
+    match v {
+        std.json.Value.Str { value: s } => !cave.jsre.trim(s).is_empty(),
+        _ => false,
+    }
+}
+
+priv fn ed_has_proof_arg(args: view std.json.Value, key: str) -> bool {
+    match args.get_view(key) {
+        .Some(v) => ed_has_proof_value(v),
+        .None => false,
+    }
+}
+
+priv fn ed_require_proof_in_strict(ctx: cave.runtime.CallContext, has_file_hash: bool, has_range_checksum: bool) -> Option<cave.types.ToolResult> {
+    if cave.tools.active_edit_mode(ctx.env) != "strict" {
+        return .None
+    }
+    if has_file_hash || has_range_checksum {
+        return .None
+    }
+    .Some(ed_err("STRICT: range/move edit requires expected_hash or expected_range_checksum (from cave__read line_numbers footer)"))
+}
+
+priv fn ed_is_move_shape(edit: view std.json.Value) -> bool {
+    ed_arg_present(edit, "insert_before") && ed_arg_present(edit, "start_line")
+}
+
+priv fn ed_is_range_shape(edit: view std.json.Value) -> bool {
+    if !ed_arg_present(edit, "start_line") || ed_is_move_shape(edit) {
+        return false
+    }
+    ed_arg_exists(edit, "content") || ed_arg_true(edit, "delete")
+}
+
+priv fn ed_is_str_shape(edit: view std.json.Value) -> bool {
+    match edit {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == "old_string" {
+                    return match values[i] {
+                        std.json.Value.Str { value: s } => s.len() > 0u64,
+                        _ => false,
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn ed_js_string_value(value: view std.json.Value) -> str {
+    cave.jsval.js_string(value)
+}
+
+priv fn ed_utf16_length(value: str) -> i64 {
+    let src: [u8] = value
+    let n = src.len()
+    let i: u64 = 0
+    let count: i64 = 0
+    while i < n {
+        let b = src[i]
+        if b < 0x80 {
+            i += 1
+            count += 1
+        } else if b < 0xe0 {
+            i += 2
+            count += 1
+        } else if b < 0xf0 {
+            i += 3
+            count += 1
+        } else {
+            i += 4
+            count += 2
+        }
+    }
+    count
+}
+
+@overflow(wrap)
+priv fn ed_utf16_slice(value: str, start_in: i64, end_in: i64) -> str {
+    let units = std.utf16.utf8_to_utf16(value)
+    let length = units.len().to_i64()
+    let start = start_in
+    let end = end_in
+    if start < 0 {
+        start += length
+        if start < 0 {
+            start = 0
+        }
+    }
+    if end < 0 {
+        end += length
+        if end < 0 {
+            end = 0
+        }
+    }
+    if start > length {
+        start = length
+    }
+    if end > length {
+        end = length
+    }
+    if end < start {
+        end = start
+    }
+    let sliced = units.slice(start.to_u64(), end.to_u64())
+    std.utf16.utf16_to_utf8_lossy(sliced.view_of())
+}
+
+priv fn ed_slice_hex(value: str, start_in: i64, end_in: i64) -> str {
+    let n = value.len().to_i64()
+    let start = if start_in > n { n } else { start_in }
+    let end = if end_in > n { n } else { end_in }
+    let e = if end < start { start } else { end }
+    value[start.to_u64()..e.to_u64()].clone()
+}
+
+priv fn ed_is_word_cp(cp: u32) -> bool {
+    (cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) || cp == 95u32
+}
+
+priv fn ed_split_nonword(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if s.is_empty() {
+        out.push("")
+        return out
+    }
+    let matches: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let src: [u8] = s
+    let n = src.len()
+    let pos: u64 = 0
+    while pos < n {
+        let d = std.text.decode_char(s, pos)
+        if !ed_is_word_cp(d.c) {
+            matches.push((pos, pos + d.len))
+        }
+        pos += d.len
+    }
+    if matches.is_empty() {
+        out.push(s.clone())
+        return out
+    }
+    let beg: u64 = 0
+    let end: u64 = 0
+    for pair in matches {
+        end = pair.0
+        if pair.1 != 0u64 {
+            out.push(s[beg..end].clone())
+        }
+        beg = pair.1
+    }
+    if end != n {
+        out.push(s[beg..n].clone())
+    }
+    out
+}
+
+priv fn ed_find_closest_line_hint(content: str, old_str: str) -> str {
+    let old_lines = old_str.split("\n")
+    let first_raw = if old_lines.is_empty() { "" } else { old_lines[0].clone() }
+    let first_line = cave.jsre.trim(first_raw)
+    if ed_utf16_length(first_line) < 4 {
+        return ""
+    }
+    let lines = content.split("\n")
+    let best_num: i64 = -1
+    let best_text = ""
+    for i in 0..lines.len() {
+        if lines[i].contains(first_line) {
+            best_num = i.to_i64() + 1
+            best_text = lines[i].clone()
+            break
+        }
+    }
+    if best_num < 0 {
+        let keywords = Vec.new<str>()
+        for word in ed_split_nonword(first_line) {
+            if ed_utf16_length(word) >= 4 {
+                keywords.push(word.clone())
+            }
+        }
+        if !keywords.is_empty() {
+            let needle = keywords[0].clone()
+            for i in 0..lines.len() {
+                if lines[i].contains(needle) {
+                    best_num = i.to_i64() + 1
+                    best_text = lines[i].clone()
+                    break
+                }
+            }
+        }
+    }
+    if best_num < 0 {
+        return ""
+    }
+    let trimmed = cave.jsre.trim(best_text)
+    let preview = trimmed
+    if ed_utf16_length(trimmed) > 100 {
+        preview = "${ed_utf16_slice(trimmed, 0, 97)}..."
+    }
+    "\nClosest match at line ${best_num}: `${preview}`\nHint: check indentation/whitespace differences."
+}
+
+priv fn ed_is_hex(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    let b: [u8] = value
+    for c in b {
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ed_check_expected_hash(expected: Option<std.json.Value>, source_bytes: [u8]) -> Option<cave.types.ToolResult> {
+    let exp = match expected {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let want = cave.jsre.to_lower_js(cave.jsre.trim(ed_js_string_value(exp)))
+    if want.is_empty() {
+        return .None
+    }
+    if ed_utf16_length(want) < 8 {
+        return .Some(ed_err("expected_hash must be at least 8 hex characters"))
+    }
+    if !ed_is_hex(want) {
+        return .Some(ed_err("expected_hash must be hexadecimal"))
+    }
+    let actual = cave.compression.hash_content(source_bytes)
+    let actual_lc = cave.jsre.to_lower_js(actual)
+    if actual_lc == want || actual_lc.starts_with(want) {
+        return .None
+    }
+    let suffix = if want.len() > 16u64 { "…" } else { "" }
+    let expected_preview = ed_slice_hex(want, 0, 16)
+    let actual_preview = ed_slice_hex(actual_lc, 0, 16)
+    .Some(ed_err("expected_hash mismatch — file changed since read. Re-run cave__read with line_numbers=true.\nexpected: ${expected_preview}${suffix}\nactual:   ${actual_preview}…"))
+}
+
+priv fn ed_check_range_checksum_or_error(content: str, start_line: i64, end_line: i64, expected: Option<str>) -> Option<cave.types.ToolResult> {
+    let raw = match expected {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if cave.jsre.trim(raw).is_empty() {
+        return .None
+    }
+    let result = cave.tools.verify_range_checksum(content, start_line, end_line, raw)
+    if result.ok {
+        return .None
+    }
+    if result.error.is_empty() {
+        return .Some(ed_err("checksum failed"))
+    }
+    let preview = ed_utf16_slice(cave.jsre.to_lower_js(cave.jsre.trim(raw)), 0, 16)
+    let message = "${result.error}\nexpected: ${preview}\nactual:   ${result.actual}\n"
+    let full = if !result.window.is_empty() { "${message}window:\n${result.window}" } else { message }
+    .Some(ed_err(full))
+}
+
+priv fn ed_error_text(result: cave.types.ToolResult) -> str {
+    if result.content.is_empty() {
+        return "operation failed"
+    }
+    match result.content[0] {
+        cave.types.Content.Text(t) => {
+            if t.text.starts_with("Error: ") {
+                t.text[7..t.text.len()].clone()
+            } else {
+                t.text.clone()
+            }
+        },
+        _ => "operation failed",
+    }
+}
+
+priv fn ed_parse_number(text: str) -> Option<f64> {
+    let parsed: Result<f64, std.Malformed> = try {
+        .Ok(std.num.parse_f64(text)?)
+    } catch {
+        e => .Err(e),
+    }
+    match parsed {
+        .Ok(v) => .Some(v),
+        .Err(_) => {
+            if text.starts_with("-") {
+                .Some(std.f64.NEG_INFINITY)
+            } else {
+                .Some(std.f64.INFINITY)
+            }
+        },
+    }
+}
+
+priv fn ed_number_value(value: view std.json.Value) -> Option<f64> {
+    match value {
+        std.json.Value.Number { value: num } => ed_parse_number(num.text),
+        _ => .None,
+    }
+}
+
+priv fn ed_integer_value(value: view std.json.Value) -> Option<i64> {
+    if value.is_null() {
+        return .Some(0)
+    }
+    let parsed = match ed_number_value(value) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if std.f64.is_nan(parsed) || std.f64.is_infinite(parsed) || parsed != std.f64.trunc(parsed) {
+        return .None
+    }
+    if parsed < -9223372036854775808.0 || parsed >= 9223372036854775808.0 {
+        return .Some(-9223372036854775808i64)
+    }
+    .Some(parsed.to_i64())
+}
+
+priv fn ed_integer_field(raw: view std.json.Value, key: str) -> Option<i64> {
+    if !ed_arg_exists(raw, key) {
+        return .None
+    }
+    match raw {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key {
+                    return ed_integer_value(values[i])
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn ed_raw_expected_range_checksum(raw: view std.json.Value) -> Option<str> {
+    match raw {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == "expected_range_checksum" {
+                    return .Some(ed_js_string_value(values[i]))
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn ed_single_expected_range_checksum(raw: view std.json.Value) -> Option<str> {
+    match ed_arg_nonnull(raw, "expected_range_checksum") {
+        .Some(v) => .Some(ed_js_string_value(v)),
+        .None => .None,
+    }
+}
+
+priv fn ed_load_file(file_path: str) -> EdLoadResult needs { std.sys.Fs } {
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(file_path)?)
+    } catch {
+        e => .Err(e),
+    }
+    let source_bytes = match read_res {
+        .Ok(v) => v,
+        .Err(_) => return EdLoadResult {
+            content: "",
+            source_bytes: Vec.new<u8>(),
+            bom: false,
+            failure: .Some(ed_err("Cannot read file: ${file_path}")),
+        },
+    }
+    let decoded: Result<(str, bool), cave.runtime.RuntimeError> = try {
+        .Ok(cave.runtime.decode_utf8_preserve_bom(source_bytes.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    match decoded {
+        .Ok(pair) => EdLoadResult {
+            content: pair.0,
+            source_bytes: source_bytes,
+            bom: pair.1,
+            failure: .None,
+        },
+        .Err(e) => {
+            let msg = if e.message.contains("encoded data") {
+                "File is not valid UTF-8: ${file_path}"
+            } else {
+                "Cannot read file: ${file_path}"
+            }
+            EdLoadResult {
+                content: "",
+                source_bytes: Vec.new<u8>(),
+                bom: false,
+                failure: .Some(ed_err(msg)),
+            }
+        },
+    }
+}
+
+priv fn ed_write_edited(
+    ctx: cave.runtime.CallContext,
+    file_path: str,
+    source_bytes: [u8],
+    bom: bool,
+    updated: str,
+) -> Option<cave.types.ToolResult>
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    let payload = cave.runtime.join_bom(updated, bom)
+    let written: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+        .Ok(cave.runtime.write_if_unchanged(ctx, file_path, source_bytes, payload)?)
+    } catch {
+        e => .Err(e),
+    }
+    match written {
+        .Ok(result) => {
+            cave.compression.invalidate_file_cache(ctx, result.canonical)
+            cave.compression.record_edit(ctx, result.canonical)
+            cave.compression.invalidate_file_cache(ctx, file_path)
+            .None
+        },
+        .Err(e) => .Some(ed_err(e.message)),
+    }
+}
+
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    fails { cave.runtime.RuntimeError } {
+    if !args.is_object() {
+        return ed_err("edit arguments must be an object")
+    }
+    if ed_arg_exists(args, "edits") {
+        let raw_edits = match args.get_view("edits") {
+            .Some(v) => v,
+            .None => return ed_err("edits must be an array of edit objects"),
+        }
+        if !raw_edits.is_array() {
+            return ed_err("edits must be an array of edit objects")
+        }
+        for key in ED_OPERATION_KEYS {
+            if ed_arg_exists(args, key) {
+                return ed_err("batch operation fields belong inside edits[]; only file_path and expected_hash are top-level defaults")
+            }
+        }
+        return ed_handle_batch_edits(ctx, args)
+    }
+
+    let file_path = ""
+    match args.get_view("file_path") {
+        .Some(v) => {
+            if !v.is_null() {
+                match v {
+                    std.json.Value.Str { value: s } => file_path = s.clone(),
+                    _ => return ed_err("file_path must be a string"),
+                }
+            }
+        },
+        .None => (),
+    }
+    if file_path.is_empty() {
+        let message = "file_path is required for a single edit; supply it explicitly (never inferred from a prior read). String edits use file_path, old_string, new_string."
+        if ed_arg_exists(args, "path") && ed_arg_present(args, "path") {
+            return ed_err("Use file_path instead of path. ${message}")
+        }
+        return ed_err(message)
+    }
+    if ed_check_field_types(args, "") is .Some(e) {
+        return e
+    }
+    let has_move = ed_is_move_shape(args)
+    let has_range = ed_arg_present(args, "start_line") && !has_move && (ed_arg_exists(args, "content") || ed_arg_true(args, "delete"))
+    let has_str_key = ed_arg_present(args, "old_string")
+    let mut_has_str = false
+    if has_str_key {
+        match args.get_view("old_string") {
+            .Some(v) => mut_has_str = ed_utf16_length(ed_js_string_value(v)) > 0,
+            .None => (),
+        }
+    }
+    if has_str_key && !mut_has_str && !has_range && !has_move {
+        return ed_err("old_string cannot be empty (or use start_line/end_line/content for range mode)")
+    }
+    let modes: i64 = 0
+    if has_move { modes += 1 }
+    if has_range { modes += 1 }
+    if mut_has_str { modes += 1 }
+    if modes > 1 {
+        return ed_err("pass either old_string/new_string or start_line/end_line/content (or delete/insert_before), not both")
+    }
+    if modes == 0 {
+        return ed_err("need old_string/new_string, or start_line/end_line with content|delete|insert_before")
+    }
+    if mut_has_str && !ed_arg_is_str(args, "new_string") {
+        return ed_err("new_string is required for string mode and must be a string (use \"\" to delete)")
+    }
+
+    let resolved: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+        .Ok(cave.runtime.resolve_mutation_target(ctx, file_path)?)
+    } catch {
+        e => .Err(e),
+    }
+    let target = match resolved {
+        .Ok(t) => t,
+        .Err(e) => return ed_err(e.message),
+    }
+    let locked: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+        .Ok(cave.runtime.with_file_locks<cave.types.ToolResult, cave.runtime.RuntimeError>(
+            ctx,
+            [target.canonical],
+            { locked_ctx => ed_single_locked(locked_ctx, file_path, args)? },
+        )?)
+    } catch {
+        e => .Err(e),
+    }
+    match locked {
+        .Ok(result) => result,
+        .Err(e) => ed_err(e.message),
+    }
+}
+
+priv fn ed_single_locked(ctx: cave.runtime.CallContext, file_path: str, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    fails { cave.runtime.RuntimeError } {
+    let loaded = ed_load_file(file_path)
+    if loaded.failure is .Some(failure) {
+        return failure
+    }
+    let content = loaded.content
+    let source_bytes = loaded.source_bytes
+    let bom = loaded.bom
+
+    if ed_check_expected_hash(ed_arg_nonnull(args, "expected_hash"), source_bytes.view_of()) is .Some(hash_err) {
+        return hash_err
+    }
+    let has_move = ed_is_move_shape(args)
+    let has_range = ed_arg_present(args, "start_line") && !has_move && (ed_arg_exists(args, "content") || ed_arg_true(args, "delete"))
+    if has_move || has_range {
+        if ed_require_proof_in_strict(ctx, ed_has_proof_arg(args, "expected_hash"), ed_has_proof_arg(args, "expected_range_checksum")) is .Some(proof_err) {
+            return proof_err
+        }
+    }
+
+    if has_move {
+        let start_line = match ed_integer_field(args, "start_line") { .Some(v) => v, .None => return ed_err("start_line, end_line, and insert_before must be integers") }
+        let end_line = match ed_integer_field(args, "end_line") { .Some(v) => v, .None => return ed_err("start_line, end_line, and insert_before must be integers") }
+        let insert_before = match ed_integer_field(args, "insert_before") { .Some(v) => v, .None => return ed_err("start_line, end_line, and insert_before must be integers") }
+        if ed_check_range_checksum_or_error(content, start_line, end_line, ed_single_expected_range_checksum(args)) is .Some(cs_err) {
+            return cs_err
+        }
+        let result = cave.tools.apply_move_lines(content, start_line, end_line, insert_before)
+        if !result.ok {
+            let message = if result.error.is_empty() { "move failed" } else { result.error }
+            return ed_err(message)
+        }
+        cave.compression.record_range_echo_saved(ctx, result.moved_chars)
+        if ed_write_edited(ctx, file_path, source_bytes.view_of(), bom, result.content) is .Some(write_err) {
+            return write_err
+        }
+        return ed_ok("Edited ${file_path} (move lines ${start_line}-${end_line} → before ${insert_before})")
+    }
+
+    if has_range {
+        let start_line = match ed_integer_field(args, "start_line") { .Some(v) => v, .None => return ed_err("start_line and end_line must be integers for range mode") }
+        let end_line = match ed_integer_field(args, "end_line") { .Some(v) => v, .None => return ed_err("start_line and end_line must be integers for range mode") }
+        let replacement = ""
+        let is_delete = ed_arg_true(args, "delete")
+        if !is_delete {
+            match args.get_view("content") {
+                .Some(v) => replacement = ed_js_string_value(v),
+                .None => replacement = "null",
+            }
+        }
+        if !is_delete {
+            let has_content = match args.get_view("content") {
+                .Some(v) => !v.is_null(),
+                .None => false,
+            }
+            if !has_content {
+                return ed_err("content is required for range mode (or set delete:true)")
+            }
+        }
+        if ed_check_range_checksum_or_error(content, start_line, end_line, ed_single_expected_range_checksum(args)) is .Some(cs_err) {
+            return cs_err
+        }
+        let result = cave.tools.apply_range_edit(content, start_line, end_line, replacement)
+        if !result.ok {
+            let message = if result.error.is_empty() { "range edit failed" } else { result.error }
+            return ed_err(message)
+        }
+        cave.compression.record_range_echo_saved(ctx, result.replaced_chars)
+        if ed_write_edited(ctx, file_path, source_bytes.view_of(), bom, result.content) is .Some(write_err) {
+            return write_err
+        }
+        let kind = if end_line == start_line - 1 { "insert" } else if replacement.len() == 0u64 { "delete" } else { "range" }
+        return ed_ok("Edited ${file_path} (${kind} lines ${start_line}-${end_line})")
+    }
+
+    let old_string = ed_arg_str(args, "old_string")
+    let new_string = ed_arg_str(args, "new_string")
+    let replace_all = ed_arg_true(args, "replace_all")
+    if old_string == new_string {
+        return ed_err("old_string and new_string are identical")
+    }
+    if old_string.is_empty() {
+        return ed_err("old_string cannot be empty")
+    }
+    let single = cave.tools.compute_edit_result(ctx.env, content, old_string, new_string, replace_all)
+    if !single.ok {
+        if single.non_unique {
+            return ed_err("old_string is not unique (2+ matches). Add more context or set replace_all.")
+        }
+        if new_string != old_string && content.contains(new_string) {
+            return ed_err("old_string not found — new_string already present, edit already applied?")
+        }
+        let message = if single.error.is_empty() { "edit failed" } else { single.error }
+        return ed_err("${message}${ed_find_closest_line_hint(content, old_string)}")
+    }
+    if ed_write_edited(ctx, file_path, source_bytes.view_of(), bom, single.updated) is .Some(write_err) {
+        return write_err
+    }
+    let count = single.replacements
+    let plural = if count == 1 { "" } else { "s" }
+    ed_ok("Edited ${file_path} (${count} replacement${plural})")
+}
+
+priv fn ed_validate_batch_item_shape(index: i64, raw: view std.json.Value) -> Option<cave.types.ToolResult> {
+    if !raw.is_object() {
+        return .Some(ed_err("edits[${index}]: must be an edit object"))
+    }
+    let is_move = ed_is_move_shape(raw)
+    let range_shape = ed_is_range_shape(raw) || (ed_arg_true(raw, "delete") && ed_arg_exists(raw, "start_line"))
+    let str = ed_is_str_shape(raw)
+    let kinds: i64 = 0
+    if is_move { kinds += 1 }
+    if range_shape && !is_move { kinds += 1 }
+    if str { kinds += 1 }
+    if kinds > 1 {
+        return .Some(ed_err("edits[${index}]: pass only one of str-replace, range/delete, or move"))
+    }
+    if kinds == 0 {
+        return .Some(ed_err("edits[${index}]: need old_string/new_string, start_line+content|delete, or start_line+insert_before"))
+    }
+    if str && !ed_arg_is_str(raw, "new_string") {
+        return .Some(ed_err("edits[${index}]: new_string is required and must be a string (use \"\" to delete)"))
+    }
+    .None
+}
+
+priv fn ed_handle_batch_edits(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    let raw_edits_len = match args.get_view("edits") {
+        .Some(v) => v.len(),
+        .None => 0u64,
+    }
+    if raw_edits_len == 0u64 {
+        return ed_err("edits array is empty")
+    }
+    if ed_check_field_types(args, "") is .Some(type_err) {
+        return type_err
+    }
+    let default_path = ""
+    match args.get_view("file_path") {
+        .Some(v) => {
+            if !v.is_null() {
+                match v {
+                    std.json.Value.Str { value: s } => default_path = s.clone(),
+                    _ => return ed_err("file_path must be a string"),
+                }
+            }
+        },
+        .None => (),
+    }
+
+    for i in 0..raw_edits_len {
+        let item_opt: Option<view std.json.Value> = match args.get_view("edits") {
+            .Some(edits) => edits.at_view(i),
+            .None => .None,
+        }
+        let item = match item_opt {
+            .Some(v) => v,
+            .None => return ed_err("edits[${i.to_i64()}]: must be an edit object"),
+        }
+        if !item.is_object() {
+            return ed_err("edits[${i.to_i64()}]: must be an edit object")
+        }
+        if ed_check_field_types(item, "edits[${i.to_i64()}]") is .Some(type_err) {
+            return type_err
+        }
+        if ed_validate_batch_item_shape(i.to_i64(), item) is .Some(shape_err) {
+            return shape_err
+        }
+    }
+
+    let groups = Vec.new<EdBatchGroup>()
+    for i in 0..raw_edits_len {
+        let item_opt: Option<view std.json.Value> = match args.get_view("edits") {
+            .Some(edits) => edits.at_view(i),
+            .None => .None,
+        }
+        let item = match item_opt {
+            .Some(v) => v,
+            .None => return ed_err("edits[${i.to_i64()}]: must be an edit object"),
+        }
+        let mut_file_path = default_path.clone()
+        match item.get_view("file_path") {
+            .Some(v) => match v {
+                std.json.Value.Str { value: s } => {
+                    if !s.is_empty() {
+                        mut_file_path = s.clone()
+                    }
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+        if mut_file_path.is_empty() {
+            return ed_err("edits[${i.to_i64()}]: file_path required (set top-level file_path or per-item file_path)")
+        }
+        let found: i64 = -1
+        for gi in 0..groups.len() {
+            if groups[gi].path == mut_file_path {
+                found = gi.to_i64()
+                break
+            }
+        }
+        if found >= 0 {
+            let gi = found.to_u64()
+            let old_items = groups[gi].items.clone()
+            old_items.push(EdBatchItem { index: i.to_i64(), edit: item.to_owned() })
+            groups[gi].items = old_items
+        } else {
+            let new_items = Vec.new<EdBatchItem>()
+            new_items.push(EdBatchItem { index: i.to_i64(), edit: item.to_owned() })
+            groups.push(EdBatchGroup { path: mut_file_path.clone(), items: new_items })
+        }
+    }
+
+    let top_level_hash = false
+    match args.get_view("expected_hash") {
+        .Some(v) => {
+            if !v.is_null() {
+                top_level_hash = !cave.jsre.trim(ed_js_string_value(v)).is_empty()
+            }
+        },
+        .None => (),
+    }
+    let top_level_hash_proof = ed_has_proof_arg(args, "expected_hash")
+    if groups.len() > 1u64 && top_level_hash {
+        return ed_err("top-level expected_hash applies only to single-file batches; set expected_hash on each edit item for multi-file batches")
+    }
+
+    let canonical_fp = Map.new<str, EdCanonicalClash>()
+    for group in groups {
+        let resolved: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+            .Ok(cave.runtime.resolve_mutation_target(ctx, group.path)?)
+        } catch {
+            e => .Err(e),
+        }
+        let target = match resolved {
+            .Ok(t) => t,
+            .Err(e) => return ed_err(e.message),
+        }
+        if canonical_fp.get_view(target.canonical) is .Some(clash) {
+            if clash.fp != group.path {
+                return ed_err("edits[${group.items[0].index}] and edits[${clash.index}] target the same file via different paths (\"${clash.fp}\" and \"${group.path}\"); use one path per file")
+            }
+        } else {
+            canonical_fp.insert(target.canonical.clone(), EdCanonicalClash { fp: group.path.clone(), index: group.items[0].index })
+        }
+    }
+    let lock_paths = Vec.new<str>()
+    for key in canonical_fp.keys_view() {
+        lock_paths.push(key.clone())
+    }
+    lock_paths.sort()
+
+    let batch_locked: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+        .Ok(cave.runtime.with_file_locks<cave.types.ToolResult, cave.runtime.RuntimeError>(
+            ctx,
+            lock_paths.view_of(),
+            { locked_ctx => ed_batch_locked(locked_ctx, args, groups, top_level_hash, top_level_hash_proof)? },
+        )?)
+    } catch {
+        e => .Err(e),
+    }
+    match batch_locked {
+        .Ok(result) => result,
+        .Err(e) => ed_err(e.message),
+    }
+}
+
+priv fn ed_batch_locked(
+    ctx: cave.runtime.CallContext,
+    args: std.json.Value,
+    groups: [EdBatchGroup],
+    top_level_hash: bool,
+    top_level_hash_proof: bool,
+) -> cave.types.ToolResult
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    fails { cave.runtime.RuntimeError } {
+    let loaded_files = Vec.new<EdLoadedFile>()
+    for gi in 0..groups.len() {
+        let group = groups[gi]
+        let loaded = ed_load_file(group.path)
+        if loaded.failure is .Some(failure) {
+            return failure
+        }
+        for item in group.items {
+            if ed_check_expected_hash(ed_arg_nonnull(item.edit, "expected_hash"), loaded.source_bytes.view_of()) is .Some(hash_err) {
+                return ed_err("edits[${item.index}]: ${ed_error_text(hash_err)}")
+            }
+        }
+        if groups.len() == 1u64 && top_level_hash {
+            if ed_check_expected_hash(ed_arg_nonnull(args, "expected_hash"), loaded.source_bytes.view_of()) is .Some(hash_err) {
+                return hash_err
+            }
+        }
+        loaded_files.push(EdLoadedFile {
+            file_path: group.path.clone(),
+            content: loaded.content,
+            source_bytes: loaded.source_bytes,
+            bom: loaded.bom,
+            items: group.items.clone(),
+        })
+    }
+
+    let plans = Vec.new<EdPlan>()
+    for file in loaded_files {
+        let applied = ed_apply_edits_to_content(ctx, file.file_path, file.content, file.items, groups.len() == 1u64 && top_level_hash_proof)
+        if applied.failure is .Some(failure) {
+            return failure
+        }
+        plans.push(EdPlan {
+            file_path: file.file_path.clone(),
+            source_bytes: file.source_bytes.clone(),
+            bom: file.bom,
+            updated: applied.content,
+            item_count: file.items.len().to_i64(),
+        })
+    }
+
+    let summaries = Vec.new<str>()
+    let written = Vec.new<str>()
+    for i in 0..plans.len() {
+        let plan = plans[i]
+        if ed_write_edited(ctx, plan.file_path, plan.source_bytes.view_of(), plan.bom, plan.updated) is .Some(write_err) {
+            let not_attempted = Vec.new<str>()
+            for j in (i + 1u64)..plans.len() {
+                not_attempted.push(plans[j].file_path.clone())
+            }
+            let written_text = if written.is_empty() { "(none)" } else { ed_join(written.view_of(), ", ") }
+            let not_attempted_text = if not_attempted.is_empty() { "(none)" } else { ed_join(not_attempted.view_of(), ", ") }
+            return ed_err("${ed_error_text(write_err)}\nFailed file (may be partially modified): ${plan.file_path}\nFiles written before failure: ${written_text}\nFiles not attempted: ${not_attempted_text}")
+        }
+        written.push(plan.file_path.clone())
+        summaries.push("${plan.file_path} (${plan.item_count})")
+    }
+    let plural = if summaries.len() == 1u64 { "" } else { "s" }
+    ed_ok("Edited ${summaries.len()} file${plural}: ${ed_join(summaries.view_of(), ", ")}")
+}
+
+priv fn ed_join(items: [str], sep: str) -> str {
+    if items.is_empty() {
+        return ""
+    }
+    let total: u64 = 0
+    for item in items {
+        total += item.len()
+    }
+    if items.len() > 1u64 {
+        total += sep.len() * (items.len() - 1u64)
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push_str(sep)
+        }
+        out.push_str(items[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ed_apply_edits_to_content(
+    ctx: cave.runtime.CallContext,
+    file_path: str,
+    content: str,
+    items: [EdBatchItem],
+    file_hash_provided: bool,
+) -> EdApplyResult needs { cave.compression.StatsState } {
+    let _ = file_path
+    let ranges = Vec.new<EdRangeEdit>()
+    let moves = Vec.new<EdMoveEdit>()
+    let str_edits = Vec.new<EdStrItem>()
+
+    for item in items {
+        let raw = item.edit
+        let global_index = item.index
+        let is_move = ed_is_move_shape(raw)
+        let range_shape = ed_is_range_shape(raw) || (ed_arg_true(raw, "delete") && ed_arg_exists(raw, "start_line"))
+        let str = ed_is_str_shape(raw)
+        let kinds: i64 = 0
+        if is_move { kinds += 1 }
+        if range_shape && !is_move { kinds += 1 }
+        if str { kinds += 1 }
+        if kinds > 1 {
+            return EdApplyResult { content: "", failure: .Some(ed_err("edits[${global_index}]: pass only one of str-replace, range/delete, or move")) }
+        }
+        if kinds == 0 {
+            return EdApplyResult { content: "", failure: .Some(ed_err("edits[${global_index}]: need old_string/new_string, start_line+content|delete, or start_line+insert_before")) }
+        }
+        if str && !ed_arg_is_str(raw, "new_string") {
+            return EdApplyResult { content: "", failure: .Some(ed_err("edits[${global_index}]: new_string is required and must be a string (use \"\" to delete)")) }
+        }
+
+        if is_move {
+            let start_line = match ed_integer_field(raw, "start_line") { .Some(v) => v, .None => return EdApplyResult { content: "", failure: .Some(ed_err("edits[${global_index}]: start_line, end_line, insert_before must be integers")) } }
+            let end_line = match ed_integer_field(raw, "end_line") { .Some(v) => v, .None => return EdApplyResult { content: "", failure: .Some(ed_err("edits[${global_index}]: start_line, end_line, insert_before must be integers")) } }
+            let insert_before = match ed_integer_field(raw, "insert_before") { .Some(v) => v, .None => return EdApplyResult { content: "", failure: .Some(ed_err("edits[${global_index}]: start_line, end_line, insert_before must be integers")) } }
+            if ed_require_proof_in_strict(ctx, file_hash_provided || ed_has_proof_arg(raw, "expected_hash"), ed_has_proof_arg(raw, "expected_range_checksum")) is .Some(proof_err) {
+                return EdApplyResult { content: "", failure: .Some(ed_err("edits[${global_index}]: ${ed_error_text(proof_err)}")) }
+            }
+            moves.push(EdMoveEdit {
+                index: global_index,
+                start_line: start_line,
+                end_line: end_line,
+                insert_before: insert_before,
+                expected_range_checksum: ed_raw_expected_range_checksum(raw),
+            })
+            continue
+        }
+
+        if range_shape || ed_arg_true(raw, "delete") {
+            let start_line = match ed_integer_field(raw, "start_line") { .Some(v) => v, .None => return EdApplyResult { content: "", failure: .Some(ed_err("edits[${global_index}]: start_line and end_line must be integers")) } }
+            let end_line = match ed_integer_field(raw, "end_line") { .Some(v) => v, .None => return EdApplyResult { content: "", failure: .Some(ed_err("edits[${global_index}]: start_line and end_line must be integers")) } }
+            let is_delete = ed_arg_true(raw, "delete")
+            if !is_delete && !ed_arg_exists(raw, "content") {
+                return EdApplyResult { content: "", failure: .Some(ed_err("edits[${global_index}]: content is required (or delete:true)")) }
+            }
+            if ed_require_proof_in_strict(ctx, file_hash_provided || ed_has_proof_arg(raw, "expected_hash"), ed_has_proof_arg(raw, "expected_range_checksum")) is .Some(proof_err) {
+                return EdApplyResult { content: "", failure: .Some(ed_err("edits[${global_index}]: ${ed_error_text(proof_err)}")) }
+            }
+            let replacement = ""
+            if !is_delete {
+                match raw.get_view("content") {
+                    .Some(v) => replacement = ed_js_string_value(v),
+                    .None => replacement = "null",
+                }
+            }
+            ranges.push(EdRangeEdit {
+                index: global_index,
+                start_line: start_line,
+                end_line: end_line,
+                content: replacement,
+                expected_range_checksum: ed_raw_expected_range_checksum(raw),
+            })
+            continue
+        }
+
+        let old_string = ed_arg_str(raw, "old_string")
+        let new_string = ed_arg_str(raw, "new_string")
+        if old_string == new_string {
+            return EdApplyResult { content: "", failure: .Some(ed_err("edits[${global_index}]: old_string and new_string are identical")) }
+        }
+        str_edits.push(EdStrItem {
+            index: global_index,
+            edit: EdStrEdit {
+                old_string: old_string,
+                new_string: new_string,
+                replace_all: ed_arg_true(raw, "replace_all"),
+            },
+        })
+    }
+
+    if moves.len() > 1u64 {
+        return EdApplyResult { content: "", failure: .Some(ed_err("multiple moves in one batch for the same file are not supported; split into separate calls (each move changes line numbers for the next)")) }
+    }
+
+    let intervals = Vec.new<EdInterval>()
+    for ri in 0..ranges.len() {
+        let r = ranges[ri]
+        if r.end_line >= r.start_line {
+            intervals.push(EdInterval { s: r.start_line, e: r.end_line, i: r.index, seq: ri.to_i64() })
+        }
+    }
+    intervals.sort_by { (a: EdInterval, b: EdInterval) -> std.Ordering =>
+        if a.s < b.s { .Less } else if a.s > b.s { .Greater } else if a.seq < b.seq { .Less } else if a.seq > b.seq { .Greater } else { .Equal }
+    }
+    for i in 1..intervals.len() {
+        if intervals[i].s <= intervals[i - 1u64].e {
+            return EdApplyResult { content: "", failure: .Some(ed_err("edits overlap. Merge them into one edit or target disjoint regions.")) }
+        }
+    }
+    for ins in ranges {
+        if ins.end_line != ins.start_line - 1 {
+            continue
+        }
+        for r in intervals {
+            if ins.start_line >= r.s && ins.start_line <= r.e {
+                return EdApplyResult { content: "", failure: .Some(ed_err("edits[${ins.index}]: insert point ${ins.start_line} lies inside replaced range ${r.s}-${r.e} (edits[${r.i}]); merge them or move the insert outside the range")) }
+            }
+        }
+    }
+
+    let updated = content.clone()
+
+    let move_order = Vec.new<i64>()
+    for i in 0..moves.len() {
+        move_order.push(i.to_i64())
+    }
+    move_order.sort_by { (a: i64, b: i64) -> std.Ordering =>
+        let ma = moves[a.to_u64()].start_line
+        let mb = moves[b.to_u64()].start_line
+        if ma > mb { .Less } else if ma < mb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    for mi in move_order {
+        let m = moves[mi.to_u64()]
+        if ed_check_range_checksum_or_error(updated, m.start_line, m.end_line, m.expected_range_checksum) is .Some(cs_err) {
+            return EdApplyResult { content: "", failure: .Some(ed_err("edits[${m.index}]: ${ed_error_text(cs_err)}")) }
+        }
+        let result = cave.tools.apply_move_lines(updated, m.start_line, m.end_line, m.insert_before)
+        if !result.ok {
+            let message = if result.error.is_empty() { "move failed" } else { result.error }
+            return EdApplyResult { content: "", failure: .Some(ed_err("edits[${m.index}]: ${message}")) }
+        }
+        cave.compression.record_range_echo_saved(ctx, result.moved_chars)
+        updated = result.content
+    }
+
+    if moves.len() > 0u64 && ranges.len() > 0u64 {
+        return EdApplyResult { content: "", failure: .Some(ed_err("cannot mix move and range edits in one batch for the same file; split calls")) }
+    }
+
+    let range_order = Vec.new<i64>()
+    for i in 0..ranges.len() {
+        range_order.push(i.to_i64())
+    }
+    range_order.sort_by { (a: i64, b: i64) -> std.Ordering =>
+        let ra = ranges[a.to_u64()]
+        let rb = ranges[b.to_u64()]
+        if ra.start_line != rb.start_line {
+            if ra.start_line > rb.start_line { .Less } else { .Greater }
+        } else if ra.index < rb.index { .Less } else if ra.index > rb.index { .Greater } else { .Equal }
+    }
+    for ri in range_order {
+        let r = ranges[ri.to_u64()]
+        if ed_check_range_checksum_or_error(updated, r.start_line, r.end_line, r.expected_range_checksum) is .Some(cs_err) {
+            return EdApplyResult { content: "", failure: .Some(ed_err("edits[${r.index}]: ${ed_error_text(cs_err)}")) }
+        }
+        let result = cave.tools.apply_range_edit(updated, r.start_line, r.end_line, r.content)
+        if !result.ok {
+            let message = if result.error.is_empty() { "range edit failed" } else { result.error }
+            return EdApplyResult { content: "", failure: .Some(ed_err("edits[${r.index}]: ${message}")) }
+        }
+        cave.compression.record_range_echo_saved(ctx, result.replaced_chars)
+        updated = result.content
+    }
+
+    if str_edits.len() > 0u64 && ranges.is_empty() && moves.is_empty() {
+        let all_spans = Vec.new<EdSpanItem>()
+        let seq_counter: i64 = 0
+        for item in str_edits {
+            if item.edit.old_string == item.edit.new_string {
+                return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: old_string and new_string are identical")) }
+            }
+            let r = cave.tools.compute_edit_result(ctx.env, content, item.edit.old_string, item.edit.new_string, item.edit.replace_all)
+            if !r.ok {
+                if r.non_unique {
+                    return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: old_string is not unique (2+ matches). Add more context or set replace_all.")) }
+                }
+                let message = if r.error.is_empty() { "string edit failed" } else { r.error }
+                return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: ${message}")) }
+            }
+            for span in r.applied {
+                all_spans.push(EdSpanItem {
+                    start: span.start,
+                    end: span.end,
+                    replacement: span.replacement.clone(),
+                    seq: seq_counter,
+                })
+                seq_counter += 1
+            }
+        }
+        all_spans.sort_by { (a: EdSpanItem, b: EdSpanItem) -> std.Ordering =>
+            if a.start < b.start { .Less } else if a.start > b.start { .Greater } else if a.seq < b.seq { .Less } else if a.seq > b.seq { .Greater } else { .Equal }
+        }
+        for i in 1..all_spans.len() {
+            if all_spans[i - 1u64].end > all_spans[i].start {
+                return EdApplyResult { content: "", failure: .Some(ed_err("edits overlap. Merge them into one edit or target disjoint regions.")) }
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(content.len())
+        let pos: u64 = 0
+        for span in all_spans {
+            let s = span.start.to_u64()
+            let e = span.end.to_u64()
+            if s > pos {
+                out.push_bytes(std.bytes.of_str(content).view_of()[pos..s])
+            }
+            out.push_str(span.replacement)
+            pos = e
+        }
+        if pos < content.len() {
+            out.push_bytes(std.bytes.of_str(content).view_of()[pos..])
+        }
+        updated = std.text.from_utf8_lossy(out.view_of())
+    } else if str_edits.len() > 0u64 {
+        for item in str_edits {
+            if item.edit.old_string == item.edit.new_string {
+                return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: old_string and new_string are identical")) }
+            }
+            let r = cave.tools.compute_edit_result(ctx.env, updated, item.edit.old_string, item.edit.new_string, item.edit.replace_all)
+            if !r.ok {
+                if r.non_unique {
+                    return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: old_string is not unique after prior edits.")) }
+                }
+                let message = if r.error.is_empty() { "string edit failed" } else { r.error }
+                return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: ${message}")) }
+            }
+            updated = r.updated
+        }
+    }
+
+    EdApplyResult { content: updated, failure: .None }
+}

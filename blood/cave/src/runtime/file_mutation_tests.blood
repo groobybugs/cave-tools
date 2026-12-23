@@ -1,0 +1,277 @@
+namespace cave.runtime
+
+priv fn fm_test_fail() -> i64 fails { RuntimeError } {
+    fail RuntimeError { message: "boom" }
+}
+
+priv fn fm_test_increment_locked(ctx: CallContext, path: str) -> i64 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, FileMutation } fails { RuntimeError } {
+    let current = fm_read_required(path)?
+    let value: i64 = 0
+    for b in current.view_of() {
+        if b >= 48u8 && b <= 57u8 {
+            value = value * 10i64 + (b - 48u8).to_i64()
+        }
+    }
+    let next = "${value + 1i64}\n"
+    let _ = write_if_unchanged(ctx, path, current.view_of(), next)?
+    1i64
+}
+
+priv fn fm_test_increment(ctx: CallContext, path: str) -> i64 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, FileMutation } fails { RuntimeError } {
+    let paths = Vec.new<str>()
+    paths.push(path.clone())
+    with_file_locks<i64, RuntimeError>(ctx, paths.view_of(), { inner => fm_test_increment_locked(inner, path)? })?
+}
+
+priv fn fm_test_pair_locked(ctx: CallContext, first: str, second: str) -> i64 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, FileMutation } fails { RuntimeError } {
+    let tag = "tag=${first}"
+    let _ = locked_write(ctx, first, tag)?
+    std.time.sleep(std.time.nanos(100_000u64))
+    let _ = locked_write(ctx, second, tag)?
+    1i64
+}
+
+priv fn fm_test_pair_order(ctx: CallContext, first: str, second: str) -> i64 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, FileMutation } fails { RuntimeError } {
+    let paths = Vec.new<str>()
+    paths.push(first.clone())
+    paths.push(second.clone())
+    with_file_locks<i64, RuntimeError>(ctx, paths.view_of(), { inner => fm_test_pair_locked(inner, first, second)? })?
+}
+
+priv fn fm_test_nested(inner_ctx: CallContext, inner_path: str) -> i64 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, FileMutation } fails { RuntimeError } {
+    let paths = Vec.new<str>()
+    paths.push(inner_path.clone())
+    with_file_locks<i64, RuntimeError>(inner_ctx, paths.view_of(), { _c => 7i64 })?
+}
+
+priv fn fm_test_outer_nested(ctx: CallContext, outer_path: str, inner_path: str) -> i64 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, FileMutation } fails { RuntimeError } {
+    let paths = Vec.new<str>()
+    paths.push(outer_path.clone())
+    with_file_locks<i64, RuntimeError>(ctx, paths.view_of(), { inner_ctx => fm_test_nested(inner_ctx, inner_path)? })?
+}
+
+priv fn fm_test_outer_fail(ctx: CallContext, path: str) -> i64 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, FileMutation } fails { RuntimeError } {
+    let paths = Vec.new<str>()
+    paths.push(path.clone())
+    with_file_locks<i64, RuntimeError>(ctx, paths.view_of(), { _c => fm_test_fail()? })?
+}
+
+priv fn fm_test_value(ctx: CallContext, path: str) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, FileMutation } fails { RuntimeError } {
+    let paths = Vec.new<str>()
+    paths.push(path.clone())
+    with_file_locks<str, RuntimeError>(ctx, paths.view_of(), { inner => fm_with_value_inner(inner, path, "y")? })?
+}
+
+priv fn fm_with_value_inner(ctx: CallContext, path: str, content: str) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, FileMutation } fails { RuntimeError } {
+    let t = locked_write(ctx, path, content)?
+    t.canonical
+}
+
+test "file mutation BOM decode and byte helpers" {
+    assert join_bom("\u{feff}x", false) == "x"
+    assert join_bom("x", true) == "\u{feff}x"
+    assert join_bom("\u{feff}\u{feff}y", true) == "\u{feff}y"
+    assert same_bytes([1u8, 2u8], [1u8, 2u8])
+    assert !same_bytes([1u8], [1u8, 2u8])
+
+    let with_bom = decode_utf8_preserve_bom([0xefu8, 0xbbu8, 0xbfu8, 104u8, 105u8])?
+    assert with_bom.0 == "hi" && with_bom.1
+    let plain = decode_utf8_preserve_bom([104u8, 105u8])?
+    assert plain.0 == "hi" && !plain.1
+    let err = try {
+        let _ = decode_utf8_preserve_bom([0xffu8])?
+        "none"
+    } catch {
+        RuntimeError { message } => message,
+    }
+    assert err == "The encoded data was not valid for encoding utf-8"
+}
+
+test "file mutation write BOM preserve and create" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, FileMutation.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("fm-bom")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = CallContext { cwd: base.clone(), has_call: true }
+
+        let fresh = rt_path_join2(base, "fresh.txt")
+        let t1 = write_text_preserving_bom(ctx, fresh, "\u{feff}hello")?
+        assert !t1.existed && t1.canonical == fresh
+        let body1 = std.sys.Fs.read(fresh)?
+        assert same_bytes(body1.view_of(), [0xefu8, 0xbbu8, 0xbfu8, 104u8, 101u8, 108u8, 108u8, 111u8])
+
+        let t2 = write_text_preserving_bom(ctx, fresh, "changed\n")?
+        assert t2.existed && t2.canonical == fresh
+        let text2 = std.sys.Fs.read_text(fresh)?
+        assert text2 == "\u{feff}changed\n"
+
+        let plain = rt_path_join2(base, "plain.txt")
+        std.sys.Fs.write(plain, std.bytes.of_str("plain\n"))?
+        let t3 = write_text_preserving_bom(ctx, plain, "\u{feff}withbom")?
+        assert t3.existed
+        let text3 = std.sys.Fs.read_text(plain)?
+        assert text3 == "\u{feff}withbom"
+
+        let nested = rt_path_join2(base, "nested/deep/new.txt")
+        let t4 = locked_write(ctx, nested, "data")?
+        assert !t4.existed && t4.canonical == nested
+        let body4 = std.sys.Fs.read(nested)?
+        assert same_bytes(body4.view_of(), [100u8, 97u8, 116u8, 97u8])
+        assert file_lock_queue_size() == 0
+    }
+}
+
+test "file mutation stale write and symlink alias" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, FileMutation.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("fm-stale")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = CallContext { cwd: base.clone(), has_call: true }
+        let path = rt_path_join2(base, "stale.txt")
+        std.sys.Fs.write(path, std.bytes.of_str("actual\n"))?
+
+        let stale = try {
+            let _ = write_if_unchanged(ctx, path, [115u8, 116u8, 97u8, 108u8, 101u8, 10u8], "overwrite\n")?
+            "none"
+        } catch {
+            RuntimeError { message } => message,
+        }
+        assert stale == "File changed after it was read. Re-run cave__read (or cave__invalidate) and retry the edit."
+        let body = std.sys.Fs.read(path)?
+        assert same_bytes(body.view_of(), [97u8, 99u8, 116u8, 117u8, 97u8, 108u8, 10u8])
+        assert file_lock_queue_size() == 0
+
+        let target = rt_path_join2(base, "alias-target.txt")
+        let alias = rt_path_join2(base, "alias-link.txt")
+        std.sys.Fs.write(target, std.bytes.of_str("alias-initial\n"))?
+        std.sys.Fs.symlink(target, alias)?
+        let t = write_if_unchanged(ctx, alias, [97u8, 108u8, 105u8, 97u8, 115u8, 45u8, 105u8, 110u8, 105u8, 116u8, 105u8, 97u8, 108u8, 10u8], "alias-inner\n")?
+        assert t.canonical == target && t.existed
+        let target_body = std.sys.Fs.read(target)?
+        assert std.text.from_utf8_lossy(target_body.view_of()) == "alias-inner\n"
+        let alias_info = std.sys.Fs.lstat(alias)?
+        assert alias_info.kind is std.sys.FileKind.Symlink
+        assert file_lock_queue_size() == 0
+    }
+}
+
+test "file mutation nested reentry error and release on failure" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, FileMutation.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("fm-reentry")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = CallContext { cwd: base.clone(), has_call: true }
+        let outer = rt_path_join2(base, "outer.txt")
+        let inner = rt_path_join2(base, "inner.txt")
+        std.sys.Fs.write(outer, std.bytes.of_str("outer\n"))?
+        std.sys.Fs.write(inner, std.bytes.of_str("inner\n"))?
+
+        let msg = try {
+            let _ = fm_test_outer_nested(ctx, outer, inner)?
+            "none"
+        } catch {
+            RuntimeError { message } => message,
+        }
+        let want = "Cannot acquire file lock for $inner while holding $outer. Acquire every path up front with withFileLocks([...]) before performing mutations."
+        assert msg == want
+        assert file_lock_queue_size() == 0
+
+        let fail_msg = try {
+            let _ = fm_test_outer_fail(ctx, outer)?
+            "none"
+        } catch {
+            RuntimeError { message } => message,
+        }
+        assert fail_msg == "boom"
+        assert file_lock_queue_size() == 0
+
+        let t = write_if_unchanged(ctx, outer, [111u8, 117u8, 116u8, 101u8, 114u8, 10u8], "after\n")?
+        assert t.existed
+        assert std.sys.Fs.read_text(outer)? == "after\n"
+
+        let value = fm_test_value(ctx, inner)?
+        assert value == inner
+        assert std.sys.Fs.read_text(inner)? == "y"
+        assert file_lock_queue_size() == 0
+    }
+}
+
+test "file mutation parallel tasks preserve updates and ordering" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, FileMutation.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("fm-par")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let counter = rt_path_join2(base, "counter.txt")
+        std.sys.Fs.write(counter, std.bytes.of_str("0\n"))?
+
+        let items = Vec.new<str>()
+        for i in 0..8u64 {
+            items.push(counter.clone())
+        }
+        let results = std.tasks.par_map<str, i64>(items, { p: str => {
+            let task_ctx = CallContext { cwd: "/", has_call: true }
+            let r: i64 = try {
+                fm_test_increment(task_ctx, p)?
+            } catch {
+                RuntimeError { .. } => -1i64,
+            }
+            r
+        } })
+        for i in 0..results.len() {
+            assert results[i] == 1
+        }
+        assert std.sys.Fs.read_text(counter)? == "8\n"
+        assert file_lock_queue_size() == 0
+
+        let left = rt_path_join2(base, "left.txt")
+        let right = rt_path_join2(base, "right.txt")
+        std.sys.Fs.write(left, std.bytes.of_str("start-a\n"))?
+        std.sys.Fs.write(right, std.bytes.of_str("start-b\n"))?
+        let pairs = Vec.new<(str, str)>()
+        for i in 0..8u64 {
+            if i % 2u64 == 0u64 {
+                pairs.push((left.clone(), right.clone()))
+            } else {
+                pairs.push((right.clone(), left.clone()))
+            }
+        }
+        let pair_results = std.tasks.par_map<(str, str), i64>(pairs, { pair: (str, str) => {
+            let task_ctx = CallContext { cwd: "/", has_call: true }
+            let r: i64 = try {
+                fm_test_pair_order(task_ctx, pair.0, pair.1)?
+            } catch {
+                RuntimeError { .. } => -1i64,
+            }
+            r
+        } })
+        for i in 0..pair_results.len() {
+            assert pair_results[i] == 1
+        }
+        let left_text = std.sys.Fs.read_text(left)?
+        let right_text = std.sys.Fs.read_text(right)?
+        assert left_text == right_text
+        assert left_text == "tag=$left" || left_text == "tag=$right"
+        assert file_lock_queue_size() == 0
+    }
+}
+
+test "file mutation handles 5MB content linearly" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, FileMutation.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("fm-large")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = CallContext { cwd: base.clone(), has_call: true }
+        let path = rt_path_join2(base, "large.txt")
+        let content = std.text.repeat("0123456789abcdef", 327680u64)
+        assert content.len() > 5_000_000u64
+        let t = locked_write(ctx, path, content)?
+        assert !t.existed && t.canonical == path
+        let body = std.sys.Fs.read(path)?
+        assert body.len() == content.len()
+        assert body[0] == '0' && body[body.len() - 1u64] == 'f'
+        let t2 = write_if_unchanged(ctx, path, body.view_of(), "done")?
+        assert t2.existed
+        assert std.sys.Fs.read_text(path)? == "done"
+        assert file_lock_queue_size() == 0
+    }
+}

@@ -1,0 +1,259 @@
+namespace cave.daemon
+
+// Port of go/internal/daemon/control.go.
+
+const RPC_TIMEOUT_MS: i64 = 2000
+const RPC_SCANNER_MAX_TOKEN: u64 = 64u64 * 1024u64 * 1024u64
+
+struct RpcReplyParsed {
+    pub found: bool = false,
+    pub id: i64 = 0,
+    pub result_present: bool = false,
+    pub pid: Option<i64> = .None,
+    pub build_id: Option<str> = .None,
+    pub error_present: bool = false,
+    pub err_text: Option<str> = .None,
+}
+
+// parse_rpc_reply_line mirrors json.Unmarshal(line, &msg rpcReply).
+// Duplicate keys follow Go struct decoding: null is a no-op for int, sets nil for pointers.
+fn parse_rpc_reply_line(line: str) -> Option<RpcReplyParsed> {
+    let doc_opt = daemon_parse_doc(line)
+    let doc = match doc_opt {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let root = doc.root()
+    if root.is_null() {
+        return .Some(RpcReplyParsed {})
+    }
+    if !root.is_object() {
+        return .None
+    }
+    let out = RpcReplyParsed { found: true }
+    let it = root.fields()
+    loop {
+        match it.next(root) {
+            .None => break,
+            .Some(f) => {
+                let key = f.key_str()
+                let v = f.value
+                if key == "id" {
+                    if v.is_null() {
+                        continue
+                    }
+                    if !v.is_number() {
+                        return .None
+                    }
+                    let tok = node_raw_str(v)
+                    match parse_go_json_int64(tok) {
+                        .Some(n) => out.id = n,
+                        .None => return .None,
+                    }
+                } else if key == "result" {
+                    if v.is_null() {
+                        out.result_present = false
+                        out.pid = .None
+                        out.build_id = .None
+                    } else if v.is_object() {
+                        if !out.result_present {
+                            out.pid = .None
+                            out.build_id = .None
+                        }
+                        out.result_present = true
+                        let rit = v.fields()
+                        loop {
+                            match rit.next(v) {
+                                .None => break,
+                                .Some(rf) => {
+                                    let rk = rf.key_str()
+                                    let rv = rf.value
+                                    if rk == "pid" {
+                                        if rv.is_null() {
+                                            out.pid = .None
+                                        } else if rv.is_number() {
+                                            match parse_go_json_int64(node_raw_str(rv)) {
+                                                .Some(n) => out.pid = .Some(n),
+                                                .None => return .None,
+                                            }
+                                        } else {
+                                            return .None
+                                        }
+                                    } else if rk == "buildId" {
+                                        if rv.is_null() {
+                                            out.build_id = .None
+                                        } else if rv.is_str() {
+                                            out.build_id = .Some(rv.as_str() ?? "")
+                                        } else {
+                                            return .None
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    } else {
+                        return .None
+                    }
+                } else if key == "error" {
+                    if v.is_null() {
+                        out.error_present = false
+                        out.err_text = .None
+                    } else if v.is_str() {
+                        out.error_present = true
+                        out.err_text = .Some(v.as_str() ?? "")
+                    } else {
+                        return .None
+                    }
+                }
+            },
+        }
+    }
+    .Some(out)
+}
+
+fn js_optional_int(value: Option<i64>) -> str {
+    match value {
+        .Some(v) => "${v}",
+        .None => "undefined",
+    }
+}
+
+fn js_optional_string(value: Option<str>) -> str {
+    match value {
+        .Some(s) => s.clone(),
+        .None => "undefined",
+    }
+}
+
+fn control_hello_line() -> str {
+    let pid = std.os.current_pid()
+    let s = "{\"id\":1,\"method\":\"hello\",\"clientPid\":"
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    b.push_str(s)
+    b.push_u64(pid.to_u64())
+    b.push_byte(125u8)
+    b.push_byte(10u8)
+    b.to_str() ?? "{\"id\":1,\"method\":\"hello\",\"clientPid\":1}\n"
+}
+
+fn control_method_line(method: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(method.len() + 32u64)
+    b.push_str("{\"id\":2,\"method\":")
+    cave.types.push_json_str_opts(mut b, method, true)
+    b.push_byte(125u8)
+    b.push_byte(10u8)
+    b.to_str() ?? ""
+}
+
+fn write_fd_deadline(raw_fd: i32, bytes: [u8], deadline_ns: u64) -> bool needs { std.os.Libc } {
+    let total = bytes.len()
+    let off: u64 = 0
+    while off < total {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            return false
+        }
+        let rem_ms_u = (deadline_ns - now + 999999u64) / 1000000u64
+        let rem_ms: i32 = if rem_ms_u > 2147483647u64 { 2147483647i32 } else { rem_ms_u.to_i32() }
+        let w = socket_send_once(raw_fd, bytes[off..total])
+        match w {
+            .Ok(n) => {
+                if n <= 0 { return false }
+                off += n
+            },
+            .Err(e) => {
+                let en = e.name()
+                if en == "EINTR" { continue }
+                if en == "EAGAIN" || en == "EWOULDBLOCK" {
+                    let _ = std.os.term_poll(raw_fd, std.os.POLLOUT, rem_ms)
+                    continue
+                }
+                return false
+            },
+        }
+    }
+    true
+}
+
+// rpc sends hello (and method when not hello) and waits for reply with matching id.
+// Mirrors control.go rpc: connection error, malformed stream, EOF or 2 s timeout -> not found.
+fn rpc_control(method: str) -> RpcReplyParsed needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs, std.sys.Process} fails { DaemonError } {
+    let path = socket_path()?
+    let conn_opt = dial_daemon(path, RPC_TIMEOUT_MS)
+    let conn = match conn_opt {
+        .Some(fd) => fd,
+        .None => return RpcReplyParsed {},
+    }
+    defer std.os.close_quiet(move conn)
+    let raw = raw_fd_of(conn)
+    std.os.set_nonblocking(conn) ?? ()
+    let deadline_ns = std.perf.now_ns() + (RPC_TIMEOUT_MS.to_u64() * 1000000u64)
+    let want_id: i64 = if method == "hello" { 1i64 } else { 2i64 }
+
+    let hello_line = control_hello_line()
+    let hb: [u8] = hello_line
+    if !write_fd_deadline(raw, hb, deadline_ns) {
+        return RpcReplyParsed {}
+    }
+    if method != "hello" {
+        let m_line = control_method_line(method)
+        let mb: [u8] = m_line
+        if !write_fd_deadline(raw, mb, deadline_ns) {
+            return RpcReplyParsed {}
+        }
+    }
+
+    let rd = NLineReader {}
+    while std.perf.now_ns() < deadline_ns {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            break
+        }
+        let rem_ms_u = (deadline_ns - now + 999999u64) / 1000000u64
+        let rem_ms: i32 = if rem_ms_u > 2147483647u64 { 2147483647i32 } else { rem_ms_u.to_i32() }
+        let lines: Vec<str> = Vec.new()
+        let step = read_lines_step(raw, rem_ms, mut rd, mut lines)
+        if step is .Closed {
+            return RpcReplyParsed {}
+        }
+        if rd.buf.len() > RPC_SCANNER_MAX_TOKEN {
+            return RpcReplyParsed {}
+        }
+        for i in 0..lines.len() {
+            if cave.jsre.trim(lines[i]) == "" {
+                continue
+            }
+            match parse_rpc_reply_line(lines[i]) {
+                .Some(msg) => {
+                    if msg.id == want_id {
+                        return msg
+                    }
+                },
+                .None => continue,
+            }
+        }
+    }
+    RpcReplyParsed {}
+}
+
+// DaemonStatus implements `cave-tools daemon status`. Returns (exit_code, stdout_text).
+pub fn daemon_status() -> (i64, str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs, std.sys.Process } fails { DaemonError } {
+    let reply = rpc_control("hello")?
+    let path = socket_path()?
+    if !reply.found || !reply.result_present {
+        let build = build_id()?
+        return (1i64, "not running (socket ${path}, build ${build})\n")
+    }
+    let pid_s = js_optional_int(reply.pid)
+    let b_s = js_optional_string(reply.build_id)
+    (0i64, "running pid ${pid_s} build ${b_s} socket ${path}\n")
+}
+
+// DaemonStop implements `cave-tools daemon stop`. Returns (exit_code, stdout_text).
+pub fn daemon_stop() -> (i64, str) needs { std.sys.Env, std.os.Libc, std.sys.FsSys, cave.runtime.Posix, std.sys.Fs, std.sys.Process} fails { DaemonError } {
+    let reply = rpc_control("shutdown")?
+    if !reply.found || !reply.result_present {
+        return (1i64, "not running\n")
+    }
+    (0i64, "stopped\n")
+}
