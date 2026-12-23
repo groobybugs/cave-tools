@@ -1,0 +1,1594 @@
+namespace cave.compression
+
+// Port of go/internal/compression/structured.go.
+// Semantic compression of bash tool output that is JSON or XML, gated behind
+// CAVE_TOOLS_STRUCTURED_COMPRESSION.
+
+priv const REGEX_JSON_LIKE_START: u8 = 0
+priv const REGEX_JSON_LIKE_END: u8 = 1
+priv const REGEX_ERROR_VALUE: u8 = 2
+priv const REGEX_ERROR_KEY: u8 = 3
+priv const REGEX_XML_ATTR: u8 = 4
+priv const REGEX_XML_MARKER: u8 = 5
+priv const REGEX_XML_NS: u8 = 6
+priv const REGEX_XML_ELEM_NAME: u8 = 7
+
+@derive(Copy)
+priv struct StructuredOverrideState {
+    set: bool = false,
+    value: bool = false,
+}
+
+priv struct StructuredRegexCache {
+    ready: bool = false,
+    items: Vec<cave.jsre.Regexp> = Vec.new<cave.jsre.Regexp>(),
+}
+
+fn structured_compile_regexes(mut cache: StructuredRegexCache) {
+    if cache.ready {
+        return
+    }
+    cache.items.push(cave.jsre.must_compile(r#"^\s*[[{]"#, ""))
+    cache.items.push(cave.jsre.must_compile(r#"[}\]]\s*$"#, ""))
+    cache.items.push(cave.jsre.must_compile(r#"\b(error|errors|exception|failed|failure|critical|fatal|crash|panic|abort|timeout|denied|rejected)\b"#, "i"))
+    cache.items.push(cave.jsre.must_compile(r#"^(error|errors|message|msg|stack|stacktrace|stack_trace|trace|traceback|exception|reason|detail|details|warning|warnings)$"#, "i"))
+    cache.items.push(cave.jsre.must_compile(r#"\s([A-Za-z_][\w.:-]*)="([^"]*)""#, "g"))
+    cache.items.push(cave.jsre.must_compile(r#"^\s*<!-- \d+ <[^>]+> elements elided"#, ""))
+    cache.items.push(cave.jsre.must_compile(r#"\s+xmlns(?::\w+)?="[^"]*""#, "g"))
+    cache.items.push(cave.jsre.must_compile(r#"^<([A-Za-z_][\w.:-]*)"#, ""))
+    cache.ready = true
+}
+
+pub shareable service StructuredState {
+    fn override_value() -> Option<bool>
+    fn set_override(enabled: bool)
+    fn regex_is_match(kind: u8, s: str) -> bool
+    fn regex_replace_ns(s: str) -> str
+    fn regex_find_attrs(s: str) -> Vec<Vec<str>>
+    fn regex_elem_name(s: str) -> Option<str>
+}
+
+pub layer StructuredState.Live(): StructuredState {
+    let override_cell: std.sync.Shared<std.sync.Mutex<StructuredOverrideState>> = std.sync.Shared.new_mutex<StructuredOverrideState>(StructuredOverrideState {});
+    let regex_cell: std.sync.Shared<std.sync.Mutex<StructuredRegexCache>> = std.sync.Shared.new_mutex<StructuredRegexCache>(StructuredRegexCache {});
+
+    fn override_value() -> Option<bool> {
+        override_cell.with_mutex(|mut s: StructuredOverrideState| -> Option<bool> {
+            if s.set {
+                .Some(s.value)
+            } else {
+                .None
+            }
+        })
+    }
+
+    fn set_override(enabled: bool) {
+        override_cell.with_mutex(|mut s: StructuredOverrideState| {
+            s.set = true
+            s.value = enabled
+        })
+    }
+
+    fn regex_is_match(kind: u8, s: str) -> bool {
+        regex_cell.with_mutex(|mut cache: StructuredRegexCache| -> bool {
+            structured_compile_regexes(mut cache)
+            match cache.items.get_view(kind.to_u64()) {
+                .Some(re) => re.is_match(s),
+                .None => false,
+            }
+        })
+    }
+
+    fn regex_replace_ns(s: str) -> str {
+        regex_cell.with_mutex(|mut cache: StructuredRegexCache| -> str {
+            structured_compile_regexes(mut cache)
+            match cache.items.get_view(REGEX_XML_NS.to_u64()) {
+                .Some(re) => re.replace_all(s, ""),
+                .None => s.clone(),
+            }
+        })
+    }
+
+    fn regex_find_attrs(s: str) -> Vec<Vec<str>> {
+        regex_cell.with_mutex(|mut cache: StructuredRegexCache| -> Vec<Vec<str>> {
+            structured_compile_regexes(mut cache)
+            match cache.items.get_view(REGEX_XML_ATTR.to_u64()) {
+                .Some(re) => re.find_all_string_submatch(s, -1),
+                .None => Vec.new<Vec<str>>(),
+            }
+        })
+    }
+
+    fn regex_elem_name(s: str) -> Option<str> {
+        regex_cell.with_mutex(|mut cache: StructuredRegexCache| -> Option<str> {
+            structured_compile_regexes(mut cache)
+            match cache.items.get_view(REGEX_XML_ELEM_NAME.to_u64()) {
+                .Some(re) => {
+                    let m = re.find_string_submatch(s)
+                    if m.len() >= 2 && !m[1].is_empty() {
+                        .Some(m[1].clone())
+                    } else if m.len() == 1 {
+                        .Some(m[0].clone())
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+        })
+    }
+}
+
+// ----- JSON value model -----------------------------------------------------
+
+priv const MAX_JSON_PARSE_DEPTH: u64 = 4096
+priv const MAX_DEPTH: u64 = 4
+priv const MAX_ARRAY_ELEMENTS: u64 = 3
+priv const MAX_STRING_LENGTH: u64 = 200
+priv const DEFAULT_MAX_KEYS: u64 = 8
+priv const HINT_FALLBACK_KEYS: u64 = 5
+priv const ERROR_KEEP_CAP: u64 = 5
+priv const QUALITY_RATIO: f64 = 0.6
+
+priv struct JsonObject {
+    keys: Vec<str> = Vec.new<str>(),
+    values: Vec<JsonValue> = Vec.new<JsonValue>(),
+    index: Map<str, u64> = Map.new<str, u64>(),
+}
+
+priv enum JsonValue {
+    Null,
+    Bool { value: bool },
+    Number { value: f64 },
+    Str { value: str },
+    Array { items: Vec<JsonValue> },
+    Object { obj: JsonObject },
+}
+
+priv fn jo_set(mut o: JsonObject, key: str, move value: JsonValue) {
+    match o.index.lookup_str(key) {
+        .Some(i) => {
+            o.values[i] = move value
+        }
+        .None => {
+            let idx: u64 = o.values.len()
+            o.keys.push(key.clone())
+            o.values.push(move value)
+            o.index.insert(key.clone(), idx)
+        }
+    }
+}
+
+priv struct KeyHints {
+    order: Vec<str> = Vec.new<str>(),
+    set: Map<str, bool> = Map.new<str, bool>(),
+}
+
+priv fn key_hints_add(mut hints: KeyHints, key: str) {
+    if !hints.set.contains_str(key) {
+        hints.set.insert(key.clone(), true)
+        hints.order.push(key.clone())
+    }
+}
+
+priv fn key_hints_has(hints: KeyHints, key: str) -> bool {
+    hints.set.contains_str(key)
+}
+
+priv fn key_hints_size(hints: KeyHints) -> u64 {
+    hints.order.len()
+}
+
+priv fn hints_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let pos: u64 = 0
+    while pos < s.len() {
+        let d = std.text.decode_char(s, pos)
+        let c: u32 = d.c
+        if c >= 65u32 && c <= 90u32 {
+            std.text.push_byte(mut out, (c + 32u32).to_u8())
+        } else if c == 0x0130u32 {
+            std.text.push_byte(mut out, 105u8)
+        } else if c == 0x212Au32 {
+            std.text.push_byte(mut out, 107u8)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+        pos += d.len
+    }
+    out
+}
+
+priv fn extract_key_hints(command_hint: str) -> KeyHints {
+    let hints = KeyHints {}
+    if command_hint.is_empty() {
+        return hints
+    }
+    let lower = hints_lower(command_hint)
+    if lower.contains("docker inspect") {
+        key_hints_add(mut hints, "State")
+        key_hints_add(mut hints, "Config")
+        key_hints_add(mut hints, "NetworkSettings")
+        key_hints_add(mut hints, "Mounts")
+        key_hints_add(mut hints, "HostConfig")
+    }
+    if lower.contains("docker ps") {
+        key_hints_add(mut hints, "Names")
+        key_hints_add(mut hints, "Status")
+        key_hints_add(mut hints, "Ports")
+        key_hints_add(mut hints, "Image")
+    }
+    if lower.contains("npm ls") {
+        key_hints_add(mut hints, "name")
+        key_hints_add(mut hints, "version")
+        key_hints_add(mut hints, "dependencies")
+    }
+    if lower.contains("package.json") {
+        key_hints_add(mut hints, "name")
+        key_hints_add(mut hints, "version")
+        key_hints_add(mut hints, "scripts")
+        key_hints_add(mut hints, "dependencies")
+        key_hints_add(mut hints, "devDependencies")
+    }
+    if lower.contains("tsconfig") {
+        key_hints_add(mut hints, "compilerOptions")
+        key_hints_add(mut hints, "include")
+        key_hints_add(mut hints, "exclude")
+    }
+    if lower.contains("kubectl") {
+        key_hints_add(mut hints, "metadata")
+        key_hints_add(mut hints, "spec")
+        key_hints_add(mut hints, "status")
+    }
+    if lower.contains("aws ") {
+        key_hints_add(mut hints, "Arn")
+        key_hints_add(mut hints, "Name")
+        key_hints_add(mut hints, "Status")
+        key_hints_add(mut hints, "State")
+        key_hints_add(mut hints, "Id")
+    }
+    hints
+}
+
+priv fn utf16_length(s: str) -> u64 {
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        if b[i] >= 128u8 {
+            let count: u64 = 0
+            let pos: u64 = 0
+            while pos < n {
+                let d = std.text.decode_char(s, pos)
+                if d.c > 0xFFFFu32 {
+                    count += 2
+                } else {
+                    count += 1
+                }
+                pos += d.len
+            }
+            return count
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn utf16_prefix(s: str, limit: u64) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let pos: u64 = 0
+    let units: u64 = 0
+    while pos < n {
+        let d = std.text.decode_char(s, pos)
+        let width: u64 = if d.c > 0xFFFFu32 { 2 } else { 1 }
+        if units + width > limit {
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(b[0..pos])
+            if units < limit {
+                let _ = out.push_scalar(0xFFFDu32)
+            }
+            return out.to_str() ?? ""
+        }
+        units += width
+        pos += d.len
+    }
+    s.clone()
+}
+
+priv fn json_utf8_at(b: [u8], i: u64) -> (u32, u64) {
+    let n = b.len()
+    if i >= n {
+        return (0u32, 0u64)
+    }
+    let b0: u8 = b[i]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if i + 1 >= n {
+            return (0u32, 0u64)
+        }
+        let b1: u8 = b[i + 1]
+        if b1 < 0x80u8 || b1 > 0xBFu8 {
+            return (0u32, 0u64)
+        }
+        let cp: u32 = ((b0.to_u32() & 0x1Fu32) << 6u32) | (b1.to_u32() & 0x3Fu32)
+        return (cp, 2u64)
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if i + 2 >= n {
+            return (0u32, 0u64)
+        }
+        let b1: u8 = b[i + 1]
+        let b2: u8 = b[i + 2]
+        if b1 < 0x80u8 || b1 > 0xBFu8 || b2 < 0x80u8 || b2 > 0xBFu8 {
+            return (0u32, 0u64)
+        }
+        if b0 == 0xE0u8 && b1 < 0xA0u8 {
+            return (0u32, 0u64)
+        }
+        if b0 == 0xEDu8 && b1 > 0x9Fu8 {
+            return (0u32, 0u64)
+        }
+        let cp: u32 = ((b0.to_u32() & 0x0Fu32) << 12u32) | ((b1.to_u32() & 0x3Fu32) << 6u32) | (b2.to_u32() & 0x3Fu32)
+        return (cp, 3u64)
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if i + 3 >= n {
+            return (0u32, 0u64)
+        }
+        let b1: u8 = b[i + 1]
+        let b2: u8 = b[i + 2]
+        let b3: u8 = b[i + 3]
+        if b1 < 0x80u8 || b1 > 0xBFu8 || b2 < 0x80u8 || b2 > 0xBFu8 || b3 < 0x80u8 || b3 > 0xBFu8 {
+            return (0u32, 0u64)
+        }
+        if b0 == 0xF0u8 && b1 < 0x90u8 {
+            return (0u32, 0u64)
+        }
+        if b0 == 0xF4u8 && b1 > 0x8Fu8 {
+            return (0u32, 0u64)
+        }
+        let cp: u32 = ((b0.to_u32() & 0x07u32) << 18u32) | ((b1.to_u32() & 0x3Fu32) << 12u32) | ((b2.to_u32() & 0x3Fu32) << 6u32) | (b3.to_u32() & 0x3Fu32)
+        return (cp, 4u64)
+    }
+    (0u32, 0u64)
+}
+
+priv fn json_hex4(b: [u8], at: u64) -> i64 {
+    if at + 4 > b.len() {
+        return -1
+    }
+    let v: i64 = 0
+    for k in 0..4 {
+        let c: u8 = b[at + k]
+        let d: i64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_i64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 97u8).to_i64() + 10
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 65u8).to_i64() + 10
+        } else {
+            return -1
+        }
+        v = v * 16 + d
+    }
+    v
+}
+
+@derive(Copy)
+priv struct JsonParser {
+    b: [u8],
+    pos: u64 = 0,
+}
+
+priv fn jp_skip_ws(mut p: JsonParser) {
+    let n = p.b.len()
+    while p.pos < n {
+        let c: u8 = p.b[p.pos]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p.pos += 1
+        } else {
+            return
+        }
+    }
+}
+
+priv fn jp_parse_string(mut p: JsonParser) -> Option<str> {
+    let n = p.b.len()
+    if p.pos >= n || p.b[p.pos] != 34u8 {
+        return .None
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    while p.pos < n {
+        let c: u8 = p.b[p.pos]
+        if c == 34u8 {
+            p.pos += 1
+            return .Some(out.to_str() ?? "")
+        }
+        if c == 92u8 {
+            p.pos += 1
+            if p.pos >= n {
+                return .None
+            }
+            let e: u8 = p.b[p.pos]
+            p.pos += 1
+            if e == 34u8 {
+                out.push_byte(34u8)
+            } else if e == 92u8 {
+                out.push_byte(92u8)
+            } else if e == 47u8 {
+                out.push_byte(47u8)
+            } else if e == 98u8 {
+                out.push_byte(8u8)
+            } else if e == 102u8 {
+                out.push_byte(12u8)
+            } else if e == 110u8 {
+                out.push_byte(10u8)
+            } else if e == 114u8 {
+                out.push_byte(13u8)
+            } else if e == 116u8 {
+                out.push_byte(9u8)
+            } else if e == 117u8 {
+                let hi = json_hex4(p.b, p.pos)
+                if hi < 0 {
+                    return .None
+                }
+                p.pos += 4
+                let cp: u32 = hi.to_u32()
+                if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+                    let mut_low: i64 = -1
+                    if p.pos + 6 <= n && p.b[p.pos] == 92u8 && p.b[p.pos + 1] == 117u8 {
+                        let lo = json_hex4(p.b, p.pos + 2)
+                        if lo >= 0xDC00 && lo <= 0xDFFF {
+                            mut_low = lo
+                        }
+                    }
+                    if mut_low >= 0 {
+                        let low: u32 = mut_low.to_u32()
+                        let combined: u32 = 0x10000u32 + ((cp - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+                        let _ = out.push_scalar(combined)
+                        p.pos += 6
+                    } else {
+                        let _ = out.push_scalar(0xFFFDu32)
+                    }
+                } else if cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
+                    let _ = out.push_scalar(0xFFFDu32)
+                } else {
+                    let _ = out.push_scalar(cp)
+                }
+            } else {
+                return .None
+            }
+            continue
+        }
+        if c < 0x20u8 {
+            return .None
+        }
+        if c < 0x80u8 {
+            out.push_byte(c)
+            p.pos += 1
+            continue
+        }
+        let (cp, width) = json_utf8_at(p.b, p.pos)
+        if width == 0 {
+            let _ = out.push_scalar(0xFFFDu32)
+            p.pos += 1
+        } else {
+            out.push_bytes(p.b[p.pos..p.pos + width])
+            p.pos += width
+        }
+    }
+    .None
+}
+
+priv fn jp_parse_number(mut p: JsonParser) -> Option<JsonValue> {
+    let n = p.b.len()
+    let start: u64 = p.pos
+    if p.pos < n && p.b[p.pos] == 45u8 {
+        p.pos += 1
+    }
+    if p.pos >= n {
+        return .None
+    }
+    let c: u8 = p.b[p.pos]
+    if c == 48u8 {
+        p.pos += 1
+        if p.pos < n && p.b[p.pos] >= 48u8 && p.b[p.pos] <= 57u8 {
+            return .None
+        }
+    } else if c >= 49u8 && c <= 57u8 {
+        p.pos += 1
+        while p.pos < n && p.b[p.pos] >= 48u8 && p.b[p.pos] <= 57u8 {
+            p.pos += 1
+        }
+    } else {
+        return .None
+    }
+    if p.pos < n && p.b[p.pos] == 46u8 {
+        p.pos += 1
+        if p.pos >= n || p.b[p.pos] < 48u8 || p.b[p.pos] > 57u8 {
+            return .None
+        }
+        while p.pos < n && p.b[p.pos] >= 48u8 && p.b[p.pos] <= 57u8 {
+            p.pos += 1
+        }
+    }
+    if p.pos < n && (p.b[p.pos] == 101u8 || p.b[p.pos] == 69u8) {
+        p.pos += 1
+        if p.pos < n && (p.b[p.pos] == 43u8 || p.b[p.pos] == 45u8) {
+            p.pos += 1
+        }
+        if p.pos >= n || p.b[p.pos] < 48u8 || p.b[p.pos] > 57u8 {
+            return .None
+        }
+        while p.pos < n && p.b[p.pos] >= 48u8 && p.b[p.pos] <= 57u8 {
+            p.pos += 1
+        }
+    }
+    let value: f64 = std.num.parse_f64_bytes(p.b[start..p.pos]) ?? 0.0
+    .Some(.Number { value: value })
+}
+
+priv fn jp_match_lit(b: [u8], pos: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if pos + lb.len() > b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lb.len() {
+        if b[pos + i] != lb[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn jp_parse_value(mut p: JsonParser, depth: u64) -> Option<JsonValue> {
+    if depth > MAX_JSON_PARSE_DEPTH {
+        return .None
+    }
+    jp_skip_ws(mut p)
+    let n = p.b.len()
+    if p.pos >= n {
+        return .None
+    }
+    let c: u8 = p.b[p.pos]
+    if c == 34u8 {
+        let s = jp_parse_string(mut p)?
+        return .Some(.Str { value: s })
+    }
+    if c == 123u8 {
+        p.pos += 1
+        let obj = JsonObject {}
+        jp_skip_ws(mut p)
+        if p.pos < n && p.b[p.pos] == 125u8 {
+            p.pos += 1
+            return .Some(.Object { obj: obj })
+        }
+        loop {
+            jp_skip_ws(mut p)
+            let key = jp_parse_string(mut p)?
+            jp_skip_ws(mut p)
+            if p.pos >= n || p.b[p.pos] != 58u8 {
+                return .None
+            }
+            p.pos += 1
+            let val = jp_parse_value(mut p, depth + 1)?
+            jo_set(mut obj, key, move val)
+            jp_skip_ws(mut p)
+            if p.pos >= n {
+                return .None
+            }
+            let sep: u8 = p.b[p.pos]
+            if sep == 44u8 {
+                p.pos += 1
+                continue
+            }
+            if sep == 125u8 {
+                p.pos += 1
+                break
+            }
+            return .None
+        }
+        return .Some(.Object { obj: obj })
+    }
+    if c == 91u8 {
+        p.pos += 1
+        let items = Vec.new<JsonValue>()
+        jp_skip_ws(mut p)
+        if p.pos < n && p.b[p.pos] == 93u8 {
+            p.pos += 1
+            return .Some(.Array { items: items })
+        }
+        loop {
+            let item = jp_parse_value(mut p, depth + 1)?
+            items.push(move item)
+            jp_skip_ws(mut p)
+            if p.pos >= n {
+                return .None
+            }
+            let sep: u8 = p.b[p.pos]
+            if sep == 44u8 {
+                p.pos += 1
+                continue
+            }
+            if sep == 93u8 {
+                p.pos += 1
+                break
+            }
+            return .None
+        }
+        return .Some(.Array { items: items })
+    }
+    if c == 116u8 {
+        if jp_match_lit(p.b, p.pos, "true") {
+            p.pos += 4
+            return .Some(.Bool { value: true })
+        }
+        return .None
+    }
+    if c == 102u8 {
+        if jp_match_lit(p.b, p.pos, "false") {
+            p.pos += 5
+            return .Some(.Bool { value: false })
+        }
+        return .None
+    }
+    if c == 110u8 {
+        if jp_match_lit(p.b, p.pos, "null") {
+            p.pos += 4
+            return .Some(.Null)
+        }
+        return .None
+    }
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        return jp_parse_number(mut p)
+    }
+    .None
+}
+
+priv fn parse_json_value(text: str) -> Option<JsonValue> {
+    let b: [u8] = text
+    let p = JsonParser { b: b, pos: 0 }
+    jp_skip_ws(mut p)
+    let value = jp_parse_value(mut p, 0)?
+    jp_skip_ws(mut p)
+    if p.pos != p.b.len() {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn is_valid_json(text: str) -> bool {
+    try {
+        let _v = cave.jsjson.parse(text)?
+        true
+    } catch {
+        cave.jsjson.Error { .. } => false,
+    }
+}
+
+priv fn js_number_string(value: f64) -> str {
+    if std.f64.is_nan(value) || std.f64.is_infinite(value) {
+        return "null"
+    }
+    if value == 0.0 {
+        return "0"
+    }
+    let negative: bool = value < 0.0
+    let mag: f64 = if negative { -value } else { value }
+    let repr = ""
+    std.text.push_f64_shortest_compact(mut repr, mag)
+    let rb: [u8] = repr
+    let rn = rb.len()
+    let epos: u64 = rn
+    let i: u64 = 0
+    while i < rn {
+        if rb[i] == 101u8 || rb[i] == 69u8 {
+            epos = i
+            break
+        }
+        i += 1
+    }
+    let e10: i64 = 0
+    if epos < rn {
+        let j: u64 = epos + 1
+        let eneg: bool = false
+        let k: u64 = j
+        if k < rn && rb[k] == 45u8 {
+            eneg = true
+            j += 1
+        } else if k < rn && rb[k] == 43u8 {
+            j += 1
+        }
+        let mag_e: i64 = 0
+        while j < rn && rb[j] >= 48u8 && rb[j] <= 57u8 {
+            mag_e = mag_e * 10 + (rb[j] - 48u8).to_i64()
+            j += 1
+        }
+        e10 = if eneg { -mag_e } else { mag_e }
+    }
+    let digits = std.bytes.Bytes.new()
+    let int_digits: u64 = 0
+    let seen_dot: bool = false
+    let m: u64 = 0
+    while m < epos {
+        let c: u8 = rb[m]
+        if c == 46u8 {
+            if !seen_dot {
+                int_digits = digits.len()
+                seen_dot = true
+            }
+        } else {
+            digits.push_byte(c)
+        }
+        m += 1
+    }
+    if !seen_dot {
+        int_digits = digits.len()
+    }
+    let db: [u8] = digits.view_of()
+    let dlen = db.len()
+    let mut_first: u64 = dlen
+    let fi: u64 = 0
+    while fi < dlen {
+        if db[fi] != 48u8 {
+            mut_first = fi
+            break
+        }
+        fi += 1
+    }
+    if mut_first >= dlen {
+        return "0"
+    }
+    let first = mut_first
+    let n_digits: u64 = dlen - first
+    let frac_len: u64 = dlen - int_digits
+    let k: i64 = n_digits.to_i64() + e10 - frac_len.to_i64()
+    let out = ""
+    if negative {
+        out.push("-")
+    }
+    if k > 0 && k <= 21 {
+        let ku = k.to_u64()
+        if n_digits <= ku {
+            let p: u64 = first
+            while p < dlen {
+                std.text.push_byte(mut out, db[p] & 127u8)
+                p += 1
+            }
+            let pad: u64 = ku - n_digits
+            let q: u64 = 0
+            while q < pad {
+                std.text.push_byte(mut out, 48u8)
+                q += 1
+            }
+        } else {
+            let p: u64 = first
+            while p < first + ku {
+                std.text.push_byte(mut out, db[p] & 127u8)
+                p += 1
+            }
+            out.push(".")
+            while p < dlen {
+                std.text.push_byte(mut out, db[p] & 127u8)
+                p += 1
+            }
+        }
+    } else if k <= 0 && k > -6 {
+        out.push("0.")
+        let zeros: u64 = (-k).to_u64()
+        let q: u64 = 0
+        while q < zeros {
+            std.text.push_byte(mut out, 48u8)
+            q += 1
+        }
+        let p: u64 = first
+        while p < dlen {
+            std.text.push_byte(mut out, db[p] & 127u8)
+            p += 1
+        }
+    } else {
+        std.text.push_byte(mut out, db[first] & 127u8)
+        if n_digits > 1 {
+            out.push(".")
+            let p: u64 = first + 1
+            while p < dlen {
+                std.text.push_byte(mut out, db[p] & 127u8)
+                p += 1
+            }
+        }
+        let exponent_out: i64 = k - 1
+        if exponent_out >= 0 {
+            out.push("e+")
+            std.text.push_i64(mut out, exponent_out)
+        } else {
+            out.push("e-")
+            std.text.push_i64(mut out, -exponent_out)
+        }
+    }
+    out
+}
+
+priv fn json_hex_lower_nibble(nib: u8) -> u8 {
+    if nib < 10u8 {
+        48u8 + nib
+    } else {
+        97u8 + (nib - 10u8)
+    }
+}
+
+priv fn json_quote_into(mut out: std.bytes.Bytes, value: str) {
+    let b: [u8] = value
+    out.push_byte(34u8)
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 8u8 {
+            out.push_str("\\b")
+        } else if c == 12u8 {
+            out.push_str("\\f")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(json_hex_lower_nibble((c >> 4u8) & 0x0Fu8))
+            out.push_byte(json_hex_lower_nibble(c & 0x0Fu8))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    let i: u64 = 0
+    while i < depth {
+        out.push_str("  ")
+        i += 1
+    }
+}
+
+priv fn write_json(mut out: std.bytes.Bytes, value: view JsonValue, depth: u64, pretty: bool) {
+    match value {
+        .Null => out.push_str("null"),
+        .Bool { value: b } => out.push_str(if b { "true" } else { "false" }),
+        .Number { value: n } => out.push_str(js_number_string(n)),
+        .Str { value: s } => json_quote_into(mut out, s),
+        .Array { items } => {
+            if items.len() == 0 {
+                out.push_str("[]")
+                return
+            }
+            if pretty {
+                out.push_str("[\n")
+            } else {
+                out.push_byte(91u8)
+            }
+            for i in 0..items.len() {
+                if i > 0 {
+                    if pretty {
+                        out.push_str(",\n")
+                    } else {
+                        out.push_byte(44u8)
+                    }
+                }
+                if pretty {
+                    push_indent(mut out, depth + 1)
+                }
+                write_json(mut out, items[i], depth + 1, pretty)
+            }
+            if pretty {
+                out.push_byte(10u8)
+                push_indent(mut out, depth)
+                out.push_byte(93u8)
+            } else {
+                out.push_byte(93u8)
+            }
+        },
+        .Object { obj } => {
+            if obj.keys.len() == 0 {
+                out.push_str("{}")
+                return
+            }
+            if pretty {
+                out.push_str("{\n")
+            } else {
+                out.push_byte(123u8)
+            }
+            let n = obj.keys.len()
+            let m = std.num.min<u64>(n, obj.values.len())
+            for i in 0..n {
+                if i > 0 {
+                    if pretty {
+                        out.push_str(",\n")
+                    } else {
+                        out.push_byte(44u8)
+                    }
+                }
+                if pretty {
+                    push_indent(mut out, depth + 1)
+                }
+                json_quote_into(mut out, obj.keys[i])
+                if pretty {
+                    out.push_str(": ")
+                } else {
+                    out.push_byte(58u8)
+                }
+                if i < m {
+                    write_json(mut out, obj.values[i], depth + 1, pretty)
+                } else {
+                    out.push_str("null")
+                }
+            }
+            if pretty {
+                out.push_byte(10u8)
+                push_indent(mut out, depth)
+                out.push_byte(125u8)
+            } else {
+                out.push_byte(125u8)
+            }
+        },
+    }
+}
+
+priv fn marshal_json_indent(value: view JsonValue) -> str {
+    let out = std.bytes.Bytes.new()
+    write_json(mut out, value, 0, true)
+    out.to_str() ?? ""
+}
+
+priv fn marshal_json_compact(value: view JsonValue) -> str {
+    let out = std.bytes.Bytes.new()
+    write_json(mut out, value, 0, false)
+    out.to_str() ?? ""
+}
+
+priv fn json_clone_raw(value: view JsonValue) -> JsonValue {
+    match value {
+        .Null => .Null,
+        .Bool { value: b } => .Bool { value: b },
+        .Number { value: n } => .Number { value: n },
+        .Str { value: s } => .Str { value: s.clone() },
+        .Array { items } => {
+            let out = Vec.new<JsonValue>()
+            for i in 0..items.len() {
+                out.push(json_clone_raw(items[i]))
+            }
+            .Array { items: out }
+        },
+        .Object { obj } => {
+            let o = JsonObject {}
+            let n = std.num.min<u64>(obj.keys.len(), obj.values.len())
+            for i in 0..n {
+                jo_set(mut o, obj.keys[i], json_clone_raw(obj.values[i]))
+            }
+            .Object { obj: o }
+        },
+    }
+}
+
+priv fn compress_value(value: view JsonValue, relevant: KeyHints, depth: u64) -> JsonValue needs { StructuredState } {
+    if depth > MAX_DEPTH {
+        match value {
+            .Array { items } => return .Str { value: "[Array(${items.len()})]" },
+            .Object { obj } => return .Str { value: "{Object(${obj.keys.len()} keys)}" },
+            _ => return json_clone_raw(value),
+        }
+    }
+
+    match value {
+        .Null => .Null,
+        .Bool { value: b } => .Bool { value: b },
+        .Number { value: n } => .Number { value: n },
+        .Str { value: s } => {
+            let length = utf16_length(s)
+            if length > MAX_STRING_LENGTH {
+                let prefix = utf16_prefix(s, MAX_STRING_LENGTH)
+                .Str { value: "${prefix}... (${length} chars)" }
+            } else {
+                .Str { value: s.clone() }
+            }
+        },
+        .Array { items } => {
+            let len = items.len()
+            let kept = Vec.new<JsonValue>()
+            if len <= MAX_ARRAY_ELEMENTS {
+                for i in 0..len {
+                    kept.push(compress_value(items[i], relevant, depth + 1))
+                }
+                return .Array { items: kept }
+            }
+            for i in 0..MAX_ARRAY_ELEMENTS {
+                kept.push(compress_value(items[i], relevant, depth + 1))
+            }
+            let error_keeps: u64 = 0
+            let i: u64 = MAX_ARRAY_ELEMENTS
+            while i < len && error_keeps < ERROR_KEEP_CAP {
+                let compact = marshal_json_compact(items[i])
+                if StructuredState.regex_is_match(REGEX_ERROR_VALUE, compact) {
+                    kept.push(compress_value(items[i], relevant, depth + 1))
+                    error_keeps += 1
+                }
+                i += 1
+            }
+            let dropped = len - MAX_ARRAY_ELEMENTS - error_keeps
+            let suffix = if error_keeps > 0 { ", kept ${error_keeps} error-bearing" } else { "" }
+            kept.push(.Str { value: "... ${dropped} more items (${len} total)${suffix}" })
+            .Array { items: kept }
+        },
+        .Object { obj } => {
+            let n = obj.keys.len()
+            if key_hints_size(relevant) > 0 && depth <= 1 {
+                let result = JsonObject {}
+                let kept: u64 = 0
+                let omitted = Vec.new<str>()
+                for i in 0..n {
+                    let key = obj.keys[i].clone()
+                    if key_hints_has(relevant, key) {
+                        jo_set(mut result, key, compress_value(obj.values[i], relevant, depth + 1))
+                        kept += 1
+                    } else {
+                        omitted.push(key.clone())
+                    }
+                }
+                if kept == 0 {
+                    let fallback = std.num.min<u64>(n, HINT_FALLBACK_KEYS)
+                    for i in 0..fallback {
+                        jo_set(mut result, obj.keys[i], compress_value(obj.values[i], relevant, depth + 1))
+                    }
+                    if n > HINT_FALLBACK_KEYS {
+                        jo_set(mut result, "...", .Str { value: "${n - HINT_FALLBACK_KEYS} more keys omitted" })
+                    }
+                } else if omitted.len() > 0 {
+                    let msg = "${omitted.len()} keys omitted: "
+                    let show = std.num.min<u64>(5, omitted.len())
+                    for i in 0..show {
+                        if i > 0 {
+                            msg.push(", ")
+                        }
+                        msg.push(omitted[i])
+                    }
+                    if omitted.len() > 5 {
+                        msg.push("...")
+                    }
+                    jo_set(mut result, "...", .Str { value: msg })
+                }
+                return .Object { obj: result }
+            }
+            let result = JsonObject {}
+            if n <= DEFAULT_MAX_KEYS {
+                for i in 0..n {
+                    jo_set(mut result, obj.keys[i], compress_value(obj.values[i], relevant, depth + 1))
+                }
+                return .Object { obj: result }
+            }
+            for i in 0..DEFAULT_MAX_KEYS {
+                jo_set(mut result, obj.keys[i], compress_value(obj.values[i], relevant, depth + 1))
+            }
+            jo_set(mut result, "...", .Str { value: "${n - DEFAULT_MAX_KEYS} more keys omitted" })
+            .Object { obj: result }
+        },
+    }
+}
+
+priv fn compress_json(text: str, command_hint: str) -> Option<str> needs { StructuredState } {
+    let trimmed = cave.jsre.trim(text)
+    let parsed = parse_json_value(trimmed)?
+    let relevant = extract_key_hints(command_hint)
+    let compressed = compress_value(parsed, relevant, 0)
+    let result = marshal_json_indent(compressed)
+    let original_lines = text.split("\n").len()
+    let result_lines = result.split("\n").len()
+    if result_lines.to_f64() >= original_lines.to_f64() * QUALITY_RATIO {
+        return .None
+    }
+    let retained_info = "Top-level keys retained"
+    if key_hints_size(relevant) > 0 {
+        let joined = std.text.join(relevant.order, ", ")
+        retained_info = "Keys retained: ${joined}"
+    }
+    .Some("${result}\n\n[JSON compressed: ${result_lines} of ${original_lines} lines. ${retained_info}]")
+}
+
+// ----- XML compression ------------------------------------------------------
+
+priv const XML_RUN_MIN: u64 = 4
+priv const XML_KEEP_HEAD: u64 = 2
+priv const XML_KEEP_TAIL: u64 = 1
+priv const XML_MAX_DEPTH: u64 = 6
+
+@derive(Copy, Eq)
+priv enum OutputFormat {
+    Json,
+    Xml,
+    Text,
+}
+
+priv struct XmlElem {
+    name: str = "",
+    indent: str = "",
+    lo: i64 = 0,
+    hi: i64 = 0,
+}
+
+priv struct XmlOutLine {
+    text: str = "",
+    present: bool = true,
+}
+
+priv enum ScanResult {
+    NotElem,
+    Found { elem: XmlElem },
+    Unparseable,
+}
+
+priv struct OrderedCounts {
+    order: Vec<str> = Vec.new<str>(),
+    counts: Map<str, i64> = Map.new<str, i64>(),
+}
+
+priv fn find_tag_end(s: str) -> i64 {
+    let b: [u8] = s
+    let in_quote: bool = false
+    let i: u64 = 1
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 34u8 {
+            in_quote = !in_quote
+        } else if c == 62u8 && !in_quote {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn tag_depth_delta(line: str) -> (i64, bool) {
+    let n = line.len()
+    let pos: u64 = 0
+    let delta: i64 = 0
+    while pos < n {
+        let lt = match std.text.find_sub_in(line, pos, n, "<") {
+            .Some(x) => x,
+            .None => return (delta, true),
+        }
+        pos = lt
+        if line[pos..].starts_with("<!--") {
+            match std.text.find_sub_in(line, pos + 4, n, "-->") {
+                .Some(e) => {
+                    pos = e + 3
+                    continue
+                }
+                .None => return (0, false),
+            }
+        }
+        if line[pos..].starts_with("<![CDATA[") {
+            match std.text.find_sub_in(line, pos + 9, n, "]]>") {
+                .Some(e) => {
+                    pos = e + 3
+                    continue
+                }
+                .None => return (0, false),
+            }
+        }
+        if line[pos..].starts_with("<?") {
+            match std.text.find_sub_in(line, pos + 2, n, "?>") {
+                .Some(e) => {
+                    pos = e + 2
+                    continue
+                }
+                .None => return (0, false),
+            }
+        }
+        if line[pos..].starts_with("<!") {
+            match std.text.find_sub_in(line, pos + 2, n, ">") {
+                .Some(e) => {
+                    pos = e + 1
+                    continue
+                }
+                .None => return (0, false),
+            }
+        }
+        let rest = line[pos..]
+        let rel = find_tag_end(rest)
+        if rel < 0 {
+            return (0, false)
+        }
+        let end = pos + rel.to_u64()
+        let token = line[pos..end + 1]
+        if token.starts_with("</") {
+            delta -= 1
+        } else if !token.ends_with("/>") {
+            delta += 1
+        }
+        pos = end + 1
+    }
+    (delta, true)
+}
+
+priv fn scan_elem(lines: [str], i: i64, hi: i64) -> ScanResult needs { StructuredState } {
+    let line = lines[i.to_u64()]
+    let lb: [u8] = line
+    let indent_end: u64 = 0
+    while indent_end < lb.len() && (lb[indent_end] == 32u8 || lb[indent_end] == 9u8) {
+        indent_end += 1
+    }
+    let indent = line[0..indent_end].clone()
+    let rest = line[indent_end..].clone()
+    if rest.is_empty() ||
+        rest.byte(0) != 60u8 ||
+        rest.starts_with("</") ||
+        rest.starts_with("<!--") ||
+        rest.starts_with("<?") ||
+        rest.starts_with("<!") ||
+        StructuredState.regex_is_match(REGEX_XML_MARKER, line) {
+        return .NotElem
+    }
+    let elem_name = match StructuredState.regex_elem_name(rest) {
+        .Some(n) => n,
+        .None => return .NotElem,
+    }
+    let opener_end = find_tag_end(rest)
+    if opener_end < 0 {
+        return .Unparseable
+    }
+    let self_closing: bool = rest.byte(opener_end.to_u64() - 1) == 47u8
+    let depth: i64 = if self_closing { 0 } else { 1 }
+    if !self_closing {
+        let delta_result = tag_depth_delta(rest[opener_end.to_u64() + 1..])
+        if !delta_result.1 {
+            return .Unparseable
+        }
+        depth += delta_result.0
+    }
+    if depth <= 0 {
+        return .Found { elem: XmlElem { name: elem_name, indent: indent, lo: i, hi: i } }
+    }
+    let j: i64 = i + 1
+    while j <= hi {
+        let delta_result = tag_depth_delta(lines[j.to_u64()])
+        if !delta_result.1 {
+            return .Unparseable
+        }
+        depth += delta_result.0
+        if depth == 0 {
+            return .Found { elem: XmlElem { name: elem_name, indent: indent, lo: i, hi: j } }
+        }
+        j += 1
+    }
+    .Unparseable
+}
+
+priv fn opening_tag_token(line: str) -> Option<str> {
+    let lb: [u8] = line
+    let indent_end: u64 = 0
+    while indent_end < lb.len() && (lb[indent_end] == 32u8 || lb[indent_end] == 9u8) {
+        indent_end += 1
+    }
+    let rest = line[indent_end..]
+    if !rest.starts_with("<") || rest.starts_with("</") {
+        return .None
+    }
+    let end = find_tag_end(rest)
+    if end < 0 {
+        return .None
+    }
+    .Some(rest[0..end.to_u64() + 1].clone())
+}
+
+priv fn ordered_counts_add(mut counts: OrderedCounts, value: str) {
+    if !counts.counts.contains_str(value) {
+        counts.order.push(value.clone())
+    }
+    let previous = match counts.counts.lookup_str(value) {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    counts.counts.insert(value.clone(), previous + 1)
+}
+
+priv fn summarize_xml_attrs(elems: [XmlElem], lines: [str]) -> str needs { StructuredState } {
+    let attr_names = Vec.new<str>()
+    let attr_counts = Vec.new<OrderedCounts>()
+    let name_index = Map.new<str, u64>()
+    for ei in 0..elems.len() {
+        let elem = elems[ei]
+        let token = match opening_tag_token(lines[elem.lo.to_u64()]) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let matches = StructuredState.regex_find_attrs(token)
+        for m in matches {
+            if m.len() < 3 {
+                continue
+            }
+            let name = m[1].clone()
+            let value = m[2].clone()
+            let idx = match name_index.lookup_str(name) {
+                .Some(x) => x,
+                .None => {
+                    let next: u64 = attr_names.len()
+                    attr_names.push(name.clone())
+                    attr_counts.push(OrderedCounts {})
+                    name_index.insert(name.clone(), next)
+                    next
+                },
+            }
+            ordered_counts_add(mut attr_counts[idx], value)
+        }
+    }
+    let parts = Vec.new<str>()
+    for ai in 0..attr_names.len() {
+        if parts.len() >= 2 {
+            break
+        }
+        let name = attr_names[ai]
+        let distinct = attr_counts[ai].order.clone()
+        if distinct.len() == 1 {
+            parts.push("all ${name}=${distinct[0]}")
+        } else {
+            distinct.sort()
+            let first = distinct[0]
+            let last = distinct[distinct.len() - 1]
+            parts.push("${name}: ${distinct.len()} distinct, ${first}..${last}")
+        }
+    }
+    let joined = std.text.join(parts, "; ")
+    utf16_prefix(joined, 140)
+}
+
+priv fn join_lines(lines: [str], lo: i64, hi: i64) -> str {
+    let out = std.text.with_capacity(64)
+    let p: i64 = lo
+    while p <= hi {
+        if p > lo {
+            out.push("\n")
+        }
+        out.push(lines[p.to_u64()])
+        p += 1
+    }
+    out
+}
+
+priv fn is_xml_sibling(lines: [str], a: XmlElem, b: XmlElem) -> bool {
+    if a.name != b.name || a.indent != b.indent {
+        return false
+    }
+    let k: i64 = a.hi + 1
+    while k < b.lo {
+        if !cave.jsre.trim(lines[k.to_u64()]).is_empty() {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+priv fn xml_has_error_attr(lines: [str], start: i64) -> bool needs { StructuredState } {
+    let token = match opening_tag_token(lines[start.to_u64()]) {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let matches = StructuredState.regex_find_attrs(token)
+    for m in matches {
+        if m.len() >= 2 && StructuredState.regex_is_match(REGEX_ERROR_KEY, m[1]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn xml_compress_range(lines: [str], mut out: Vec<XmlOutLine>, lo: i64, hi: i64, depth: u64) -> Option<i64> needs { StructuredState } {
+    if lo > hi || depth > XML_MAX_DEPTH {
+        return .Some(0)
+    }
+    let elems = Vec.new<XmlElem>()
+    let i: i64 = lo
+    while i <= hi {
+        match scan_elem(lines, i, hi) {
+            .Unparseable => return .None,
+            .NotElem => {
+                i += 1
+            }
+            .Found { elem } => {
+                let next = elem.hi + 1
+                elems.push(elem)
+                i = next
+            }
+        }
+    }
+    let elided_bytes: i64 = 0
+    let total: i64 = elems.len().to_i64()
+    let g: i64 = 0
+    while g < total {
+        let h = g
+        while g + 1 < total && is_xml_sibling(lines, elems[g.to_u64()], elems[(g + 1).to_u64()]) {
+            g += 1
+        }
+        let run_end = g
+        g += 1
+        let run_len = run_end - h + 1
+        if run_len.to_u64() < XML_RUN_MIN {
+            let idx = h
+            while idx <= run_end {
+                let elem = elems[idx.to_u64()]
+                if elem.hi > elem.lo {
+                    let sub = xml_compress_range(lines, mut out, elem.lo + 1, elem.hi - 1, depth + 1)?
+                    elided_bytes += sub
+                }
+                idx += 1
+            }
+            continue
+        }
+        let n: u64 = run_len.to_u64()
+        let keep = Vec.new<bool>()
+        for k in 0..n {
+            keep.push(k < XML_KEEP_HEAD || k >= n - XML_KEEP_TAIL)
+        }
+        for k in 0..n {
+            if keep[k] {
+                continue
+            }
+            let elem = elems[h.to_u64() + k]
+            let span = join_lines(lines, elem.lo, elem.hi)
+            if StructuredState.regex_is_match(REGEX_ERROR_VALUE, span) || xml_has_error_attr(lines, elem.lo) {
+                keep[k] = true
+            }
+        }
+        for k in 0..n {
+            if keep[k] {
+                let elem = elems[h.to_u64() + k]
+                if elem.hi > elem.lo {
+                    let sub = xml_compress_range(lines, mut out, elem.lo + 1, elem.hi - 1, depth + 1)?
+                    elided_bytes += sub
+                }
+            }
+        }
+        let k: u64 = 0
+        while k < n {
+            if keep[k] {
+                k += 1
+                continue
+            }
+            let j = k
+            while j < n && !keep[j] {
+                j += 1
+            }
+            let first_idx = h.to_u64() + k
+            let last_idx = h.to_u64() + j - 1
+            let first = elems[first_idx]
+            let last = elems[last_idx]
+            let elided_span: i64 = 0
+            let p: i64 = first.lo
+            while p <= last.hi {
+                elided_span += utf16_length(lines[p.to_u64()]).to_i64() + 1
+                p += 1
+            }
+            let summary = summarize_xml_attrs(elems.view_of()[first_idx..last_idx + 1], lines)
+            let dropped_count = j - k
+            let marker = "${first.indent}<!-- ${dropped_count} <${first.name}> elements elided"
+            if !summary.is_empty() {
+                marker.push(": ")
+                marker.push(summary)
+            }
+            marker.push(" -->")
+            if utf16_length(marker).to_i64() < elided_span {
+                let p2: i64 = first.lo
+                while p2 <= last.hi {
+                    out[p2.to_u64()].present = false
+                    p2 += 1
+                }
+                out[first.lo.to_u64()] = XmlOutLine { text: marker, present: true }
+                elided_bytes += elided_span
+            }
+            k = j
+        }
+    }
+    .Some(elided_bytes)
+}
+
+priv fn compress_xml(text: str) -> Option<str> needs { StructuredState } {
+    let raw_lines = text.split("\n")
+    let original_count = raw_lines.len()
+    let lines = Vec.new<str>()
+    for raw in raw_lines {
+        lines.push(StructuredState.regex_replace_ns(raw))
+    }
+    let out = Vec.new<XmlOutLine>()
+    for i in 0..lines.len() {
+        out.push(XmlOutLine { text: lines[i].clone(), present: true })
+    }
+    let r = xml_compress_range(lines, mut out, 0, lines.len().to_i64() - 1, 0)
+    match r {
+        .None => return .None,
+        .Some(_) => (),
+    }
+    let kept = Vec.new<str>()
+    for line in move out {
+        if line.present {
+            kept.push(line.text)
+        }
+    }
+    let result_count = kept.len()
+    if result_count.to_f64() >= original_count.to_f64() * QUALITY_RATIO {
+        return .None
+    }
+    let joined = std.text.join(kept, "\n")
+    .Some("${joined}\n\n[XML compressed: ${result_count} of ${original_count} lines]")
+}
+
+priv fn detect_output_format(text: str) -> OutputFormat needs { StructuredState } {
+    let line_count: u64 = 1
+    let tb: [u8] = text
+    for i in 0..tb.len() {
+        if tb[i] == 10u8 {
+            line_count += 1
+        }
+    }
+    if line_count <= 50 {
+        return .Text
+    }
+    let trimmed = cave.jsre.trim_start(text)
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        if is_valid_json(trimmed) {
+            return .Json
+        }
+        if StructuredState.regex_is_match(REGEX_JSON_LIKE_START, trimmed) &&
+            StructuredState.regex_is_match(REGEX_JSON_LIKE_END, cave.jsre.trim_end(text)) {
+            return .Json
+        }
+    }
+    if trimmed.starts_with("<?xml") || (trimmed.starts_with("<") && !trimmed.starts_with("<!DOCTYPE html")) {
+        if trimmed.contains("</") || trimmed.contains("/>") {
+            return .Xml
+        }
+    }
+    .Text
+}
+
+// IsStructuredCompressionEnabled reports whether semantic compression is on.
+pub fn is_structured_compression_enabled(ctx: cave.runtime.CallContext) -> bool needs { StructuredState, std.sys.Env } {
+    match StructuredState.override_value() {
+        .Some(v) => v,
+        .None => (cave.runtime.get_env_var(ctx, "CAVE_TOOLS_STRUCTURED_COMPRESSION") ?? "") != "off",
+    }
+}
+
+// SetStructuredCompression overrides the env toggle at runtime.
+pub fn set_structured_compression(enabled: bool) needs { StructuredState } {
+    StructuredState.set_override(enabled)
+}
+
+// CompressStructuredSemantic attempts semantic compression of a tool output.
+pub fn compress_structured_semantic(ctx: cave.runtime.CallContext, text: str, command_hint: str) -> (str, bool) needs { StructuredState, std.sys.Env } {
+    if !is_structured_compression_enabled(ctx) {
+        return ("", false)
+    }
+    match detect_output_format(text) {
+        .Json => {
+            match compress_json(text, command_hint) {
+                .Some(compressed) => (compressed, true),
+                .None => ("", false),
+            }
+        },
+        .Xml => {
+            match compress_xml(text) {
+                .Some(compressed) => (compressed, true),
+                .None => ("", false),
+            }
+        },
+        .Text => ("", false),
+    }
+}
