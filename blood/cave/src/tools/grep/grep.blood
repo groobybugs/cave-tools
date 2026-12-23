@@ -1,0 +1,295 @@
+namespace cave.tools.grep
+
+// Port of go/internal/tools/grep: the cave__grep tool.
+
+pub const DEFAULT_LIMIT: f64 = 100.0
+
+pub const PER_FILE_LINE_CAP: i64 = 10
+
+// definition is the cave__grep MCP definition.
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__grep",
+        annotations: "{\"readOnlyHint\":true}",
+        description: "Use instead of Grep (ripgrep) to search file contents; respects .gitignore, caps hits per file, and trims output to a budget. Use cave__find for file paths/names, not content search. pattern is a regex by default; set literal=true for literal text (metacharacters are not escaped automatically).",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regex by default; literal text with literal=true\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory to search (default: cwd)\"},\"glob\":{\"type\":\"string\",\"description\":\"File filter, e.g. '*.ts'\"},\"ignoreCase\":{\"type\":\"boolean\",\"description\":\"Case-insensitive search\"},\"literal\":{\"type\":\"boolean\",\"description\":\"Treat pattern as literal text, not regex\"},\"context\":{\"type\":\"number\",\"description\":\"Lines around each match\"},\"limit\":{\"type\":\"number\",\"description\":\"Max matches (default 100)\"}},\"required\":[\"pattern\"]}",
+    }
+}
+
+// formatter accumulates format_matches' output lines and its per-file cap.
+pub struct Formatter {
+    output_lines: Vec<str>,
+    all_lines: Vec<str>,
+    lines_truncated: bool,
+    current_file: str,
+    file_line_count: i64,
+    file_overflow: i64,
+}
+
+// flush_overflow emits the "+N more in <file>" marker for the current file.
+fn Formatter.flush_overflow(mut f: Formatter) {
+    if f.file_overflow > 0 && f.current_file != "" {
+        f.output_lines.push("+${std.text.show(f.file_overflow)} more in ${f.current_file}")
+    }
+}
+
+// push_line records a line for the archive and (up to the per-file cap) for
+// the shown output.
+fn Formatter.push_line(mut f: Formatter, relative: str, line: str) {
+    f.all_lines.push(line.clone())
+    if relative != f.current_file {
+        f.flush_overflow()
+        f.current_file = relative.clone()
+        f.file_line_count = 0
+        f.file_overflow = 0
+    }
+    if f.file_line_count >= PER_FILE_LINE_CAP {
+        f.file_overflow += 1
+        return
+    }
+    f.file_line_count += 1
+    f.output_lines.push(line.clone())
+}
+
+// format_matches renders matches with context windows and the per-file cap.
+pub fn format_matches(matches: [cave.runtime.GrepMatch], cwd: str, search_path: str, context_value: f64, truncated: bool, effective_limit: f64) -> (str, str) needs { std.sys.Fs } {
+    if matches.len() == 0 {
+        return ("", "")
+    }
+    let f = Formatter {
+        output_lines: Vec.new<str>(),
+        all_lines: Vec.new<str>(),
+        lines_truncated: false,
+        current_file: "",
+        file_line_count: 0,
+        file_overflow: 0,
+    }
+    let cached_path = ""
+    let cached_lines = Vec.new<str>()
+
+    for i in 0..matches.len() {
+        let m = matches[i]
+        let absolute = cave.runtime.resolve_path(cwd, m.path)
+        let mut_relative = relative_path(search_path, absolute)
+        if mut_relative == "" {
+            mut_relative = path_base(absolute)
+        }
+        if context_value == 0.0 {
+            if std.text.contains(m.text, "...") {
+                f.lines_truncated = true
+            }
+            f.push_line(mut_relative, "${mut_relative}:${std.text.show(m.line)}: ${m.text}")
+            continue()
+        }
+        if cached_path != absolute {
+            let loaded: Option<Vec<str>> = try {
+                .Some(cave.runtime.read_window_lines(absolute)?)
+            } catch {
+                cave.runtime.RuntimeError { .. } => .None,
+            }
+            match loaded {
+                .Some(lines) => {
+                    cached_lines = lines
+                    cached_path = absolute.clone()
+                },
+                .None => {
+                    f.push_line(mut_relative, "${mut_relative}:${std.text.show(m.line)}: ${m.text}")
+                    continue()
+                },
+            }
+        }
+        let windows = cave.runtime.line_window_from_lines(cached_lines, m.line.to_f64(), context_value)
+        for j in 0..windows.len() {
+            let item = windows[j]
+            if std.text.contains(item.text, "... (truncated)") {
+                f.lines_truncated = true
+            }
+            let line_number = cave.runtime.js_number_string(item.line)
+            if item.r#match {
+                f.push_line(mut_relative, "${mut_relative}:${line_number}: ${item.text}")
+            } else {
+                f.push_line(mut_relative, "${mut_relative}-${line_number}- ${item.text}")
+            }
+        }
+    }
+    f.flush_overflow()
+
+    let output = collapse_repetition(std.text.join(f.output_lines, "\n"))
+    let full = std.text.join(f.all_lines, "\n")
+    let notices = Vec.new<str>()
+    if truncated {
+        notices.push("${cave.runtime.js_number_string(effective_limit)} matches limit. Use limit=${cave.runtime.js_number_string(effective_limit * 2.0)} for more, or refine pattern")
+    }
+    if f.lines_truncated {
+        notices.push("Some lines truncated. Use cave__read to see full lines")
+    }
+    let mut_output = output
+    let mut_full = full
+    if notices.len() > 0 {
+        let notice = "\n\n[${std.text.join(notices, ". ")}]"
+        mut_output = std.text.concat(mut_output, notice)
+        mut_full = std.text.concat(mut_full, notice)
+    }
+    (mut_output, mut_full)
+}
+
+// path_base mirrors Go filepath.Base for the cleaned absolute paths grep uses.
+pub fn path_base(p: str) -> str {
+    if p == "" {
+        return "."
+    }
+    match std.path.file_name_view_in(std.path.host_flavor(), p) {
+        .Some(name) => name.to_owned(),
+        .None => if std.text.starts_with(p, "/") { "/" } else { "." },
+    }
+}
+
+// path_dir mirrors Go filepath.Dir for the cleaned absolute paths grep uses.
+pub fn path_dir(p: str) -> str {
+    if p == "" {
+        return "."
+    }
+    let parent: Option<str> = try {
+        .Some(std.path.parent(p)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match parent {
+        .Some(value) => if value == "" { "." } else { value },
+        .None => if std.text.starts_with(p, "/") { "/" } else { "." },
+    }
+}
+
+// relative_path mirrors path.relative(...).replace(/\\/g, "/").
+pub fn relative_path(from: str, to: str) -> str {
+    let relative = std.path.relative(std.path.normalize(from), std.path.normalize(to))
+    if relative == "." {
+        return ""
+    }
+    relative
+}
+
+// handle is the cave__grep handler.
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { cave.runtime.RuntimeError } {
+    let raw_pattern = match arg(args, "pattern") {
+        .Some(value) => value,
+        .None => return error_result("Error: pattern must be a non-empty string"),
+    }
+    match raw_pattern {
+        .Null => return error_result("Error: pattern must be a non-empty string"),
+        _ => (),
+    }
+    if cave.jsre.trim(js_string(raw_pattern)) == "" {
+        return error_result("Error: pattern must be a non-empty string")
+    }
+    let pattern = js_string(raw_pattern)
+
+    let search_dir = match arg(args, "path") {
+        .Some(raw) => if js_truthy(raw) { js_string(raw) } else { "." },
+        .None => ".",
+    }
+    let glob_arg: Option<std.json.Value> = match arg(args, "glob") {
+        .Some(raw) => match raw {
+            .Null => arg(args, "include"),
+            _ => .Some(raw),
+        },
+        .None => arg(args, "include"),
+    }
+    let glob = match glob_arg {
+        .Some(g) => if js_truthy(g) { js_string(g) } else { "" },
+        .None => "",
+    }
+    let ignore_case = match arg(args, "ignoreCase") {
+        .Some(raw) => is_true(raw),
+        .None => match arg(args, "caseSensitive") {
+            .Some(raw) => is_false(raw),
+            .None => false,
+        },
+    }
+    let literal = match arg(args, "literal") {
+        .Some(raw) => is_true(raw),
+        .None => false,
+    }
+    let context_value = 0.0
+    match arg(args, "context") {
+        .Some(raw) => match number_value(raw) {
+            .Some(number) => if number > 0.0 { context_value = number },
+            .None => (),
+        },
+        .None => (),
+    }
+    let effective_limit = 100.0
+    match arg(args, "limit") {
+        .Some(raw) => match raw {
+            .Null => (),
+            _ => effective_limit = js_number(raw),
+        },
+        .None => (),
+    }
+    effective_limit = js_max1(effective_limit)
+
+    let search_path = cave.runtime.resolve_path(cave.runtime.get_cwd(ctx), search_dir)
+    let stat_result: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(search_path))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let st = match stat_result {
+        .Some(value) => value,
+        .None => return error_result("Path not found: ${search_path}. Check path, or use cave__find to locate files."),
+    }
+    let is_directory = st.kind == std.sys.FileKind.Dir
+
+    let cwd = search_path.clone()
+    let file = ""
+    if !is_directory {
+        cwd = std.path.parent(search_path) ?? ""
+        file = std.path.file_name_in(std.path.host_flavor(), search_path) ?? ""
+    }
+    let input = cave.runtime.RgGrepInput {
+        cwd: cwd.clone(),
+        pattern: pattern.clone(),
+        file,
+        include: glob,
+        limit: effective_limit,
+        ignore_case,
+        literal,
+    }
+    let result = try {
+        cave.runtime.rg_grep(ctx, input)?
+    } catch {
+        e => {
+            let message = e.message
+            let lower = cave.jsre.to_lower_js(message)
+            let hint = if std.text.contains(lower, "regex parse error") || std.text.contains(lower, "error parsing regex") {
+                "\nHint: pattern is regex by default; set literal=true to search literal text, or use cave__find for file paths."
+            } else {
+                ""
+            }
+            return error_result("Error: ${message}${hint}")
+        },
+    }
+    let truncated = result.truncated
+    let matches_path = if is_directory { search_path } else { cwd }
+    let (output, full) = format_matches(result.matches, cwd, matches_path, context_value, truncated, effective_limit)
+
+    if output == "" {
+        return text_result("No matches found")
+    }
+
+    let compressed = apply_budget(ctx, output, "grep")
+    let handle_text = archive_handle(full, compressed, "grep:${pattern}")
+    text_result(std.text.concat(compressed, handle_text))
+}
+
+pub fn text_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content }
+}
+
+pub fn error_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content, is_error: true }
+}

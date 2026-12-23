@@ -1,0 +1,20 @@
+namespace cave.tools.grep
+
+// Integration points for functions owned by other lanes. Each private function
+// stands for exactly one Go call and does the simplest neutral thing until that
+// lane's port is merged. The parity harness keeps Go in the matching state.
+
+// go/internal/compression/utils.go:ApplyBudget (stats lane).
+priv fn apply_budget(_ctx: cave.runtime.CallContext, text: str, _tool_name: str) -> str {
+    text.clone()
+}
+
+// go/internal/compression/utils.go:CollapseRepetition (stats lane).
+priv fn collapse_repetition(text: str) -> str {
+    text.clone()
+}
+
+// go/internal/compression/archive.go:ArchiveHandle (jobs lane).
+priv fn archive_handle(_full: str, _shown: str, _command: str) -> str {
+    ""
+}

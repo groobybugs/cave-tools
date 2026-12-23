@@ -1,0 +1,95 @@
+namespace cave.tools.find
+
+test "handle missing directory" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let ctx = cave.runtime.CallContext { cwd: "/tmp", has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"*\",\"path\":\"nope\"}") ?? std.json.Value.Null
+        let result = handle(ctx, args)?
+        assert result.is_error
+        assert cave.tools.find.content_text(result) == "Path not found or not a directory: /tmp/nope"
+    }
+}
+
+test "handle path is a file" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("find-file")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "a.txt"), "a\n")?
+        let ctx = cave.runtime.CallContext { cwd: base, has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"*\",\"path\":\"a.txt\"}") ?? std.json.Value.Null
+        let result = handle(ctx, args)?
+        assert result.is_error
+        assert std.text.contains(cave.tools.find.content_text(result), "Path not found or not a directory:")
+    }
+}
+
+test "handle lists files and honors hidden" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("find-run")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "a.txt"), "a\n")?
+        std.sys.write_text(std.path.join(base, "b.md"), "b\n")?
+        std.sys.write_text(std.path.join(base, ".hidden"), "h\n")?
+        std.sys.Fs.make_dir_all(std.path.join(base, "sub"))?
+        std.sys.write_text(std.path.join(base, "sub/c.ts"), "c\n")?
+        let env = Map.new<str, str>()
+        env.insert("PATH", std.sys.Env.var("PATH") ?? "")
+        env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
+        env.insert("HOME", std.path.join(base, "home"))
+        let ctx = cave.runtime.CallContext { cwd: base, env, has_call: true }
+
+        let all = std.json.Value.parse("{\"pattern\":\"*\",\"path\":\".\"}") ?? std.json.Value.Null
+        let text = cave.tools.find.content_text(handle(ctx, all)?)
+        assert std.text.contains(text, ".hidden")
+        assert std.text.contains(text, "sub/c.ts")
+
+        let no_hidden = std.json.Value.parse("{\"pattern\":\"*\",\"path\":\".\",\"hidden\":false}") ?? std.json.Value.Null
+        let text2 = cave.tools.find.content_text(handle(ctx, no_hidden)?)
+        assert !std.text.contains(text2, ".hidden")
+        assert std.text.contains(text2, "a.txt")
+    }
+}
+
+test "handle limit notice" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("find-limit")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "only.txt"), "x\n")?
+        let env = Map.new<str, str>()
+        env.insert("PATH", std.sys.Env.var("PATH") ?? "")
+        env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
+        env.insert("HOME", std.path.join(base, "home"))
+        let ctx = cave.runtime.CallContext { cwd: base, env, has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"*\",\"path\":\".\",\"limit\":1}") ?? std.json.Value.Null
+        let text = cave.tools.find.content_text(handle(ctx, args)?)
+        assert std.text.contains(text, "[1 results limit reached. Use limit=2 for more]")
+    }
+}
+
+test "handle no files" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("find-none")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "a.txt"), "a\n")?
+        let env = Map.new<str, str>()
+        env.insert("PATH", std.sys.Env.var("PATH") ?? "")
+        env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
+        env.insert("HOME", std.path.join(base, "home"))
+        let ctx = cave.runtime.CallContext { cwd: base, env, has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"*.nope\",\"path\":\".\"}") ?? std.json.Value.Null
+        let text = cave.tools.find.content_text(handle(ctx, args)?)
+        assert text == "No files found matching pattern"
+    }
+}
+
+// content_text returns the first text block of a result.
+pub fn content_text(result: cave.types.ToolResult) -> str {
+    match result.content[0] {
+        cave.types.Content.Text(block) => block.text.clone(),
+        _ => "",
+    }
+}
