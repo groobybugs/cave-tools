@@ -59,33 +59,133 @@ priv const CLASSIFY_VERBATIM_PATTERNS: [str; 13] = [
     r#"^aws\s.*\s--output(?:\s+|=)json\b"#,
 ]
 
-priv fn classify_regexes() -> ClassifyRegexes {
-    let passthrough: Vec<cave.jsre.Regexp> = Vec.with_capacity<cave.jsre.Regexp>(29u64)
-    for p in CLASSIFY_PASSTHROUGH_PATTERNS {
-        passthrough.push(cave.jsre.must_compile(p, "i"))
+// Necessary ASCII-lowercased literal pieces of each pattern, used only to
+// prove a pattern cannot match before compiling it. Matches still go through
+// the compiled regex, so the result is unchanged.
+priv const CLASSIFY_PASSTHROUGH_PREFIX: [str; 29] = [
+    "auth", "auth", "auth", "gh", "npm", "pnpm", "yarn", "ssh", "scp", "rsync",
+    "docker", "kubectl", "", "", "", "", "", "git", "npm", "pnpm",
+    "pnpm", "yarn", "cargo", "next", "vite", "vitepress", "astro", "nuxt", "webpack",
+]
+priv const CLASSIFY_PASSTHROUGH_NEED1: [str; 29] = [
+    "login", "logout", "status", "auth", "login", "login", "login", "", "", "",
+    "exec", "exec", "vim", "nano", "less", "more", "man", "commit", "run", "dev",
+    "run", "dev", "watch", "dev", "", "", "dev", "dev", "serve",
+]
+priv const CLASSIFY_PASSTHROUGH_NEED2: [str; 29] = [
+    "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "", "dev", "",
+    "dev", "", "", "", "", "", "", "", "",
+]
+priv const CLASSIFY_VERBATIM_PREFIX: [str; 13] = [
+    "curl", "wget", "gh", "glab", "jq", "yq", "", "", "",
+    "docker", "kubectl", "terraform", "aws",
+]
+priv const CLASSIFY_VERBATIM_NEED1: [str; 13] = [
+    "", "", "api", "api", "", "", "cat", "head", "tail",
+    "inspect", "get", "show", "--output",
+]
+priv const CLASSIFY_VERBATIM_NEED2: [str; 13] = [
+    "", "", "", "", "", "", "", "", "",
+    "", "", "", "json",
+]
+
+priv fn classify_cache_ready(mut st: StateData) {
+    if st.classify_passthrough.len() == 0u64 {
+        let i: u64 = 0u64
+        while i < 29u64 {
+            st.classify_passthrough.push(.None)
+            i += 1u64
+        }
+        i = 0u64
+        while i < 13u64 {
+            st.classify_verbatim.push(.None)
+            i += 1u64
+        }
     }
-    let verbatim: Vec<cave.jsre.Regexp> = Vec.with_capacity<cave.jsre.Regexp>(13u64)
-    for p in CLASSIFY_VERBATIM_PATTERNS {
-        verbatim.push(cave.jsre.must_compile(p, "i"))
+}
+
+priv fn classify_precheck(
+    prefix: str,
+    need1: str,
+    need2: str,
+    low: str,
+) -> bool {
+    if prefix.len() > 0u64 && !low.starts_with(prefix) {
+        return false
     }
-    ClassifyRegexes { passthrough: passthrough, verbatim: verbatim }
+    if need1.len() > 0u64 && !low.contains(need1) {
+        return false
+    }
+    if need2.len() > 0u64 && !low.contains(need2) {
+        return false
+    }
+    true
 }
 
 priv fn classify_command_with_state(mut st: StateData, command: str) -> str {
-    if st.classify_regexes is .None {
-        st.classify_regexes = .Some(classify_regexes())
-    }
-    let .Some(rs) = st.classify_regexes else { return PolicyCompressible }
+    classify_cache_ready(mut st)
     let trimmed = cave.jsre.trim(command)
-    for pattern in rs.passthrough {
-        if cave.jsre.is_match(pattern, trimmed) {
-            return PolicyPassthrough
+    let bytes: [u8] = trimmed
+    let ascii = true
+    for i in 0..bytes.len() {
+        if bytes[i] >= 128u8 {
+            ascii = false
+            break
         }
     }
-    for pattern in rs.verbatim {
-        if cave.jsre.is_match(pattern, trimmed) {
-            return PolicyVerbatim
+    let low = if ascii { std.text.lower(trimmed.clone()) } else { "" }
+    let i: u64 = 0u64
+    while i < 29u64 {
+        let check = if ascii {
+            classify_precheck(
+                CLASSIFY_PASSTHROUGH_PREFIX[i],
+                CLASSIFY_PASSTHROUGH_NEED1[i],
+                CLASSIFY_PASSTHROUGH_NEED2[i],
+                low,
+            )
+        } else {
+            true
         }
+        if check {
+            if st.classify_passthrough[i] is .None {
+                st.classify_passthrough[i] = .Some(cave.jsre.must_compile(CLASSIFY_PASSTHROUGH_PATTERNS[i], "i"))
+            }
+            let hit = match st.classify_passthrough[i] {
+                .Some(re) => cave.jsre.is_match(re, trimmed),
+                .None => false,
+            }
+            if hit {
+                return PolicyPassthrough
+            }
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 13u64 {
+        let check = if ascii {
+            classify_precheck(
+                CLASSIFY_VERBATIM_PREFIX[j],
+                CLASSIFY_VERBATIM_NEED1[j],
+                CLASSIFY_VERBATIM_NEED2[j],
+                low,
+            )
+        } else {
+            true
+        }
+        if check {
+            if st.classify_verbatim[j] is .None {
+                st.classify_verbatim[j] = .Some(cave.jsre.must_compile(CLASSIFY_VERBATIM_PATTERNS[j], "i"))
+            }
+            let hit = match st.classify_verbatim[j] {
+                .Some(re) => cave.jsre.is_match(re, trimmed),
+                .None => false,
+            }
+            if hit {
+                return PolicyVerbatim
+            }
+        }
+        j += 1u64
     }
     PolicyCompressible
 }

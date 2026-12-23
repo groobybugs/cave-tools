@@ -1,0 +1,19 @@
+namespace clicpu_probe
+
+pub fn main() -> u8 needs {
+    std.sys.Stdio,
+    cave.compression.State,
+    cave.compression.StatsRegex,
+    cave.runtime.Posix,
+    cave.tools.bashstatus.Regexes,
+} {
+    provide {
+        std.sys.SystemStdio,
+        cave.compression.State.Live,
+        cave.compression.StatsRegex.Live,
+        cave.runtime.Posix,
+        cave.tools.bashstatus.Regexes.Live,
+    } {
+        return cave.compression.clicpu_probe_main()
+    }
+}

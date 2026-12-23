@@ -107,8 +107,18 @@ pub fn build_stats(ctx: cave.runtime.CallContext, b: Option<StatsBucket>) -> cav
 // FlushStats writes the local bucket's stats snapshot synchronously.
 pub fn flush_stats() needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     save_pending_stats()
-    let stats = StatsState.build_local_stats()
-    let _ = cave.storage.upsert_session_stats(stats) ?? ()
+    let (stats, version, already) = StatsState.begin_local_flush()
+    if already {
+        return
+    }
+    let wrote = try {
+        cave.storage.upsert_session_stats(stats)?
+        true
+    }
+    match wrote {
+        .Ok(_) => StatsState.mark_local_persisted(version),
+        .Err(_) => (),
+    }
 }
 
 // GetLifetimeStats returns banked lifetime totals, or zeros when unavailable.
@@ -126,17 +136,50 @@ pub fn list_session_stats(include_ended: bool) -> Vec<cave.storage.SessionStatsR
 // PruneDeadSessions marks rows whose process is gone as ended.
 pub fn prune_dead_sessions() -> i64 needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
     save_pending_stats()
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try {
+        cave.storage.open_db()?
+    }
+    let db = match opened {
+        .Ok(opened_db) => opened_db,
+        .Err(_) => return 0i64,
+    }
+    defer bsqlite.Database.close(move db)
+    let listed: Result<Vec<cave.storage.SessionStatsRow>, bsqlite.Error> = try {
+        cave.storage.list_session_stats_with_db(mut db, false)?
+    }
+    let rows = match listed {
+        .Ok(value) => value,
+        .Err(_) => return 0i64,
+    }
     let removed: i64 = 0
     let my_pid = std.sys.Process.pid().to_i64()
-    for session in list_session_stats(false) {
+    for session in rows {
         let pid = session.stats.pid
         if pid == my_pid {
             continue
         }
         if !st_process_alive(pid) {
-            let changed = cave.storage.mark_session_ended(pid, .None) ?? false
-            if changed {
-                removed += 1
+            let ts = std.time.wall_ns() / 1000000
+            let timer = std.time.Timer.start()
+            loop {
+                let attempt: Result<bool, bsqlite.Error> = try {
+                    cave.storage.mark_session_ended_at(mut db, pid, ts)?
+                }
+                match attempt {
+                    .Ok(changed) => {
+                        if changed {
+                            removed += 1
+                        }
+                        break
+                    },
+                    .Err(e) => {
+                        if e == bsqlite.Error.Busy && timer.elapsed_ns() < 5000000000u64 {
+                            std.time.sleep(std.time.nanos(200000u64))
+                            continue
+                        }
+                        break
+                    },
+                }
             }
         }
     }

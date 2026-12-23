@@ -236,16 +236,36 @@ pub fn list_archives() -> Vec<cave.storage.ArchiveEntry> needs { std.sys.Fs, std
 pub fn cleanup_archives(max_age_ms: Option<i64>) -> i64 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } {
     let max_age = max_age_ms ?? ARCHIVE_MAX_AGE_MS
     let cutoff = now_ms() - max_age
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try {
+        cave.storage.open_db()?
+    }
+    let db = match opened {
+        .Ok(opened_db) => opened_db,
+        .Err(_) => return 0i64,
+    }
+    defer bsqlite.Database.close(move db)
+    let listed: Result<Vec<cave.storage.ArchiveEntry>, bsqlite.Error> = try {
+        cave.storage.list_archives_with_db(mut db)?
+    }
+    let archives = match listed {
+        .Ok(value) => value,
+        .Err(_) => return 0i64,
+    }
     let removed: i64 = 0
-    for archive in list_archives() {
+    for archive in archives {
         if archive.created_at >= cutoff { continue }
         let path = if archive.content_path == "" { content_path(archive.id) } else { archive.content_path.clone() }
         let content_gone = remove_force(path)
         if !content_gone { continue }
         let meta_gone = remove_force(meta_path(archive.id))
         if !meta_gone { continue }
-        cave.storage.delete_archive(archive.id) ?? continue
-        removed += 1
+        let deleted: Result<(), bsqlite.Error> = try {
+            cave.storage.delete_archive_with_db(mut db, archive.id)?
+        }
+        match deleted {
+            .Ok(_) => removed += 1,
+            .Err(_) => continue,
+        }
     }
     removed
 }

@@ -13,6 +13,24 @@ pub const ORCA_TRUNCATION_HINT_FMT: str = r#"... (truncated; call cave__bash_sta
 pub const ORCA_REDACTED_PATH_MARKER: str = "[REDACTED:path]"
 
 priv const ORCA_RE_REDACT_COUNT: u64 = 13
+priv const ORCA_REDACT_PATTERNS: [str; 13] = [
+    r#"(bearer\s+)([a-zA-Z0-9\-_.]{8,})"#,
+    r#"(authorization:\s*(?:basic|bearer|token)\s+)([^\s\r\n\[]+)"#,
+    r#"(AKIA[0-9A-Z]{16})"#,
+    r#"((?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|token|password|passwd|pwd|secret)\s*[=:]\s*)([^\s\r\n,;&"'\[]+)"#,
+    r#"(-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----)([\s\S]*?)(-----END\s+(?:RSA\s+)?PRIVATE\s+KEY-----)"#,
+    r#"(gh[pousr]_[a-zA-Z0-9]{20,})"#,
+    r#"(glpat-[A-Za-z0-9_\-]{20,})"#,
+    r#"(sk-[A-Za-z0-9]{20,})"#,
+    r#"(sk-ant-[A-Za-z0-9_\-]{20,})"#,
+    r#"(npm_[A-Za-z0-9]{10,})"#,
+    r#"(eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*)"#,
+    r#"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s]*:)([^\s]+)(@)"#,
+    r#"((?:key|token|secret|password|credential|auth)\s*[=:]\s*['"]?)([a-zA-Z0-9+/=\-_]{32,})(['"]?)"#,
+]
+priv const ORCA_REDACT_FLAGS: [str; 13] = [
+    "gi", "gi", "g", "gi", "g", "g", "g", "g", "g", "g", "g", "g", "gi",
+]
 priv const ORCA_REDACT_REPLACEMENTS: [str; 13] = [
     r#"${1}[REDACTED:Bearer token]"#,
     r#"${1}[REDACTED:Authorization header]"#,
@@ -30,30 +48,55 @@ priv const ORCA_REDACT_REPLACEMENTS: [str; 13] = [
 ]
 
 priv struct OrcaRegexCache {
-    ready: bool = false,
-    handle_re: cave.jsre.Regexp = cave.jsre.must_compile("^$", ""),
-    redact: Vec<cave.jsre.Regexp> = Vec.new<cave.jsre.Regexp>(),
+    redact: Vec<Option<cave.jsre.Regexp>> = Vec.new<Option<cave.jsre.Regexp>>(),
 }
 
-priv fn orca_compile_regexes(mut cache: OrcaRegexCache) {
-    if cache.ready {
+priv fn orca_ensure_redact_slots(mut cache: OrcaRegexCache) {
+    if cache.redact.len() > 0u64 {
         return
     }
-    cache.handle_re = cave.jsre.must_compile(r#"^[A-Za-z0-9_.:-]+$"#, "")
-    cache.redact.push(cave.jsre.must_compile(r#"(bearer\s+)([a-zA-Z0-9\-_.]{8,})"#, "gi"))
-    cache.redact.push(cave.jsre.must_compile(r#"(authorization:\s*(?:basic|bearer|token)\s+)([^\s\r\n\[]+)"#, "gi"))
-    cache.redact.push(cave.jsre.must_compile(r#"(AKIA[0-9A-Z]{16})"#, "g"))
-    cache.redact.push(cave.jsre.must_compile(r#"((?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|token|password|passwd|pwd|secret)\s*[=:]\s*)([^\s\r\n,;&"'\[]+)"#, "gi"))
-    cache.redact.push(cave.jsre.must_compile(r#"(-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----)([\s\S]*?)(-----END\s+(?:RSA\s+)?PRIVATE\s+KEY-----)"#, "g"))
-    cache.redact.push(cave.jsre.must_compile(r#"(gh[pousr]_[a-zA-Z0-9]{20,})"#, "g"))
-    cache.redact.push(cave.jsre.must_compile(r#"(glpat-[A-Za-z0-9_\-]{20,})"#, "g"))
-    cache.redact.push(cave.jsre.must_compile(r#"(sk-[A-Za-z0-9]{20,})"#, "g"))
-    cache.redact.push(cave.jsre.must_compile(r#"(sk-ant-[A-Za-z0-9_\-]{20,})"#, "g"))
-    cache.redact.push(cave.jsre.must_compile(r#"(npm_[A-Za-z0-9]{10,})"#, "g"))
-    cache.redact.push(cave.jsre.must_compile(r#"(eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*)"#, "g"))
-    cache.redact.push(cave.jsre.must_compile(r#"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s]*:)([^\s]+)(@)"#, "g"))
-    cache.redact.push(cave.jsre.must_compile(r#"((?:key|token|secret|password|credential|auth)\s*[=:]\s*['"]?)([a-zA-Z0-9+/=\-_]{32,})(['"]?)"#, "gi"))
-    cache.ready = true
+    let i: u64 = 0u64
+    while i < ORCA_RE_REDACT_COUNT {
+        cache.redact.push(.None)
+        i += 1u64
+    }
+}
+
+priv fn orca_contains_any(hay: str, needles: [str]) -> bool {
+    for needle in needles {
+        if hay.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+// orca_redact_precheck returns false only when a necessary literal of the
+// rule is absent from ASCII text. Non-ASCII text takes the regex path so
+// Unicode case folding is never bypassed.
+priv fn orca_redact_precheck(idx: u64, ascii: bool, raw: str, low: str) -> bool {
+    if !ascii {
+        return true
+    }
+    match idx {
+        0u64 => low.contains("bearer"),
+        1u64 => low.contains("authorization:"),
+        2u64 => raw.contains("AKIA"),
+        3u64 => low.contains("key") || low.contains("token") || low.contains("password") ||
+            low.contains("passwd") || low.contains("pwd") || low.contains("secret"),
+        4u64 => raw.contains("-----BEGIN") && raw.contains("-----END") && raw.contains("PRIVATE"),
+        5u64 => orca_contains_any(raw, ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]),
+        6u64 => raw.contains("glpat-"),
+        7u64 => raw.contains("sk-"),
+        8u64 => raw.contains("sk-ant-"),
+        9u64 => raw.contains("npm_"),
+        10u64 => raw.contains("eyJ"),
+        11u64 => raw.contains("://") &&
+            (raw.contains("postgres") || raw.contains("mysql") || raw.contains("mongodb") || raw.contains("redis")),
+        12u64 => low.contains("key") || low.contains("token") || low.contains("secret") ||
+            low.contains("password") || low.contains("credential") || low.contains("auth"),
+        _ => true,
+    }
 }
 
 pub shareable service OrcaRegex {
@@ -65,17 +108,48 @@ pub layer OrcaRegex.Live(): OrcaRegex {
     let cell: std.sync.Shared<std.sync.Mutex<OrcaRegexCache>> =
         std.sync.Shared.new_mutex<OrcaRegexCache>(OrcaRegexCache {})
     fn valid_handle(s: str) -> bool {
-        std.sync.Shared.with_mutex<OrcaRegexCache, bool>(cell, |mut cache: OrcaRegexCache| -> bool {
-            orca_compile_regexes(mut cache)
-            cache.handle_re.is_match(s)
-        })
+        // ^[A-Za-z0-9_.:-]+$ over ASCII bytes, written out so no regex is
+        // compiled for the Posix bundle until redaction is actually used.
+        if s.len() == 0u64 {
+            return false
+        }
+        let bytes: [u8] = s
+        for i in 0..bytes.len() {
+            let c = bytes[i]
+            let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+                (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 46u8 || c == 58u8 || c == 45u8
+            if !ok {
+                return false
+            }
+        }
+        true
     }
     fn redact(input: str) -> str {
+        if input.len() == 0u64 {
+            return input.clone()
+        }
         std.sync.Shared.with_mutex<OrcaRegexCache, str>(cell, |mut cache: OrcaRegexCache| -> str {
-            orca_compile_regexes(mut cache)
+            orca_ensure_redact_slots(mut cache)
             let result = input.clone()
             for i in 0..ORCA_RE_REDACT_COUNT {
-                result = cache.redact[i].replace_all(result, ORCA_REDACT_REPLACEMENTS[i])
+                let bytes: [u8] = result
+                let ascii = true
+                for k in 0..bytes.len() {
+                    if bytes[k] >= 128u8 {
+                        ascii = false
+                        break
+                    }
+                }
+                let low = if ascii { std.text.lower(result.clone()) } else { "" }
+                if orca_redact_precheck(i, ascii, result, low) {
+                    if cache.redact[i] is .None {
+                        cache.redact[i] = .Some(cave.jsre.must_compile(ORCA_REDACT_PATTERNS[i], ORCA_REDACT_FLAGS[i]))
+                    }
+                    match cache.redact[i] {
+                        .Some(re) => result = re.replace_all(result, ORCA_REDACT_REPLACEMENTS[i]),
+                        .None => (),
+                    }
+                }
             }
             result
         })
