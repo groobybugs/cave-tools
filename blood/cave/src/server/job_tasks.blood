@@ -1,0 +1,338 @@
+namespace cave.server
+
+// Port of go/internal/server/job_tasks.go.
+//
+// Job-backed MCP Tasks bridge for cave__bash_start.
+//
+// A tasks-declared cave__bash_start request starts the durable runtime job
+// once, then answers with a task handle whose taskId is an unguessable
+// capability derived from the jobId and owning session. The capability HMAC
+// key is a private random persistent 0600 file in storage.JobsDir(). tasks/get
+// derives progress from GetJobInfo only after capability validation,
+// tasks/cancel stops the job via StopJob after the same check, and a completed
+// task returns a bounded, compressed cave__bash_status view. The jobId field
+// stays on the handle so the job remains manually recoverable through restart;
+// raw job IDs are never accepted as taskId.
+//
+// The protocol primitives (HMAC-SHA256 task ids, tasks.key file handling,
+// TaskWire encoding, tasks/get/update/cancel, callBashStartAsTask) already
+// live in cave.mcp (src/mcp/job_tasks.blood and src/mcp/methods.blood). This
+// file supplies the real runtime/storage implementation of JobTaskHost plus
+// the Go-named server entry points that compose those existing pieces.
+
+pub const JOB_TASK_KEY_FILE_NAME: str = "tasks.key"
+pub const JOB_TASK_KEY_SIZE: u64 = 32u64
+pub const JOB_TASK_SIG_HEX_LEN: u64 = 64u64
+
+
+// job_id_from_tool_result is jobIDFromToolResult: the first non-empty `jobId: `
+// line in a successful bash_start tool result.
+pub fn job_id_from_tool_result(result: cave.types.ToolResult) -> str {
+    cave.mcp.job_id_from_tool_result(result)
+}
+
+// isPendingInMemoryTaskResult reports whether a tools/call response is an
+// in-memory task handle whose underlying call is still running. In Blood a
+// task handle is represented by Option<TaskWire>; None means the response was
+// not a task handle at all.
+pub fn is_pending_in_memory_task_result(handle: Option<cave.mcp.TaskWire>) -> bool {
+    match handle {
+        .Some(w) => w.job_id == "",
+        .None => false,
+    }
+}
+
+// jobTaskKeyPath is the persistent HMAC key location under the jobs dir.
+pub fn job_task_key_path(jobs_dir: str) -> str {
+    std.path.join(jobs_dir, JOB_TASK_KEY_FILE_NAME)
+}
+
+// newJobTaskID mints jobId + "." + hex(HMAC-SHA256(key, jobId + NUL + session)).
+pub fn job_task_mac(key: [u8], job_id: str, session_id: str) -> Vec<u8> {
+    let msg = std.bytes.Bytes.with_capacity(job_id.len() + session_id.len() + 2u64)
+    msg.push_str(job_id)
+    msg.push_byte(0u8)
+    msg.push_str(session_id)
+    cave.mcp.hmac_sha256_vec(key, msg.view_of())
+}
+
+pub fn new_job_task_id(jobs_dir: str, job_id: str, session_id: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random } {
+    cave.mcp.new_job_task_id_fs(jobs_dir, job_id, session_id)
+}
+
+// jobIDFromTaskID validates the capability before callers touch GetJobInfo.
+// Returns (ok, jobID, errMsg).
+pub fn job_id_from_task_id(jobs_dir: str, task_id: str, session_id: str) -> (bool, str, str)
+    needs { std.sys.Fs } {
+    cave.mcp.job_id_from_task_id_fs(jobs_dir, task_id, session_id)
+}
+
+pub fn job_task_info(job: cave.storage.JobRecord) -> cave.mcp.JobTaskInfo {
+    cave.mcp.JobTaskInfo {
+        job_id: job.job_id.clone(),
+        session_id: job.session_id.clone(),
+        started_ms: job.started_at,
+        has_ended: job.ended_at is .Some(_),
+        ended_ms: match job.ended_at {
+            .Some(v) => v,
+            .None => 0i64,
+        },
+        state: job.state.clone(),
+    }
+}
+
+// job_record_task_wire maps a durable job row to the MCP Task shape.
+pub fn job_record_task_wire(task_id: str, job: cave.storage.JobRecord, now_ns: i64, status_result_json: str) -> cave.mcp.TaskWire {
+    cave.mcp.job_record_task_wire_pure(task_id, job_task_info(job), now_ns, status_result_json)
+}
+
+// job_task_snapshot validates the capability before any GetJobInfo lookup and
+// derives a task snapshot from the durable job row (delegates to cave.mcp, which
+// calls the provided JobTaskHost).
+pub fn job_task_snapshot(
+    lock: std.sync.Shared<std.sync.Mutex<cave.mcp.ServerCore>>,
+    task_id: str,
+    session_id: str,
+    jobs_dir: str,
+) -> (bool, cave.mcp.TaskWire, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, cave.mcp.JobTaskHost } {
+    cave.mcp.job_task_snapshot_only(lock, task_id, session_id, jobs_dir)
+}
+
+// cancelJobTask validates the capability, then calls StopJob for a running
+// job owned by sessionID. Finished jobs are already terminal, so cancellation
+// succeeds without changing them. Returns (ok, errMsg).
+pub fn cancel_job_task(jobs_dir: str, task_id: str, session_id: str) -> (bool, str)
+    needs {
+        std.sys.Fs,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.ProcSys,
+    } {
+    let validated = job_id_from_task_id(jobs_dir, task_id, session_id)
+    if validated.2 != "" {
+        return (false, validated.2)
+    }
+    if !validated.0 {
+        return (false, "")
+    }
+    let job_id = validated.1
+    let lookup: std.Result<Option<cave.storage.JobRecord>, bsqlite.Error> = try {
+        std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Ok(cave.runtime.get_job_info(job_id)?)
+    } catch {
+        e => std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Err(e),
+    }
+    let job = match lookup {
+        .Err(e) => return (false, bsqlite.error_text(e)),
+        .Ok(.None) => return (false, ""),
+        .Ok(.Some(j)) => j,
+    }
+    if job.session_id != session_id {
+        return (false, "")
+    }
+    if job.state == cave.storage.JobRunning {
+        let stopped: std.Result<Option<cave.storage.JobRecord>, bsqlite.Error> = try {
+            std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Ok(cave.runtime.stop_job(job.job_id, .None)?)
+        } catch {
+            e => std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Err(e),
+        }
+        match stopped {
+            .Err(e) => return (false, bsqlite.error_text(e)),
+            .Ok(.Some(_)) => return (true, ""),
+            .Ok(.None) => return (false, ""),
+        }
+    }
+    (true, "")
+}
+
+// parse_task_time parses a task wire timestamp, returning now_ns on
+// malformed input so poll interval selection stays safe.
+pub fn parse_task_time(value: str, now_ns: i64) -> i64 {
+    let parsed: Option<i64> = try {
+        let ts = std.time.parse_rfc3339(value)?
+        .Some(ts.ns)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(ns) => ns,
+        .None => now_ns,
+    }
+}
+
+pub struct BashStartTaskOutcome {
+    pub is_task: bool,
+    pub wire: cave.mcp.TaskWire,
+    pub direct: Option<cave.mcp.CallOutcomeData>,
+}
+
+// dispatch_call_tool_for_request is the single seam for go/internal/server
+// index.go's callToolForRequest (the full server dispatcher is not ported yet).
+// It runs one tool request through the merged cave.mcp request executor.
+pub fn dispatch_call_tool_for_request(
+    lock: std.sync.Shared<std.sync.Mutex<cave.mcp.ServerCore>>,
+    params_raw: str,
+    move flag_ref: std.sync.Shared<std.sync.WaitFlag>,
+    move out_ref: std.sync.Sink<cave.mcp.WireOut>,
+    handler: (cave.mcp.CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, cave.mcp.ToolError>,
+) -> cave.mcp.CallOutcomeData needs { std.sys.Clock } {
+    cave.mcp.execute_tool_call_for_request(lock, params_raw, move flag_ref, move out_ref, handler)
+}
+
+// call_bash_start_as_task implements callBashStartAsTask from job_tasks.go on
+// the outcome of running the normal cave__bash_start dispatch once (see
+// dispatch_call_tool_for_request). A
+// successfully started job is returned as a task handle tied to its jobId;
+// immediate start failures and capability-key failures keep the normal start
+// result (which still carries jobId for manual recovery).
+pub fn call_bash_start_as_task(
+    lock: std.sync.Shared<std.sync.Mutex<cave.mcp.ServerCore>>,
+    outcome: cave.mcp.CallOutcomeData,
+    session_id: str,
+    jobs_dir: str,
+) -> BashStartTaskOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, cave.mcp.JobTaskHost } {
+    if outcome.is_err {
+        return BashStartTaskOutcome { is_task: false, wire: cave.mcp.empty_task_wire(), direct: .Some(outcome.clone()) }
+    }
+    let job_id = job_id_from_tool_result(outcome.result.clone())
+    if job_id == "" {
+        return BashStartTaskOutcome { is_task: false, wire: cave.mcp.empty_task_wire(), direct: .Some(outcome.clone()) }
+    }
+    let tid_opt = new_job_task_id(jobs_dir, job_id.clone(), session_id)
+    if tid_opt.is_none() {
+        // Fail closed: no plain jobId task handle, keep the original result.
+        return BashStartTaskOutcome { is_task: false, wire: cave.mcp.empty_task_wire(), direct: .Some(outcome.clone()) }
+    }
+    let task_id = tid_opt ?? ""
+    let (ok, w0, herr) = job_task_snapshot(lock, task_id, session_id, jobs_dir)
+    let now_ns = cave.mcp.core_now_ns(lock)
+    let wire = if ok && herr == "" {
+        w0
+    } else {
+        cave.mcp.TaskWire {
+            task_id: task_id.clone(),
+            status: cave.mcp.TASK_WORKING,
+            created_at: cave.mcp.format_rfc3339_ns(now_ns),
+            last_updated_at: cave.mcp.format_rfc3339_ns(now_ns),
+            job_id: job_id.clone(),
+            has_ttl: false,
+            ttl_ms: 0i64,
+            poll_interval_ms: cave.mcp.TASK_POLL_FAST,
+            result_json: "",
+            has_error: false,
+            err_code: -32603i64,
+            err_message: "",
+        }
+    }
+    // The create handle always starts as working; a job that already exited is
+    // reported by tasks/get from GetJobInfo rather than in the create response.
+    wire.status = cave.mcp.TASK_WORKING
+    wire.poll_interval_ms = cave.mcp.TASK_POLL_FAST
+    let created_ns = parse_task_time(wire.created_at, now_ns)
+    if now_ns - created_ns > 60000000000i64 {
+        wire.poll_interval_ms = cave.mcp.TASK_POLL_SLOW
+    }
+    wire.has_ttl = false
+    wire.ttl_ms = 0i64
+    wire.result_json = ""
+    wire.has_error = false
+    wire.err_code = -32603i64
+    wire.err_message = ""
+    BashStartTaskOutcome { is_task: true, wire: wire, direct: .None }
+}
+
+// job_status_result renders the same bounded, compressed status view as
+// cave__bash_status for Go's jobStatusResult invocation:
+// {"jobId": job.JobID, "tail_lines": 50}.
+pub fn job_status_result(ctx: cave.runtime.CallContext, job: cave.storage.JobRecord) -> cave.types.ToolResult
+    needs {
+        cave.storage.StorageState,
+        cave.runtime.CancelState,
+        cave.runtime.JobPids,
+        cave.compression.State,
+        cave.compression.StatsState,
+        cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
+        std.sys.Fs,
+        std.sys.FsSys,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.ProcSys,
+    } fails { cave.runtime.RuntimeError } {
+    let args = std.json.object()
+    args.push("jobId", std.json.Value.Str { value: job.job_id.clone() })
+    args.push("tail_lines", std.json.Value.Number { value: std.json.Number { text: "50" } })
+    cave.tools.bashstatus.handle(ctx, args.finish())?
+}
+
+pub layer cave.mcp.JobTaskHost.Live: cave.mcp.JobTaskHost needs {
+    DeliveryEnv,
+    cave.storage.StorageState,
+    cave.runtime.CancelState,
+    cave.runtime.JobPids,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.tools.bashstatus.Regexes,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Clock,
+    std.sys.ProcSys,
+} {
+    fn get_job(job_id: str) -> std.Option<cave.mcp.JobTaskInfo> fails { cave.mcp.ToolError } {
+        let env_map = DeliveryEnv.snapshot()
+        provide { std.sys.Env.Fixed(env_map.clone()) } {
+            let lookup: std.Result<Option<cave.storage.JobRecord>, bsqlite.Error> = try {
+                std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Ok(cave.runtime.get_job_info(job_id)?)
+            } catch {
+                e => std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Err(e),
+            }
+            match lookup {
+                .Err(e) => fail cave.mcp.ToolError { message: bsqlite.error_text(e), code: -32603i64, data_json: "" },
+                .Ok(.None) => std.Option.None,
+                .Ok(.Some(j)) => std.Option.Some(job_task_info(j)),
+            }
+        }
+    }
+
+    fn stop_job(job_id: str) -> bool fails { cave.mcp.ToolError } {
+        let env_map = DeliveryEnv.snapshot()
+        provide { std.sys.Env.Fixed(env_map.clone()) } {
+            let stopped: std.Result<Option<cave.storage.JobRecord>, bsqlite.Error> = try {
+                std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Ok(cave.runtime.stop_job(job_id, .None)?)
+            } catch {
+                e => std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Err(e),
+            }
+            match stopped {
+                .Err(e) => fail cave.mcp.ToolError { message: bsqlite.error_text(e), code: -32603i64, data_json: "" },
+                .Ok(.Some(_)) => true,
+                .Ok(.None) => false,
+            }
+        }
+    }
+
+    fn job_status_result(job: cave.mcp.JobTaskInfo) -> cave.types.ToolResult fails { cave.mcp.ToolError } {
+        let env_map = DeliveryEnv.snapshot()
+        provide { std.sys.Env.Fixed(env_map.clone()) } {
+            let placeholder = cave.storage.JobRecord {
+                job_id: job.job_id.clone(),
+                session_id: job.session_id.clone(),
+                started_at: job.started_ms,
+                state: job.state.clone(),
+            }
+            let status: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+                std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(job_status_result(cave.runtime.background_context(), placeholder)?)
+            } catch {
+                e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+            }
+            match status {
+                .Err(e) => fail cave.mcp.ToolError { message: e.message.clone(), code: -32603i64, data_json: "" },
+                .Ok(r) => r,
+            }
+        }
+    }
+}
