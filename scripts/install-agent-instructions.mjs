@@ -562,7 +562,17 @@ function installCodex() {
   // 1. MCP server in config.toml — upsert [mcp_servers.cave-tools] section.
   const currentConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : '';
   const configExists = fs.existsSync(configPath);
-  if (/\[\s*mcp_servers\.cave-tools\s*\]/.test(currentConfig)) {
+  const codexCommand = resolveCaveToolsMcpCommand().command;
+  const launcherLine = `command = ${tomlString(CAVE_TOOLS_LAUNCHER)}`;
+  if (codexCommand !== CAVE_TOOLS_LAUNCHER && currentConfig.includes(launcherLine)) {
+    // Move only our own launcher registration; custom commands are preserved.
+    backupOnce(configPath);
+    trackPath(configPath, 'update');
+    if (!DRY_RUN) {
+      fs.writeFileSync(configPath, currentConfig.replace(launcherLine, () => `command = ${tomlString(codexCommand)}`), { mode: 0o644 });
+    }
+    log(`${DRY_RUN ? 'dry-run: would update' : 'updated'}: ${configPath} [mcp_servers.cave-tools] command`);
+  } else if (/\[\s*mcp_servers\.cave-tools\s*\]/.test(currentConfig)) {
     log(`unchanged: ${configPath} [mcp_servers.cave-tools] already present`);
   } else {
     const codexMcp = resolveCaveToolsMcpCommand();
@@ -980,13 +990,26 @@ function nodeLauncher() {
   return ensureLaunchers() ? CAVE_NODE_LAUNCHER : process.execPath;
 }
 
+function isExecutableFile(filePath) {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return fs.statSync(filePath).isFile();
+  } catch (_) {
+    return false;
+  }
+}
+
 // Binary for `cave-tools <subcommand>` hook commands.
 function caveToolsBin() {
   if (ensureLaunchers()) return CAVE_TOOLS_LAUNCHER;
   return findExecutable('cave-tools') || 'cave-tools';
 }
 
+// MCP server registration. A checkout with a built Go binary uses it directly;
+// the launcher keeps `mcp` on TypeScript, so it is only the fallback (for
+// example the published package, which ships no Go binary).
 function resolveCaveToolsMcpCommand() {
+  if (isExecutableFile(GO_BIN_DEFAULT)) return { command: GO_BIN_DEFAULT, args: ['mcp'] };
   if (ensureLaunchers()) return { command: CAVE_TOOLS_LAUNCHER, args: ['mcp'] };
   const onPath = findExecutable('cave-tools');
   if (onPath) return { command: onPath, args: ['mcp'] };
@@ -1145,10 +1168,20 @@ function installZcodeMcp() {
   writeJson(genericMcpPath, mcpConfig);
   log(`${DRY_RUN ? 'dry-run: would configure' : 'configured'}: ${genericMcpPath} mcpServers.cave-tools (ZCode import source)`);
 
+  // ZCode reads its own copy of an imported server; refresh it when present.
+  const zcodeConfigPath = path.join(zcodeDir, 'cli', 'config.json');
+  const zcodeConfig = readJson(zcodeConfigPath);
+  const imported = zcodeConfig.mcp?.servers?.['cave-tools'];
+  if (imported && typeof imported === 'object') {
+    Object.assign(imported, resolveCaveToolsMcpCommand());
+    writeJson(zcodeConfigPath, zcodeConfig);
+    log(`${DRY_RUN ? 'dry-run: would configure' : 'configured'}: ${zcodeConfigPath} mcp.servers.cave-tools`);
+  }
+
   upsertFencedBlock(path.join(zcodeDir, 'AGENTS.md'), CAVE_TOOLS_BLOCK, { skipIfExistingGuidance: true });
   upsertDisciplineBlock(path.join(zcodeDir, 'AGENTS.md'));
   writeText(path.join(zcodeDir, 'skills', 'cave-tools', 'SKILL.md'), ZCODE_CAVE_TOOLS_SKILL);
-  log('note: in ZCode, open Settings → MCP Servers → Import → Generic .agents, then import cave-tools');
+  if (!imported) log('note: in ZCode, open Settings → MCP Servers → Import → Generic .agents, then import cave-tools');
 }
 
 function installGrok() {
@@ -1544,6 +1577,8 @@ function installGeminiRedirectHook(geminiDir) {
 // — the same approach upsertTomlSection takes for Grok and Codex.
 function upsertHermesYaml(text, mcp) {
   let out = text.endsWith('\n') || text === '' ? text : `${text}\n`;
+  // Move only our own launcher registration; custom commands are preserved.
+  out = out.replace(`    command: ${CAVE_TOOLS_LAUNCHER}\n`, () => `    command: ${mcp.command}\n`);
 
   if (!/^plugins:/m.test(out)) {
     out += 'plugins:\n  enabled:\n  - cave-tools\n';

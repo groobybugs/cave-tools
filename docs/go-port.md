@@ -624,10 +624,10 @@ two Node-fetch-backed web tools stay in TypeScript even when
   on Node `fetch`/undici semantics, which are the reference behaviour.
 - The Go stdio MCP server and the Go `webfetch`/`websearch` implementations
   remain in the tree; they are reachable only by invoking the Go binary
-  directly (`go/bin/cave-tools-go mcp`, `… webfetch <url>`, `… websearch
-  <query>`). Their documented gaps (Brotli, stacked Content-Encoding, zstd) are
-  exactly why the switch does not send these surfaces there. No Go code was
-  removed.
+  directly, which is what `install:agents` registers for agents when
+  `go/bin/cave-tools-go` exists (`go/bin/cave-tools-go mcp`, `… webfetch <url>`, `… websearch
+  <query>`). The launcher switch does not send these
+  surfaces there. No Go code was removed.
 
 - Direct `node dist/cli.js` selects Go before CLI command execution (unless
   argv is TS-routed), but static imports still initialize first. It does not
@@ -835,12 +835,10 @@ follow-up decision or stays a documented limit.
 
 ### Web transport
 
-- Under the opt-in switch, `webfetch` and `websearch` stay in TypeScript, so
-  they run the reference Node/undici stack and the gaps below are **not** on
-  the routed path. The Go-native web code is reachable only by invoking the Go
-  binary directly (`go/bin/cave-tools-go webfetch <url>`,
-  `… websearch <query>`).
-  The Go-native code:
+- The `cave-tools` launcher keeps `webfetch` and `websearch` in TypeScript, on
+  the reference Node/undici stack. Agents registered on the Go MCP server by
+  `install:agents`, and direct calls to the Go binary, use the Go-native web
+  code, so the limits below apply to them. The Go-native code:
   - **Brotli and stacked `Content-Encoding` are decoded.** Go uses
     `github.com/andybalholm/brotli v1.2.7` (the one module approved for W5) and
     applies codings in reverse order, with undici's five-coding cap. A token it

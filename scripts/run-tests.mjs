@@ -53,6 +53,7 @@ const DEDICATED_SUITE = [
   { name: "job-uninstall", script: "scripts/test-job-uninstall.mjs" },
   { name: "cursor-job-install", script: "scripts/test-cursor-job-install.mjs" },
   { name: "cursor-job-notify", script: "scripts/test-cursor-job-notify.mjs" },
+  { name: "installer-go-mcp", script: "scripts/test-installer-go-mcp.mjs" },
   { name: "guidance-profiles", script: "scripts/test-guidance-profiles.mjs" },
   { name: "doctor", script: "scripts/test-doctor.mjs" },
   { name: "adoption-bench", script: "scripts/test-adoption-bench.mjs" },

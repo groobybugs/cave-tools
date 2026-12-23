@@ -84,6 +84,8 @@ pnpm run remove:agents -- --all --with-extra-rules
 
 Installer/remover detect installed clients and prompt when run in an interactive terminal. Use `--all` for all detected targets, `--agent <name>` for one or more targets, `--dry-run` to print planned writes/removals without changing files, and `--verbose` to print the modified/planned file paths summary. Missing clients are skipped unless explicitly selected, then their installer still respects the target detect path.
 
+When this checkout has a built Go binary (`go/bin/cave-tools-go`, see `docs/go-port.md`), the installer registers it as the MCP server for every agent. Otherwise it registers the `cave-tools` launcher, which runs the TypeScript server.
+
 **`--with-extra-rules`** (opt-in) also writes a second fenced block — `<!-- cave-discipline-begin -->` — into every selected target's rules file, bundling five rules: (1) prefer cave-tools MCP, (2) prefer native shell on filtered hosts and `cave__bash` elsewhere, (3) use codebase-memory-mcp and `index_repository` at init, (4) wait for MCP init before proceeding, (5) subagents must follow these rules too. Off by default — personal/team extras layered on top of the standard cave-tools block. Pass the same flag to `remove:agents` to strip only the discipline block (leaves the cave-tools block intact).
 
 Supported targets: `claude`, `codex`, `gemini`, `antigravity`, `antigravity-cli`, `antigravity-ide`, `antigravity-shared`, `antigravity-backup`, `kiro`, `cursor`, `opencode`, `grok`, `zcode`, `hermes`. Run `pnpm run install:agents -- --list` to see which are detected on this machine.
@@ -656,7 +658,7 @@ After running `pnpm run install:agents -- --agent zcode`, open ZCode and import 
 3. Choose **Generic `.agents`**.
 4. Select `cave-tools` and import it into the user or workspace scope.
 
-ZCode stores imported servers in its own `.zcode` configuration. The installer intentionally writes only the documented import source instead of guessing that internal file format.
+ZCode stores imported servers in `~/.zcode/cli/config.json`. The installer updates the command there only when `cave-tools` is already imported; it never adds the first entry.
 
 ### Other MCP clients
 
