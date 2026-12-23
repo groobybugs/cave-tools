@@ -136,7 +136,7 @@ priv fn fixture_insert_jobs(args: view std.json.Value) -> std.Result<str, str>
     }
 }
 
-priv fn build_ctx(req: view std.json.Value) -> cave.runtime.CallContext needs { std.sys.FsSys, std.sys.Env } {
+priv fn build_ctx(req: view std.json.Value) -> cave.runtime.CallContext needs { cave.runtime.CancelState, std.sys.FsSys, std.sys.Env } {
     let ctx = cave.runtime.local_context("probe")
     let want_cancel = false
     let want_progress = false
@@ -178,7 +178,7 @@ priv fn run_handle(
     req: view std.json.Value,
     args: std.json.Value,
 ) -> std.Result<str, str>
-    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
 {
     let ctx = build_ctx(req)
     if tool == "start" {
@@ -239,7 +239,7 @@ priv fn result_text_len(r: cave.types.ToolResult) -> u64 {
 }
 
 priv fn run_bench(args: view std.json.Value) -> std.Result<str, str>
-    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
 {
     let target = as_str_or(args, "target", "handle_status")
     let iters = as_i64_or(args, "iters", 1)
@@ -330,7 +330,7 @@ priv fn spin_f64(args: view std.json.Value, key: str, fallback: f64) -> f64 {
 }
 
 priv fn fixture_start_sigterm_job(args: view std.json.Value) -> std.Result<str, str>
-    needs { cave.storage.StorageState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process }
 {
     let job_id = as_str_or(args, "jobId", "j-sigterm")
     let session_id = as_str_or(args, "sessionId", "stubborn")
@@ -386,7 +386,7 @@ priv fn fixture_start_sigterm_job(args: view std.json.Value) -> std.Result<str, 
 }
 
 priv fn dispatch(fn_name: str, args: std.json.Value, req: view std.json.Value) -> std.Result<str, str>
-    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
 {
     if fn_name == "definition_start" { return .Ok(definition_json("start")) }
     if fn_name == "definition_status" { return .Ok(definition_json("status")) }
@@ -463,7 +463,7 @@ priv fn dispatch(fn_name: str, args: std.json.Value, req: view std.json.Value) -
 }
 
 priv fn handle_request(line: str) -> str
-    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
 {
     let req = std.json.Value.parse_bytes(std.bytes.of_str(line)) ?? std.json.Value.Null
     if !req.is_object() { return probe_err("invalid JSON request") }
@@ -500,7 +500,7 @@ priv fn write_all_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoE
 }
 
 priv fn run_json_loop()
-    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError }
 {
     let inbuf = std.bytes.Bytes.new()
@@ -540,7 +540,7 @@ priv fn run_json_loop()
 }
 
 pub fn bashjobs_probe_main() -> u8
-    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio }
 {
     let argv = std.os.args()
     if argv.len() > 0u64 && argv[0] == cave.runtime.JOB_WORKER_COMMAND {

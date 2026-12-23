@@ -1,11 +1,11 @@
 namespace bashjobs_probe
 
 pub fn main() -> u8
-    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio }
 {
     provide {
         cave.storage.StorageState.Live,
-        cave.runtime.JobPids.Live,
+        cave.runtime.CancelState.Live, cave.runtime.JobPids.Live,
         std.sys.SystemProcess,
         std.sys.ProcSys,
         std.sys.Clock.Live,

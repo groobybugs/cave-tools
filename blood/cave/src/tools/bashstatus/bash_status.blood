@@ -131,7 +131,7 @@ priv fn wait_cancel_reached(ctx: cave.runtime.CallContext, timer: std.time.Timer
 }
 
 priv fn list_jobs_or_fail(session_id: str) -> Vec<cave.storage.JobRecord>
-    needs { cave.storage.StorageState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
     fails { cave.runtime.RuntimeError }
 {
     try {
@@ -142,7 +142,7 @@ priv fn list_jobs_or_fail(session_id: str) -> Vec<cave.storage.JobRecord>
 }
 
 priv fn get_job_or_fail(job_id: str) -> Option<cave.storage.JobRecord>
-    needs { cave.storage.StorageState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
     fails { cave.runtime.RuntimeError }
 {
     try {
@@ -153,7 +153,7 @@ priv fn get_job_or_fail(job_id: str) -> Option<cave.storage.JobRecord>
 }
 
 priv fn wait_job_or_fail(job_id: str, wait_ms: i64) -> Option<cave.storage.JobRecord>
-    needs { cave.storage.StorageState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
     fails { cave.runtime.RuntimeError }
 {
     try {
@@ -164,7 +164,7 @@ priv fn wait_job_or_fail(job_id: str, wait_ms: i64) -> Option<cave.storage.JobRe
 }
 
 pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
-    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
+    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
     fails { cave.runtime.RuntimeError }
 {
     let session_id = "default"
