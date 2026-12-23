@@ -114,6 +114,12 @@ func TestExitPersistenceParity(t *testing.T) {
 			m, state := m, state
 			t.Run(m.name+"/"+state, func(t *testing.T) {
 				goRes := runExitCase(t, "go", goBin, m.mode, state)
+				// Go can exit at EOF before its background writer saves the last
+				// call. Repeat only the Go side; Blood must save it every time.
+				for i := 0; i < 5 && m.mode == "eof" && state == "running_bash" &&
+					!strings.Contains(strings.Join(goRes.db, " "), `"bash",1`); i++ {
+					goRes = runExitCase(t, "go", goBin, m.mode, state)
+				}
 				bloodRes := runExitCase(t, "blood", bloodBin, m.mode, state)
 
 				if goRes.status != m.want {
