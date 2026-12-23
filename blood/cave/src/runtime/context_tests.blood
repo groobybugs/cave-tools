@@ -1,0 +1,69 @@
+namespace cave.runtime
+
+test "context env from environ, cached env, basic getters" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let env = rt_env_from_environ_impl(["A=1", "B=x=y", "NOEQUALS", "=v", "A=2"])
+        assert env.get_cloned_str("A") == .Some("2")
+        assert env.get_cloned_str("B") == .Some("x=y")
+        assert env.get_cloned_str("") == .Some("v")
+        assert !env.contains("NOEQUALS")
+
+        let cached = rt_cached_env_from_environ_impl(["K=v1", "K=v2"])
+        assert cached.get_cloned_str("K") == .Some("v2")
+
+        let call = CallContext { session_id: "s1", cwd: "/c", env: env, client_id: "conn-1", client_pid: .Some(4242), session_namespace: "cli" }
+        assert rt_get_cwd_impl(call) == "/c"
+        assert rt_get_client_id_impl(call) == "conn-1"
+        assert rt_get_env_var_impl(call, "B") == .Some("x=y")
+        match rt_get_context_impl(call) {
+            .Some(c) => {
+                assert c.session_id == "s1"
+                assert c.session_namespace == "cli"
+                assert c.client_pid is .Some(4242)
+            },
+            .None => assert false,
+        }
+
+        let bg = rt_background_context_impl()
+        assert rt_get_context_impl(bg) is .None
+        assert rt_get_client_id_impl(bg) == "local"
+        assert rt_get_cwd_impl(bg).len() > 0
+        assert rt_get_env_impl(bg).len() > 0
+
+        let lc = rt_local_context_impl("session-9")
+        assert lc.session_id == "session-9"
+        assert lc.client_id == "local"
+        assert lc.client_pid is .None
+        assert lc.session_namespace == ""
+        assert lc.cwd == rt_get_cwd_impl(bg)
+    }
+}
+
+test "context run_with_context nested isolation and flags" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let base = rt_background_context_impl()
+        let first = CallContext { session_id: "a", cwd: "/a", client_id: "a" }
+        let second = CallContext { session_id: "b", cwd: "/b", client_id: "b" }
+        let got = rt_run_with_context_impl(base, first, { outer_ctx => {
+            let inner = rt_run_with_context_impl(outer_ctx, second, { inner_ctx => rt_get_cwd_impl(inner_ctx) })
+            assert inner == "/b"
+            assert rt_get_cwd_impl(outer_ctx) == "/a"
+            rt_get_cwd_impl(outer_ctx)
+        } })
+        assert got == "/a"
+        assert rt_get_context_impl(base) is .None
+
+        let k = rt_with_kill_on_cancel_impl(first)
+        assert k.kill_on_cancel
+        assert !first.kill_on_cancel
+
+        let p = rt_with_progress_reporter_impl(first, true)
+        assert rt_progress_reporter_from_impl(p)
+        assert !rt_progress_reporter_from_impl(first)
+        assert !rt_progress_reporter_from_impl(rt_with_progress_reporter_impl(p, false))
+
+        let cx = rt_cancel_context_impl(first)
+        assert rt_is_cancelled_impl(cx)
+        assert !rt_is_cancelled_impl(first)
+    }
+}

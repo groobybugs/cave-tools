@@ -1,0 +1,147 @@
+namespace cave.runtime
+
+test "process compact output, capture notice, tail, bounded capture" {
+    assert rt_compact_output_impl("out", "err") == "out\n\nstderr:\nerr"
+    assert rt_compact_output_impl("", "err") == "stderr:\nerr"
+    assert rt_compact_output_impl("out", "") == "out"
+    assert rt_compact_output_impl("", "") == "(no output)"
+    assert rt_capture_notice_impl(true, true) == .Some("[stdout and stderr capture truncated at the in-memory safety limit]")
+    assert rt_capture_notice_impl(true, false) == .Some("[stdout capture truncated at the in-memory safety limit]")
+    assert rt_capture_notice_impl(false, true) == .Some("[stderr capture truncated at the in-memory safety limit]")
+    assert rt_capture_notice_impl(false, false) is .None
+
+    assert rt_tail_utf8_safe_impl("a\nb\nc\n", 2, 100) == "c\n"
+    assert rt_tail_utf8_safe_impl("a\nb\nc", 0, 100) == "a\nb\nc"
+    assert rt_tail_utf8_safe_impl("é", 2000, 1) == ""
+
+    let c1 = Vec.new<Vec<u8>>()
+    c1.push(std.bytes.of_str("aaaaa"))
+    c1.push(std.bytes.of_str("bbbbb"))
+    c1.push(std.bytes.of_str("ccccc"))
+    let (t1, cut1) = rt_bounded_capture_test(5, 100, c1)
+    assert cut1 && t1 == "ccccc"
+
+    let c2 = Vec.new<Vec<u8>>()
+    c2.push(std.bytes.of_str("0123456789"))
+    let (t2, cut2) = rt_bounded_capture_test(4, 100, c2)
+    assert cut2 && t2 == "6789"
+}
+
+test "process signal table and default shell" {
+    assert rt_default_shell_impl(CallContext {}) == "/bin/sh"
+    assert rt_signal_from_name_impl("") == .Some(15)
+    assert rt_signal_from_name_impl("SIGKILL") == .Some(9)
+    assert rt_signal_from_name_impl("sigterm") is .None
+    assert rt_signal_from_name_impl("SIGSTKFLT") is .None
+    assert rt_signal_from_name_impl("SIGNOTREAL") is .None
+    assert rt_signal_name_impl(15) == "SIGTERM"
+    assert rt_signal_name_impl(16) == "SIG16"
+    assert rt_signal_name_impl(31) == "SIGSYS"
+}
+
+test "process run_command capture, caps, env, timeout, errors" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("rt-proc")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let env = Map.new<str, str>()
+        env.insert("PATH", "/usr/bin:/bin")
+        env.insert("CAVE_TEST_VAL", "ctx-hello")
+        let ctx = CallContext { cwd: base.clone(), env, has_call: true }
+
+        let r1 = rt_run_command_impl(ctx, "echo out; echo err >&2; exit 7", RunCommandOptions { cwd: base.clone(), timeout: 5000 })?
+        assert r1.stdout == "out\n" && r1.stderr == "err\n"
+        assert r1.output == "out\n\n\nstderr:\nerr\n"
+        assert r1.exit_code == .Some(7) && r1.signal is .None && !r1.timed_out
+
+        let r2 = rt_run_command_impl(ctx, "printf '%s' \"$$CAVE_TEST_VAL\"; pwd", RunCommandOptions { timeout: 5000 })?
+        // options.cwd empty -> child process cwd, env still from call context
+        assert std.text.starts_with(r2.stdout, "ctx-hello")
+
+        let r3 = rt_run_command_impl(ctx, "printf 'a\\nb\\nc\\n'; printf 'é' ; exit 3", RunCommandOptions { timeout: 5000, max_lines: 2, max_bytes: 100 })?
+        // max_lines 2: lines of combined stdout split on \n -> last 2: ["c", "é"] -> "c\né"
+        assert r3.stdout == "c\né"
+
+        let r4 = rt_run_command_impl(ctx, "printf '\\377\\200x\\342\\202'", RunCommandOptions { timeout: 5000 })?
+        assert r4.stdout == "\u{fffd}\u{fffd}x\u{fffd}"
+
+        let r5 = rt_run_command_impl(ctx, "sleep 5", RunCommandOptions { timeout: 100 })?
+        assert r5.timed_out && r5.signal == .Some("SIGTERM") && r5.exit_code is .None
+
+        let r6 = rt_run_command_impl(ctx, "trap '' TERM; (trap '' TERM; exec sleep 10) & wait", RunCommandOptions { timeout: 120, force_kill_after_ms: 150 })?
+        assert r6.timed_out && r6.signal == .Some("SIGKILL")
+
+        // cancel with kill_on_cancel sends TERM, timed_out stays false
+        let cctx = rt_with_kill_on_cancel_impl(ctx)
+        let cc = cctx
+        cc.cancel_after_ms = 80
+        let r7 = rt_run_command_impl(cc, "sleep 5", RunCommandOptions { timeout: 0, force_kill_after_ms: 200 })?
+        assert !r7.timed_out && r7.signal == .Some("SIGTERM")
+
+        // empty command & missing shell errors
+        let e1 = try {
+            rt_run_command_impl(ctx, "", RunCommandOptions {})?
+            "none"
+        } catch {
+            RuntimeError { message } => message,
+        }
+        assert e1 == ERR_EMPTY_COMMAND
+
+        let e2 = try {
+            rt_run_command_impl(ctx, "echo hi", RunCommandOptions { shell: "/nonexistent/sh" })?
+            "none"
+        } catch {
+            RuntimeError { message } => message,
+        }
+        assert e2 == "spawn /nonexistent/sh ENOENT"
+    }
+}
+
+test "process background handle on_close replay and kill process group" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("rt-bg")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let log_path = "$base/job.log"
+        let fd = std.sys.Fs.open(log_path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let env = Map.new<str, str>()
+        env.insert("PATH", "/usr/bin:/bin")
+        let ctx = CallContext { cwd: base.clone(), env, has_call: true }
+        let h = rt_start_background_impl(ctx, "printf 'out\\n'; printf 'err\\n' >&2", StartBackgroundOptions { log_fd: fd.borrow().raw_fd().to_i64() })
+        assert h.pid > 0
+
+        let code1: Option<i64> = .None
+        let sig1: Option<str> = .None
+        rt_bg_on_close_impl(mut h, { code, sig => {
+            code1 = code
+            sig1 = sig.clone()
+        } }) // placeholder check below
+        assert code1 == .Some(0) && sig1 is .None
+
+        let code2: Option<i64> = .None
+        rt_bg_on_close_impl(mut h, { code, sig => { code2 = code; let _ = sig } }) // closure check
+        assert code2 == .Some(0)
+
+        let log_bytes = std.sys.Fs.read(log_path)?
+        assert rt_decode_utf8_replace_impl(log_bytes.view_of()) == "out\nerr\n"
+        assert !rt_is_process_alive_impl(h.pid)
+
+        // KillProcessGroup with SIGKILL on background sleep
+        let h2 = rt_start_background_impl(ctx, "sleep 5", StartBackgroundOptions { log_fd: fd.borrow().raw_fd().to_i64() })
+        assert h2.pid > 0
+        assert !rt_kill_process_group_impl(h2.pid, "SIGNOTREAL")
+        assert rt_kill_process_group_impl(h2.pid, "")
+        let (kc, ks) = rt_bg_wait_impl(mut h2)
+        assert kc is .None && ks == .Some("SIGTERM")
+        assert !rt_is_process_alive_impl(h2.pid)
+
+        // spawn failure handle replays (None, None) and pid 0
+        let h3 = rt_start_background_impl(ctx, "echo hi", StartBackgroundOptions { shell: "/nonexistent/sh", log_fd: fd.borrow().raw_fd().to_i64() })
+        assert h3.pid == 0
+        let mut_c: Option<i64> = .Some(99)
+        rt_bg_on_close_impl(mut h3, { code, sig => { mut_c = code; let _ = sig } })
+        assert mut_c is .None
+    }
+}

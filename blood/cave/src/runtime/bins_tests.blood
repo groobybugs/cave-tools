@@ -1,0 +1,75 @@
+namespace cave.runtime
+
+test "bins platform, exe_name, archive spec table and sha256" {
+    assert rt_platform_key_impl() == "x64-linux"
+    assert rt_exe_name_impl("rg") == "rg"
+    assert rt_exe_name_impl("fd") == "fd"
+
+    let rg_linux = rt_archive_spec_for("rg", "x64-linux")
+    assert rg_linux is .Some
+    match rg_linux {
+        .Some(s) => {
+            assert s.triple == "x86_64-unknown-linux-musl"
+            assert s.extension == "tar.gz"
+            assert s.sha256 == "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599"
+        },
+        .None => assert false,
+    }
+    let fd_linux = rt_archive_spec_for("fd", "x64-linux")
+    match fd_linux {
+        .Some(s) => assert s.sha256 == "2b6bfaae8c48f12050813c2ffe1884c61ea26e750d803df9c9114550a314cd14",
+        .None => assert false,
+    }
+    assert rt_archive_spec_for("rg", "unknown-platform") is .None
+    assert rt_archive_spec_for("fd", "ia32-win32") is .None
+    assert rt_archive_spec_for("rg", "ia32-win32") is .Some
+
+    assert rt_sha256_hex_impl([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert rt_sha256_hex_impl(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "bins bin_dir, cached path, which_on_path, is_executable on disk" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("rt-bins")?
+        defer std.r#test.TempDir.close(move dir)?
+        let home = dir.path()
+        let bindir = "$home/bin1"
+        std.sys.Fs.make_dir_all(bindir)?
+
+        let rg = "$bindir/rg"
+        std.sys.write_text(rg, "#!/bin/sh\n")?
+        rt_set_mode_0755(rg)?
+        let plain = "$bindir/plain"
+        std.sys.write_text(plain, "x")?
+        // 0644 via Fs.write? write default mode 0666&umask (0666->0644 or 0666) -> strip exec explicitly via open
+        let pfd = std.sys.Fs.open(plain, std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move pfd)
+        std.sys.set_file_mode(pfd, 0o644u32)?
+
+        let env = Map.new<str, str>()
+        env.insert("HOME", home.clone())
+        env.insert("PATH", "$bindir::")
+        let ctx = CallContext { cwd: home.clone(), env, has_call: true }
+
+        assert rt_bin_dir_impl(ctx) == "$home/.local/share/cave-tools/bin"
+        assert rt_cached_bin_path_impl(ctx, "rg") == "$home/.local/share/cave-tools/bin/rg"
+        assert rt_which_on_path_impl(ctx, ["missing", "rg"]) == rg
+        assert rt_which_on_path_impl(ctx, ["plain"]) == plain // existsSync ignores exec bit
+        assert rt_which_on_path_impl(ctx, [plain.clone()]) == plain
+        assert rt_which_on_path_impl(ctx, ["nope"]) == ""
+
+        assert rt_is_executable_impl(rg)
+        assert !rt_is_executable_impl(plain)
+        assert !rt_is_executable_impl("$home/missing")
+
+        // executable cached bin used by resolve_tool via ensure_bins when PATH lacks rg
+        // env empty -> bin_dir falls back to process HOME (not our temp home); put HOME in env
+        let env2 = Map.new<str, str>()
+        env2.insert("HOME", home.clone())
+        env2.insert("PATH", "")
+        let ctx_cached = CallContext { cwd: home.clone(), env: env2, has_call: true, disable_bin_download: true }
+        let bres = rt_ensure_bins_impl(ctx_cached, { m => { let _ = m } })
+        assert bres.rg == "" // rg not at cached path yet
+        assert bres.fd == ""
+    }
+}
