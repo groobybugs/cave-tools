@@ -1,0 +1,332 @@
+namespace cave.tools.write
+
+// Port of go/internal/tools/write.
+
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__write",
+        description: "Create or overwrite one file and refresh the read cache. Empty content or truncate=true writes an empty file. For cache-only refresh use cave__invalidate.",
+        input_schema: r#"{
+		"type": "object",
+		"properties": {
+			"file_path": {
+				"type": "string",
+				"description": "Absolute path"
+			},
+			"content": {
+				"type": "string",
+				"description": "Omit only with truncate"
+			},
+			"truncate": {
+				"type": "boolean",
+				"description": "Write a 0-byte file",
+				"default": false
+			}
+		},
+		"required": ["file_path"]
+	}"#,
+    }
+}
+
+// Integration point: stands for go/internal/compression.InvalidateFileCache.
+priv fn wr_invalidate_file_cache(ctx: cave.runtime.CallContext, file_path: str) -> () {
+    let _ = ctx
+    let _ = file_path
+}
+
+// Integration point: stands for go/internal/compression.RecordEdit.
+priv fn wr_record_edit(ctx: cave.runtime.CallContext, file_path: str) -> () {
+    let _ = ctx
+    let _ = file_path
+}
+
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.runtime.FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    fails { cave.runtime.RuntimeError } {
+    let file_path = ""
+    let truncate = false
+    let has_content = false
+    let content = ""
+    if args is std.json.Value.Object { .. } {
+        match args.get_view("file_path") {
+            .Some(v) => file_path = wr_js_string(v),
+            .None => (),
+        }
+        match args.get_view("truncate") {
+            .Some(v) => match v {
+                std.json.Value.Bool { value: b } => truncate = b,
+                _ => (),
+            },
+            .None => (),
+        }
+        match args.get_view("content") {
+            .Some(v) => match v {
+                std.json.Value.Str { .. } => {
+                    has_content = true
+                    content = wr_js_string(v)
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+    }
+    if file_path.is_empty() {
+        return wr_err("`file_path` is required")
+    }
+    if !truncate && !has_content {
+        return wr_err("provide `content` to write, or set `truncate: true`. For cache-only invalidation use cave__invalidate.")
+    }
+    if truncate {
+        content = ""
+    }
+    let written: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+        .Ok(cave.runtime.write_text_preserving_bom(ctx, file_path, content)?)
+    } catch {
+        e => .Err(e),
+    }
+    let result = match written {
+        .Ok(v) => v,
+        .Err(_) => return wr_err("cannot write ${file_path}"),
+    }
+    wr_invalidate_file_cache(ctx, result.canonical)
+    wr_invalidate_file_cache(ctx, file_path)
+    wr_record_edit(ctx, result.canonical)
+    if truncate {
+        return wr_ok("Truncated ${result.canonical} (0 bytes)")
+    }
+    let state = if result.existed { "overwrote existing file" } else { "created new file" }
+    let count = wr_utf16_length(content)
+    wr_ok("Wrote ${count} chars to ${result.canonical} (${state})")
+}
+
+priv fn wr_ok(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+    }
+}
+
+priv fn wr_err(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text("Error: ${text}"))],
+        is_error: true,
+    }
+}
+
+priv fn wr_utf16_length(value: str) -> i64 {
+    let src: [u8] = value
+    let n = src.len()
+    let i: u64 = 0
+    let count: i64 = 0
+    while i < n {
+        let b = src[i]
+        if b < 0x80 {
+            i += 1
+            count += 1
+        } else if b < 0xe0 {
+            i += 2
+            count += 1
+        } else if b < 0xf0 {
+            i += 3
+            count += 1
+        } else {
+            i += 4
+            count += 2
+        }
+    }
+    count
+}
+
+priv fn wr_js_string(value: view std.json.Value) -> str {
+    match value {
+        std.json.Value.Null => "",
+        std.json.Value.Bool { value: b } => if b { "true" } else { "false" },
+        std.json.Value.Str { value: s } => s.clone(),
+        std.json.Value.Number { value: num } => {
+            let parsed = std.num.parse_f64(num.text) ?? 0.0
+            wr_go_format_g(parsed)
+        },
+        std.json.Value.List { .. } => wr_go_fmt_value(value),
+        std.json.Value.Object { keys, values } => {
+            let order = Vec.new<i64>()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                order.push(i.to_i64())
+            }
+            order.sort_by { (a: i64, b: i64) -> std.Ordering =>
+                let ka = keys[a.to_u64()]
+                let kb = keys[b.to_u64()]
+                if ka < kb { .Less } else if ka > kb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            }
+            let b = std.bytes.Bytes.with_capacity(32)
+            b.push_str("map[")
+            for oi in 0..order.len() {
+                if oi > 0u64 {
+                    b.push_byte(32u8)
+                }
+                let idx = order[oi].to_u64()
+                b.push_str(keys[idx])
+                b.push_byte(58u8)
+                b.push_str(wr_go_fmt_value(values[idx]))
+            }
+            b.push_byte(93u8)
+            std.text.from_utf8_lossy(b.view_of())
+        },
+    }
+}
+
+// wr_go_fmt_value mirrors fmt.Sprintf("%v", value) for the JSON shapes Go can hold.
+priv fn wr_go_fmt_value(value: view std.json.Value) -> str {
+    match value {
+        std.json.Value.Null => "<nil>",
+        std.json.Value.Bool { value: b } => if b { "true" } else { "false" },
+        std.json.Value.Str { value: s } => s.clone(),
+        std.json.Value.Number { value: num } => {
+            let parsed = std.num.parse_f64(num.text) ?? 0.0
+            wr_go_format_g(parsed)
+        },
+        std.json.Value.List { .. } => {
+            let b = std.bytes.Bytes.with_capacity(16)
+            b.push_byte(91u8)
+            let n = value.len()
+            for i in 0..n {
+                if i > 0 {
+                    b.push_byte(32u8)
+                }
+                if value.at_view(i) is .Some(item) {
+                    b.push_str(wr_go_fmt_value(item))
+                }
+            }
+            b.push_byte(93u8)
+            std.text.from_utf8_lossy(b.view_of())
+        },
+        std.json.Value.Object { keys, values } => {
+            let order = Vec.new<i64>()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                order.push(i.to_i64())
+            }
+            order.sort_by { (a: i64, b: i64) -> std.Ordering =>
+                let ka = keys[a.to_u64()]
+                let kb = keys[b.to_u64()]
+                if ka < kb { .Less } else if ka > kb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            }
+            let b = std.bytes.Bytes.with_capacity(32)
+            b.push_str("map[")
+            for oi in 0..order.len() {
+                if oi > 0u64 {
+                    b.push_byte(32u8)
+                }
+                let idx = order[oi].to_u64()
+                b.push_str(keys[idx])
+                b.push_byte(58u8)
+                b.push_str(wr_go_fmt_value(values[idx]))
+            }
+            b.push_byte(93u8)
+            std.text.from_utf8_lossy(b.view_of())
+        },
+    }
+}
+
+// wr_go_format_g mirrors strconv.FormatFloat(value, 'g', -1, 64).
+priv fn wr_go_format_g(value: f64) -> str {
+    if std.f64.is_nan(value) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(value) {
+        if value > 0.0 { return "+Inf" }
+        return "-Inf"
+    }
+    let raw = ""
+    std.text.push_f64_shortest_compact(mut raw, value)
+    let n = raw.len()
+    let neg = n > 0 && raw.byte(0) == 45u8
+    let start = if neg { 1u64 } else { 0u64 }
+    let mut_e = n
+    let mut_dot = n
+    let mut_i = start
+    while mut_i < n {
+        let c = raw.byte(mut_i)
+        if c == 0x65u8 || c == 0x45u8 {
+            mut_e = mut_i
+            break
+        }
+        if c == 0x2eu8 {
+            mut_dot = mut_i
+        }
+        mut_i += 1
+    }
+    let int_len: i64 = if mut_dot < mut_e { (mut_dot - start).to_i64() } else { (mut_e - start).to_i64() }
+    let exp10: i64 = if mut_e < n { std.num.parse_i64(raw[mut_e + 1u64..]) ?? 0i64 } else { 0i64 }
+    let digits_buf = std.bytes.Bytes.with_capacity(mut_e - start)
+    for j in start..mut_e {
+        let c = raw.byte(j)
+        if c != 0x2eu8 {
+            digits_buf.push_byte(c)
+        }
+    }
+    let digits_raw = std.bytes.to_str(digits_buf.view_of()) ?? ""
+    let db: [u8] = digits_raw
+    let mut_p: i64 = int_len + exp10
+    let mut_first: u64 = 0
+    while mut_first < db.len() && db[mut_first] == 48u8 {
+        mut_first += 1
+        mut_p -= 1
+    }
+    let mut_last = db.len()
+    while mut_last > mut_first && db[mut_last - 1u64] == 48u8 {
+        mut_last -= 1
+    }
+    let digits_buf2 = std.bytes.Bytes.with_capacity(mut_last - mut_first)
+    for j in mut_first..mut_last {
+        digits_buf2.push_byte(db[j])
+    }
+    let digits = std.bytes.to_str(digits_buf2.view_of()) ?? ""
+    let out = std.bytes.Bytes.with_capacity(32)
+    if neg {
+        out.push_byte(45u8)
+    }
+    if digits.is_empty() {
+        out.push_byte(48u8)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    let exp_val: i64 = mut_p - 1
+    if exp_val < -4 || exp_val >= 6 {
+        out.push_byte(digits.byte(0))
+        if digits.len() > 1u64 {
+            out.push_byte(46u8)
+            out.push_bytes(std.bytes.of_str(digits).view_of()[1..])
+        }
+        out.push_byte(101u8)
+        if exp_val < 0 {
+            out.push_byte(45u8)
+        } else {
+            out.push_byte(43u8)
+        }
+        let abs_exp: u64 = if exp_val < 0 { (-exp_val).to_u64() } else { exp_val.to_u64() }
+        if abs_exp < 10u64 {
+            out.push_byte(48u8)
+        }
+        out.push_u64(abs_exp)
+    } else if mut_p <= 0 {
+        out.push_str("0.")
+        let mut_k: i64 = 0
+        while mut_k < -mut_p {
+            out.push_byte(48u8)
+            mut_k += 1
+        }
+        out.push_str(digits)
+    } else if mut_p >= digits.len().to_i64() {
+        out.push_str(digits)
+        let mut_k = digits.len().to_i64()
+        while mut_k < mut_p {
+            out.push_byte(48u8)
+            mut_k += 1
+        }
+    } else {
+        let pu = mut_p.to_u64()
+        out.push_bytes(std.bytes.of_str(digits).view_of()[0..pu])
+        out.push_byte(46u8)
+        out.push_bytes(std.bytes.of_str(digits).view_of()[pu..])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
