@@ -1,0 +1,11 @@
+Package {
+    name: "cave"
+    version: "0.1.0"
+    entry: "cave.main"
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "brotli", source: .Blood, caps: [] }
+    ]
+    ffi: Ffi { symbols: ["kill"] }
+}

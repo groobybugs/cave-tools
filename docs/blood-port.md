@@ -1,0 +1,46 @@
+# Blood port contract
+
+`blood/cave` is the Blood port of the Go implementation in `go/`. The Go code is the
+reference: same argv, stdin, env, database and files must give the same stdout,
+stderr, exit code, JSON-RPC messages and side effects. Go stays in the tree.
+
+## Layout
+
+One package, `cave`. Namespaces and folders mirror `go/internal`:
+`go/internal/<pkg>/<file>.go` becomes `blood/cave/src/<pkg>/<file>.blood` in
+`namespace cave.<pkg>` (`go/internal/tools/<tool>` becomes `cave.tools.<tool>`).
+`src/main.blood` is the entry point (`cave.main`).
+
+- Exported Go names become `pub` snake_case functions and PascalCase types with the
+  same words: `compression.TruncateLines` is `cave.compression.truncate_lines`.
+  Keep parameter order. Callers in other lanes rely on this rule.
+- Go `context.Context` parameters become `ctx: cave.runtime.CallContext` when the
+  function reads cwd, env, session or cancellation. Drop the parameter otherwise.
+- Go `map[string]any` tool arguments and other dynamic JSON are `std.json.Value`.
+- Go `(T, error)` becomes `fails`. Error text is part of the contract.
+- Strings that Go counts in UTF-16 units, runes or bytes must be counted the same way.
+
+## Rules
+
+- Only the `Dep`s already in `package.blood` (bsqlite, regex, brotli) and `std`.
+- No Blood TLS or `std.crypto` for network traffic: Blood documents its TLS as
+  unaudited. HTTPS goes through the system `curl` executable, with secrets passed
+  on stdin (`--config -`), never in argv.
+- Linux and macOS code paths. Windows stays on Go.
+- No stubs that pretend to work. A gap is written down in the lane's report.
+- Never read or write the developer's real data directory or `~/.claude` in tests:
+  set `HOME`, `CAVE_TOOLS_DATA_DIR`, `CLAUDE_CONFIG_DIR` to temp dirs and
+  `CAVE_TOOLS_DAEMON=0`.
+
+## Proving parity
+
+Each lane has a probe, `blood/cave/probes/<lane>.blood`: a small program that reads
+JSON lines `{"fn": ..., "args": ...}` on stdin and writes one JSON result per line.
+`go/parityblood/<lane>/` (build tag `parityblood`) builds it with
+`blood build probes/<lane>.blood -o <tmp>`, calls the real Go function with the same
+input and compares the results exactly. Cover the cases in the existing Go tests of
+the package, plus edge cases and at least 2,000 seeded random inputs for pure
+functions. Never edit the Go reference or weaken a comparison to get a pass.
+
+    cd blood/cave && blood check && blood lint && blood test
+    cd go && go test -count=1 -tags parityblood ./parityblood/<lane>
