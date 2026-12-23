@@ -24,9 +24,6 @@ pub const JOB_TASK_KEY_FILE_NAME: str = "tasks.key"
 pub const JOB_TASK_KEY_SIZE: u64 = 32u64
 pub const JOB_TASK_SIG_HEX_LEN: u64 = 64u64
 
-pub const JOB_STATUS_DEFAULT_TAIL_LINES: i64 = 50i64
-pub const JOB_STATUS_TAIL_READ_BYTES: i64 = 65536i64
-pub const JOB_STATUS_MAX_WAIT_SECONDS: i64 = 300i64
 
 // job_id_from_tool_result is jobIDFromToolResult: the first non-empty `jobId: `
 // line in a successful bash_start tool result.
@@ -248,162 +245,39 @@ pub fn call_bash_start_as_task(
     BashStartTaskOutcome { is_task: true, wire: wire, direct: .None }
 }
 
-// ---------------------------------------------------------------------------
-// bashstatus-compatible status result used for completed job-backed tasks.
-//
-// Go jobStatusResult invokes bashstatus.Tool.Handler with exactly
-// {"jobId": job.JobID, "tail_lines": 50}. The bashstatus tool module is not
-// merged in this Blood tree yet, so this implements that exact invocation
-// using the merged runtime/storage/compression APIs.
-
-priv fn js_slice_from_end(lines: Vec<str>, count: f64) -> Vec<str> {
-    let relative_start = std.f64.trunc(0.0 - count)
-    let length = lines.len().to_f64()
-    let start = if relative_start < 0.0 {
-        std.f64.max(length + relative_start, 0.0)
-    } else {
-        std.f64.min(relative_start, length)
-    }
-    let st = if start != start || start < 0.0 { 0u64 } else { start.to_u64() }
-    let out = Vec.new<str>()
-    for i in st..lines.len() {
-        out.push(lines[i].clone())
-    }
-    out
-}
-
-pub fn job_status_duration_ms(job: cave.storage.JobRecord) -> i64 needs { std.sys.Clock } {
-    let end = match job.ended_at {
-        .Some(v) => v,
-        .None => cave.runtime.now_ms(),
-    }
-    end - job.started_at
-}
-
-pub fn job_status_format_state(job: cave.storage.JobRecord) -> str needs { std.sys.Clock } {
-    let dur = job_status_duration_ms(job)
-    // Math.round: halves go toward +Infinity, unlike math.Round.
-    let secs = std.f64.floor(dur.to_f64() / 1000.0 + 0.5).to_i64()
-    if job.state == cave.storage.JobRunning {
-        return "running (${secs}s elapsed, pid ${job.pid})"
-    }
-    if job.state == cave.storage.JobExited {
-        let code = match job.exit_code {
-            .Some(c) => "${c}",
-            .None => "?",
-        }
-        let signal = match job.signal {
-            .Some(s) => if s != "" { ", signal ${s}" } else { "" },
-            .None => "",
-        }
-        return "exited (code ${code}${signal}) after ${secs}s"
-    }
-    if job.state == cave.storage.JobKilled {
-        let signal = match job.signal {
-            .Some(s) => s,
-            .None => "SIGTERM",
-        }
-        return "killed (${signal}) after ${secs}s"
-    }
-    if job.state == cave.storage.JobLost {
-        return "lost (server restarted; exit code unrecoverable \u{2014} log tail below)"
-    }
-    "undefined"
-}
-
-pub fn job_status_truncate_command(command: str) -> str {
-    let parts = cave.jsre.split_ws(command)
-    let one_line = cave.jsre.trim(std.text.join(parts, " "))
-    if cave.runtime.utf16_length(one_line) > 120i64 {
-        let prefix = cave.runtime.truncate_utf16(one_line, 117i64)
-        return "${prefix}..."
-    }
-    one_line
-}
-
-priv fn job_status_text(text: str, is_error: bool) -> cave.types.ToolResult {
-    cave.types.ToolResult {
-        content: [cave.types.Content.Text(cave.types.text(text))],
-        is_error,
-        meta: .Null,
-    }
-}
-
-pub fn job_status_unknown_result(job_id: str) -> cave.types.ToolResult {
-    job_status_text(
-        "Unknown job: ${job_id}. Check the jobId from cave__bash_start, or omit jobId to list session jobs.",
-        true,
-    )
-}
-
 // job_status_result renders the same bounded, compressed status view as
-// cave__bash_status (redacted, budgeted, with an archive handle for overflow)
-// for the fixed jobStatusResult invocation {jobId, tail_lines: 50}.
+// cave__bash_status for Go's jobStatusResult invocation:
+// {"jobId": job.JobID, "tail_lines": 50}.
 pub fn job_status_result(ctx: cave.runtime.CallContext, job: cave.storage.JobRecord) -> cave.types.ToolResult
     needs {
         cave.storage.StorageState,
+        cave.runtime.CancelState,
         cave.runtime.JobPids,
         cave.compression.State,
         cave.compression.StatsState,
         cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
         std.sys.Fs,
         std.sys.FsSys,
         std.sys.Env,
         std.sys.Clock,
         std.sys.ProcSys,
-    } fails { bsqlite.Error } {
-    let job_id = job.job_id.clone()
-    let job_opt = cave.runtime.get_job_info(job_id)?
-    let actual = match job_opt {
-        .Some(j) => j,
-        .None => return job_status_unknown_result(job_id),
-    }
-
-    let header = Vec.new<str>()
-    header.push("${actual.job_id}  ${job_status_format_state(actual)}")
-    header.push("command: ${job_status_truncate_command(actual.command)}")
-    header.push("log: ${actual.log_path}")
-
-    let log_size = cave.runtime.file_byte_size(actual.log_path)
-    let start: i64 = if log_size - JOB_STATUS_TAIL_READ_BYTES < 0i64 { 0i64 } else { log_size - JOB_STATUS_TAIL_READ_BYTES }
-    let chunk = cave.runtime.read_file_chunk(actual.log_path, start, JOB_STATUS_TAIL_READ_BYTES)
-    let mut_tail = chunk.text.clone()
-    let lines = mut_tail.split("\n")
-    let line_truncated = lines.len().to_f64() > 50.0
-    if line_truncated {
-        let kept = js_slice_from_end(lines, 50.0)
-        mut_tail = std.text.join(kept, "\n")
-    }
-    let tail_truncated = chunk.start_cursor > 0i64 || line_truncated
-    let body = cave.jsre.trim_end(mut_tail)
-    let final_body = if body == "" { "(log empty)" } else { body }
-
-    let out_lines = Vec.new<str>()
-    for i in 0..header.len() {
-        out_lines.push(header[i].clone())
-    }
-    out_lines.push("next_cursor: ${log_size}")
-    if tail_truncated {
-        out_lines.push("tail_truncated: earlier log output omitted; use cursor=0 for incremental output")
-    }
-    out_lines.push("")
-    out_lines.push(final_body)
-    let raw_text = std.text.join(out_lines, "\n")
-
-    let protected_text = cave.compression.redact_secrets(raw_text)
-    let shown = cave.compression.apply_budget(ctx, protected_text.clone(), "bash")
-    let handle = cave.compression.archive_handle(protected_text, shown.clone(), "bash_status:${actual.job_id}")
-    let is_error = actual.state == cave.storage.JobExited && (actual.exit_code is .None || (actual.exit_code ?? 0i64) != 0i64)
-    job_status_text("${shown}${handle}", is_error)
+    } fails { cave.runtime.RuntimeError } {
+    let args = std.json.object()
+    args.push("jobId", std.json.Value.Str { value: job.job_id.clone() })
+    args.push("tail_lines", std.json.Value.Number { value: std.json.Number { text: "50" } })
+    cave.tools.bashstatus.handle(ctx, args.finish())?
 }
 
 pub layer cave.mcp.JobTaskHost.Live: cave.mcp.JobTaskHost needs {
     DeliveryEnv,
     cave.storage.StorageState,
+    cave.runtime.CancelState,
     cave.runtime.JobPids,
     cave.compression.State,
     cave.compression.StatsState,
     cave.compression.StatsRegex,
+    cave.tools.bashstatus.Regexes,
     std.sys.Fs,
     std.sys.FsSys,
     std.sys.Clock,
@@ -450,13 +324,13 @@ pub layer cave.mcp.JobTaskHost.Live: cave.mcp.JobTaskHost needs {
                 started_at: job.started_ms,
                 state: job.state.clone(),
             }
-            let status: std.Result<cave.types.ToolResult, bsqlite.Error> = try {
-                std.Result<cave.types.ToolResult, bsqlite.Error>.Ok(job_status_result(cave.runtime.background_context(), placeholder)?)
+            let status: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+                std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(job_status_result(cave.runtime.background_context(), placeholder)?)
             } catch {
-                e => std.Result<cave.types.ToolResult, bsqlite.Error>.Err(e),
+                e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
             }
             match status {
-                .Err(e) => fail cave.mcp.ToolError { message: bsqlite.error_text(e), code: -32603i64, data_json: "" },
+                .Err(e) => fail cave.mcp.ToolError { message: e.message.clone(), code: -32603i64, data_json: "" },
                 .Ok(r) => r,
             }
         }

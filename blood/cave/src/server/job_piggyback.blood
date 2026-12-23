@@ -107,17 +107,62 @@ pub fn job_notify_output_mode() -> i64 needs { std.sys.Env } {
 
 priv struct JobPiggybackTrackerData {
     pending: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+    active: Map<str, bool> = Map.new<str, bool>(),
+    removed: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+}
+
+priv fn jb_vec_contains(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+// Completes a claimed drain: removed ids win over ids that would otherwise be
+// restored, ids registered during the drain stay after the surviving claimed
+// ids (Go's lock-held order), and the per-session claim state is cleared.
+priv fn jb_complete_drain_locked(mut st: JobPiggybackTrackerData, session_id: str, ids: Vec<str>) -> Vec<str> {
+    let removed = st.removed.get_cloned(session_id) ?? Vec.new<str>()
+    let existing = st.pending.get_cloned(session_id) ?? Vec.new<str>()
+    let merged = Vec.new<str>()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if !jb_vec_contains(removed.view_of(), id) && !jb_vec_contains(merged.view_of(), id) {
+            merged.push(id.clone())
+        }
+    }
+    for i in 0..existing.len() {
+        let id = existing[i]
+        if !jb_vec_contains(merged.view_of(), id) {
+            merged.push(id.clone())
+        }
+    }
+    if merged.len() > 0u64 {
+        st.pending.insert(session_id.clone(), move merged)
+    } else {
+        let _ = st.pending.remove(session_id)
+    }
+    let _ = st.active.remove(session_id)
+    let _ = st.removed.remove(session_id)
+    removed
 }
 
 // Per-session pending job id tracker (Go's package-level jobPiggybackTracker).
 // All map mutations are quick; disk/database work happens outside the mutex in
-// piggyback_drain.
+// piggyback_drain. Claimed ids are held in `active` for one drain at a time per
+// session; explicit removals made while a drain is active are recorded in
+// `removed` so a later restore and the in-flight summaries can suppress them.
 pub shareable service JobPiggybackTracker {
     fn register(session_id: str, job_id: str)
     fn remove(session_id: str, job_id: str)
     fn claim_pending(session_id: str) -> Vec<str>
+    fn complete_drain(session_id: str, ids: Vec<str>) -> Vec<str>
     fn restore_pending(session_id: str, ids: Vec<str>)
     fn pending_ids(session_id: str) -> Vec<str>
+    fn removed_ids(session_id: str) -> Vec<str>
+    fn is_active(session_id: str) -> bool
     fn reset()
 }
 
@@ -131,10 +176,8 @@ pub layer JobPiggybackTracker.Live(): JobPiggybackTracker {
         }
         std.sync.Shared.with_mutex<JobPiggybackTrackerData, ()>(cell, |mut st: JobPiggybackTrackerData| {
             let ids = st.pending.get_cloned(session_id) ?? Vec.new<str>()
-            for existing in ids {
-                if existing == job_id {
-                    return
-                }
+            if jb_vec_contains(ids.view_of(), job_id) {
+                return
             }
             let mut_ids = ids
             mut_ids.push(job_id.clone())
@@ -145,64 +188,54 @@ pub layer JobPiggybackTracker.Live(): JobPiggybackTracker {
     fn remove(session_id: str, job_id: str) {
         std.sync.Shared.with_mutex<JobPiggybackTrackerData, ()>(cell, |mut st: JobPiggybackTrackerData| {
             let ids = st.pending.get_cloned(session_id) ?? Vec.new<str>()
-            if ids.len() == 0u64 {
-                return
-            }
-            let remaining = Vec.new<str>()
-            for id in ids {
-                if id != job_id {
-                    remaining.push(id.clone())
+            if ids.len() > 0u64 {
+                let remaining = Vec.new<str>()
+                for id in ids {
+                    if id != job_id {
+                        remaining.push(id.clone())
+                    }
+                }
+                if remaining.len() == 0u64 {
+                    let _ = st.pending.remove(session_id)
+                } else {
+                    st.pending.insert(session_id.clone(), move remaining)
                 }
             }
-            if remaining.len() == 0u64 {
-                let _ = st.pending.remove(session_id)
-            } else {
-                st.pending.insert(session_id.clone(), move remaining)
+            if st.active.contains(session_id) {
+                let removed = st.removed.get_cloned(session_id) ?? Vec.new<str>()
+                if !jb_vec_contains(removed.view_of(), job_id) {
+                    removed.push(job_id.clone())
+                    st.removed.insert(session_id.clone(), move removed)
+                }
             }
         })
     }
 
     fn claim_pending(session_id: str) -> Vec<str> {
         std.sync.Shared.with_mutex<JobPiggybackTrackerData, Vec<str>>(cell, |mut st: JobPiggybackTrackerData| {
-            match st.pending.remove(session_id) {
-                .Some(ids) => ids,
-                .None => Vec.new<str>(),
+            if st.active.contains(session_id) {
+                return Vec.new<str>()
             }
+            let ids = st.pending.get_cloned(session_id) ?? Vec.new<str>()
+            if ids.len() == 0u64 {
+                return Vec.new<str>()
+            }
+            let _ = st.pending.remove(session_id)
+            st.active.insert(session_id.clone(), true)
+            let _ = st.removed.remove(session_id)
+            ids
+        })
+    }
+
+    fn complete_drain(session_id: str, ids: Vec<str>) -> Vec<str> {
+        std.sync.Shared.with_mutex<JobPiggybackTrackerData, Vec<str>>(cell, |mut st: JobPiggybackTrackerData| {
+            jb_complete_drain_locked(mut st, session_id, ids)
         })
     }
 
     fn restore_pending(session_id: str, ids: Vec<str>) {
-        if ids.len() == 0u64 {
-            return
-        }
-        std.sync.Shared.with_mutex<JobPiggybackTrackerData, ()>(cell, |mut st: JobPiggybackTrackerData| {
-            let existing = st.pending.get_cloned(session_id) ?? Vec.new<str>()
-            let merged = Vec.new<str>()
-            for id in ids {
-                let seen = false
-                for prior in merged.view_of() {
-                    if prior == id {
-                        seen = true
-                    }
-                }
-                if !seen {
-                    merged.push(id.clone())
-                }
-            }
-            for id in existing {
-                let seen = false
-                for prior in merged.view_of() {
-                    if prior == id {
-                        seen = true
-                    }
-                }
-                if !seen {
-                    merged.push(id.clone())
-                }
-            }
-            if merged.len() > 0u64 {
-                st.pending.insert(session_id.clone(), move merged)
-            }
+        let _ = std.sync.Shared.with_mutex<JobPiggybackTrackerData, Vec<str>>(cell, |mut st: JobPiggybackTrackerData| {
+            jb_complete_drain_locked(mut st, session_id, ids)
         })
     }
 
@@ -212,9 +245,23 @@ pub layer JobPiggybackTracker.Live(): JobPiggybackTracker {
         })
     }
 
+    fn removed_ids(session_id: str) -> Vec<str> {
+        std.sync.Shared.with_mutex<JobPiggybackTrackerData, Vec<str>>(cell, |mut st: JobPiggybackTrackerData| {
+            st.removed.get_cloned(session_id) ?? Vec.new<str>()
+        })
+    }
+
+    fn is_active(session_id: str) -> bool {
+        std.sync.Shared.with_mutex<JobPiggybackTrackerData, bool>(cell, |mut st: JobPiggybackTrackerData| {
+            st.active.contains(session_id)
+        })
+    }
+
     fn reset() {
         std.sync.Shared.with_mutex<JobPiggybackTrackerData, ()>(cell, |mut st: JobPiggybackTrackerData| {
             st.pending = Map.new<str, Vec<str>>()
+            st.active = Map.new<str, bool>()
+            st.removed = Map.new<str, Vec<str>>()
         })
     }
 }
@@ -251,6 +298,7 @@ pub fn piggyback_drain(session_id: str) -> Vec<str>
         return Vec.new<str>()
     }
     let remaining = Vec.new<str>()
+    let summary_ids = Vec.new<str>()
     let summaries = Vec.new<str>()
     let failures_only = job_notify_failures_only()
     for id in ids {
@@ -269,16 +317,24 @@ pub fn piggyback_drain(session_id: str) -> Vec<str>
                     // Killed jobs were stopped explicitly; never report them.
                 } else if job.state == cave.storage.JobExited {
                     if !(failures_only && !job_failed(.Some(job.clone()))) {
+                        summary_ids.push(id.clone())
                         summaries.push(format_job_summary(job.clone()))
                     }
                 } else if job.state == cave.storage.JobLost {
+                    summary_ids.push(id.clone())
                     summaries.push(format_job_summary(job.clone()))
                 }
             },
         }
     }
-    JobPiggybackTracker.restore_pending(session_id, remaining)
-    summaries
+    let removed = JobPiggybackTracker.complete_drain(session_id, remaining)
+    let out = Vec.new<str>()
+    for i in 0..summaries.len() {
+        if !jb_vec_contains(removed.view_of(), summary_ids[i]) {
+            out.push(summaries[i].clone())
+        }
+    }
+    out
 }
 
 pub fn format_job_summary(job: cave.storage.JobRecord) -> str

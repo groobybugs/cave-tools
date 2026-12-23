@@ -247,3 +247,67 @@ func TestPiggybackPerProcessTrackerScope(t *testing.T) {
 		t.Fatalf("per-process trackers delivered %d summaries total, want 2", total)
 	}
 }
+
+func TestPiggybackParallelStressParity(t *testing.T) {
+	dir := filepath.Join(baseRootDir, "stress-logs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := sharedReqEnv(nil)
+	for round := 0; round < 5; round++ {
+		session := fmt.Sprintf("stress-sess-%d", round)
+		jobCount := 8
+		for ji := 0; ji < jobCount; ji++ {
+			id := fmt.Sprintf("stress-%d-%d", round, ji)
+			logPath := filepath.Join(dir, id+".log")
+			if err := os.WriteFile(logPath, []byte("stress-body-"+id+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			seedBoth(t, env, map[string]any{
+				"jobId": id, "pid": 200 + ji, "sessionId": session, "command": "echo " + id,
+				"startedAt": int64(1000), "endedAt": int64(2000), "exitCode": int64(ji),
+				"state": "exited", "logPath": logPath,
+			})
+		}
+		mustCall(t, sharedGo, "piggyback_reset", map[string]any{})
+		mustCall(t, sharedBlood, "piggyback_reset", map[string]any{})
+		for ji := 0; ji < jobCount; ji++ {
+			id := fmt.Sprintf("stress-%d-%d", round, ji)
+			for _, p := range []*dlProc{sharedGo, sharedBlood} {
+				mustCall(t, p, "piggyback_register", map[string]any{"env": env, "session_id": session, "job_id": id})
+				if ji%2 == 0 {
+					// Duplicate registration must not duplicate delivery.
+					mustCall(t, p, "piggyback_register", map[string]any{"env": env, "session_id": session, "job_id": id})
+				}
+			}
+		}
+		args := map[string]any{"env": env, "session_id": session, "workers": 32}
+		compareExact(t, fmt.Sprintf("parallel-stress-round-%d", round), sharedGo, sharedBlood, "parallel_drain", args)
+		compareExact(t, fmt.Sprintf("parallel-stress-pending-%d", round), sharedGo, sharedBlood, "piggyback_pending", map[string]any{"env": env, "session_id": session})
+		raw := mustCall(t, sharedBlood, "parallel_drain", map[string]any{"env": env, "session_id": session})
+		var leftover []string
+		if err := json.Unmarshal(raw, &leftover); err != nil {
+			t.Fatal(err)
+		}
+		if len(leftover) != 0 {
+			t.Fatalf("round %d second drain reported %v", round, leftover)
+		}
+	}
+}
+
+func TestPiggybackRemoveDuringClaimDeterministic(t *testing.T) {
+	raw := mustCall(t, sharedBlood, "claim_remove_restore", map[string]any{
+		"session_id": "sess-race-det", "job_id": "job-a",
+	})
+	var got struct {
+		Second  bool     `json:"second"`
+		Pending []string `json:"pending"`
+		Active  bool     `json:"active"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("bad claim_remove_restore result %s: %v", raw, err)
+	}
+	if !got.Second || got.Active || len(got.Pending) != 0 {
+		t.Fatalf("claim/remove/restore result = %s (want second=true, active=false, pending=[])", raw)
+	}
+}

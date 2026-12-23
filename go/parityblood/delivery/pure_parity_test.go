@@ -148,6 +148,37 @@ func TestPureParitySmoke(t *testing.T) {
 		compareExact(t, "job_header_line", sharedGo, sharedBlood, "job_header_line", map[string]any{"line": line})
 	}
 
+	// detect_call_host_live (Blood server helper) matches the Go detector under live env.
+	hostMetas := []map[string]any{
+		nil,
+		{},
+		{"sessionID": "s"},
+		{"ai.opencode/sessionID": "s"},
+		{"io.modelcontextprotocol/clientInfo": map[string]any{"name": "codex"}},
+		{"io.modelcontextprotocol/clientInfo": map[string]any{"name": "cursor"}},
+		{"io.modelcontextprotocol/clientInfo": map[string]any{"name": "opencode"}},
+		{"clientInfo": map[string]any{"name": "claude"}},
+		{"io.modelcontextprotocol/clientInfo": map[string]any{"name": "unknown"}},
+	}
+	hostEnvs := []map[string]any{
+		{},
+		{"OPENCODE": "1"},
+		{"CODEX_HOME": "/x"},
+		{"CURSOR_AGENT": "1"},
+		{"CLAUDECODE": "1"},
+		{"OPENCODE": " "},
+		{"OPENCODE": "1", "CODEX_HOME": "/x"},
+	}
+	for _, meta := range hostMetas {
+		for _, env := range hostEnvs {
+			for _, clientName := range []string{"", "codex", "cursor", "unknown"} {
+				compareExact(t, "detect_call_host_live", sharedGo, sharedBlood, "detect_call_host_live", map[string]any{
+					"meta": meta, "env": env, "client_name": clientName,
+				})
+			}
+		}
+	}
+
 	// Seeded random UTF-16 round trip and trimming.
 	rng := rand.New(rand.NewSource(0xD311))
 	pool := []rune{'a', 'Z', '0', ' ', '\t', '\n', '\r', 0x7f, 0x80, 0xa0, 0x85, 0xff, 0x100, 0x3a3, 0x2028, 0x2029, 0x3000, 0xfeff, 0x1f600, 0x10ffff}

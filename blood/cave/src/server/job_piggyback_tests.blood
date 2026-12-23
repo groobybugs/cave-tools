@@ -268,7 +268,7 @@ test "apply piggyback sessions explicit suppression and registration" {
         provide { std.sys.Env.Test } {
             pt_set_default_env(base)
             let env_snapshot = std.sys.Env.snapshot()
-            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.mcp.JobTaskHost.Live } {
+            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.runtime.CancelState.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.tools.bashstatus.Regexes.Live, cave.mcp.JobTaskHost.Live } {
                 let logA = pt_join(base, "a.log")
                 pt_write(logA, "alpha-body\n")
                 let logB = pt_join(base, "b.log")
@@ -403,7 +403,7 @@ test "parallel drains deliver each finished job exactly once" {
         provide { std.sys.Env.Test } {
             pt_set_default_env(base)
             let env_snapshot = std.sys.Env.snapshot()
-            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.mcp.JobTaskHost.Live } {
+            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.runtime.CancelState.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.tools.bashstatus.Regexes.Live, cave.mcp.JobTaskHost.Live } {
                 let logPath = pt_join(base, "p.log")
                 pt_write(logPath, "parallel\n")
                 let seed = cave.storage.with_shared_db { mut db =>
@@ -438,5 +438,42 @@ test "parallel drains deliver each finished job exactly once" {
                 assert JobPiggybackTracker.pending_ids("par-sess").len() == 0u64
             }
         }
+    }
+}
+
+test "remove during claimed drain is not restored" {
+    provide { cave.server.JobPiggybackTracker.Live } {
+        piggyback_register("sess-race", "job-a")
+        piggyback_register("sess-race", "job-b")
+        let claimed = JobPiggybackTracker.claim_pending("sess-race")
+        assert claimed.len() == 2u64 && claimed[0] == "job-a" && claimed[1] == "job-b"
+        // An explicit status/stop call arriving while the drain is checking jobs
+        // must win: the claimed job must not be restored afterwards.
+        piggyback_remove("sess-race", "job-a")
+        assert JobPiggybackTracker.removed_ids("sess-race").len() == 1u64
+        assert JobPiggybackTracker.removed_ids("sess-race")[0] == "job-a"
+        JobPiggybackTracker.restore_pending("sess-race", claimed)
+        let pending = JobPiggybackTracker.pending_ids("sess-race")
+        assert pending.len() == 1u64 && pending[0] == "job-b"
+    }
+}
+
+test "two concurrent drains for one session are serialized by claim state" {
+    provide { cave.server.JobPiggybackTracker.Live } {
+        piggyback_register("sess-two", "job-1")
+        piggyback_register("sess-two", "job-2")
+        let first = JobPiggybackTracker.claim_pending("sess-two")
+        assert first.len() == 2u64
+        assert JobPiggybackTracker.is_active("sess-two")
+        // A second drain of the same session gets nothing while the first claims the ids.
+        let second = JobPiggybackTracker.claim_pending("sess-two")
+        assert second.len() == 0u64
+        // Removal for a claimed id is visible to the first drain's completion.
+        piggyback_remove("sess-two", "job-1")
+        let removed = JobPiggybackTracker.complete_drain("sess-two", first)
+        assert removed.len() == 1u64 && removed[0] == "job-1"
+        let pending = JobPiggybackTracker.pending_ids("sess-two")
+        assert pending.len() == 1u64 && pending[0] == "job-2"
+        assert !JobPiggybackTracker.is_active("sess-two")
     }
 }

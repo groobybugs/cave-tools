@@ -43,12 +43,14 @@ priv fn jb_core_lock_with_tools(jobs_dir: str, now_ns: i64) -> std.sync.Shared<s
 pub fn delivery_bench(a: std.json.Value) -> str
     needs {
         JobPiggybackTracker,
+        cave.runtime.CancelState,
         DeliveryEnv,
         cave.storage.StorageState,
         cave.runtime.JobPids,
         cave.compression.State,
         cave.compression.StatsState,
         cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
         cave.mcp.JobTaskHost,
         std.sys.Fs,
         std.sys.FsSys,
@@ -360,44 +362,16 @@ pub fn delivery_bench(a: std.json.Value) -> str
 			sink = sink ^ 1u64 }
         return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
     }
-    if op == "job_status_duration_ms" {
-        let job = dp_value_to_job(dp_value_arg(a, "job"))
-        let t0 = std.perf.now_ns()
-        let sink = 0u64
-        for _i in 0..iters { sink = sink ^ job_status_duration_ms(job).to_u64() }
-        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
-    }
-    if op == "job_status_format_state" {
-        let job = dp_value_to_job(dp_value_arg(a, "job"))
-        let t0 = std.perf.now_ns()
-        let sink = 0u64
-        for _i in 0..iters { sink = sink ^ job_status_format_state(job).len() }
-        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
-    }
-    if op == "job_status_truncate_command" {
-        let command = jb_pad(size, "x")
-        let t0 = std.perf.now_ns()
-        let sink = 0u64
-        for _i in 0..iters { sink = sink ^ job_status_truncate_command(command).len() }
-        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
-    }
-    if op == "job_status_unknown_result" {
-        let id = std.text.repeat("j", size)
-        let t0 = std.perf.now_ns()
-        let sink = 0u64
-        for _i in 0..iters { sink = sink ^ job_status_unknown_result(id).content.len() }
-        return jb_out(jb_elapsed(t0, std.perf.now_ns()), sink)
-    }
     if op == "job_status_result" {
         let job = dp_value_to_job(dp_value_arg(a, "job"))
         let ctx = cave.runtime.background_context()
         let t0 = std.perf.now_ns()
         let sink = 0u64
         for _i in 0..iters {
-            let out: std.Result<cave.types.ToolResult, bsqlite.Error> = try {
-                std.Result<cave.types.ToolResult, bsqlite.Error>.Ok(job_status_result(ctx, job)?)
+            let out: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+                std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(job_status_result(ctx, job)?)
             } catch {
-                e => std.Result<cave.types.ToolResult, bsqlite.Error>.Err(e),
+                e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
             }
             match out {
                 .Ok(r) => sink = sink ^ r.content.len(),

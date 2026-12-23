@@ -233,7 +233,7 @@ test "job task capability host snapshot status cancel and call start" {
         provide { std.sys.Env.Test } {
             tt_set_env(base)
             let env_snapshot = std.sys.Env.snapshot()
-            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.mcp.JobTaskHost.Live } {
+            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.runtime.CancelState.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.tools.bashstatus.Regexes.Live, cave.mcp.JobTaskHost.Live } {
                 let data = tt_join(base, "data")
                 let jobsDir = tt_join(data, "jobs")
                 tt_mkdir(jobsDir.clone())

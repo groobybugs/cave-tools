@@ -33,7 +33,7 @@ priv fn dp_ok_i64(v: i64) -> str {
     dp_ok_raw(std.text.from_utf8_lossy(out.view_of()))
 }
 
-priv fn dp_ok_strs(xs: Vec<str>) -> str {
+priv fn dp_strs_json(xs: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(xs.len() * 16u64 + 8u64)
     out.push_byte(0x5bu8)
     for i in 0..xs.len() {
@@ -43,7 +43,11 @@ priv fn dp_ok_strs(xs: Vec<str>) -> str {
         cave.types.push_go_json_str(mut out, xs[i])
     }
     out.push_byte(0x5du8)
-    dp_ok_raw(std.text.from_utf8_lossy(out.view_of()))
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dp_ok_strs(xs: Vec<str>) -> str {
+    dp_ok_raw(dp_strs_json(xs))
 }
 
 priv fn dp_err(msg: str) -> str {
@@ -230,12 +234,14 @@ priv fn dp_unit_arg(a: std.json.Value, key: str) -> Option<u16> {
 priv fn dp_dispatch(fn_name: str, a: std.json.Value) -> str
     needs {
         JobPiggybackTracker,
+        cave.runtime.CancelState,
         DeliveryEnv,
         cave.storage.StorageState,
         cave.runtime.JobPids,
         cave.compression.State,
         cave.compression.StatsState,
         cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
         cave.mcp.JobTaskHost,
         std.sys.Fs,
         std.sys.FsSys,
@@ -255,6 +261,9 @@ priv fn dp_dispatch(fn_name: str, a: std.json.Value) -> str
     }
     if fn_name == "job_piggyback_enabled" {
         return dp_ok_bool(job_piggyback_enabled(dp_arg_str(a, "host", "")))
+    }
+    if fn_name == "detect_call_host_live" {
+        return dp_ok_str(detect_call_host_live(dp_meta_arg(a), dp_arg_str(a, "client_name", "")))
     }
     if fn_name == "job_notify_failures_only" {
         return dp_ok_bool(job_notify_failures_only())
@@ -319,9 +328,6 @@ priv fn dp_dispatch(fn_name: str, a: std.json.Value) -> str
         }
         return dp_ok_str(go_decode_utf8_bytes(bytes.view_of()))
     }
-    if fn_name == "truncate_command" {
-        return dp_ok_str(job_status_truncate_command(dp_arg_str(a, "command", "")))
-    }
     if fn_name == "parse_task_time" {
         return dp_ok_i64(parse_task_time(dp_arg_str(a, "value", ""), dp_arg_i64(a, "now_ns", 0i64)))
     }
@@ -379,6 +385,27 @@ priv fn dp_dispatch(fn_name: str, a: std.json.Value) -> str
     }
     if fn_name == "piggyback_pending" {
         return dp_ok_strs(JobPiggybackTracker.pending_ids(dp_arg_str(a, "session_id", "")))
+    }
+    if fn_name == "claim_remove_restore" {
+        JobPiggybackTracker.reset()
+        let session = dp_arg_str(a, "session_id", "sess-race")
+        let job_id = dp_arg_str(a, "job_id", "job-a")
+        piggyback_register(session, job_id)
+        let claimed = JobPiggybackTracker.claim_pending(session)
+        let second = JobPiggybackTracker.claim_pending(session)
+        piggyback_remove(session, job_id)
+        JobPiggybackTracker.restore_pending(session, claimed)
+        let pending = JobPiggybackTracker.pending_ids(session)
+        let out = std.bytes.Bytes.with_capacity(128u64)
+        out.push_str("{\"second\":")
+        out.push_str(if second.len() == 0u64 { "true" } else { "false" })
+        out.push_str(",\"pending\":")
+        out.push_str(dp_strs_json(pending))
+        out.push_str(",\"active\":")
+        out.push_str(if JobPiggybackTracker.is_active(session) { "true" } else { "false" })
+        out.push_byte(0x7du8)
+        JobPiggybackTracker.reset()
+        return dp_ok_raw(std.text.from_utf8_lossy(out.view_of()))
     }
     if fn_name == "piggyback_reset" {
         JobPiggybackTracker.reset()
@@ -442,6 +469,7 @@ priv fn dp_dispatch(fn_name: str, a: std.json.Value) -> str
                 }
             } })
         }
+        collected.sort()
         return dp_ok_strs(collected)
     }
     if fn_name == "apply_job_piggyback" {
@@ -651,14 +679,14 @@ priv fn dp_dispatch(fn_name: str, a: std.json.Value) -> str
     if fn_name == "job_status_result" {
         let job = dp_value_to_job(dp_value_arg(a, "job"))
         let ctx = cave.runtime.background_context()
-        let res: std.Result<cave.types.ToolResult, bsqlite.Error> = try {
-            std.Result<cave.types.ToolResult, bsqlite.Error>.Ok(job_status_result(ctx, job)?)
+        let res: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(job_status_result(ctx, job)?)
         } catch {
-            e => std.Result<cave.types.ToolResult, bsqlite.Error>.Err(e),
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
         }
         return match res {
             .Ok(r) => dp_ok_raw(dp_job_result_json(r)),
-            .Err(e) => dp_err(bsqlite.error_text(e)),
+            .Err(e) => dp_err(e.message),
         }
     }
     dp_err("unknown fn")
@@ -667,12 +695,14 @@ priv fn dp_dispatch(fn_name: str, a: std.json.Value) -> str
 pub fn delivery_probe_dispatch(line: str) -> str
     needs {
         JobPiggybackTracker,
+        cave.runtime.CancelState,
         DeliveryEnv,
         cave.storage.StorageState,
         cave.runtime.JobPids,
         cave.compression.State,
         cave.compression.StatsState,
         cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
         cave.mcp.JobTaskHost,
         std.sys.Fs,
         std.sys.FsSys,
@@ -801,12 +831,14 @@ pub fn delivery_tool_handler(ctx: cave.mcp.CallContext, args: std.json.Value)
     -> std.Result<cave.types.ToolResult, cave.mcp.ToolError>
     needs {
         JobPiggybackTracker,
+        cave.runtime.CancelState,
         DeliveryEnv,
         cave.storage.StorageState,
         cave.runtime.JobPids,
         cave.compression.State,
         cave.compression.StatsState,
         cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
         std.sys.Fs,
         std.sys.FsSys,
         std.sys.Clock,
@@ -824,11 +856,13 @@ priv fn delivery_tool_handler_inner(ctx: cave.mcp.CallContext, args: std.json.Va
     -> std.Result<cave.types.ToolResult, cave.mcp.ToolError>
     needs {
         JobPiggybackTracker,
+        cave.runtime.CancelState,
         cave.storage.StorageState,
         cave.runtime.JobPids,
         cave.compression.State,
         cave.compression.StatsState,
         cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
         std.sys.Fs,
         std.sys.FsSys,
         std.sys.Env,
@@ -891,17 +925,17 @@ priv fn delivery_tool_handler_inner(ctx: cave.mcp.CallContext, args: std.json.Va
                 meta: .Null,
             })
         }
-        let got: std.Result<cave.types.ToolResult, bsqlite.Error> = try {
-            std.Result<cave.types.ToolResult, bsqlite.Error>.Ok(job_status_result(
+        let got: std.Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(job_status_result(
                 cave.runtime.background_context(),
                 cave.storage.JobRecord { job_id: job_id.clone() },
             )?)
         } catch {
-            e => std.Result<cave.types.ToolResult, bsqlite.Error>.Err(e),
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
         }
         let result = match got {
             .Ok(r) => r,
-            .Err(e) => return .Err(cave.mcp.ToolError { message: bsqlite.error_text(e), code: -32603i64, data_json: "" }),
+            .Err(e) => return .Err(cave.mcp.ToolError { message: e.message, code: -32603i64, data_json: "" }),
         }
         if (std.sys.Env.var("DELIVERY_PROBE_PIGGYBACK") ?? "") != "0" {
             piggyback_remove(ctx.session_id, job_id)
@@ -934,12 +968,14 @@ priv fn delivery_tool_handler_inner(ctx: cave.mcp.CallContext, args: std.json.Va
 pub fn delivery_mcp_main() -> u8
     needs {
         JobPiggybackTracker,
+        cave.runtime.CancelState,
         DeliveryEnv,
         cave.storage.StorageState,
         cave.runtime.JobPids,
         cave.compression.State,
         cave.compression.StatsState,
         cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
         cave.mcp.JobTaskHost,
         std.sys.Fs,
         std.sys.FsSys,
@@ -958,12 +994,14 @@ pub fn delivery_mcp_main() -> u8
 pub fn delivery_probe_main() -> u8
     needs {
         JobPiggybackTracker,
+        cave.runtime.CancelState,
         DeliveryEnv,
         cave.storage.StorageState,
         cave.runtime.JobPids,
         cave.compression.State,
         cave.compression.StatsState,
         cave.compression.StatsRegex,
+        cave.tools.bashstatus.Regexes,
         cave.mcp.JobTaskHost,
         std.sys.Fs,
         std.sys.FsSys,

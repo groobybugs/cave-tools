@@ -13,17 +13,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
-	"unicode/utf16"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/groobybugs/cave-tools/go/internal/jsre"
 	"github.com/groobybugs/cave-tools/go/internal/storage"
 	"github.com/groobybugs/cave-tools/go/internal/types"
 )
@@ -224,72 +222,6 @@ func dlMarshalNoEscape(v interface{}) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
-
-func dlBashDurMs(job storage.JobRecord) int64 {
-	end := time.Now().UnixMilli()
-	if job.EndedAt != nil {
-		end = *job.EndedAt
-	}
-	return end - job.StartedAt
-}
-
-func dlBashFormatState(job storage.JobRecord) string {
-	secs := int64(math.Floor(float64(dlBashDurMs(job))/1000 + 0.5))
-	switch job.State {
-	case storage.JobRunning:
-		return "running (" + fmt.Sprintf("%d", secs) + "s elapsed, pid " + fmt.Sprintf("%d", job.Pid) + ")"
-	case storage.JobExited:
-		code := "?"
-		if job.ExitCode != nil {
-			code = fmt.Sprintf("%d", *job.ExitCode)
-		}
-		signal := ""
-		if job.Signal != nil && *job.Signal != "" {
-			signal = ", signal " + *job.Signal
-		}
-		return "exited (code " + code + signal + ") after " + fmt.Sprintf("%d", secs) + "s"
-	case storage.JobKilled:
-		signal := "SIGTERM"
-		if job.Signal != nil {
-			signal = *job.Signal
-		}
-		return "killed (" + signal + ") after " + fmt.Sprintf("%d", secs) + "s"
-	case storage.JobLost:
-		return "lost (server restarted; exit code unrecoverable — log tail below)"
-	default:
-		return "undefined"
-	}
-}
-
-var dlWhitespaceRunRE = jsre.MustCompile(`\s+`, "g")
-
-func dlUTF16Length(s string) int {
-	count := 0
-	for _, r := range s {
-		if r > 0xffff {
-			count += 2
-		} else {
-			count++
-		}
-	}
-	return count
-}
-
-func dlSliceUTF16(s string, end int) string {
-	units := utf16.Encode([]rune(s))
-	if end < len(units) {
-		units = units[:end]
-	}
-	return string(utf16.Decode(units))
-}
-
-func dlTruncateCommand(command string) string {
-	oneLine := jsre.Trim(dlWhitespaceRunRE.ReplaceAllString(command, " "))
-	if dlUTF16Length(oneLine) > 120 {
-		return dlSliceUTF16(oneLine, 117) + "..."
-	}
-	return oneLine
-}
 
 func dlBench(m map[string]json.RawMessage) (interface{}, error) {
 	op := dlStr(m, "op", "")
@@ -609,43 +541,6 @@ func dlBench(m map[string]json.RawMessage) (interface{}, error) {
 			sink ^= 1
 		}
 		return outcome(time.Since(start).Nanoseconds(), sink), nil
-	case "job_status_duration_ms":
-		j, _ := dlJobArg(m, "job")
-		jr := dlToStorageJob(j)
-		start := time.Now()
-		sink := uint64(0)
-		for i := 0; i < iters; i++ {
-			sink ^= uint64(dlBashDurMs(jr))
-		}
-		return outcome(time.Since(start).Nanoseconds(), sink), nil
-	case "job_status_format_state":
-		j, _ := dlJobArg(m, "job")
-		jr := dlToStorageJob(j)
-		start := time.Now()
-		sink := uint64(0)
-		for i := 0; i < iters; i++ {
-			sink ^= uint64(len(dlBashFormatState(jr)))
-		}
-		return outcome(time.Since(start).Nanoseconds(), sink), nil
-	case "job_status_truncate_command":
-		command := strings.Repeat(" ", size-1) + "x"
-		start := time.Now()
-		sink := uint64(0)
-		for i := 0; i < iters; i++ {
-			sink ^= uint64(len(dlTruncateCommand(command)))
-		}
-		return outcome(time.Since(start).Nanoseconds(), sink), nil
-	case "job_status_unknown_result":
-		id := strings.Repeat("j", size)
-		start := time.Now()
-		sink := uint64(0)
-		for i := 0; i < iters; i++ {
-			msg := "Unknown job: " + id + ". Check the jobId from cave__bash_start, or omit jobId to list session jobs."
-			if len(msg) > 0 {
-				sink ^= 1
-			}
-		}
-		return outcome(time.Since(start).Nanoseconds(), sink), nil
 	case "job_status_result":
 		j, _ := dlJobArg(m, "job")
 		jr := dlToStorageJob(j)
@@ -905,6 +800,12 @@ func dlDispatch(fn string, m map[string]json.RawMessage) (interface{}, error) {
 			out = jobPiggybackNotifyOff()
 		case "job_piggyback_enabled":
 			out = jobPiggybackEnabled(dlStr(m, "host", ""))
+		case "detect_call_host_live":
+			var meta mcp.Meta
+			if raw, ok := m["meta"]; ok && len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null" {
+				_ = json.Unmarshal(raw, &meta)
+			}
+			out = detectCallHostWithClientName(meta, os.LookupEnv, dlStr(m, "client_name", ""))
 		case "job_notify_failures_only":
 			out = jobNotifyFailuresOnly()
 		case "job_notify_output_mode":
@@ -1031,6 +932,28 @@ func dlDispatch(fn string, m map[string]json.RawMessage) (interface{}, error) {
 				summaries = []string{}
 			}
 			out = summaries
+		case "parallel_drain":
+			session := dlStr(m, "session_id", "")
+			workers := int(dlI64(m, "workers", 1))
+			if workers < 1 {
+				workers = 1
+			}
+			var wg sync.WaitGroup
+			var mu sync.Mutex
+			all := []string{}
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					got := piggybackDrain(session)
+					mu.Lock()
+					all = append(all, got...)
+					mu.Unlock()
+				}()
+			}
+			wg.Wait()
+			sort.Strings(all)
+			out = all
 		case "apply_job_piggyback":
 			var spec dlResultSpec
 			if raw, ok := m["result"]; ok {
