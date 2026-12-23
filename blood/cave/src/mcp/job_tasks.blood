@@ -1,0 +1,739 @@
+namespace cave.mcp
+
+// Protocol-side Tasks and job-backed task capability logic from tasks.go and job_tasks.go.
+// Runtime job lookup/stop/status rendering is supplied by JobTaskHost so no real
+// tools, dispatch, or SQLite storage are ported here.
+
+pub const TASK_POLL_FAST: i64 = 2000i64
+pub const TASK_POLL_SLOW: i64 = 10000i64
+pub const TASK_RETENTION_MS: i64 = 3600000i64
+
+pub const TASK_WORKING: str = "working"
+pub const TASK_COMPLETED: str = "completed"
+pub const TASK_FAILED: str = "failed"
+pub const TASK_CANCELLED: str = "cancelled"
+
+pub const JOB_TASK_KEY_FILE_NAME: str = "tasks.key"
+pub const JOB_TASK_KEY_SIZE: u64 = 32u64
+pub const JOB_TASK_SIG_HEX_LEN: u64 = 64u64
+
+pub struct ToolError {
+    pub message: str,
+    pub code: i64 = -32603i64,
+    pub data_json: str = "",
+}
+
+pub fn tool_error(message: str) -> ToolError {
+    ToolError { message: message.clone(), code: -32603i64, data_json: "" }
+}
+
+pub fn rpc_error(code: i64, message: str) -> ToolError {
+    ToolError { message: message.clone(), code, data_json: "" }
+}
+
+pub struct JobTaskInfo {
+    pub job_id: str,
+    pub session_id: str,
+    pub started_ms: i64,
+    pub has_ended: bool,
+    pub ended_ms: i64,
+    pub state: str,
+}
+
+pub fn JobTaskInfo.clone_info(j: JobTaskInfo) -> JobTaskInfo {
+    JobTaskInfo {
+        job_id: j.job_id.clone(),
+        session_id: j.session_id.clone(),
+        started_ms: j.started_ms,
+        has_ended: j.has_ended,
+        ended_ms: j.ended_ms,
+        state: j.state.clone(),
+    }
+}
+
+pub shareable service JobTaskHost default JobTaskHost.None {
+    fn get_job(job_id: str) -> std.Option<JobTaskInfo> fails { ToolError };
+    fn stop_job(job_id: str) -> bool fails { ToolError };
+    fn job_status_result(job: JobTaskInfo) -> cave.types.ToolResult fails { ToolError };
+}
+
+pub layer JobTaskHost.None: JobTaskHost {
+    fn get_job(job_id: str) -> std.Option<JobTaskInfo> fails { ToolError } {
+        .None
+    }
+    fn stop_job(job_id: str) -> bool fails { ToolError } {
+        false
+    }
+    fn job_status_result(job: JobTaskInfo) -> cave.types.ToolResult fails { ToolError } {
+        cave.types.ToolResult { content: [] }
+    }
+}
+
+// jobIDFromToolResult from job_tasks.go (extracts first non-empty `jobId: ` text line).
+pub fn job_id_from_tool_result(result: cave.types.ToolResult) -> str {
+    if result.is_error { return "" }
+    for i in 0..result.content.len() {
+        match result.content[i] {
+            .Text(t) => {
+                let lines = t.text.split("\n")
+                for j in 0..lines.len() {
+                    let line = lines[j]
+                    if line.starts_with("jobId: ") {
+                        let rest = std.text.trim(line[7..])
+                        if rest != "" { return rest }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    ""
+}
+
+pub fn hex_encode_lower(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2u64)
+    let hd = "0123456789abcdef"
+    for i in 0..b.len() {
+        out.push_byte(hd.byte((b[i] >> 4u8).to_u64()))
+        out.push_byte(hd.byte((b[i] & 15u8).to_u64()))
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn hex_char_val(c: u8) -> i32 {
+    if c >= 0x30u8 && c <= 0x39u8 { (c - 0x30u8).to_i32() }
+    else if c >= 0x61u8 && c <= 0x66u8 { (c - 0x61u8 + 10u8).to_i32() }
+    else if c >= 0x41u8 && c <= 0x46u8 { (c - 0x41u8 + 10u8).to_i32() }
+    else { -1i32 }
+}
+
+pub fn hex_decode_bytes(s: str) -> std.Option<Vec<u8>> {
+    let n = s.len()
+    if n % 2u64 != 0u64 { return .None }
+    let out = Vec.new<u8>()
+    for i in 0..(n / 2u64) {
+        let hi = hex_char_val(s.byte(i * 2u64))
+        let lo = hex_char_val(s.byte(i * 2u64 + 1u64))
+        if hi < 0i32 || lo < 0i32 { return .None }
+        out.push(((hi * 16i32 + lo).to_u8()))
+    }
+    .Some(out)
+}
+
+// Pure SHA-256 and HMAC-SHA256 for local task capability MACs (no network traffic).
+
+const SHA256_INIT: [u32; 8] = [
+    0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+    0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+]
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+pub fn ror32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+pub fn sha256_compress(mut state: Vec<u32>, block: [u8]) {
+    let w = Vec.new<u32>()
+    for i in 0..16u64 {
+        let j = i * 4u64
+        w.push((block[j].to_u32() << 24u32) | (block[j + 1u64].to_u32() << 16u32) | (block[j + 2u64].to_u32() << 8u32) | block[j + 3u64].to_u32())
+    }
+    for i in 16u64..64u64 {
+        let s0 = ror32(w[i - 15u64], 7u32) ^ ror32(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+        let s1 = ror32(w[i - 2u64], 17u32) ^ ror32(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+        w.push(w[i - 16u64] + s0 + w[i - 7u64] + s1)
+    }
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    let e = state[4]
+    let f = state[5]
+    let g = state[6]
+    let h = state[7]
+    for i in 0..64u64 {
+        let s1 = ror32(e, 6u32) ^ ror32(e, 11u32) ^ ror32(e, 25u32)
+        let ch2 = (e & f) ^ ((~e) & g)
+        let temp1 = h + s1 + ch2 + SHA256_K[i] + w[i]
+        let s0 = ror32(a, 2u32) ^ ror32(a, 13u32) ^ ror32(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = s0 + maj
+        h = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+    }
+    state[0] = state[0] + a
+    state[1] = state[1] + b
+    state[2] = state[2] + c
+    state[3] = state[3] + d
+    state[4] = state[4] + e
+    state[5] = state[5] + f
+    state[6] = state[6] + g
+    state[7] = state[7] + h
+}
+
+pub fn sha256_bytes(data: [u8]) -> Vec<u8> {
+    let state = Vec.new<u32>()
+    for i in 0..8u64 { state.push(SHA256_INIT[i]) }
+    let padded = std.bytes.Bytes.with_capacity(data.len() + 72u64)
+    padded.push_bytes(data)
+    padded.push_byte(0x80u8)
+    while (padded.len() % 64u64) != 56u64 {
+        padded.push_byte(0u8)
+    }
+    let bit_len: u64 = data.len() * 8u64
+    padded.push_u64_be(bit_len)
+    let pb = padded.view_of()
+    let off = 0u64
+    while off < pb.len() {
+        sha256_compress(mut state, pb[off..off + 64u64])
+        off = off + 64u64
+    }
+    let out = Vec.new<u8>()
+    for i in 0..8u64 {
+        let v = state[i]
+        out.push((v >> 24u32).to_u8())
+        out.push((v >> 16u32).to_u8())
+        out.push((v >> 8u32).to_u8())
+        out.push(v.to_u8())
+    }
+    out
+}
+
+pub fn hmac_sha256_vec(key: [u8], message: [u8]) -> Vec<u8> {
+    let kblock = std.bytes.Bytes.with_capacity(64)
+    if key.len() > 64u64 {
+        let kh = sha256_bytes(key)
+        for i in 0..32u64 { kblock.push_byte(kh[i]) }
+    } else {
+        kblock.push_bytes(key)
+    }
+    while kblock.len() < 64u64 { kblock.push_byte(0u8) }
+    let kb = kblock.view_of()
+    let inner = std.bytes.Bytes.with_capacity(64u64 + message.len())
+    for i in 0..64u64 { inner.push_byte(kb[i] ^ 0x36u8) }
+    inner.push_bytes(message)
+    let ih = sha256_bytes(inner.view_of())
+    let outer = std.bytes.Bytes.with_capacity(96)
+    for i in 0..64u64 { outer.push_byte(kb[i] ^ 0x5cu8) }
+    for i in 0..32u64 { outer.push_byte(ih[i]) }
+    sha256_bytes(outer.view_of())
+}
+
+pub fn job_task_sig_hex(key: [u8], job_id: str, session_id: str) -> str {
+    let msg = std.bytes.Bytes.with_capacity(job_id.len() + session_id.len() + 2u64)
+    msg.push_str(job_id)
+    msg.push_byte(0u8)
+    msg.push_str(session_id)
+    let mac = hmac_sha256_vec(key, msg.view_of())
+    hex_encode_lower(mac.view_of())
+}
+
+pub fn job_task_id_with_key(key: [u8], job_id: str, session_id: str) -> str {
+    "${job_id}.${job_task_sig_hex(key, job_id, session_id)}"
+}
+
+priv fn job_id_from_task_id_with_key(key: [u8], task_id: str, session_id: str) -> std.Option<str> {
+    let n = task_id.len()
+    let dot_pos: u64 = n
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        if task_id.byte(i) == 0x2eu8 {
+            dot_pos = i
+            break
+        }
+    }
+    if dot_pos == 0u64 || dot_pos >= n || n - dot_pos - 1u64 != JOB_TASK_SIG_HEX_LEN {
+        return .None
+    }
+    let job_id: str = task_id[0..dot_pos].clone()
+    let sig_part: str = task_id[dot_pos + 1u64..].clone()
+    let sig_bytes = hex_decode_bytes(sig_part) ?? Vec.new<u8>()
+    if sig_bytes.len() != 32u64 { return .None }
+    let expected_hex = job_task_sig_hex(key, job_id, session_id)
+    let exp_bytes = hex_decode_bytes(expected_hex) ?? Vec.new<u8>()
+    let diff = 0u8
+    for j in 0..32u64 {
+        diff = diff | (sig_bytes[j] ^ exp_bytes[j])
+    }
+    if diff != 0u8 { return .None }
+    .Some(job_id)
+}
+
+// tasks.key file management.
+
+pub struct KeyFileResult {
+    // status: 0 ok, 1 not found, 2 error
+    pub status: u8,
+    pub key: Vec<u8>,
+    pub err_msg: str,
+}
+
+pub fn lower_first_byte(s: str) -> str {
+    if s.len() == 0u64 { return "" }
+    let b = s.byte(0)
+    let first = if b >= 0x41u8 && b <= 0x5au8 { b + 32u8 } else { b }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_byte(first)
+    let sb = str_bytes_pub(s)
+    out.push_bytes(sb[1..])
+    std.bytes.to_str(out.view_of()) ?? s
+}
+
+pub fn io_error_msg(e: std.sys.IoError, op: str, fallback_path: str) -> str {
+    let p = if e.path != "" { e.path } else { fallback_path }
+    "${op} $p: ${lower_first_byte(e.kind.message())}"
+}
+
+pub fn key_io_err(e: std.sys.IoError, op: str, fallback_path: str) -> KeyFileResult {
+    let st: u8 = if e.kind is std.sys.IoKind.NotFound { 1u8 } else { 2u8 }
+    KeyFileResult { status: st, key: Vec.new<u8>(), err_msg: io_error_msg(e, op, fallback_path) }
+}
+
+pub fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn format_octal4(v: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(6)
+    let d0 = (v >> 9u32) & 7u32
+    let d1 = (v >> 6u32) & 7u32
+    let d2 = (v >> 3u32) & 7u32
+    let d3 = v & 7u32
+    out.push_byte((0x30u32 + d0).to_u8())
+    out.push_byte((0x30u32 + d1).to_u8())
+    out.push_byte((0x30u32 + d2).to_u8())
+    out.push_byte((0x30u32 + d3).to_u8())
+    std.bytes.to_str(out.view_of()) ?? "0000"
+}
+
+pub fn fs_open_how(path: str, how: std.sys.OpenHow) -> std.Result<std.os.Fd, std.sys.IoError> needs { std.sys.Fs } {
+    try { std.Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open(path, how)?) } catch {
+        e => std.Result<std.os.Fd, std.sys.IoError>.Err(e),
+    }
+}
+
+pub fn fs_open_mode(path: str, how: std.sys.OpenHow, mode: u32) -> std.Result<std.os.Fd, std.sys.IoError> needs { std.sys.Fs } {
+    try { std.Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, mode)?) } catch {
+        e => std.Result<std.os.Fd, std.sys.IoError>.Err(e),
+    }
+}
+
+pub fn fs_stat_fd(fd: std.os.Fd) -> std.Result<std.sys.Stat, std.sys.IoError> needs { std.sys.Fs } {
+    try { std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat_fd(fd)?) } catch {
+        e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e),
+    }
+}
+
+pub fn fs_stat_lstat(path: str) -> std.Result<std.sys.Stat, std.sys.IoError> needs { std.sys.Fs } {
+    try { std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(path)?) } catch {
+        e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e),
+    }
+}
+
+pub fn read_some_catch(fd: std.os.Fd, mut b: std.bytes.Bytes) -> std.Result<u64, std.sys.IoError> needs { std.sys.Fs } {
+    try { std.Result<u64, std.sys.IoError>.Ok(std.sys.Fs.read_some(fd, mut b)?) } catch {
+        e => std.Result<u64, std.sys.IoError>.Err(e),
+    }
+}
+
+pub fn read_job_task_key(jobs_dir: str) -> KeyFileResult needs { std.sys.Fs } {
+    let path = std.path.join(jobs_dir, JOB_TASK_KEY_FILE_NAME)
+    let info = match fs_stat_lstat(path) {
+        .Ok(s) => s,
+        .Err(e) => return key_io_err(e, "lstat", path),
+    }
+    if !(info.kind is std.sys.FileKind.File) {
+        return KeyFileResult { status: 2u8, key: Vec.new<u8>(), err_msg: "task capability key $path is not a regular file" }
+    }
+    let perm = info.mode & 0x1ffu16
+    if (perm & 0x3fu16) != 0u16 {
+        return KeyFileResult { status: 2u8, key: Vec.new<u8>(), err_msg: "task capability key $path has insecure permissions ${format_octal4(perm.to_u32())}" }
+    }
+    let fd = match fs_open_how(path, std.sys.OpenHow.Read) {
+        .Ok(f) => f,
+        .Err(e) => return key_io_err(e, "open", path),
+    }
+    defer close_fd_quiet(move fd)
+    match fs_stat_fd(fd) {
+        .Ok(s2) => {
+            if !(s2.kind is std.sys.FileKind.File) || (s2.mode & 0x3fu16) != 0u16 {
+                return KeyFileResult { status: 2u8, key: Vec.new<u8>(), err_msg: "task capability key $path changed while opening" }
+            }
+        },
+        .Err(e) => return key_io_err(e, "fstat", path),
+    }
+    let data = std.bytes.Bytes.with_capacity(33)
+    while data.len() < 33u64 {
+        match read_some_catch(fd, mut data) {
+            .Ok(n) => { if n == 0u64 { break } },
+            .Err(e) => return key_io_err(e, "read", path),
+        }
+    }
+    if data.len() != JOB_TASK_KEY_SIZE {
+        return KeyFileResult { status: 2u8, key: Vec.new<u8>(), err_msg: "task capability key $path has invalid size ${data.len()}" }
+    }
+    KeyFileResult { status: 0u8, key: std.bytes.Bytes.into_vec(move data), err_msg: "" }
+}
+
+pub fn load_or_create_job_task_key(jobs_dir: str) -> KeyFileResult needs { std.sys.Fs, std.sys.Random } {
+    match fs_mkdir_all(jobs_dir, 0o700u32) {
+        .Err(e) => return key_io_err(e, "mkdir", jobs_dir),
+        .Ok(_) => (),
+    }
+    let existing = read_job_task_key(jobs_dir)
+    if existing.status == 0u8 { return existing }
+    if existing.status != 1u8 { return existing }
+    let rand_res = rand_bytes_32()
+    let key_bytes = match rand_res {
+        .Ok(k) => k,
+        .Err(_) => return KeyFileResult { status: 2u8, key: Vec.new<u8>(), err_msg: "random key generation failed" },
+    }
+    let path = std.path.join(jobs_dir, JOB_TASK_KEY_FILE_NAME)
+    let fd = match fs_open_mode(path, std.sys.OpenHow.CreateNew, 0o600u32) {
+        .Ok(f) => f,
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.Exists { return read_job_task_key(jobs_dir) }
+            return key_io_err(e, "open", path)
+        },
+    }
+    defer close_fd_quiet(move fd)
+    let mode_ok = try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !mode_ok {
+        let _ = fs_remove_catch(path)
+        return KeyFileResult { status: 2u8, key: Vec.new<u8>(), err_msg: "chmod key failed" }
+    }
+    if !fs_write_all_catch(fd, key_bytes) {
+        let _ = fs_remove_catch(path)
+        return KeyFileResult { status: 2u8, key: Vec.new<u8>(), err_msg: "write key failed" }
+    }
+    if !fs_sync_catch(fd) {
+        let _ = fs_remove_catch(path)
+        return KeyFileResult { status: 2u8, key: Vec.new<u8>(), err_msg: "sync key failed" }
+    }
+    KeyFileResult { status: 0u8, key: key_bytes, err_msg: "" }
+}
+
+// fs_mkdir_all creates path and missing parents with mode (Go os.MkdirAll(path, mode)),
+// leaving existing directories untouched.
+pub fn fs_mkdir_all(path: str, mode: u32) -> std.Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    if path == "" { return std.Result<(), std.sys.IoError>.Ok(()) }
+    let end = path.len()
+    if end == 0u64 { return std.Result<(), std.sys.IoError>.Ok(()) }
+    if path.byte(end - 1u64) == 0x2fu8 { return std.Result<(), std.sys.IoError>.Ok(()) }
+    let mut_slash = end
+    while mut_slash > 0u64 {
+        if path.byte(mut_slash - 1u64) == 0x2fu8 { break }
+        mut_slash = mut_slash - 1u64
+    }
+    if mut_slash > 0u64 {
+        let par_end = mut_slash - 1u64
+        let par = if par_end == 0u64 { "/" } else { path[0..par_end].clone() }
+        if par != "/" {
+            match fs_mkdir_all(par, mode) {
+                .Ok(_) => (),
+                .Err(e) => return std.Result<(), std.sys.IoError>.Err(e),
+            }
+        }
+    }
+    let r = try { std.Result<(), std.sys.IoError>.Ok(std.sys.Fs.create_dir_mode(path, mode)?) } catch {
+        e => std.Result<(), std.sys.IoError>.Err(e),
+    }
+    match r {
+        .Ok(_) => std.Result<(), std.sys.IoError>.Ok(()),
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.Exists || e.kind is std.sys.IoKind.IsDir {
+                std.Result<(), std.sys.IoError>.Ok(())
+            } else {
+                std.Result<(), std.sys.IoError>.Err(e)
+            }
+        },
+    }
+}
+
+pub fn rand_bytes_32() -> std.Result<Vec<u8>, std.os.Errno> needs { std.sys.Random } {
+    try { std.Result<Vec<u8>, std.os.Errno>.Ok(std.sys.Random.bytes(32)?) } catch {
+        e => std.Result<Vec<u8>, std.os.Errno>.Err(e),
+    }
+}
+
+pub fn fs_write_all_catch(fd: std.os.Fd, b: [u8]) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write_all(fd, b)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn fs_sync_catch(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn fs_remove_catch(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn cave_tools_data_dir() -> str needs { std.sys.Env } {
+    let override = std.sys.Env.var("CAVE_TOOLS_DATA_DIR") ?? ""
+    let trimmed = std.text.trim(override)
+    if trimmed != "" { return trimmed }
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(std.path.join(home, ".cache"), "cave-tools")
+}
+
+pub fn jobs_dir_from_env() -> str needs { std.sys.Env } {
+    std.path.join(cave_tools_data_dir(), "jobs")
+}
+
+pub fn new_job_task_id_fs(jobs_dir: str, job_id: str, session_id: str) -> std.Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let k = load_or_create_job_task_key(jobs_dir)
+    if k.status != 0u8 { return .None }
+    .Some(job_task_id_with_key(k.key.view_of(), job_id, session_id))
+}
+
+// jobIDFromTaskID on filesystem key: returns (found, job_id, err_msg). err_msg non-empty means hard error.
+pub fn job_id_from_task_id_fs(jobs_dir: str, task_id: str, session_id: str) -> (bool, str, str) needs { std.sys.Fs } {
+    let n = task_id.len()
+    let dot_pos: u64 = n
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        if task_id.byte(i) == 0x2eu8 { dot_pos = i; break }
+    }
+    if dot_pos == 0u64 || dot_pos >= n || n - dot_pos - 1u64 != JOB_TASK_SIG_HEX_LEN {
+        return (false, "", "")
+    }
+    let sig_part: str = task_id[dot_pos + 1u64..].clone()
+    let sig_bytes_opt = hex_decode_bytes(sig_part)
+    if sig_bytes_opt.is_none() { return (false, "", "") }
+    let sig_bytes = sig_bytes_opt ?? Vec.new<u8>()
+    if sig_bytes.len() != 32u64 { return (false, "", "") }
+    let key_res = read_job_task_key(jobs_dir)
+    if key_res.status == 1u8 { return (false, "", "") }
+    if key_res.status != 0u8 { return (false, "", key_res.err_msg) }
+    let job_id: str = task_id[0..dot_pos].clone()
+    let expected_hex = job_task_sig_hex(key_res.key.view_of(), job_id, session_id)
+    let exp_bytes = hex_decode_bytes(expected_hex) ?? Vec.new<u8>()
+    let diff = 0u8
+    for j in 0..32u64 { diff = diff | (sig_bytes[j] ^ exp_bytes[j]) }
+    if diff != 0u8 { return (false, "", "") }
+    (true, job_id, "")
+}
+
+pub fn format_rfc3339_ns(ns: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+@overflow(wrap)
+pub fn unix_millis_to_ns(ms: i64) -> i64 {
+    ms * 1000000i64
+}
+
+// taskWire shared by handle and tasks/get.
+pub struct TaskWire {
+    pub task_id: str,
+    pub status: str,
+    pub created_at: str,
+    pub last_updated_at: str,
+    pub job_id: str = "",
+    pub has_ttl: bool,
+    pub ttl_ms: i64 = 0i64,
+    pub poll_interval_ms: i64 = 0i64,
+    pub result_json: str = "",
+    pub has_error: bool = false,
+    pub err_code: i64 = -32603i64,
+    pub err_message: str = "",
+}
+
+pub fn push_task_wire(mut out: std.bytes.Bytes, w: TaskWire) {
+    out.push_byte(0x7bu8)
+    push_task_wire_fields(mut out, w)
+    out.push_byte(0x7du8)
+}
+
+pub fn push_task_wire_fields(mut out: std.bytes.Bytes, w: TaskWire) {
+    out.push_str("\"taskId\":")
+    cave.types.push_go_json_str(mut out, w.task_id)
+    if w.job_id != "" {
+        out.push_str(",\"jobId\":")
+        cave.types.push_go_json_str(mut out, w.job_id)
+    }
+    out.push_str(",\"status\":")
+    cave.types.push_go_json_str(mut out, w.status)
+    out.push_str(",\"createdAt\":")
+    cave.types.push_go_json_str(mut out, w.created_at)
+    out.push_str(",\"lastUpdatedAt\":")
+    cave.types.push_go_json_str(mut out, w.last_updated_at)
+    out.push_str(",\"ttlMs\":")
+    if w.has_ttl { out.push_i64(w.ttl_ms) } else { out.push_str("null") }
+    if w.poll_interval_ms != 0i64 {
+        out.push_str(",\"pollIntervalMs\":")
+        out.push_i64(w.poll_interval_ms)
+    }
+    if w.result_json != "" {
+        out.push_str(",\"result\":")
+        match cave.types.compact_raw_json(w.result_json, false) {
+            .Some(c) => out.push_str(c),
+            .None => out.push_str("null"),
+        }
+    }
+    if w.has_error {
+        out.push_str(",\"error\":{\"code\":")
+        out.push_i64(w.err_code)
+        out.push_str(",\"message\":")
+        cave.types.push_go_json_str(mut out, w.err_message)
+        out.push_str("}")
+    }
+}
+
+pub fn push_server_info_meta(mut out: std.bytes.Bytes, server_name: str, version: str) {
+    out.push_str("{\"io.modelcontextprotocol/serverInfo\":{\"name\":")
+    cave.types.push_go_json_str(mut out, server_name)
+    out.push_str(",\"version\":")
+    cave.types.push_go_json_str(mut out, version)
+    out.push_str("}}")
+}
+
+// encode_task_result wraps a task wire as createTaskResult (resultType="task") or getTaskResult ("complete").
+pub fn encode_task_result(w: TaskWire, result_type: str, annotate_server_info: bool, server_name: str, version: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(0x7bu8)
+    if annotate_server_info {
+        out.push_str("\"_meta\":")
+        push_server_info_meta(mut out, server_name, version)
+        out.push_byte(0x2cu8)
+    }
+    out.push_str("\"resultType\":")
+    cave.types.push_go_json_str(mut out, result_type)
+    out.push_byte(0x2cu8)
+    push_task_wire_fields(mut out, w)
+    out.push_byte(0x7du8)
+    std.bytes.to_str(out.view_of()) ?? "{}"
+}
+
+pub fn encode_ack_result(annotate_server_info: bool, server_name: str, version: str) -> str {
+    if annotate_server_info {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"_meta\":")
+        push_server_info_meta(mut out, server_name, version)
+        out.push_str(",\"resultType\":\"complete\"}")
+        return std.bytes.to_str(out.view_of()) ?? "{}"
+    }
+    "{\"resultType\":\"complete\"}"
+}
+
+// job_record_task_wire maps a durable JobTaskInfo row to TaskWire (jobRecordTaskWire in job_tasks.go).
+// status_result_json is the pre-marshaled result JSON for exited jobs.
+pub fn job_record_task_wire_pure(task_id: str, job: JobTaskInfo, now_ns: i64, status_result_json: str) -> TaskWire {
+    let created_ms = job.started_ms
+    let updated_ms = if job.has_ended { job.ended_ms } else { created_ms }
+    let w = TaskWire {
+        task_id: task_id.clone(),
+        job_id: job.job_id.clone(),
+        status: TASK_WORKING,
+        created_at: format_rfc3339_ns(unix_millis_to_ns(created_ms)),
+        last_updated_at: format_rfc3339_ns(unix_millis_to_ns(updated_ms)),
+        has_ttl: false,
+        ttl_ms: 0i64,
+        poll_interval_ms: 0i64,
+        result_json: "",
+        has_error: false,
+        err_code: -32603i64,
+        err_message: "",
+    }
+    if job.state == "running" {
+        w.status = TASK_WORKING
+        w.poll_interval_ms = TASK_POLL_FAST
+        if now_ns - unix_millis_to_ns(created_ms) > 60000000000i64 {
+            w.poll_interval_ms = TASK_POLL_SLOW
+        }
+    } else if job.state == "exited" {
+        w.status = TASK_COMPLETED
+        w.result_json = status_result_json.clone()
+    } else if job.state == "killed" {
+        w.status = TASK_CANCELLED
+    } else if job.state == "lost" {
+        w.status = TASK_FAILED
+        w.has_error = true
+        w.err_code = -32603i64
+        w.err_message = "Background job lost: ${job.job_id}"
+    } else {
+        w.status = TASK_FAILED
+        w.has_error = true
+        w.err_code = -32603i64
+        w.err_message = "Unknown job state: ${job.state}"
+    }
+    if w.status != TASK_WORKING {
+        let ttl = (updated_ms - created_ms) + TASK_RETENTION_MS
+        if ttl < 0i64 { ttl = 0i64 }
+        w.has_ttl = true
+        w.ttl_ms = ttl
+    }
+    w
+}
+
+// Status renderer result encoded like Go json.Marshal(toolCallResult(result)): custom
+// MarshalJSON then HTML-escaping compaction.
+pub fn encode_stored_tool_result(result: cave.types.ToolResult) -> str {
+    let raw = cave.types.encode_tool_result_opts(result, false)
+    cave.types.compact_raw_json(raw, true) ?? raw
+}
+
+// In-memory task record (tasks.go taskRecord, all fields Discard).
+pub struct MemTaskRecord {
+    pub id: str,
+    pub session_id: str,
+    pub status: str,
+    pub created_ns: i64,
+    pub updated_ns: i64,
+    pub result_json: str,
+    pub has_error: bool,
+    pub err_code: i64,
+    pub err_message: str,
+    pub cancel_key: str,
+}
+
+pub fn mem_task_snapshot(r: MemTaskRecord, now_ns: i64) -> TaskWire {
+    let w = TaskWire {
+        task_id: r.id.clone(),
+        job_id: "",
+        status: r.status.clone(),
+        created_at: format_rfc3339_ns(r.created_ns),
+        last_updated_at: format_rfc3339_ns(r.updated_ns),
+        has_ttl: false,
+        ttl_ms: 0i64,
+        poll_interval_ms: 0i64,
+        result_json: r.result_json.clone(),
+        has_error: r.has_error,
+        err_code: r.err_code,
+        err_message: r.err_message.clone(),
+    }
+    if r.status == TASK_WORKING {
+        w.poll_interval_ms = TASK_POLL_FAST
+        if now_ns - r.created_ns > 60000000000i64 {
+            w.poll_interval_ms = TASK_POLL_SLOW
+        }
+    } else {
+        w.has_ttl = true
+        w.ttl_ms = ((r.updated_ns - r.created_ns) / 1000000i64) + TASK_RETENTION_MS
+    }
+    w
+}

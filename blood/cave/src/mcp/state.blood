@@ -1,0 +1,586 @@
+namespace cave.mcp
+
+// Shared server state, CallContext for tool handlers, options, and core map helpers.
+
+pub const SERVER_NAME_DEFAULT: str = "cave-tools"
+pub const BOOT_LINE_DEFAULT: str = "Cave Tools MCP server running on stdio"
+pub const DEFAULT_MAX_LINE: i64 = 16777216i64
+
+pub struct ServerOptions {
+    pub instructions: str = "",
+    pub capabilities_json: str = "",
+    pub server_name: str = SERVER_NAME_DEFAULT,
+    pub tasks_enabled: bool = true,
+    pub task_after_ms: i64 = 10000i64,
+    pub task_eligible_cave_bash: bool = true,
+    pub max_line_length: i64 = DEFAULT_MAX_LINE,
+    pub fixed_wall_ns: i64 = 0i64,
+    pub has_fixed_wall: bool = false,
+    pub deterministic_ids: bool = false,
+}
+
+fn parse_nonnegative_ms(raw: str) -> i64 {
+    if raw == "" { return -1i64 }
+    let i = 0u64
+    if raw.byte(0) == 0x2bu8 { i = 1u64 } else if raw.byte(0) == 0x2du8 { return -1i64 }
+    if i >= raw.len() { return -1i64 }
+    let v: i64 = 0i64
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c < 0x30u8 || c > 0x39u8 { return -1i64 }
+        let digit = (c - 0x30u8).to_i64()
+        if v > (9223372036854775807i64 - digit) / 10i64 { return -1i64 }
+        v = v * 10i64 + digit
+        i = i + 1u64
+    }
+    v
+}
+
+pub fn default_options() -> ServerOptions needs { std.sys.Env } {
+    let tasks_env = std.sys.Env.var("CAVE_TOOLS_TASKS") ?? ""
+    let enabled = tasks_env != "0"
+    let raw_after = std.sys.Env.var("CAVE_TOOLS_TASK_AFTER_MS") ?? ""
+    let ms = parse_nonnegative_ms(raw_after)
+    ServerOptions {
+        task_after_ms: if ms >= 0i64 { ms } else { 10000i64 },
+        tasks_enabled: enabled,
+    }
+}
+
+// WireOut messages consumed by the single stdout writer worker.
+pub const WO_LINE: u8 = 0u8
+pub const WO_BATCH_START: u8 = 1u8
+pub const WO_BATCH_PART: u8 = 2u8
+
+pub struct WireOut {
+    pub kind: u8,
+    pub batch_id: u64,
+    pub slot: u64,
+    pub text: str,
+}
+
+// CallContext is passed to every tool handler (read-borrowed). Linear Shared/Sink fields
+// are released by the server after the handler returns.
+pub struct CallContext {
+    pub tool_name: str,
+    pub session_id: str,
+    pub meta: std.json.Value,
+    pub has_args: bool,
+    pub protocol_version: str,
+    pub request_id_json: str,
+    pub has_progress_token: bool,
+    pub progress_token_json: str,
+    pub flag: std.sync.Shared<std.sync.WaitFlag>,
+    pub out: std.sync.Sink<WireOut>,
+}
+
+fn close_flag_handle(move f: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release(move f)
+}
+
+fn close_wire_sink(move s: std.sync.Sink<WireOut>) {
+    std.sync.Sink.release(move s)
+}
+
+fn close_call_ctx(move c: CallContext) {
+    close_flag_handle(move c.flag)
+    close_wire_sink(move c.out)
+}
+
+pub fn CallContext.is_cancelled(ctx: CallContext) -> bool {
+    std.sync.Shared.with(ctx.flag) { f => f.is_set() }
+}
+
+// sleep_ms waits up to ms milliseconds and returns true if cancelled (early or already set).
+pub fn CallContext.sleep_ms(ctx: CallContext, ms: i64) -> bool {
+    if ms <= 0i64 { return ctx.is_cancelled() }
+    let max_ms = 9223372036854775807i64 / 1000000i64
+    let capped = if ms > max_ms { max_ms } else { ms }
+    ctx.sleep_ns((capped * 1000000i64).to_u64())
+}
+
+// sleep_ns waits up to ns nanoseconds for cancellation; returns true if cancelled.
+pub fn CallContext.sleep_ns(ctx: CallContext, ns: u64) -> bool {
+    if ns == 0u64 { return ctx.is_cancelled() }
+    std.sync.Shared.with(ctx.flag) { f => f.wait_timeout(ns) }
+}
+
+fn send_out_item(snk: std.sync.Sink<WireOut>, move item: WireOut) {
+    let _ = std.sync.Sink.try_send(snk, move item)
+}
+
+pub fn CallContext.report_progress(ctx: CallContext, progress: f64, total: f64, message: str) {
+    if !ctx.has_progress_token { return }
+    if ctx.is_cancelled() { return }
+    if progress != progress || progress - progress != 0.0 || total != total || total - total != 0.0 { return }
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":")
+    out.push_str(ctx.progress_token_json)
+    if message != "" {
+        out.push_str(",\"message\":")
+        cave.types.push_go_json_str(mut out, message)
+    }
+    out.push_str(",\"progress\":")
+    out.push_str(cave.types.format_go_float(progress))
+    if total != 0.0 {
+        out.push_str(",\"total\":")
+        out.push_str(cave.types.format_go_float(total))
+    }
+    out.push_str("}}")
+    let text = std.bytes.to_str(out.view_of()) ?? ""
+    send_out_item(ctx.out, WireOut { kind: WO_LINE, batch_id: 0u64, slot: 0u64, text })
+}
+
+pub fn CallContext.notify(ctx: CallContext, method: str, params_json: str) -> bool {
+    if ctx.is_cancelled() { return false }
+    let out = std.bytes.Bytes.with_capacity(params_json.len() + method.len() + 48u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    cave.types.push_go_json_str(mut out, method)
+    if params_json != "" {
+        let compacted = cave.types.compact_raw_json(params_json, false)
+        match compacted {
+            .Some(c) => {
+                out.push_str(",\"params\":")
+                out.push_str(c)
+            },
+            .None => return false,
+        }
+    }
+    out.push_byte(0x7du8)
+    let text = std.bytes.to_str(out.view_of()) ?? ""
+    send_out_item(ctx.out, WireOut { kind: WO_LINE, batch_id: 0u64, slot: 0u64, text })
+    true
+}
+
+// In-progress task promotion coordination record.
+pub struct Promotion {
+    pub call_uid: u64,
+    pub req_id_key: str,
+    pub req_flag_key: str,
+    pub task_flag_key: str,
+    pub done_flag_key: str,
+    pub session_id: str,
+    pub id_kind: u8,
+    pub id_num: i64,
+    pub id_str: str,
+    pub uses_new: bool,
+    pub is_modern_meta: bool,
+    pub batch_id: u64,
+    pub batch_slot: u64,
+    pub is_batch_part: bool,
+    pub status: u8,
+    pub task_id: str,
+    pub has_outcome: bool,
+    pub outcome_is_err: bool,
+    pub outcome_code: i64,
+    pub outcome_message: str,
+    pub outcome_data_json: str,
+    pub out_result: cave.types.ToolResult,
+}
+
+pub struct ServerCore {
+    pub has_init_params: bool,
+    pub init_protocol_version: str,
+    pub negotiated_protocol: str,
+    pub transport_protocol: str,
+    pub log_level: str,
+    pub closing: bool,
+    pub fatal_err: str,
+    pub exit_code: u8,
+    pub version: str,
+    pub server_name: str,
+    pub instructions: str,
+    pub capabilities_json: str,
+    pub jobs_dir: str,
+    pub tasks_enabled: bool,
+    pub task_after_ms: i64,
+    pub task_eligible_cave_bash: bool,
+    pub fixed_wall_ns: i64,
+    pub has_fixed_wall: bool,
+    pub deterministic_ids: bool,
+    pub det_counter: u64,
+    pub next_batch_id: u64,
+    pub tools_list_array_json: str,
+    pub tool_names: Map<str, bool>,
+    pub flag_keys: Vec<str>,
+    pub flag_handles: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+    pub flag_counts: Vec<u64>,
+    pub flag_idx: Map<str, u64>,
+    pub inflight_id_to_flag: Map<str, str>,
+    pub batch_unresolved_ids: Map<str, bool>,
+    pub mem_tasks: Map<str, MemTaskRecord>,
+    pub promotions: Map<u64, Promotion>,
+}
+
+pub fn new_server_core(opts: ServerOptions, version: str, jobs_dir: str, tools_json: str, move names: Map<str, bool>) -> ServerCore {
+    ServerCore {
+        has_init_params: false,
+        init_protocol_version: "",
+        negotiated_protocol: "",
+        transport_protocol: "",
+        log_level: "",
+        closing: false,
+        fatal_err: "",
+        exit_code: 0u8,
+        version: version.clone(),
+        server_name: opts.server_name.clone(),
+        instructions: opts.instructions.clone(),
+        capabilities_json: opts.capabilities_json.clone(),
+        jobs_dir: jobs_dir.clone(),
+        tasks_enabled: opts.tasks_enabled,
+        task_after_ms: opts.task_after_ms,
+        task_eligible_cave_bash: opts.task_eligible_cave_bash,
+        fixed_wall_ns: opts.fixed_wall_ns,
+        has_fixed_wall: opts.has_fixed_wall,
+        deterministic_ids: opts.deterministic_ids,
+        det_counter: 0u64,
+        next_batch_id: 1u64,
+        tools_list_array_json: tools_json.clone(),
+        tool_names: names,
+        flag_keys: Vec.new<str>(),
+        flag_handles: Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>(),
+        flag_counts: Vec.new<u64>(),
+        flag_idx: Map.new<str, u64>(),
+        inflight_id_to_flag: Map.new<str, str>(),
+        batch_unresolved_ids: Map.new<str, bool>(),
+        mem_tasks: Map.new<str, MemTaskRecord>(),
+        promotions: Map.new<u64, Promotion>(),
+    }
+}
+
+pub fn core_now_ns(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>) -> i64 needs { std.sys.Clock } {
+    // Read fixed flag quickly from core fields.
+    let (fixed, fns) = Shared.with_mutex(lock) { s => (s.has_fixed_wall, s.fixed_wall_ns) }
+    if fixed { return fns }
+    std.time.wall_ns()
+}
+
+fn drop_flag_vec_items(move v: Vec<std.sync.Shared<std.sync.WaitFlag>>) {
+    std.Vec.drain_with(move v, { move f => std.sync.Shared.release(move f) })
+}
+
+pub fn release_core_handle(move lock: std.sync.Shared<std.sync.Mutex<ServerCore>>) {
+    std.sync.Shared.release_mutex_with(move lock) { move c =>
+        drop_flag_vec_items(move c.flag_handles)
+    }
+}
+
+pub fn core_put_flag(mut s: ServerCore, key: str, count: u64) {
+    if s.flag_idx.contains(key) {
+        // Already registered: bump count instead of duplicating.
+        let idx = s.flag_idx.get(key) ?? 0u64
+        s.flag_counts[idx] = s.flag_counts[idx] + count
+        return
+    }
+    let f = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let idx = s.flag_keys.len()
+    s.flag_keys.push(key.clone())
+    s.flag_handles.push_linear(move f)
+    s.flag_counts.push(count)
+    s.flag_idx.insert(key.clone(), idx)
+}
+
+pub fn core_add_flag(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, key: str, count: u64) {
+    Shared.with_mutex(lock) { mut s => core_put_flag(mut s, key, count) }
+}
+
+pub fn core_get_flag_share(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, key: str) -> std.Option<std.sync.Shared<std.sync.WaitFlag>> {
+    Shared.with_mutex(lock) { mut s =>
+        match s.flag_idx.lookup(key) {
+            .Some(i) => std.Option.Some(std.sync.Shared.share(s.flag_handles[i])),
+            .None => std.Option.None,
+        }
+    }
+}
+
+pub fn core_release_flag(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, key: str) {
+    let removed: std.Option<std.sync.Shared<std.sync.WaitFlag>> = Shared.with_mutex(lock) { mut s =>
+        match s.flag_idx.lookup(key) {
+            .Some(i) => {
+                if s.flag_counts[i] > 1u64 {
+                    s.flag_counts[i] = s.flag_counts[i] - 1u64
+                    std.Option.None
+                } else {
+                    s.flag_idx.remove(key)
+                    let f_opt: std.Option<std.sync.Shared<std.sync.WaitFlag>> = try {
+                        std.Option.Some(s.flag_handles.swap_remove(i)?)
+                    } catch {
+                        std.NotFound { .. } => std.Option.None,
+                    }
+                    let _ = s.flag_counts.swap_remove(i) ?? 0u64
+                    let _ = s.flag_keys.swap_remove(i) ?? ""
+                    match f_opt {
+                        .Some(f) => {
+                            if i < s.flag_keys.len() {
+                                s.flag_idx.insert(s.flag_keys[i].clone(), i)
+                            }
+                            std.Option.Some(f)
+                        },
+                        .None => std.Option.None,
+                    }
+                }
+            },
+            .None => std.Option.None,
+        }
+    }
+    match removed {
+        .Some(f) => close_flag_handle(move f),
+        .None => (),
+    }
+}
+
+pub fn core_signal_flag(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, key: str) {
+    Shared.with_mutex(lock) { mut s =>
+        if s.flag_idx.lookup(key) is .Some(i) {
+            std.sync.Shared.with(s.flag_handles[i]) { f => f.notify_all() }
+        }
+    }
+}
+
+pub fn core_flag_is_set(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, key: str) -> bool {
+    Shared.with_mutex(lock) { mut s =>
+        if s.flag_idx.lookup(key) is .Some(i) {
+            std.sync.Shared.with(s.flag_handles[i]) { f => f.is_set() }
+        } else {
+            false
+        }
+    }
+}
+
+// next_task_id_mint returns deterministic counter IDs when configured, else random 16-byte hex.
+fn mint_task_id_locked(mut s: ServerCore) -> str {
+    if s.deterministic_ids {
+        s.det_counter = s.det_counter + 1u64
+        let n = s.det_counter
+        return format_cave_hex_u64(n)
+    }
+    ""
+}
+
+fn format_cave_hex_u64(n: u64) -> str {
+    let hd = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36)
+    out.push_str("cave-")
+    loop (pos: u64 = 0u64) {
+        if pos >= 32u64 { break }
+        if pos < 16u64 {
+            out.push_byte(0x30u8)
+        } else {
+            let shift: u64 = (31u64 - pos) * 4u64
+            let nib: u64 = (n >> shift) & 15u64
+            out.push_byte(hd.byte(nib))
+        }
+        continue(pos + 1u64)
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn random_task_id() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) ?? Vec.new<u8>()
+    if b.len() != 16u64 {
+        return format_cave_hex_u64(1u64)
+    }
+    "cave-${hex_encode_lower(b.view_of())}"
+}
+
+// prune_mem_tasks_locked drops finished tasks past retention (tasks.go pruneLocked).
+pub fn prune_mem_tasks_locked(mut s: ServerCore, now_ns: i64) {
+    let keys = s.mem_tasks.keys_view()
+    let to_del = Vec.new<str>()
+    for k in keys {
+        if s.mem_tasks.get_view(k) is .Some(rec) {
+            if rec.status != TASK_WORKING && now_ns - rec.updated_ns > 3600000000000i64 {
+                to_del.push(k.clone())
+            }
+        }
+    }
+    for i in 0..to_del.len() {
+        let k = to_del[i].clone()
+        s.mem_tasks.remove(k)
+    }
+}
+
+pub fn create_mem_task(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, session_id: str, cancel_key: str, now_ns: i64, minted_id: str) -> (str, TaskWire) {
+    Shared.with_mutex(lock) { mut s =>
+        prune_mem_tasks_locked(mut s, now_ns)
+        let id = if minted_id != "" { minted_id } else { mint_task_id_locked(mut s) }
+        let rec = MemTaskRecord {
+            id: id.clone(),
+            session_id: session_id.clone(),
+            status: TASK_WORKING,
+            created_ns: now_ns,
+            updated_ns: now_ns,
+            result_json: "",
+            has_error: false,
+            err_code: -32603i64,
+            err_message: "",
+            cancel_key: cancel_key.clone(),
+        }
+        let wire = mem_task_snapshot(rec, now_ns)
+        s.mem_tasks.insert(id.clone(), rec)
+        (id, wire)
+    }
+}
+
+// finish_mem_task records outcome unless record already left working state.
+pub fn finish_mem_task(
+    lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
+    task_id: str,
+    now_ns: i64,
+    is_err: bool,
+    err_code: i64,
+    err_msg: str,
+    result: cave.types.ToolResult,
+) {
+    let nonfinite = if is_err { "" } else { cave.types.nonfinite_go_json_error(result.meta) }
+    let failed = is_err || nonfinite != ""
+    let fail_code = if is_err { err_code } else { -32603i64 }
+    let fail_msg = if is_err { err_msg.clone() } else if nonfinite != "" { "json: error calling MarshalJSON for type *server.mcpToolCallResult: $nonfinite" } else { "" }
+    let encoded_ok: str = if failed { "" } else { encode_stored_tool_result(result) }
+    Shared.with_mutex(lock) { mut s =>
+        if s.mem_tasks.get_view(task_id) is .Some(rec) {
+            let still_working = rec.status == TASK_WORKING
+            if still_working {
+                let updated: MemTaskRecord = if failed {
+                    MemTaskRecord {
+                        id: rec.id.clone(), session_id: rec.session_id.clone(), status: TASK_FAILED,
+                        created_ns: rec.created_ns, updated_ns: now_ns, result_json: "",
+                        has_error: true, err_code: fail_code, err_message: fail_msg.clone(), cancel_key: rec.cancel_key.clone(),
+                    }
+                } else {
+                    MemTaskRecord {
+                        id: rec.id.clone(), session_id: rec.session_id.clone(), status: TASK_COMPLETED,
+                        created_ns: rec.created_ns, updated_ns: now_ns, result_json: encoded_ok,
+                        has_error: false, err_code: -32603i64, err_message: "", cancel_key: rec.cancel_key.clone(),
+                    }
+                }
+                s.mem_tasks.insert(task_id.clone(), updated)
+            }
+        }
+    }
+}
+
+// snapshot_mem_task_for returns Some(TaskWire) if found and owned by sessionID.
+pub fn snapshot_mem_task_for(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, id: str, session_id: str, now_ns: i64) -> std.Option<TaskWire> {
+    Shared.with_mutex(lock) { mut s =>
+        prune_mem_tasks_locked(mut s, now_ns)
+        match s.mem_tasks.get_view(id) {
+            .Some(rec) => {
+                if rec.session_id != session_id {
+                    std.Option.None
+                } else {
+                    std.Option.Some(mem_task_snapshot(rec, now_ns))
+                }
+            },
+            .None => std.Option.None,
+        }
+    }
+}
+
+// cancel_mem_task marks working task cancelled and signals its cancel flag outside map borrow.
+// Returns (found_for_session, cancel_flag_key_to_signal).
+pub fn cancel_mem_task(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, id: str, session_id: str, now_ns: i64) -> (bool, str) {
+    let ckey = Shared.with_mutex(lock) { mut s =>
+        match s.mem_tasks.get_view(id) {
+            .Some(rec) => {
+                if rec.session_id != session_id {
+                    std.Option.None
+                } else {
+                    let ck = rec.cancel_key.clone()
+                    let still_working = rec.status == TASK_WORKING
+                    if still_working {
+                        let updated = MemTaskRecord {
+                            id: rec.id.clone(), session_id: rec.session_id.clone(), status: TASK_CANCELLED,
+                            created_ns: rec.created_ns, updated_ns: now_ns, result_json: rec.result_json.clone(),
+                            has_error: rec.has_error, err_code: rec.err_code, err_message: rec.err_message.clone(),
+                            cancel_key: ck.clone(),
+                        }
+                        s.mem_tasks.insert(id.clone(), updated)
+                    }
+                    std.Option.Some(ck)
+                }
+            },
+            .None => std.Option.None,
+        }
+    }
+    match ckey {
+        .Some(k) => {
+            core_signal_flag(lock, k)
+            (true, k)
+        },
+        .None => (false, ""),
+    }
+}
+
+
+fn fallback_shared_flag() -> std.sync.Shared<std.sync.WaitFlag> {
+    std.sync.Shared.new(std.sync.WaitFlag.new())
+}
+
+fn take_flag_at_locked(mut s: ServerCore, i: u64) -> std.sync.Shared<std.sync.WaitFlag> {
+    s.flag_idx.remove(s.flag_keys[i])
+    let f = s.flag_handles.swap_remove(i) ?? fallback_shared_flag()
+    let _ = s.flag_counts.swap_remove(i) ?? 0u64
+    let _ = s.flag_keys.swap_remove(i) ?? ""
+    if i < s.flag_keys.len() {
+        s.flag_idx.insert(s.flag_keys[i].clone(), i)
+    }
+    f
+}
+
+// create_mem_task_locked inserts a new working MemTaskRecord under an existing lock.
+pub fn create_mem_task_locked(mut s: ServerCore, session_id: str, cancel_key: str, now_ns: i64, minted_id: str) -> (str, TaskWire) {
+    prune_mem_tasks_locked(mut s, now_ns)
+    let id = if minted_id != "" { minted_id } else { mint_task_id_locked(mut s) }
+    let rec = MemTaskRecord {
+        id: id.clone(),
+        session_id: session_id.clone(),
+        status: TASK_WORKING,
+        created_ns: now_ns,
+        updated_ns: now_ns,
+        result_json: "",
+        has_error: false,
+        err_code: -32603i64,
+        err_message: "",
+        cancel_key: cancel_key.clone(),
+    }
+    let wire = mem_task_snapshot(rec, now_ns)
+    s.mem_tasks.insert(id.clone(), rec)
+    (id, wire)
+}
+
+pub fn finish_mem_task_locked(mut s: ServerCore, task_id: str, now_ns: i64, is_err: bool, err_code: i64, err_msg: str, result: cave.types.ToolResult) {
+    if s.mem_tasks.get_view(task_id) is .Some(rec) {
+        if rec.status == TASK_WORKING {
+            let nonfinite = if is_err { "" } else { cave.types.nonfinite_go_json_error(result.meta) }
+            let failed = is_err || nonfinite != ""
+            let updated = if failed {
+                let fail_code = if is_err { err_code } else { -32603i64 }
+                let fail_msg = if is_err { err_msg.clone() } else if nonfinite != "" { "json: error calling MarshalJSON for type *server.mcpToolCallResult: $nonfinite" } else { "" }
+                MemTaskRecord {
+                    id: rec.id.clone(), session_id: rec.session_id.clone(), status: TASK_FAILED,
+                    created_ns: rec.created_ns, updated_ns: now_ns, result_json: "",
+                    has_error: true, err_code: fail_code, err_message: fail_msg, cancel_key: rec.cancel_key.clone(),
+                }
+            } else {
+                MemTaskRecord {
+                    id: rec.id.clone(), session_id: rec.session_id.clone(), status: TASK_COMPLETED,
+                    created_ns: rec.created_ns, updated_ns: now_ns, result_json: encode_stored_tool_result(result),
+                    has_error: false, err_code: -32603i64, err_message: "", cancel_key: rec.cancel_key.clone(),
+                }
+            }
+            s.mem_tasks.insert(task_id.clone(), updated)
+        }
+    }
+}
+
+// remove_inflight_locked removes id_key from inflight map and takes its flag ref (owned Shared).
+pub fn remove_inflight_locked(mut s: ServerCore, id_key: str) -> std.Option<std.sync.Shared<std.sync.WaitFlag>> {
+    match s.inflight_id_to_flag.remove(id_key) {
+        .Some(fk) => match s.flag_idx.lookup(fk) {
+            .Some(i) => std.Option.Some(take_flag_at_locked(mut s, i)),
+            .None => std.Option.None,
+        },
+        .None => std.Option.None,
+    }
+}

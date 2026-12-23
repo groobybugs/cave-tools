@@ -30,3 +30,12 @@ test "go float formatting basics" {
     assert format_go_float(1e-6) == "0.000001"
     assert format_go_float(1e-7) == "1e-7"
 }
+
+test "nonfinite json value errors match go marshal order" {
+    let v = std.json.Value.parse("{\"b\":-1e400,\"a\":1e400}") ?? std.json.Value.Null
+    assert nonfinite_go_json_error(v) == "json: unsupported value: +Inf"
+    let a = std.json.Value.parse("[1,-1e400]") ?? std.json.Value.Null
+    assert nonfinite_go_json_error(a) == "json: unsupported value: -Inf"
+    let ok = std.json.Value.parse("{\"x\":1.5e308,\"y\":null}") ?? std.json.Value.Null
+    assert nonfinite_go_json_error(ok) == ""
+}
