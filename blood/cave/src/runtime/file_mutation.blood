@@ -1,0 +1,444 @@
+namespace cave.runtime
+
+// Port of go/internal/runtime/file_mutation.go.
+// Per-process file mutation queue and BOM-preserving writers.
+//
+// The lock table, held-lock scopes and queue counters live in the shareable
+// FileMutation service layer so parallel tasks share one table. Held-lock
+// ownership is keyed by the running task's job id.
+
+priv struct FmGate {
+    holder: u64 = 0,
+    queue: Vec<u64> = Vec.new<u64>(),
+}
+
+priv struct FmHeld {
+    keys: Vec<str> = Vec.new<str>(),
+}
+
+priv struct FmState {
+    gates: Map<str, FmGate> = Map.new<str, FmGate>(),
+    held: Map<u64, FmHeld> = Map.new<u64, FmHeld>(),
+    next_id: u64 = 1,
+}
+
+pub shareable service FileMutation {
+    fn try_acquire(key: str) -> i64
+    fn poll_acquired(key: str, id: u64) -> bool
+    fn release(key: str, id: u64)
+    fn queue_size() -> i64
+    fn held_keys(owner: u64) -> Option<Vec<str>>
+    fn begin_hold(owner: u64, keys: [str])
+    fn end_hold(owner: u64)
+}
+
+pub layer FileMutation.Live(): FileMutation {
+    let cell: std.sync.Shared<std.sync.Mutex<FmState>> = std.sync.Shared.new_mutex<FmState>(FmState {})
+    fn try_acquire(key: str) -> i64 {
+        std.sync.Shared.with_mutex<FmState, i64>(cell, |mut t: FmState| {
+            let id = t.next_id
+            t.next_id += 1
+            match t.gates.remove(key.clone()) {
+                .Some(g) => {
+                    g.queue.push(id)
+                    t.gates.insert(key.clone(), g)
+                    -id.to_i64()
+                },
+                .None => {
+                    t.gates.insert(key.clone(), FmGate { holder: id, queue: Vec.new<u64>() })
+                    id.to_i64()
+                },
+            }
+        })
+    }
+    fn poll_acquired(key: str, id: u64) -> bool {
+        std.sync.Shared.with_mutex<FmState, bool>(cell, |mut t: FmState| {
+            match t.gates.remove(key.clone()) {
+                .Some(g) => {
+                    let ok = g.holder == id
+                    t.gates.insert(key.clone(), g)
+                    ok
+                },
+                .None => false,
+            }
+        })
+    }
+    fn release(key: str, id: u64) {
+        std.sync.Shared.with_mutex<FmState, ()>(cell, |mut t: FmState| {
+            match t.gates.remove(key.clone()) {
+                .Some(g) => {
+                    if g.holder == id {
+                        if g.queue.len() > 0 {
+                            let next = g.queue[0]
+                            let _removed = std.Vec.remove(mut g.queue, 0) ?? 0u64
+                            g.holder = next
+                            t.gates.insert(key.clone(), g)
+                        }
+                    } else {
+                        t.gates.insert(key.clone(), g)
+                    }
+                },
+                .None => (),
+            }
+        })
+    }
+    fn queue_size() -> i64 {
+        std.sync.Shared.with_mutex<FmState, i64>(cell, |mut t: FmState| { t.gates.len().to_i64() })
+    }
+    fn held_keys(owner: u64) -> Option<Vec<str>> {
+        std.sync.Shared.with_mutex<FmState, Option<Vec<str>>>(cell, |mut t: FmState| {
+            match t.held.get_view(owner) {
+                .Some(h) => .Some(h.keys.clone()),
+                .None => .None,
+            }
+        })
+    }
+    fn begin_hold(owner: u64, keys: [str]) {
+        if keys.len() == 0 {
+            return
+        }
+        let v = Vec.new<str>()
+        for k in keys {
+            v.push(k.clone())
+        }
+        std.sync.Shared.with_mutex<FmState, ()>(cell, |mut t: FmState| {
+            t.held.insert(owner, FmHeld { keys: v })
+        })
+    }
+    fn end_hold(owner: u64) {
+        std.sync.Shared.with_mutex<FmState, ()>(cell, |mut t: FmState| {
+            let _ = t.held.remove(owner)
+        })
+    }
+}
+
+priv fn fm_acquire_blocking(key: str) -> u64 needs { FileMutation, std.sys.Clock } {
+    let raw = FileMutation.try_acquire(key)
+    if raw > 0 {
+        return raw.to_u64()
+    }
+    let id = (-raw).to_u64()
+    let delay_ns: u64 = 50_000u64
+    loop {
+        if FileMutation.poll_acquired(key, id) {
+            return id
+        }
+        std.time.sleep(std.time.nanos(delay_ns))
+        if delay_ns < 1_000_000u64 {
+            delay_ns *= 2u64
+        }
+        if delay_ns > 1_000_000u64 {
+            delay_ns = 1_000_000u64
+        }
+    }
+}
+
+priv fn fm_release_handle(key: str, id: u64) needs { FileMutation } {
+    FileMutation.release(key, id)
+}
+
+priv fn fm_release_locks(keys: [str], ids: [u64]) needs { FileMutation } {
+    for i in 0..keys.len() {
+        let idx = keys.len() - 1u64 - i
+        fm_release_handle(keys[idx], ids[idx])
+    }
+}
+
+priv fn fm_end_hold(owner: u64) needs { FileMutation } {
+    FileMutation.end_hold(owner)
+}
+
+priv fn fm_join_keys(items: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(64)
+    for i in 0..items.len() {
+        if i > 0 {
+            b.push_str(", ")
+        }
+        b.push_str(items[i])
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fm_reentry_error(requested: str, held: [str]) -> RuntimeError {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("Cannot acquire file lock for ")
+    b.push_str(requested)
+    b.push_str(" while holding ")
+    b.push_str(fm_join_keys(held))
+    b.push_str(". Acquire every path up front with withFileLocks([...]) before performing mutations.")
+    RuntimeError { message: std.text.from_utf8_lossy(b.view_of()) }
+}
+
+struct FmBomSplit {
+    bom: bool,
+    text: str,
+}
+
+priv fn fm_split_bom(text: str) -> FmBomSplit {
+    let b: [u8] = text
+    let n = b.len()
+    let at: u64 = 0
+    while at + 3u64 <= n && b[at] == 0xefu8 && b[at + 1u64] == 0xbbu8 && b[at + 2u64] == 0xbfu8 {
+        at += 3u64
+    }
+    FmBomSplit { bom: at != 0u64, text: text[at..n].clone() }
+}
+
+pub fn join_bom(text: str, bom: bool) -> str {
+    let split = fm_split_bom(text)
+    if !bom {
+        return split.text
+    }
+    let out = std.bytes.Bytes.with_capacity(split.text.len() + 3u64)
+    out.push_byte(0xefu8)
+    out.push_byte(0xbbu8)
+    out.push_byte(0xbfu8)
+    out.push_str(split.text)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn fm_has_utf8_bom(content: [u8]) -> bool {
+    content.len() >= 3u64 && content[0] == 0xefu8 && content[1] == 0xbbu8 && content[2] == 0xbfu8
+}
+
+pub fn same_bytes(left: [u8], right: [u8]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+    }
+    true
+}
+
+// DecodeUtf8PreserveBom decodes UTF-8 like a fatal TextDecoder and reports
+// whether the bytes started with a BOM.
+pub fn decode_utf8_preserve_bom(content: [u8]) -> (str, bool) fails { RuntimeError } {
+    let bom = fm_has_utf8_bom(content)
+    let text = try {
+        if bom {
+            std.text.from_utf8_slice(content[3..])?
+        } else {
+            std.text.from_utf8_slice(content)?
+        }
+    } catch {
+        std.Malformed { .. } => fail RuntimeError { message: "The encoded data was not valid for encoding utf-8" },
+    }
+    (text, bom)
+}
+
+// WithFileLocks acquires every canonical path once, sorted so opposite input
+// orders share the same acquisition order. Nested calls may only re-enter for
+// paths already held up front.
+pub fn with_file_locks<T, E>(ctx: CallContext, paths: [str], operation: |CallContext| -> T from { operation } fails E) -> T needs { FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { RuntimeError, E } {
+    let keys = Vec.new<str>()
+    let seen = Map.new<str, bool>()
+    for i in 0..paths.len() {
+        let target = resolve_mutation_target(ctx, paths[i])?
+        if !seen.contains(target.canonical) {
+            seen.insert(target.canonical.clone(), true)
+            keys.push(target.canonical)
+        }
+    }
+    keys.sort()
+    let owner = std.tasks.job_id()
+    match FileMutation.held_keys(owner) {
+        .Some(held) => {
+            let missing = Vec.new<str>()
+            for k in keys {
+                if !held.contains(k) {
+                    missing.push(k.clone())
+                }
+            }
+            if missing.len() > 0 {
+                let joined = fm_join_keys(missing.view_of())
+                fail fm_reentry_error(joined, held.view_of())
+            }
+            return operation(ctx)?
+        },
+        .None => (),
+    }
+    let ids = Vec.new<u64>()
+    for k in keys {
+        ids.push(fm_acquire_blocking(k))
+    }
+    let release_keys: [str] = keys.view_of()
+    let release_ids: [u64] = ids.view_of()
+    defer fm_release_locks(release_keys, release_ids)
+    FileMutation.begin_hold(owner, keys.view_of())
+    defer fm_end_hold(owner)
+    operation(ctx)?
+}
+
+// FileLockQueueSize reports the number of keys currently held or queued.
+pub fn file_lock_queue_size() -> i64 needs { FileMutation } {
+    FileMutation.queue_size()
+}
+
+priv fn fm_io_kind(err: std.sys.IoError) -> std.sys.IoKind {
+    match err {
+        std.sys.IoError { kind, path: _ } => kind,
+    }
+}
+
+priv fn fm_with_lock<T, E>(key: str, operation: || -> T from { operation } fails E) -> T needs { FileMutation, std.sys.Clock } fails { RuntimeError, E } {
+    let owner = std.tasks.job_id()
+    match FileMutation.held_keys(owner) {
+        .Some(held) => {
+            if !held.contains(key) {
+                fail fm_reentry_error(key, held.view_of())
+            }
+            return operation()?
+        },
+        .None => (),
+    }
+    let id = fm_acquire_blocking(key)
+    defer fm_release_handle(key, id)
+    operation()?
+}
+
+priv fn fm_write_file(path: str, data: str) -> () needs { std.sys.Fs } fails { RuntimeError } {
+    let bytes = std.bytes.of_str(data)
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666u32)?)
+    } catch {
+        e => .Err(e),
+    }
+    let fd = match opened {
+        .Ok(v) => v,
+        .Err(e) => fail RuntimeError { message: rt_path_io_error_text("open", path, e) },
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.write_all(fd, bytes.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.close(fd)?)
+    } catch {
+        e => .Err(e),
+    }
+    match write_res {
+        .Err(e) => fail RuntimeError { message: rt_path_io_error_text("write", path, e) },
+        .Ok(_) => (),
+    }
+    match close_res {
+        .Err(e) => fail RuntimeError { message: rt_path_io_error_text("close", path, e) },
+        .Ok(_) => (),
+    }
+}
+
+priv fn fm_read_loop(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let n = std.sys.Fs.read_some(fd, mut buf)?
+        if n == 0u64 {
+            break
+        }
+    }
+}
+
+priv fn fm_read_required(path: str) -> Vec<u8> needs { std.sys.Fs } fails { RuntimeError } {
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, .Read)?)
+    } catch {
+        e => .Err(e),
+    }
+    let fd = match open_res {
+        .Ok(v) => v,
+        .Err(e) => fail RuntimeError { message: rt_path_io_error_text("open", path, e) },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let read_res: Result<(), std.sys.IoError> = try {
+        fm_read_loop(fd, mut buf)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match read_res {
+        .Ok(_) => (),
+        .Err(e) => fail RuntimeError { message: rt_path_io_error_text("read", path, e) },
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn fm_read_optional(path: str) -> (bool, Vec<u8>) needs { std.sys.Fs } fails { RuntimeError } {
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, .Read)?)
+    } catch {
+        e => .Err(e),
+    }
+    let fd = match open_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if fm_io_kind(e) is std.sys.IoKind.NotFound {
+                return (false, Vec.new<u8>())
+            }
+            fail RuntimeError { message: rt_path_io_error_text("open", path, e) }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let read_res: Result<(), std.sys.IoError> = try {
+        fm_read_loop(fd, mut buf)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match read_res {
+        .Ok(_) => (),
+        .Err(e) => fail RuntimeError { message: rt_path_io_error_text("read", path, e) },
+    }
+    (true, std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn fm_write_bom_locked(canonical: str, content: str) -> bool needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
+    let (existed, current) = fm_read_optional(canonical)?
+    let next = fm_split_bom(content)
+    ensure_parent_directory(canonical)?
+    let keep_bom = (existed && fm_has_utf8_bom(current.view_of())) || next.bom
+    let payload = join_bom(next.text, keep_bom)
+    fm_write_file(canonical, payload)?
+    existed
+}
+
+priv fn fm_write_unchanged_locked(canonical: str, expected: [u8], content: str) -> () needs { std.sys.Fs } fails { RuntimeError } {
+    let current = fm_read_required(canonical)?
+    if !same_bytes(current.view_of(), expected) {
+        fail RuntimeError { message: "File changed after it was read. Re-run cave__read (or cave__invalidate) and retry the edit." }
+    }
+    fm_write_file(canonical, content)?
+}
+
+priv fn fm_locked_write_locked(canonical: str, content: str) -> () needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
+    ensure_parent_directory(canonical)?
+    fm_write_file(canonical, content)?
+}
+
+// WriteTextPreservingBom preserves a UTF-8 BOM already on disk or supplied in
+// content, returning the canonical target and whether the file existed.
+pub fn write_text_preserving_bom(ctx: CallContext, file_path: str, content: str) -> MutationTarget needs { FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { RuntimeError } {
+    let target = resolve_mutation_target(ctx, file_path)?
+    let canonical = target.canonical
+    let existed = fm_with_lock<bool, RuntimeError>(canonical, { => fm_write_bom_locked(canonical, content)? })?
+    MutationTarget { canonical, existed }
+}
+
+// WriteIfUnchanged writes content only when the current bytes equal expected.
+pub fn write_if_unchanged(ctx: CallContext, file_path: str, expected: [u8], content: str) -> MutationTarget needs { FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { RuntimeError } {
+    let target = resolve_mutation_target(ctx, file_path)?
+    let canonical = target.canonical
+    let _ = fm_with_lock<(), RuntimeError>(canonical, { => fm_write_unchanged_locked(canonical, expected, content)? })?
+    MutationTarget { canonical, existed: true }
+}
+
+// LockedWrite writes content after creating missing parent directories.
+pub fn locked_write(ctx: CallContext, file_path: str, content: str) -> MutationTarget needs { FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { RuntimeError } {
+    let target = resolve_mutation_target(ctx, file_path)?
+    let canonical = target.canonical
+    let existed = target.existed
+    let _ = fm_with_lock<(), RuntimeError>(canonical, { => fm_locked_write_locked(canonical, content)? })?
+    MutationTarget { canonical, existed }
+}

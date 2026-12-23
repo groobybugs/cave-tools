@@ -1,0 +1,310 @@
+namespace cave.runtime
+
+// JSON-lines probe dispatcher for go/parityblood/mutation. Not library API.
+// Input line: {"fn": "...", "args": {...}} -> {"ok":true,"result":...} or {"ok":false,"error":"..."}.
+
+priv fn mp_hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        return b.to_i32() - 48
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return b.to_i32() - 87
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return b.to_i32() - 55
+    }
+    -1
+}
+
+priv fn mp_from_hex(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i + 1u64 < b.len() {
+        let hi = mp_hex_val(b[i])
+        let lo = mp_hex_val(b[i + 1u64])
+        if hi >= 0 && lo >= 0 {
+            out.push(((hi << 4) | lo).to_u8())
+        }
+        i += 2u64
+    }
+    out
+}
+
+priv fn mp_arg_str(root: std.json.DocNode, key: str) -> str {
+    match root.get(key) {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn mp_arg_bool(root: std.json.DocNode, key: str, def: bool) -> bool {
+    match root.get(key) {
+        .Some(n) => n.as_bool() ?? def,
+        .None => def,
+    }
+}
+
+priv fn mp_arg_map(root: std.json.DocNode, key: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    match root.get(key) {
+        .Some(obj) => {
+            if obj.is_object() {
+                let it = obj.fields()
+                loop {
+                    let nxt = it.next(obj)
+                    match nxt {
+                        .None => break,
+                        .Some(f) => out.insert(f.key_str(), f.value.as_str() ?? ""),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn mp_arg_ctx(root: std.json.DocNode, key: str) -> CallContext {
+    let c = CallContext {}
+    match root.get(key) {
+        .Some(n) => {
+            if n.is_object() {
+                c.session_id = match n.get("session_id") { .Some(x) => x.as_str() ?? "", .None => "" }
+                c.cwd = match n.get("cwd") { .Some(x) => x.as_str() ?? "", .None => "" }
+                if n.get("env") is .Some(_) {
+                    c.env = mp_arg_map(n, "env")
+                }
+                c.client_id = match n.get("client_id") { .Some(x) => x.as_str() ?? "", .None => "" }
+                c.has_call = match n.get("has_call") { .Some(x) => x.as_bool() ?? true, .None => true }
+            }
+        },
+        .None => (),
+    }
+    c
+}
+
+priv fn mp_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn mp_json_i64(v: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_i64(v)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn mp_bool_text(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn mp_target_json(t: MutationTarget) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"canonical\":")
+    std.json.push_str(mut b, t.canonical)
+    b.push_str(",\"existed\":")
+    b.push_str(mp_bool_text(t.existed))
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn mp_snapshot_json(s: cave.compression.Snapshot) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"hash\":")
+    std.json.push_str(mut b, s.hash)
+    b.push_str(",\"content\":")
+    std.json.push_str(mut b, s.content)
+    b.push_str(",\"bytes\":")
+    b.push_i64(s.bytes)
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn mp_reentry_inner(ctx: CallContext, inner_path: str) -> () needs { FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { RuntimeError } {
+    let _ = locked_write(ctx, inner_path, "x")?
+}
+
+priv fn mp_with_value_inner(ctx: CallContext, file_path: str, content: str) -> str needs { FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { RuntimeError } {
+    let t = locked_write(ctx, file_path, content)?
+    t.canonical
+}
+
+priv fn mp_dispatch(fn_name: str, root: std.json.DocNode) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, FileMutation, ReadRegistry, cave.compression.Snapshots } fails { RuntimeError } {
+    if fn_name == "join_bom" {
+        return mp_json_str(join_bom(mp_arg_str(root, "text"), mp_arg_bool(root, "bom", false)))
+    }
+    if fn_name == "same_bytes" {
+        let left = mp_from_hex(mp_arg_str(root, "left_hex"))
+        let right = mp_from_hex(mp_arg_str(root, "right_hex"))
+        return mp_bool_text(same_bytes(left.view_of(), right.view_of()))
+    }
+    if fn_name == "decode_utf8_preserve_bom" {
+        let content = mp_from_hex(mp_arg_str(root, "content_hex"))
+        let (text, bom) = decode_utf8_preserve_bom(content.view_of())?
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"text\":")
+        std.json.push_str(mut b, text)
+        b.push_str(",\"bom\":")
+        b.push_str(mp_bool_text(bom))
+        b.push_byte(125u8)
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    if fn_name == "unified_diff" {
+        match cave.compression.unified_diff(mp_arg_str(root, "old_text"), mp_arg_str(root, "new_text")) {
+            .Some(s) => return mp_json_str(s),
+            .None => return "null",
+        }
+    }
+    if fn_name == "reset_snapshots" {
+        cave.compression.reset_snapshots()
+        return "true"
+    }
+    if fn_name == "remember_snapshot" {
+        cave.compression.remember_snapshot(
+            mp_arg_str(root, "session_id"),
+            mp_arg_str(root, "file_path"),
+            mp_arg_str(root, "hash"),
+            mp_arg_str(root, "content"),
+        )
+        return "true"
+    }
+    if fn_name == "get_snapshot" {
+        match cave.compression.get_snapshot(mp_arg_str(root, "session_id"), mp_arg_str(root, "file_path")) {
+            .Some(s) => return mp_snapshot_json(s),
+            .None => return "null",
+        }
+    }
+    if fn_name == "get_snapshot_stats" {
+        let (files, bytes) = cave.compression.get_snapshot_stats()
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"files\":")
+        b.push_i64(files)
+        b.push_str(",\"bytes\":")
+        b.push_i64(bytes)
+        b.push_byte(125u8)
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    if fn_name == "register_read_path_compat" {
+        let ctx = mp_arg_ctx(root, "ctx")
+        register_read_path_compat(ctx, mp_arg_str(root, "file_path"))
+        return "true"
+    }
+    if fn_name == "register_read_path_compat_at" {
+        register_read_path_compat_at(mp_arg_str(root, "registry"), mp_arg_str(root, "file_path"))
+        return "true"
+    }
+    if fn_name == "write_text_preserving_bom" {
+        let ctx = mp_arg_ctx(root, "ctx")
+        let t = write_text_preserving_bom(ctx, mp_arg_str(root, "file_path"), mp_arg_str(root, "content"))?
+        return mp_target_json(t)
+    }
+    if fn_name == "write_if_unchanged" {
+        let ctx = mp_arg_ctx(root, "ctx")
+        let expected = mp_from_hex(mp_arg_str(root, "expected_hex"))
+        let t = write_if_unchanged(ctx, mp_arg_str(root, "file_path"), expected.view_of(), mp_arg_str(root, "content"))?
+        return mp_target_json(t)
+    }
+    if fn_name == "locked_write" {
+        let ctx = mp_arg_ctx(root, "ctx")
+        let t = locked_write(ctx, mp_arg_str(root, "file_path"), mp_arg_str(root, "content"))?
+        return mp_target_json(t)
+    }
+    if fn_name == "file_lock_queue_size" {
+        return mp_json_i64(file_lock_queue_size())
+    }
+    if fn_name == "with_file_locks_value" {
+        let ctx = mp_arg_ctx(root, "ctx")
+        let file_path = mp_arg_str(root, "file_path")
+        let content = mp_arg_str(root, "content")
+        let value = with_file_locks<str, RuntimeError>(ctx, [file_path.clone()], { inner => mp_with_value_inner(inner, file_path, content)? })?
+        return mp_json_str(value)
+    }
+    if fn_name == "with_file_locks_reentry" {
+        let ctx = mp_arg_ctx(root, "ctx")
+        let outer = mp_arg_str(root, "outer_path")
+        let inner = mp_arg_str(root, "inner_path")
+        let _ = with_file_locks<(), RuntimeError>(ctx, [outer], { inner_ctx => mp_reentry_inner(inner_ctx, inner)? })?
+        return "true"
+    }
+    fail RuntimeError { message: "unknown fn: $fn_name" }
+}
+
+priv fn mp_handle_line(line: [u8]) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, FileMutation, ReadRegistry, cave.compression.Snapshots } {
+    let doc = try {
+        std.json.Doc.parse_bytes(line)?
+    } catch {
+        std.json.Bad { .. } => {
+            return "{\"ok\":false,\"error\":\"invalid request json\"}"
+        },
+    }
+    let root = doc.root()
+    let fn_name = mp_arg_str(root, "fn")
+    let args_node = match root.get("args") {
+        .Some(a) => a,
+        .None => root,
+    }
+    let r: Result<str, RuntimeError> = try {
+        .Ok(mp_dispatch(fn_name, args_node)?)
+    } catch {
+        e => .Err(e),
+    }
+    match r {
+        .Ok(res) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"ok\":true,\"result\":")
+            b.push_bytes(std.bytes.of_str(res).view_of())
+            b.push_byte(125u8)
+            std.text.from_utf8_lossy(b.view_of())
+        },
+        .Err(e) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"ok\":false,\"error\":")
+            std.json.push_str(mut b, e.message)
+            b.push_byte(125u8)
+            std.text.from_utf8_lossy(b.view_of())
+        },
+    }
+}
+
+pub fn mutation_probe_main() -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, FileMutation, ReadRegistry, cave.compression.Snapshots } {
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let read_more = true
+    while read_more {
+        chunk.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if line.len() > 0 {
+                let out = mp_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_str(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+            }
+            read_more = false
+            break
+        }
+        let cb: [u8] = chunk.view_of()
+        let at: u64 = 0
+        while at < cb.len() {
+            let nl = std.bytes.find_byte(cb, at, cb.len(), 10u8)
+            line.push_bytes(cb[at..nl])
+            if nl < cb.len() {
+                let out = mp_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_str(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+                line.clear()
+            }
+            at = if nl < cb.len() { nl + 1u64 } else { cb.len() }
+        }
+    }
+    0u8
+}
