@@ -93,3 +93,65 @@ pub fn content_text(result: cave.types.ToolResult) -> str {
         _ => "",
     }
 }
+
+test "locale name sort matches Go for unicode names" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([
+        ("LC_ALL", "C.UTF-8"),
+        ("LANG", "C.UTF-8"),
+    ]) ?? std.sys.EnvMap.empty()) } {
+        let names = Vec.new<str>()
+        for name in [
+            "_underscore.txt", "-dash.txt", "apple.txt", "Apple.txt", "APPLE.txt",
+            "arger.txt", "\u{00c4}rger.txt", "cafe\u{0301}.txt", "caf\u{00e9}.txt",
+            "emoji\u{1f600}.txt", "file1.txt", "file10.txt", "file2.txt",
+            "istanbul.txt", "\u{0130}stanbul.txt", "\u{0131}stanbul.txt",
+            "nandu.txt", "\u{00f1}and\u{00fa}.txt", "oeuvre.txt", "\u{0153}uvre.txt",
+            "strasse.txt", "stra\u{00df}e.txt", "zebra.txt", "Zebra.txt",
+            "\u{d55c}\u{ad6d}\u{c5b4}.txt", "\u{4e2d}\u{6587}.txt",
+        ] {
+            names.push(name.clone())
+        }
+        cave.runtime.sort_strings_locale(mut names)
+        let expected = "_underscore.txt\n-dash.txt\napple.txt\nApple.txt\nAPPLE.txt\narger.txt\n\u{00c4}rger.txt\ncafe\u{0301}.txt\ncaf\u{00e9}.txt\nemoji\u{1f600}.txt\nfile1.txt\nfile10.txt\nfile2.txt\nistanbul.txt\n\u{0130}stanbul.txt\n\u{0131}stanbul.txt\nnandu.txt\n\u{00f1}and\u{00fa}.txt\noeuvre.txt\n\u{0153}uvre.txt\nstrasse.txt\nstra\u{00df}e.txt\nzebra.txt\nZebra.txt\n\u{d55c}\u{ad6d}\u{c5b4}.txt\n\u{4e2d}\u{6587}.txt"
+        assert std.text.join(names, "\n") == expected
+    }
+}
+
+// fp131 is the polynomial fingerprint the Go measurement also computes.
+priv fn fp131(text: str) -> u64 {
+    let h: u64 = 0u64
+    for i in 0..text.len() {
+        h = (h * 131u64 + text.byte(i).to_u64()) % 1000000007u64
+    }
+    h
+}
+
+test "locale sort of 10,000 names matches Go" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([
+        ("LC_ALL", "C.UTF-8"),
+        ("LANG", "C.UTF-8"),
+    ]) ?? std.sys.EnvMap.empty()) } {
+        let bases = Vec.new<str>()
+        for base in [
+            "arger", "\u{00c4}rger", "cafe", "caf\u{00e9}", "nandu", "\u{00f1}and\u{00fa}",
+            "oeuvre", "\u{0153}uvre", "istanbul", "\u{0130}stanbul", "\u{0131}stanbul",
+            "strasse", "stra\u{00df}e", "zebra", "Zebra", "\u{d55c}\u{ad6d}\u{c5b4}",
+            "\u{4e2d}\u{6587}", "emoji\u{1f600}", "_underscore", "-dash", "apple",
+            "Apple", "APPLE",
+        ] {
+            bases.push(base.clone())
+        }
+        let names = Vec.new<str>()
+        for i in 0..10000u64 {
+            let name = bases[i % bases.len()].clone()
+            std.text.push_u64(mut name, i)
+            names.push(std.text.concat(name, ".txt"))
+        }
+        cave.runtime.sort_strings_locale(mut names)
+        // Measured against go/internal/runtime.SortStringsLocale for the same
+        // generated names (5.6 ms there).
+        assert fp131(std.text.join(names, "\n")) == 924698513u64
+        assert names[0] == "_underscore1007.txt"
+        assert names[9999] == "\u{4e2d}\u{6587}9998.txt"
+    }
+}

@@ -1,0 +1,75 @@
+namespace cave.cli
+
+// Integration points for go/internal/cli that belong to lanes still running:
+// the server tool registry (tools/dispatch lane) and the daemon client/server
+// (daemon lane, including the MCP server start they share). Every one lives in
+// one function of the CliHost service so the CLI can be built and tested
+// against the stub the probe provides.
+
+// DaemonCallOutcome mirrors daemon.CallOutcome without importing the package.
+pub struct DaemonCallOutcome {
+    pub sent: bool = false,
+    pub result: cave.types.ToolResult,
+}
+
+// DaemonControl is what `daemon stop|status` prints and its exit code.
+pub struct DaemonControl {
+    pub code: i64 = 0,
+    pub text: str = "",
+}
+
+// CliError carries the message Go's error interface would print.
+pub enum CliError {
+    Failed { message: str },
+}
+
+pub fn cli_error_message(e: CliError) -> str {
+    match e {
+        .Failed { message } => message.clone(),
+    }
+}
+
+pub service CliHost {
+    // server tool registry (bindings_server.go, tools/dispatch lane)
+    fn tool_names() -> Vec<str>
+    fn is_tool_name(name: str) -> bool
+    fn load_tool(name: str) -> cave.types.ToolDefinition fails { CliError }
+    fn call_tool(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext) -> cave.types.ToolResult fails { CliError }
+
+    // daemon client and stdio server (bindings_daemon.go/bindings_server.go, daemon lane)
+    fn daemon_enabled() -> bool
+    fn daemon_call(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext, explicit_session: bool) -> DaemonCallOutcome fails { CliError }
+    fn start_daemon() fails { CliError }
+    fn daemon_stop() -> DaemonControl fails { CliError }
+    fn daemon_status() -> DaemonControl fails { CliError }
+    fn start_server(version: str) fails { CliError }
+}
+
+// None is the neutral layer: every seam reports the unlinked state. The probe
+// and the tests provide CliHost.Probe or a real-tools layer instead.
+pub layer CliHost.None: CliHost {
+    fn tool_names() -> Vec<str> { [] }
+    fn is_tool_name(name: str) -> bool { false }
+    fn load_tool(name: str) -> cave.types.ToolDefinition fails { CliError } {
+        fail CliError.Failed { message: "server runtime not linked" }
+    }
+    fn call_tool(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext) -> cave.types.ToolResult fails { CliError } {
+        fail CliError.Failed { message: "server runtime not linked" }
+    }
+    fn daemon_enabled() -> bool { false }
+    fn daemon_call(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext, explicit_session: bool) -> DaemonCallOutcome fails { CliError } {
+        fail CliError.Failed { message: "server runtime not linked" }
+    }
+    fn start_daemon() fails { CliError } {
+        fail CliError.Failed { message: "server runtime not linked" }
+    }
+    fn daemon_stop() -> DaemonControl fails { CliError } {
+        DaemonControl { code: 0, text: "" }
+    }
+    fn daemon_status() -> DaemonControl fails { CliError } {
+        DaemonControl { code: 0, text: "" }
+    }
+    fn start_server(version: str) fails { CliError } {
+        fail CliError.Failed { message: "server runtime not linked" }
+    }
+}

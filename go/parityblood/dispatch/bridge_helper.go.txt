@@ -1,0 +1,1298 @@
+//go:build parityblood
+
+package server
+
+// Test-only bridge written by TestMain into a TEMP COPY of go/internal/server.
+// Reaches the real private functions (callTool, CallTool, LoadTool, IsToolName,
+// normalizePaths, absolutize, cloneMap, schemaPropertyNames, resolveCallContext,
+// processCwd, jsString, jsNumberString, thrownName, sessionIDFromMeta,
+// progressTokenFromCallParams, usesModernProtocol, decodeCallArgumentsDetailed,
+// decodeCallArguments, rawJSONCleanForDaemon, zodArgumentsError, toolCallResult,
+// listToolsForRequest, ListedTools, AllTools, ToolNames). Never touches go/internal.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/groobybugs/cave-tools/go/internal/compression"
+	"github.com/groobybugs/cave-tools/go/internal/jsjson"
+	callruntime "github.com/groobybugs/cave-tools/go/internal/runtime"
+	"github.com/groobybugs/cave-tools/go/internal/storage"
+	"github.com/groobybugs/cave-tools/go/internal/types"
+)
+
+type pbBridgeReq struct {
+	Fn   string          `json:"fn"`
+	Args json.RawMessage `json:"args"`
+}
+
+var (
+	pbOrigTransport http.RoundTripper
+	pbLocalWebBase  string
+)
+
+// pbGuardRoundTripper redirects Exa/Parallel fixed endpoints to the local test
+// server, allows loopback URLs directly, and hard-blocks any other host so Go
+// can never touch the internet.
+type pbGuardRoundTripper struct {
+	base      http.RoundTripper
+	localBase string
+}
+
+func (g *pbGuardRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	host := req.URL.Hostname()
+	if host == "mcp.exa.ai" || host == "search.parallel.ai" {
+		if g.localBase == "" {
+			return nil, fmt.Errorf("external websearch blocked: no local web base configured")
+		}
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme = "http"
+		clone.URL.Host = strings.TrimPrefix(g.localBase, "http://")
+		return g.base.RoundTrip(clone)
+	}
+	if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+		return g.base.RoundTrip(req)
+	}
+	return nil, fmt.Errorf("non-local HTTP request blocked in parity bridge: %s", host)
+}
+
+func pbMarshalStr(s string) []byte {
+	b, _ := marshalJSONNoEscape(s)
+	return b
+}
+
+func pbOKRaw(payload []byte) []byte {
+	out := make([]byte, 0, len(payload)+24)
+	out = append(out, `{"ok":true,"result":`...)
+	out = append(out, payload...)
+	out = append(out, '}')
+	return out
+}
+
+func pbErrEnvelope(msg string) []byte {
+	out := make([]byte, 0, len(msg)+32)
+	out = append(out, `{"ok":false,"error":`...)
+	out = append(out, pbMarshalStr(msg)...)
+	out = append(out, '}')
+	return out
+}
+
+func pbMarshalMap(m map[string]any) []byte {
+	b, err := marshalJSONNoEscape(m)
+	if err != nil {
+		return []byte(fmt.Sprintf(`{"marshal_failed":%s}`, pbMarshalStr(err.Error())))
+	}
+	return b
+}
+
+func pbOKMap(m map[string]any) []byte {
+	return pbOKRaw(pbMarshalMap(m))
+}
+
+func pbStrField(m map[string]json.RawMessage, key, def string) string {
+	raw, ok := m[key]
+	if !ok || len(raw) == 0 {
+		return def
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return def
+	}
+	return s
+}
+
+func pbBoolField(m map[string]json.RawMessage, key string, def bool) bool {
+	raw, ok := m[key]
+	if !ok || len(raw) == 0 {
+		return def
+	}
+	var b bool
+	if json.Unmarshal(raw, &b) != nil {
+		return def
+	}
+	return b
+}
+
+func pbI64FromRaw(raw []byte, def int64) int64 {
+	if len(raw) == 0 {
+		return def
+	}
+	n, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func pbU64Field(m map[string]json.RawMessage, key string, def uint64) uint64 {
+	raw, ok := m[key]
+	if !ok || len(raw) == 0 {
+		return def
+	}
+	n, err := strconv.ParseUint(string(raw), 10, 64)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func pbRawField(m map[string]json.RawMessage, key string) json.RawMessage {
+	if raw, ok := m[key]; ok {
+		return raw
+	}
+	return json.RawMessage("null")
+}
+
+func pbParseAny(raw []byte) any {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	v, err := jsjson.Parse(string(trimmed))
+	if err != nil {
+		return nil
+	}
+	return v
+}
+
+func pbArgMap(raw []byte) map[string]any {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	v, err := jsjson.Parse(string(trimmed))
+	if err != nil {
+		return map[string]any{}
+	}
+	m, _ := v.(map[string]any)
+	return m
+}
+
+func pbWithEnv(env map[string]string, fn func() []byte) []byte {
+	saved := os.Environ()
+	os.Clearenv()
+	for k, v := range env {
+		_ = os.Setenv(k, v)
+	}
+	defer func() {
+		os.Clearenv()
+		for _, kv := range saved {
+			if i := strings.IndexByte(kv, '='); i >= 0 {
+				_ = os.Setenv(kv[:i], kv[i+1:])
+			}
+		}
+	}()
+	return fn()
+}
+
+func pbStrMapFromJSON(raw []byte) map[string]string {
+	m := map[string]string{}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return m
+	}
+	var mm map[string]string
+	if err := json.Unmarshal(trimmed, &mm); err != nil {
+		return map[string]string{}
+	}
+	for k, v := range mm {
+		m[k] = v
+	}
+	return m
+}
+
+// pbCanonicalVal matches Blood cave.types.value_go_json(v, false).
+func pbCanonicalVal(v any) []byte {
+	var b bytes.Buffer
+	pbWriteCanonicalVal(&b, v)
+	return b.Bytes()
+}
+
+func pbWriteCanonicalVal(b *bytes.Buffer, v any) {
+	switch x := v.(type) {
+	case nil:
+		b.WriteString("null")
+	case bool:
+		if x {
+			b.WriteString("true")
+		} else {
+			b.WriteString("false")
+		}
+	case string:
+		b.Write(pbMarshalStr(x))
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			b.WriteString("null")
+		} else {
+			bb, _ := marshalJSONNoEscape(x)
+			b.Write(bb)
+		}
+	case json.Number:
+		f, _ := strconv.ParseFloat(string(x), 64)
+		pbWriteCanonicalVal(b, f)
+	case []any:
+		b.WriteByte('[')
+		for i, item := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			pbWriteCanonicalVal(b, item)
+		}
+		b.WriteByte(']')
+	case map[string]any:
+		if x == nil {
+			b.WriteString("null")
+			return
+		}
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		b.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.Write(pbMarshalStr(k))
+			b.WriteByte(':')
+			pbWriteCanonicalVal(b, x[k])
+		}
+		b.WriteByte('}')
+	default:
+		bb, _ := marshalJSONNoEscape(v)
+		b.Write(bb)
+	}
+}
+
+// pbCanonicalF64 encodes every number by exact IEEE-754 bits (handles +Inf, -Inf, -0, NaN).
+func pbCanonicalF64(v any) []byte {
+	var b bytes.Buffer
+	pbWriteF64(&b, v)
+	return b.Bytes()
+}
+
+func pbWriteF64(b *bytes.Buffer, v any) {
+	switch x := v.(type) {
+	case nil:
+		b.WriteString("null")
+	case bool:
+		if x {
+			b.WriteString("true")
+		} else {
+			b.WriteString("false")
+		}
+	case string:
+		b.Write(pbMarshalStr(x))
+	case float64:
+		b.WriteString(`{"$f64":`)
+		b.WriteString(strconv.FormatUint(math.Float64bits(x), 10))
+		b.WriteByte('}')
+	case json.Number:
+		f, _ := strconv.ParseFloat(string(x), 64)
+		pbWriteF64(b, f)
+	case []any:
+		b.WriteByte('[')
+		for i, item := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			pbWriteF64(b, item)
+		}
+		b.WriteByte(']')
+	case map[string]any:
+		if x == nil {
+			b.WriteString("null")
+			return
+		}
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		b.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.Write(pbMarshalStr(k))
+			b.WriteByte(':')
+			pbWriteF64(b, x[k])
+		}
+		b.WriteByte('}')
+	default:
+		b.WriteString("null")
+	}
+}
+
+func pbMetaFromRaw(raw []byte) mcp.Meta {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	v, err := jsjson.Parse(string(trimmed))
+	if err != nil {
+		return nil
+	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	return mcp.Meta(m)
+}
+
+func pbPartialFromJSON(raw []byte) *callruntime.CallContext {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	if pbBoolField(m, "is_nil", false) {
+		return nil
+	}
+	var env map[string]string
+	if !pbBoolField(m, "env_is_nil", false) {
+		env = pbStrMapFromJSON(pbRawField(m, "env"))
+	}
+	var pidPtr *int
+	if p, ok := m["client_pid"]; ok && string(bytes.TrimSpace(p)) != "null" {
+		pid := int(pbI64FromRaw(p, 0))
+		pidPtr = &pid
+	}
+	return &callruntime.CallContext{
+		SessionID:        pbStrField(m, "session_id", ""),
+		Cwd:              pbStrField(m, "cwd", ""),
+		Env:              env,
+		ClientID:         pbStrField(m, "client_id", ""),
+		ClientPID:        pidPtr,
+		SessionNamespace: pbStrField(m, "session_namespace", ""),
+	}
+}
+
+func pbArgsState(s string) argsState {
+	switch s {
+	case "undefined":
+		return argsUndefined
+	case "null":
+		return argsNull
+	default:
+		return argsPresent
+	}
+}
+
+func pbArgsStateStr(s argsState) string {
+	switch s {
+	case argsUndefined:
+		return "undefined"
+	case argsNull:
+		return "null"
+	default:
+		return "present"
+	}
+}
+
+func pbStrSliceAny(items []string) []any {
+	out := make([]any, 0, len(items))
+	for _, s := range items {
+		out = append(out, s)
+	}
+	return out
+}
+
+func pbStrMapToAny(m map[string]string) map[string]any {
+	out := map[string]any{}
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func pbOptionalStr(p *string) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func pbOptionalI64(p *int64) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func pbDecodeToolResult(raw []byte) types.ToolResult {
+	var m map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &m)
+	var blocks []types.Content
+	contentRaw := pbRawField(m, "content")
+	var arr []json.RawMessage
+	if err := json.Unmarshal(contentRaw, &arr); err == nil {
+		for _, item := range arr {
+			var bm map[string]json.RawMessage
+			_ = json.Unmarshal(item, &bm)
+			typ := pbStrField(bm, "type", "")
+			switch typ {
+			case "image":
+				blocks = append(blocks, types.ImageContent{
+					Type:     "image",
+					Data:     pbStrField(bm, "data", ""),
+					MimeType: pbStrField(bm, "mimeType", ""),
+				})
+			case "resource":
+				var rm map[string]json.RawMessage
+				_ = json.Unmarshal(pbRawField(bm, "resource"), &rm)
+				blocks = append(blocks, types.ResourceContent{
+					Type: "resource",
+					Resource: types.Resource{
+						URI:      pbStrField(rm, "uri", ""),
+						MimeType: pbStrField(rm, "mimeType", ""),
+						Blob:     pbStrField(rm, "blob", ""),
+					},
+				})
+			default:
+				blocks = append(blocks, types.TextContent{
+					Type: "text",
+					Text: pbStrField(bm, "text", ""),
+				})
+			}
+		}
+	}
+	var meta map[string]any
+	metaRaw := pbRawField(m, "_meta")
+	if v := pbParseAny(metaRaw); v != nil {
+		if mm, ok := v.(map[string]any); ok {
+			meta = mm
+		}
+	}
+	return types.ToolResult{
+		Content: blocks,
+		IsError: pbBoolField(m, "isError", false),
+		Meta:    meta,
+	}
+}
+
+func pbCallOutcomeMap(
+	ctx context.Context,
+	name string,
+	goArgs map[string]any,
+	partial *callruntime.CallContext,
+	st argsState,
+	entry, variant string,
+) map[string]any {
+	threw := false
+	errMsg := ""
+	errName := ""
+	wire := ""
+	marshalErr := ""
+
+	var res types.ToolResult
+	var err error
+	if entry == "CallTool" || variant == "default" {
+		res, err = CallTool(ctx, name, goArgs, partial)
+	} else {
+		res, err = callTool(ctx, name, goArgs, partial, st)
+	}
+	if err != nil {
+		threw = true
+		errMsg = err.Error()
+		errName = thrownName(err)
+	} else {
+		r := toolCallResult(res)
+		wb, merr := r.MarshalJSON()
+		if merr != nil {
+			marshalErr = merr.Error()
+		} else {
+			wire = string(wb)
+		}
+	}
+	return map[string]any{
+		"threw":         threw,
+		"wire":          wire,
+		"error":         errMsg,
+		"errorName":     errName,
+		"marshal_error": marshalErr,
+		"input_after":   string(pbCanonicalVal(goArgs)),
+	}
+}
+
+func pbOuterContext(ctxFlags map[string]json.RawMessage) context.Context {
+	ctx := context.Background()
+	if ctxFlags != nil && pbBoolField(ctxFlags, "progress_enabled", false) {
+		ctx = callruntime.WithProgressReporter(ctx, func(progress, total float64, message string) {})
+	}
+	return ctx
+}
+
+func pbPersistedStatsMap(ps storage.PersistedStats, ownPid int64) map[string]any {
+	pid := ps.Pid
+	if pid == ownPid {
+		pid = 0
+	}
+	bt := map[string]any{}
+	for k, t := range ps.Savings.ByTool {
+		bt[k] = map[string]any{
+			"calls":           t.Calls,
+			"rawChars":        t.RawChars,
+			"compressedChars": t.CompressedChars,
+			"savedChars":      t.SavedChars,
+		}
+	}
+	bud := map[string]any{}
+	for k, b := range ps.Budgets {
+		bo := map[string]any{
+			"maxLines":  b.MaxLines,
+			"headLines": b.HeadLines,
+			"tailLines": b.TailLines,
+		}
+		if b.MaxChars != nil {
+			bo["maxChars"] = *b.MaxChars
+		}
+		bud[k] = bo
+	}
+	be := map[string]any{}
+	for k, e := range ps.Bounces.ByExtension {
+		be[k] = map[string]any{
+			"totalReads":  e.TotalReads,
+			"bounces":     e.Bounces,
+			"wastedChars": e.WastedChars,
+		}
+	}
+	return map[string]any{
+		"pid": pid,
+		"cache": map[string]any{
+			"hits":         ps.Cache.Hits,
+			"misses":       ps.Cache.Misses,
+			"total":        ps.Cache.Total,
+			"hitRate":      ps.Cache.HitRate,
+			"filesTracked": ps.Cache.FilesTracked,
+		},
+		"savings": map[string]any{
+			"totalCalls":            ps.Savings.TotalCalls,
+			"rawChars":              ps.Savings.RawChars,
+			"compressedChars":       ps.Savings.CompressedChars,
+			"compressionSavedChars": ps.Savings.CompressionSavedChars,
+			"dedupSavedChars":       ps.Savings.DedupSavedChars,
+			"savedChars":            ps.Savings.SavedChars,
+			"estimatedTokensSaved":  ps.Savings.EstimatedTokensSaved,
+			"byTool":                bt,
+		},
+		"rtk": map[string]any{
+			"rewrites":       ps.Rtk.Rewrites,
+			"alreadyWrapped": ps.Rtk.AlreadyWrapped,
+			"passthrough":    ps.Rtk.Passthrough,
+		},
+		"budgets": bud,
+		"bounces": map[string]any{
+			"totalBounces":     ps.Bounces.TotalBounces,
+			"totalWastedChars": ps.Bounces.TotalWastedChars,
+			"byExtension":      be,
+		},
+	}
+}
+
+var pbBenchDummySink uint64
+
+func pbBenchOne(kind string, text string, size uint64, iters uint64, partial *callruntime.CallContext, name string, objRaw []byte, p map[string]json.RawMessage) (uint64, uint64) {
+	// Pre-parse inputs ONCE before the timed loop (matches Blood bench receiving pre-parsed Value).
+	goArgs := pbArgMap(objRaw)
+	parsedAny := pbParseAny(objRaw)
+	var metaFromObj mcp.Meta
+	if m, ok := parsedAny.(map[string]any); ok {
+		metaFromObj = mcp.Meta(m)
+	}
+	var paramsFromObj *mcp.CallToolParamsRaw
+	if m, ok := parsedAny.(map[string]any); ok {
+		var mm mcp.Meta
+		if metaObj, ok := m["_meta"].(map[string]any); ok {
+			mm = mcp.Meta(metaObj)
+		}
+		paramsFromObj = &mcp.CallToolParamsRaw{Meta: mm}
+	}
+	var modernReq mcp.Request
+	if m, ok := parsedAny.(map[string]any); ok {
+		var innerMeta mcp.Meta
+		if metaObj, ok := m["_meta"].(map[string]any); ok {
+			innerMeta = mcp.Meta(metaObj)
+		}
+		modernReq = &mcp.ServerRequest[*mcp.CallToolParamsRaw]{Params: &mcp.CallToolParamsRaw{Meta: innerMeta}}
+	} else {
+		modernReq = &mcp.ServerRequest[*mcp.CallToolParamsRaw]{Params: &mcp.CallToolParamsRaw{}}
+	}
+	trForBench := pbDecodeToolResult(objRaw)
+	runtime.GC() // clean GC state before timed region so GC pauses do not skew tiny loops
+	t0 := time.Now()
+	var acc uint64
+	for i := uint64(0); i < iters; i++ {
+		switch kind {
+		case "is_tool_name":
+			if IsToolName(name) {
+				acc++
+			}
+		case "load_tool":
+			if t, err := LoadTool(name); err == nil {
+				acc += uint64(len(t.Name))
+			}
+		case "all_tools":
+			acc += uint64(len(AllTools))
+		case "tool_names":
+			acc += uint64(len(ToolNames))
+		case "listed_tools":
+			acc += uint64(len(ListedTools(text)))
+		case "list_tools_for_request":
+			acc += uint64(len(listToolsForRequest(context.Background())))
+		case "normalize_paths":
+			v := normalizePaths("cave__edit", goArgs, partial.Cwd)
+			acc += uint64(len(v))
+		case "absolutize":
+			v := absolutize(text, partial.Cwd)
+			if s, ok := v.(string); ok {
+				acc += uint64(len(s))
+			}
+		case "clone_map":
+			v := cloneMap(goArgs)
+			acc += uint64(len(v))
+		case "schema_property_names":
+			acc += uint64(len(schemaPropertyNames([]byte(text))))
+		case "resolve_call_context":
+			c := resolveCallContext(partial)
+			acc += uint64(len(c.Cwd))
+		case "js_string":
+			acc += uint64(len(jsString(parsedAny)))
+		case "js_number_string":
+			acc += uint64(len(jsNumberString(float64(size) * 1.23456789)))
+		case "process_cwd":
+			acc += uint64(len(processCwd()))
+		case "session_id_from_meta":
+			acc += uint64(len(sessionIDFromMeta(metaFromObj)))
+		case "progress_token_from_call_params":
+			if _, ok := progressTokenFromCallParams(paramsFromObj); ok {
+				acc++
+			}
+		case "uses_modern_protocol":
+			if usesModernProtocol(modernReq) {
+				acc++
+			}
+		case "raw_json_clean_for_daemon":
+			if rawJSONCleanForDaemon([]byte(text)) {
+				acc++
+			}
+		case "zod_arguments_error":
+			ze := zodArgumentsError(text)
+			acc += uint64(len(ze.Error()))
+		case "decode_call_arguments_detailed":
+			_, _, _, err := decodeCallArgumentsDetailed([]byte(text))
+			if err == nil {
+				acc++
+			}
+		case "decode_call_arguments":
+			_, _, err := decodeCallArguments([]byte(text))
+			if err == nil {
+				acc++
+			}
+		case "tool_call_result_json":
+			r := toolCallResult(trForBench)
+			if w, err := r.MarshalJSON(); err == nil {
+				acc += uint64(len(w))
+			}
+		case "tool_call_result":
+			r := toolCallResult(trForBench)
+			if w, err := r.MarshalJSON(); err == nil {
+				acc += uint64(len(w))
+			}
+		case "wire_json":
+			r := toolCallResult(trForBench)
+			if w, err := r.MarshalJSON(); err == nil {
+				acc += uint64(len(w))
+			}
+		case "tool_definition_for":
+			if t, err := LoadTool(name); err == nil {
+				acc += uint64(len(t.Name))
+			} else {
+				acc++
+			}
+		case "init_dispatch":
+			callruntime.SetKnownToolNames(ToolNames)
+			callruntime.SetSubagentDetector(compression.IsSubagentContext)
+			acc++
+		case "call_tool":
+			r, err := callTool(context.Background(), name, goArgs, partial, argsPresent)
+			if err == nil {
+				acc += uint64(len(r.Content))
+			} else {
+				acc++
+			}
+		case "call_tool_with_env_state":
+			p2 := partial
+			if partial != nil && pbBoolField(p, "env_omitted", false) {
+				pc := *partial
+				pc.Env = nil
+				p2 = &pc
+			}
+			r, err := callTool(context.Background(), name, goArgs, p2, argsPresent)
+			if err == nil {
+				acc += uint64(len(r.Content))
+			} else {
+				acc++
+			}
+		case "call_tool_go":
+			r, err := callTool(context.Background(), name, goArgs, partial, argsPresent)
+			if err == nil {
+				acc += uint64(len(r.Content))
+			} else {
+				acc++
+			}
+		case "call_tool_default":
+			r, err := CallTool(context.Background(), name, goArgs, partial)
+			if err == nil {
+				acc += uint64(len(r.Content))
+			} else {
+				acc++
+			}
+		}
+	}
+	ns := uint64(time.Since(t0).Nanoseconds())
+	pbBenchDummySink = acc
+	return ns, acc
+}
+
+func pbHandleOne(line []byte) []byte {
+	var req pbBridgeReq
+	if err := json.Unmarshal(line, &req); err != nil {
+		return pbErrEnvelope("invalid JSON request line")
+	}
+	var p map[string]json.RawMessage
+	if len(req.Args) > 0 {
+		if err := json.Unmarshal(req.Args, &p); err != nil {
+			return pbErrEnvelope("invalid args object")
+		}
+	}
+	if p == nil {
+		p = map[string]json.RawMessage{}
+	}
+
+	hasProcessEnv := pbBoolField(p, "has_process_env", false)
+	procEnv := pbStrMapFromJSON(pbRawField(p, "process_env"))
+
+	switch req.Fn {
+	case "ping":
+		return pbOKRaw(pbMarshalStr("pong"))
+	case "bridge_info":
+		return pbOKMap(map[string]any{
+			"data_dir":   storage.CaveToolsDataDir(),
+			"home_dir":   os.Getenv("HOME"),
+			"claude_dir": os.Getenv("CLAUDE_CONFIG_DIR"),
+			"pid":        os.Getpid(),
+		})
+	case "is_tool_name":
+		return pbOKRaw([]byte(strconv.FormatBool(IsToolName(pbStrField(p, "name", "")))))
+	case "load_tool":
+		t, err := LoadTool(pbStrField(p, "name", ""))
+		if err != nil {
+			return pbOKMap(map[string]any{"code_name": thrownName(err), "message": err.Error()})
+		}
+		b, merr := marshalJSONNoEscape(t)
+		if merr != nil {
+			return pbErrEnvelope(merr.Error())
+		}
+		return pbOKRaw(b)
+	case "tool_names":
+		b, _ := marshalJSONNoEscape(ToolNames)
+		return pbOKRaw(b)
+	case "all_tools":
+		b, err := marshalJSONNoEscape(AllTools)
+		if err != nil {
+			return pbErrEnvelope(err.Error())
+		}
+		return pbOKRaw(b)
+	case "listed_tools":
+		var profile []string
+		if rawP, ok := p["profile"]; ok {
+			_ = json.Unmarshal(rawP, &profile)
+		}
+		var tools []types.ToolDefinition
+		run := func() []byte {
+			if pbBoolField(p, "has_profile", true) {
+				tools = ListedTools(profile...)
+			} else {
+				tools = ListedTools()
+			}
+			b, err := marshalJSONNoEscape(tools)
+			if err != nil {
+				return pbErrEnvelope(err.Error())
+			}
+			return pbOKRaw(b)
+		}
+		if hasProcessEnv {
+			return pbWithEnv(procEnv, run)
+		}
+		return run()
+	case "list_tools_for_request":
+		run := func() []byte {
+			tools := listToolsForRequest(context.Background())
+			b, err := marshalJSONNoEscape(tools)
+			if err != nil {
+				return pbErrEnvelope(err.Error())
+			}
+			return pbOKRaw(b)
+		}
+		if hasProcessEnv {
+			return pbWithEnv(procEnv, run)
+		}
+		return run()
+	case "normalize_paths":
+		goArgs := pbArgMap(pbRawField(p, "args"))
+		got := normalizePaths(pbStrField(p, "name", ""), goArgs, pbStrField(p, "cwd", ""))
+		return pbOKMap(map[string]any{
+			"norm":       string(pbCanonicalVal(got)),
+			"orig_after": string(pbCanonicalVal(goArgs)),
+		})
+	case "absolutize":
+		v := absolutize(pbParseAny(pbRawField(p, "value")), pbStrField(p, "cwd", ""))
+		return pbOKRaw(pbCanonicalVal(v))
+	case "clone_map":
+		return pbOKRaw(pbCanonicalVal(cloneMap(pbArgMap(pbRawField(p, "args")))))
+	case "schema_property_names":
+		names := schemaPropertyNames([]byte(pbStrField(p, "schema", "")))
+		arr := make([]string, 0)
+		arr = append(arr, names...)
+		b, _ := marshalJSONNoEscape(arr)
+		return pbOKRaw(b)
+	case "resolve_call_context":
+		partial := pbPartialFromJSON(pbRawField(p, "partial"))
+		if partial != nil && pbBoolField(p, "env_omitted", partial.Env == nil) {
+			partial.Env = nil
+		}
+		run := func() []byte {
+			c := resolveCallContext(partial)
+			envAny := map[string]any{}
+			for k, v := range c.Env {
+				envAny[k] = v
+			}
+			return pbOKMap(map[string]any{
+				"session_id":        c.SessionID,
+				"cwd":               c.Cwd,
+				"client_id":         c.ClientID,
+				"session_namespace": c.SessionNamespace,
+				"has_call":          true,
+				"env":               envAny,
+			})
+		}
+		if hasProcessEnv {
+			return pbWithEnv(procEnv, run)
+		}
+		return run()
+	case "js_string":
+		return pbOKRaw(pbMarshalStr(jsString(pbParseAny(pbRawField(p, "value")))))
+	case "js_number_string":
+		return pbOKRaw(pbMarshalStr(jsNumberString(math.Float64frombits(pbU64Field(p, "bits", 0)))))
+	case "process_cwd":
+		return pbOKRaw(pbMarshalStr(processCwd()))
+	case "session_id_from_meta":
+		return pbOKRaw(pbMarshalStr(sessionIDFromMeta(pbMetaFromRaw(pbRawField(p, "meta")))))
+	case "progress_token_from_call_params":
+		paramsRaw := pbRawField(p, "params")
+		var params *mcp.CallToolParamsRaw
+		var pm map[string]json.RawMessage
+		if err := json.Unmarshal(paramsRaw, &pm); err == nil && pm != nil {
+			params = &mcp.CallToolParamsRaw{Meta: pbMetaFromRaw(pbRawField(pm, "_meta"))}
+		}
+		tok, ok := progressTokenFromCallParams(params)
+		merr := ""
+		tokenJSON := "null"
+		if ok {
+			tb, merrGo := marshalJSONNoEscape(tok)
+			if merrGo != nil {
+				merr = merrGo.Error()
+			} else {
+				tokenJSON = string(tb)
+			}
+		}
+		return pbOKMap(map[string]any{
+			"ok":            ok,
+			"marshal_error": merr,
+			"token":         tokenJSON,
+		})
+	case "uses_modern_protocol":
+		kind := pbStrField(p, "req_kind", "call_params")
+		meta := pbMetaFromRaw(pbRawField(p, "meta"))
+		var req mcp.Request
+		switch kind {
+		case "nil_req":
+			req = nil
+		case "nil_params":
+			req = &mcp.ServerRequest[mcp.Params]{Params: nil}
+		case "typed_nil_params":
+			req = &mcp.ServerRequest[*mcp.CallToolParamsRaw]{Params: (*mcp.CallToolParamsRaw)(nil)}
+		case "list_tools_params":
+			req = &mcp.ServerRequest[*mcp.ListToolsParams]{Params: &mcp.ListToolsParams{Meta: meta}}
+		case "ping_params":
+			req = &mcp.ServerRequest[*mcp.PingParams]{Params: &mcp.PingParams{Meta: meta}}
+		default:
+			req = &mcp.ServerRequest[*mcp.CallToolParamsRaw]{Params: &mcp.CallToolParamsRaw{Meta: meta}}
+		}
+		return pbOKRaw([]byte(strconv.FormatBool(usesModernProtocol(req))))
+	case "decode_call_arguments_detailed":
+		rawBytes, _ := hex.DecodeString(pbStrField(p, "raw_hex", ""))
+		args, st, clean, err := decodeCallArgumentsDetailed(rawBytes)
+		if err != nil {
+			var we *jsonrpc.Error
+			code := int64(-32603)
+			msg := err.Error()
+			if errors.As(err, &we) && we != nil {
+				code = we.Code
+				msg = we.Message
+			}
+			return pbOKMap(map[string]any{
+				"has_error":   true,
+				"code":        code,
+				"message":     msg,
+				"state":       "",
+				"args_canon":  "",
+				"has_clean":   false,
+				"clean_hex":   "",
+			})
+		}
+		hasClean := clean != nil
+		cleanHex := ""
+		if hasClean {
+			cleanHex = hex.EncodeToString(clean)
+		}
+		return pbOKMap(map[string]any{
+			"has_error":  false,
+			"code":       0,
+			"message":    "",
+			"state":      pbArgsStateStr(st),
+			"args_canon": string(pbCanonicalF64(args)),
+			"has_clean":  hasClean,
+			"clean_hex":  cleanHex,
+		})
+	case "decode_call_arguments":
+		rawBytes, _ := hex.DecodeString(pbStrField(p, "raw_hex", ""))
+		args, st, err := decodeCallArguments(rawBytes)
+		if err != nil {
+			var we *jsonrpc.Error
+			code := int64(-32603)
+			msg := err.Error()
+			if errors.As(err, &we) && we != nil {
+				code = we.Code
+				msg = we.Message
+			}
+			return pbOKMap(map[string]any{
+				"has_error": true,
+				"code":      code,
+				"message":   msg,
+			})
+		}
+		return pbOKMap(map[string]any{
+			"has_error": false,
+			"state":     pbArgsStateStr(st),
+			"args_json": string(pbCanonicalVal(args)),
+		})
+	case "raw_json_clean_for_daemon":
+		rawBytes, _ := hex.DecodeString(pbStrField(p, "raw_hex", ""))
+		return pbOKRaw([]byte(strconv.FormatBool(rawJSONCleanForDaemon(rawBytes))))
+	case "zod_arguments_error":
+		err := zodArgumentsError(pbStrField(p, "received", ""))
+		var we *jsonrpc.Error
+		code := int64(-32603)
+		msg := err.Error()
+		if errors.As(err, &we) && we != nil {
+			code = we.Code
+			msg = we.Message
+		}
+		return pbOKMap(map[string]any{"code": code, "message": msg})
+	case "tool_call_result":
+		res := pbDecodeToolResult(pbRawField(p, "result"))
+		r := toolCallResult(res)
+		r.ResultType = pbStrField(p, "result_type", "")
+		wb, merr := r.MarshalJSON()
+		if merr != nil {
+			return pbOKMap(map[string]any{"has_wire": false, "wire": ""})
+		}
+		return pbOKMap(map[string]any{"has_wire": true, "wire": string(wb)})
+	case "call_tool":
+		name := pbStrField(p, "name", "")
+		argsVal := pbArgMap(pbRawField(p, "args"))
+		st := pbArgsState(pbStrField(p, "state", "present"))
+		partial := pbPartialFromJSON(pbRawField(p, "partial"))
+		variant := pbStrField(p, "variant", "main")
+		entry := pbStrField(p, "entry", "callTool")
+		ctxFlags := map[string]json.RawMessage{}
+		if rawCtx, ok := p["ctx"]; ok {
+			_ = json.Unmarshal(rawCtx, &ctxFlags)
+		}
+		ctx := pbOuterContext(ctxFlags)
+		run := func() []byte {
+			outMap := pbCallOutcomeMap(ctx, name, argsVal, partial, st, entry, variant)
+			return pbOKMap(outMap)
+		}
+		if hasProcessEnv {
+			return pbWithEnv(procEnv, run)
+		}
+		return run()
+	case "seed_jobs":
+		run := func() []byte {
+			var jobsRaw []map[string]any
+			_ = json.Unmarshal(pbRawField(p, "jobs"), &jobsRaw)
+			inserted := int64(0)
+			hasErr := false
+			for _, jm := range jobsRaw {
+				rec := storage.JobRecord{
+					JobID:     pbMapStrVal(jm, "job_id"),
+					Pid:       pbMapI64Val(jm, "pid"),
+					SessionID: pbMapStrVal(jm, "session_id"),
+					Command:   pbMapStrVal(jm, "command"),
+					StartedAt: pbMapI64Val(jm, "started_at"),
+					State:     storage.JobState(pbMapStrVal(jm, "state")),
+					LogPath:   pbMapStrVal(jm, "log_path"),
+				}
+				if v, ok := jm["workdir"].(string); ok {
+					s := v
+					rec.Workdir = &s
+				}
+				if v, ok := jm["ended_at"].(float64); ok {
+					n := int64(v)
+					rec.EndedAt = &n
+				}
+				if v, ok := jm["exit_code"].(float64); ok {
+					n := int64(v)
+					rec.ExitCode = &n
+				}
+				if v, ok := jm["signal"].(string); ok {
+					s := v
+					rec.Signal = &s
+				}
+				if err := storage.InsertJob(rec); err != nil {
+					hasErr = true
+					break
+				}
+				inserted++
+			}
+			return pbOKMap(map[string]any{"inserted": inserted, "has_error": hasErr})
+		}
+		if hasProcessEnv {
+			return pbWithEnv(procEnv, run)
+		}
+		return run()
+	case "stats":
+		run := func() []byte {
+			pidsRaw := pbRawField(p, "pids")
+			var pidF []float64
+			_ = json.Unmarshal(pidsRaw, &pidF)
+			ownPid := int64(os.Getpid())
+			buckets := make([]any, 0, len(pidF))
+			for _, pf := range pidF {
+				pid := int(pf)
+				pid64 := int64(pid)
+				cc := &callruntime.CallContext{ClientPID: &pid, SessionID: "stats"}
+				ps := callruntime.RunWithContext(context.Background(), cc, func(rc context.Context) storage.PersistedStats {
+					return compression.BuildStats(rc, nil)
+				})
+				_ = pid64
+				buckets = append(buckets, pbPersistedStatsMap(ps, ownPid))
+			}
+			out := map[string]any{"buckets": buckets}
+			if pbBoolField(p, "include_local", true) {
+				lps := compression.BuildStats(context.Background(), nil)
+				out["local"] = pbPersistedStatsMap(lps, ownPid)
+			}
+			if pbBoolField(p, "include_db_rows", false) {
+				compression.ParityBloodWaitPersist()
+				rows := compression.ListSessionStats(true)
+				strs := make([]string, 0, len(rows))
+				for _, r := range rows {
+					m := pbPersistedStatsMap(r.PersistedStats, ownPid)
+					m["ended"] = r.EndedAt != nil
+					strs = append(strs, string(pbMarshalMap(m)))
+				}
+				sort.Strings(strs)
+				out["db_rows"] = strs
+			}
+			return pbOKMap(out)
+		}
+		if hasProcessEnv {
+			return pbWithEnv(procEnv, run)
+		}
+		return run()
+	case "error_log":
+		run := func() []byte {
+			callruntime.FlushToolErrorQueue(16)
+			rows := callruntime.ListToolErrors(500)
+			strs := make([]string, 0, len(rows))
+			for _, r := range rows {
+				ak := r.ArgKeys
+				if ak == nil {
+					ak = []string{}
+				}
+				m := map[string]any{
+					"tool":              r.Tool,
+					"outcome":           string(r.Outcome),
+					"reason_code":       string(r.ReasonCode),
+					"mode":              r.Mode,
+					"operation":         pbOptionalStr(r.Operation),
+					"batch_index":       pbOptionalI64(r.BatchIndex),
+					"agent":             r.Agent,
+					"session_hash":      r.SessionHash,
+					"file_hash":         pbOptionalStr(r.FileHash),
+					"arg_keys":          ak,
+					"arg_types":         pbStrMapToAny(r.ArgTypes),
+					"arg_count":         r.ArgCount,
+					"unknown_arg_count": r.UnknownArgCount,
+					"error_kind":        pbOptionalStr(r.ErrorKind),
+				}
+				strs = append(strs, string(pbMarshalMap(m)))
+			}
+			sort.Strings(strs)
+			return pbOKMap(map[string]any{"count": len(rows), "rows": strs})
+		}
+		if hasProcessEnv {
+			return pbWithEnv(procEnv, run)
+		}
+		return run()
+	case "parallel_16":
+		workersRaw := pbRawField(p, "workers")
+		var workers []json.RawMessage
+		_ = json.Unmarshal(workersRaw, &workers)
+		if len(workers) != 16 {
+			return pbErrEnvelope("parallel_16 requires exactly 16 workers")
+		}
+		run := func() []byte {
+			results := make([]any, 16)
+			var wg sync.WaitGroup
+			for i := 0; i < 16; i++ {
+				idx := i
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					var wm map[string]json.RawMessage
+					_ = json.Unmarshal(workers[idx], &wm)
+					name := pbStrField(wm, "name", "")
+					goArgs := pbArgMap(pbRawField(wm, "args"))
+					st := pbArgsState(pbStrField(wm, "state", "present"))
+					partial := pbPartialFromJSON(pbRawField(wm, "partial"))
+					variant := pbStrField(wm, "variant", "main")
+					ctx := context.Background()
+					outMap := pbCallOutcomeMap(ctx, name, goArgs, partial, st, "callTool", variant)
+					// In parallel_16 partial.env is non-nil unless env_omitted; Go callTool handles partial directly.
+					outStr := string(pbMarshalMap(outMap))
+					results[idx] = map[string]any{
+						"worker": idx,
+						"out":    outStr,
+					}
+				}()
+			}
+			wg.Wait()
+			return pbOKMap(map[string]any{"results": results})
+		}
+		if hasProcessEnv {
+			return pbWithEnv(procEnv, run)
+		}
+		return run()
+	case "bench":
+		kind := pbStrField(p, "kind", "")
+		text := pbStrField(p, "text", "")
+		size := pbU64Field(p, "size", 0)
+		iters := pbU64Field(p, "iters", 1)
+		partial := pbPartialFromJSON(pbRawField(p, "partial"))
+		if partial == nil {
+			partial = &callruntime.CallContext{}
+		}
+		name := pbStrField(p, "name", "cave__compress")
+		objRaw := pbRawField(p, "args")
+		hashesInput := ""
+		if kind == "absolutize" || kind == "schema_property_names" ||
+			kind == "raw_json_clean_for_daemon" || kind == "zod_arguments_error" ||
+			kind == "decode_call_arguments_detailed" || kind == "decode_call_arguments" {
+			hashesInput = text
+		} else if kind == "js_number_string" {
+			hashesInput = "js_number_string"
+		} else {
+			hashesInput = string(pbCanonicalVal(pbParseAny(objRaw)))
+		}
+		sum := compression.HashContent([]byte(hashesInput))
+		var totalNs, sink uint64
+		runBench := func() {
+			totalNs, sink = pbBenchOne(kind, text, size, iters, partial, name, objRaw, p)
+		}
+		if kind == "list_tools_for_request" || kind == "call_tool" || kind == "call_tool_default" || kind == "call_tool_go" || kind == "call_tool_with_env_state" {
+			runWith := func() []byte {
+				runBench()
+				return pbOKMap(map[string]any{
+					"total_ns":   totalNs,
+					"input_hash": sum,
+					"iters":      iters,
+					"sink":       sink,
+				})
+			}
+			return pbWithEnv(procEnv, runWith)
+		}
+		runBench()
+		return pbOKMap(map[string]any{
+			"total_ns":   totalNs,
+			"input_hash": sum,
+			"iters":      iters,
+			"sink":       sink,
+		})
+	}
+	return pbErrEnvelope("unknown bridge fn: " + req.Fn)
+}
+
+func pbMapStrVal(m map[string]any, key string) string {
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func pbMapI64Val(m map[string]any, key string) int64 {
+	if v, ok := m[key].(float64); ok {
+		return int64(v)
+	}
+	return 0
+}
+
+func TestParityBloodBridge(t *testing.T) {
+	_ = t
+	pbOrigTransport = http.DefaultTransport
+	pbLocalWebBase = os.Getenv("CAVE_PB_LOCAL_WEB_BASE")
+	http.DefaultTransport = &pbGuardRoundTripper{base: pbOrigTransport, localBase: pbLocalWebBase}
+
+	reader := bufio.NewReaderSize(os.Stdin, 256*1024)
+	writer := bufio.NewWriterSize(os.Stdout, 256*1024)
+	for {
+		line, err := reader.ReadBytes('\n')
+		trimmed := bytes.TrimRight(line, "\r\n")
+		if len(trimmed) > 0 {
+			resp := pbHandleOne(trimmed)
+			_, _ = writer.Write([]byte("@@"))
+			_, _ = writer.Write(resp)
+			_ = writer.WriteByte('\n')
+			_ = writer.Flush()
+		}
+		if err != nil {
+			if err != io.EOF {
+				fmt.Fprintln(os.Stderr, "bridge read err:", err)
+			}
+			return
+		}
+	}
+}

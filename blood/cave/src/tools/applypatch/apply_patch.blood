@@ -136,7 +136,7 @@ priv fn ap_io_msg(kind: std.sys.IoKind) -> str {
     }
 }
 
-priv fn ap_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ApError } {
+priv fn ap_read_file(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.FsSys } fails { ApError } {
     let opened: Result<std.os.Fd, std.sys.IoError> = try {
         .Ok(std.sys.Fs.open(path, .Read)?)
     } catch {
@@ -147,7 +147,21 @@ priv fn ap_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ApError 
         .Err(e) => fail ApError { message: "open ${path}: ${ap_io_msg(e.kind)}" },
     }
     defer std.sys.Fs.close_quiet(move fd)
-    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let cap: u64 = 4096u64
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        e => .Err(e),
+    }
+    match stat_res {
+        .Ok(info) => {
+            if info.kind == std.sys.FileKind.File && info.len > cap {
+                cap = info.len
+            }
+        },
+        .Err(_) => (),
+    }
+    let buf = std.bytes.Bytes.with_capacity(cap)
     let read_res: Result<(), std.sys.IoError> = try {
         loop {
             let n = std.sys.Fs.read_some(fd, mut buf)?
@@ -296,6 +310,169 @@ priv fn ap_seek_sequence(lines: [str], pattern: [str], start_index: i64, eof: bo
         return trimmed
     }
     ap_try_match(lines, pattern, start_index, 3, eof)
+}
+
+// ap_line_end returns the end offset of line idx in content without copying.
+priv fn ap_line_end(b: [u8], starts: [u64], idx: u64, n: u64) -> u64 {
+    if idx + 1u64 < starts.len() {
+        starts[idx + 1u64] - 1u64
+    } else if n > 0u64 && b[n - 1u64] == 10u8 {
+        n - 1u64
+    } else {
+        n
+    }
+}
+
+priv fn ap_eq_ranges(a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64) -> bool {
+    if a1 - a0 != b1 - b0 {
+        return false
+    }
+    let i: u64 = 0
+    let len = a1 - a0
+    while i < len {
+        if a[a0 + i] != b[b0 + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ap_trim_end_range(s: str, start: u64, end: u64) -> u64 {
+    let pos = start
+    let last = start
+    while pos < end {
+        let d = std.text.decode_char(s, pos)
+        if !cave.jsre.is_space(d.c) {
+            last = pos + d.len
+        }
+        pos += d.len
+    }
+    last
+}
+
+priv fn ap_trim_start_range(s: str, start: u64, end: u64) -> u64 {
+    let pos = start
+    while pos < end {
+        let d = std.text.decode_char(s, pos)
+        if !cave.jsre.is_space(d.c) {
+            break
+        }
+        pos += d.len
+    }
+    pos
+}
+
+priv fn ap_str_trim_end_len(s: str) -> u64 {
+    ap_trim_end_range(s, 0u64, s.len())
+}
+
+priv fn ap_str_trim_start(s: str) -> u64 {
+    ap_trim_start_range(s, 0u64, s.len())
+}
+
+priv fn ap_line_matches_range(
+    content: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    other: str,
+    mode: i64,
+) -> bool {
+    let ob: [u8] = other
+    if mode == 0 {
+        return ap_eq_ranges(b, start, end, ob, 0u64, ob.len())
+    }
+    if mode == 1 {
+        let le = ap_trim_end_range(content, start, end)
+        let oe = ap_str_trim_end_len(other)
+        return ap_eq_ranges(b, start, le, ob, 0u64, oe)
+    }
+    if mode == 2 {
+        let ls = ap_trim_start_range(content, start, end)
+        let le = ap_trim_end_range(content, ls, end)
+        let os = ap_str_trim_start(other)
+        let oe = ap_trim_end_range(other, os, other.len())
+        return ap_eq_ranges(b, ls, le, ob, os, oe)
+    }
+    let line_text = content[start..end].clone()
+    ap_normalize_unicode(cave.jsre.trim(line_text)) == ap_normalize_unicode(cave.jsre.trim(other))
+}
+
+priv fn ap_try_match_index(
+    content: str,
+    b: [u8],
+    starts: [u64],
+    pattern: [str],
+    start_index: i64,
+    mode: i64,
+    eof: bool,
+) -> i64 {
+    let plen = pattern.len().to_i64()
+    let llen = starts.len().to_i64()
+    let n = b.len()
+    if eof {
+        let from_end = llen - plen
+        if from_end >= start_index {
+            let matches = true
+            if plen > 0 {
+                let j: u64 = 0
+                while j < pattern.len() {
+                    let li = (from_end + j.to_i64()).to_u64()
+                    let ls = starts[li]
+                    let le = ap_line_end(b, starts, li, n)
+                    if !ap_line_matches_range(content, b, ls, le, pattern[j], mode) {
+                        matches = false
+                        break
+                    }
+                    j += 1u64
+                }
+            }
+            if matches {
+                return from_end
+            }
+        }
+    }
+    let mut_i = start_index
+    while mut_i <= llen - plen {
+        let matches = true
+        let j: u64 = 0
+        while j < pattern.len() {
+            let li = (mut_i + j.to_i64()).to_u64()
+            let ls = starts[li]
+            let le = ap_line_end(b, starts, li, n)
+            if !ap_line_matches_range(content, b, ls, le, pattern[j], mode) {
+                matches = false
+                break
+            }
+            j += 1u64
+        }
+        if matches {
+            return mut_i
+        }
+        mut_i += 1
+    }
+    -1
+}
+
+priv fn ap_seek_sequence_index(content: str, starts: [u64], pattern: [str], start_index: i64, eof: bool) -> i64 {
+    if pattern.is_empty() {
+        return -1
+    }
+    let b: [u8] = content
+    let exact = ap_try_match_index(content, b, starts, pattern, start_index, 0, eof)
+    if exact != -1 {
+        return exact
+    }
+    let rstrip = ap_try_match_index(content, b, starts, pattern, start_index, 1, eof)
+    if rstrip != -1 {
+        return rstrip
+    }
+    let trimmed = ap_try_match_index(content, b, starts, pattern, start_index, 2, eof)
+    if trimmed != -1 {
+        return trimmed
+    }
+    ap_try_match_index(content, b, starts, pattern, start_index, 3, eof)
 }
 
 priv fn ap_parse_patch_header(lines: [str], start_idx: i64) -> Option<ApHeader> {
@@ -597,23 +774,35 @@ priv fn ap_parse_patch(patch_text: str) -> Vec<ApHunk> fails { ApError } {
     hunks
 }
 
-priv fn ap_compute_replacements(original_lines: [str], file_path: str, chunks: [ApUpdateChunk]) -> Vec<ApReplacement> fails { ApError } {
+priv fn ap_compute_replacements(
+    original_text: str,
+    starts: [u64],
+    file_path: str,
+    chunks: [ApUpdateChunk],
+) -> Vec<ApReplacement> fails { ApError } {
     let replacements = Vec.new<ApReplacement>()
+    let b: [u8] = original_text
+    let n = b.len()
     let mut_line_index: i64 = 0
     for chunk in chunks {
         if chunk.change_context is .Some(ctx_str) {
             let one = Vec.new<str>()
             one.push(ctx_str.clone())
-            let context_idx = ap_seek_sequence(original_lines, one.view_of(), mut_line_index, false)
+            let context_idx = ap_seek_sequence_index(original_text, starts, one.view_of(), mut_line_index, false)
             if context_idx == -1 {
                 fail ApError { message: "Failed to find context '${ctx_str}' in ${file_path}" }
             }
             mut_line_index = context_idx + 1
         }
         if chunk.old_lines.is_empty() {
-            let mut_insertion_idx = original_lines.len().to_i64()
-            if original_lines.len() > 0u64 && original_lines[original_lines.len() - 1u64] == "" {
-                mut_insertion_idx = original_lines.len().to_i64() - 1
+            let mut_insertion_idx = starts.len().to_i64()
+            if starts.len() > 0u64 {
+                let last = starts.len() - 1u64
+                let ls = starts[last]
+                let le = ap_line_end(b, starts, last, n)
+                if ls == le {
+                    mut_insertion_idx = starts.len().to_i64() - 1
+                }
             }
             replacements.push(ApReplacement {
                 start: mut_insertion_idx,
@@ -631,13 +820,13 @@ priv fn ap_compute_replacements(original_lines: [str], file_path: str, chunks: [
         for l in chunk.new_lines {
             new_slice.push(l.clone())
         }
-        let mut_found = ap_seek_sequence(original_lines, pattern.view_of(), mut_line_index, chunk.is_end_of_file)
+        let mut_found = ap_seek_sequence_index(original_text, starts, pattern.view_of(), mut_line_index, chunk.is_end_of_file)
         if mut_found == -1 && pattern.len() > 0u64 && pattern[pattern.len() - 1u64] == "" {
             pattern.truncate(pattern.len() - 1u64)
             if new_slice.len() > 0u64 && new_slice[new_slice.len() - 1u64] == "" {
                 new_slice.truncate(new_slice.len() - 1u64)
             }
-            mut_found = ap_seek_sequence(original_lines, pattern.view_of(), mut_line_index, chunk.is_end_of_file)
+            mut_found = ap_seek_sequence_index(original_text, starts, pattern.view_of(), mut_line_index, chunk.is_end_of_file)
         }
         if mut_found != -1 {
             let old_len = pattern.len().to_i64()
@@ -676,47 +865,112 @@ priv fn ap_join(items: [str], sep: str) -> str {
         }
         out.push_str(items[i])
     }
-    std.text.from_utf8_lossy(out.view_of())
+    out.into_str_lossy()
 }
 
-priv fn ap_apply_replacements(lines: [str], replacements: [ApReplacement]) -> Vec<str> {
-    let result = Vec.new<str>()
-    for line in lines {
-        result.push(line.clone())
+priv fn ap_emit_output_slice(
+    mut out: std.bytes.Bytes,
+    bytes: [u8],
+    wrote_any: bool,
+    last_empty: bool,
+) -> (bool, bool) {
+    let _ = last_empty
+    if wrote_any {
+        out.push_byte(10u8)
     }
-    let mut_i = replacements.len().to_i64() - 1
-    while mut_i >= 0 {
-        let item = replacements[mut_i.to_u64()]
-        let next = Vec.new<str>()
+    out.push_bytes(bytes)
+    (true, bytes.len() == 0u64)
+}
+
+// ap_render_new_contents applies the sorted replacements to line ranges in one
+// streaming pass, writing each surviving line once into the output buffer.
+priv fn ap_render_new_contents(
+    original_text: str,
+    starts: [u64],
+    replacements: [ApReplacement],
+    cap: u64,
+) -> str {
+    let b: [u8] = original_text
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let wrote_any = false
+    let last_empty = true
+    let cursor: u64 = 0
+    for item in replacements {
         let start = item.start.to_u64()
-        let old_len = item.old_len.to_u64()
-        for j in 0..start {
-            next.push(result[j].clone())
+        while cursor < start && cursor < starts.len() {
+            let ls = starts[cursor]
+            let le = ap_line_end(b, starts, cursor, n)
+            let (w, e) = ap_emit_output_slice(mut out, b[ls..le], wrote_any, last_empty)
+            wrote_any = w
+            last_empty = e
+            cursor += 1u64
         }
-        for line in item.new_lines {
-            next.push(line.clone())
+        for new_line in item.new_lines {
+            let lb: [u8] = new_line
+            let (w, e) = ap_emit_output_slice(mut out, lb, wrote_any, last_empty)
+            wrote_any = w
+            last_empty = e
         }
-        let tail_start = start + old_len
-        for j in tail_start..result.len() {
-            next.push(result[j].clone())
+        let next_cursor = start + item.old_len.to_u64()
+        if next_cursor > cursor {
+            cursor = next_cursor
         }
-        result = next
-        mut_i -= 1
     }
-    result
+    while cursor < starts.len() {
+        let ls = starts[cursor]
+        let le = ap_line_end(b, starts, cursor, n)
+        let (w, e) = ap_emit_output_slice(mut out, b[ls..le], wrote_any, last_empty)
+        wrote_any = w
+        last_empty = e
+        cursor += 1u64
+    }
+    if wrote_any && !last_empty {
+        out.push_byte(10u8)
+    }
+    out.into_str_lossy()
 }
 
 priv fn ap_derive_new_contents(file_path: str, chunks: [ApUpdateChunk], original_text: str) -> str fails { ApError } {
-    let original_lines = original_text.split("\n")
-    if original_lines.len() > 0u64 && original_lines[original_lines.len() - 1u64] == "" {
-        original_lines.truncate(original_lines.len() - 1u64)
+    let b: [u8] = original_text
+    let n = b.len()
+    let newlines = std.bytes.count_byte(b, 10u8)
+    let starts = Vec.with_capacity<u64>(newlines + 1u64)
+    let scan: u64 = 0
+    let line_start: u64 = 0
+    while scan < n {
+        let nl = std.bytes.find_byte(b, scan, n, 10u8)
+        if nl >= n {
+            break
+        }
+        starts.push(line_start)
+        line_start = nl + 1u64
+        scan = nl + 1u64
     }
-    let replacements = ap_compute_replacements(original_lines.view_of(), file_path, chunks)?
-    let mut_new_lines = ap_apply_replacements(original_lines.view_of(), replacements.view_of())
-    if mut_new_lines.is_empty() || mut_new_lines[mut_new_lines.len() - 1u64] != "" {
-        mut_new_lines.push("")
+    if line_start < n {
+        starts.push(line_start)
     }
-    ap_join(mut_new_lines.view_of(), "\n")
+    let replacements = ap_compute_replacements(original_text, starts.view_of(), file_path, chunks)?
+    ap_render_new_contents(original_text, starts.view_of(), replacements.view_of(), n)
+}
+
+priv fn ap_write_update_payload(
+    ctx: cave.runtime.CallContext,
+    change: ApPlannedChange,
+    payload: str,
+) -> () needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { ApError } {
+    let written: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
+        .Ok(cave.runtime.write_if_unchanged(ctx, change.target, change.source_bytes.view_of(), payload)?)
+    } catch {
+        e => .Err(e),
+    }
+    match written {
+        .Err(e) => fail ApError { message: e.message },
+        .Ok(_) => (),
+    }
+    cave.compression.invalidate_file_cache(ctx, change.target)
+    cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cave.runtime.get_cwd(ctx), change.path))
+    cave.compression.record_edit(ctx, change.target)
 }
 
 priv fn ap_ensure_update_bucket(
@@ -725,7 +979,7 @@ priv fn ap_ensure_update_bucket(
     chunks: [ApUpdateChunk],
     first_path: str,
     move_path: Option<str>,
-) -> ApUpdateBucket needs { std.sys.Fs } fails { ApError } {
+) -> ApUpdateBucket needs { std.sys.Fs, std.sys.FsSys } fails { ApError } {
     match existing {
         .None => {
             let read: Result<Vec<u8>, ApError> = try {
@@ -1100,22 +1354,27 @@ priv fn ap_apply_planned_changes(ctx: cave.runtime.CallContext, changes: [ApPlan
             cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
             continue
         }
-        let payload = cave.runtime.join_bom(change.content, change.bom)
         if change.kind == "update" {
-            let written: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
-                .Ok(cave.runtime.write_if_unchanged(ctx, change.target, change.source_bytes.view_of(), payload)?)
-            } catch {
-                e => .Err(e),
+            if change.bom {
+                let payload = cave.runtime.join_bom(change.content, true)
+                ap_write_update_payload(ctx, change, payload)?
+            } else {
+                let b: [u8] = change.content
+                let n = b.len()
+                let at: u64 = 0
+                while at + 3u64 <= n && b[at] == 0xEFu8 && b[at + 1u64] == 0xBBu8 && b[at + 2u64] == 0xBFu8 {
+                    at += 3u64
+                }
+                if at == 0u64 {
+                    ap_write_update_payload(ctx, change, change.content)?
+                } else {
+                    let payload = change.content[at..n].clone()
+                    ap_write_update_payload(ctx, change, payload)?
+                }
             }
-            match written {
-                .Err(e) => fail ApError { message: e.message },
-                .Ok(_) => (),
-            }
-            cave.compression.invalidate_file_cache(ctx, change.target)
-            cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
-            cave.compression.record_edit(ctx, change.target)
             continue
         }
+        let payload = cave.runtime.join_bom(change.content, change.bom)
         let current = ap_read_file(change.target)?
         if !cave.runtime.same_bytes(current.view_of(), change.source_bytes.view_of()) {
             fail ApError { message: "File changed after it was read: ${change.target}" }

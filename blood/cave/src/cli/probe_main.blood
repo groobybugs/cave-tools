@@ -1,0 +1,792 @@
+namespace cave.cli
+
+// JSON-lines probe for the CLI lane: {"fn": ..., "args": ...} in, one JSON
+// result per line out. go/parityblood/cliui drives it.
+
+priv fn arg_str(args: view std.json.Value, key: str, fallback: str) -> str {
+    str_field(args, key, fallback)
+}
+
+priv fn arg_i64(args: view std.json.Value, key: str, fallback: i64) -> i64 {
+    i64_field(args, key, fallback)
+}
+
+priv fn arg_bool(args: view std.json.Value, key: str, fallback: bool) -> bool {
+    bool_field(args, key, fallback)
+}
+
+priv fn arg_f64(args: view std.json.Value, key: str) -> f64 {
+    match args.get_view(key) {
+        .Some(v) => match v {
+            .Str { value } => {
+                if value == "NaN" {
+                    std.f64.NAN
+                } else if value == "Infinity" {
+                    std.f64.INFINITY
+                } else if value == "-Infinity" {
+                    std.f64.NEG_INFINITY
+                } else {
+                    0.0
+                }
+            },
+            _ => f64_field(args, key),
+        },
+        .None => 0.0,
+    }
+}
+
+priv fn number_json(value: f64) -> str {
+    if std.f64.is_nan(value) {
+        return "\"NaN\""
+    }
+    if std.f64.is_infinite(value) {
+        if value > 0.0 {
+            return "\"Infinity\""
+        }
+        return "\"-Infinity\""
+    }
+    cave.types.format_go_float(value)
+}
+
+priv fn usage_json(e: UsageError) -> str {
+    "{\"ok\":false,\"usage\":true,\"error\":${json_quote(usage_error_text(e))}}"
+}
+
+priv fn arg_error_json(e: ArgError) -> str {
+    "{\"ok\":false,\"usage\":${if arg_error_is_usage(e) { "true" } else { "false" }},\"error\":${json_quote(arg_error_text(e))}}"
+}
+
+priv fn run_output_json(code: i64, out: str, err: str) -> str {
+    "{\"code\":${json_i64(code)},\"stdout\":${json_quote(out)},\"stderr\":${json_quote(err)}}"
+}
+
+priv fn capture_output_json(stdin: str, fixture: view std.json.Value, argv: Vec<str>, version: str) -> str needs { cave.compression.StructuredState, cave.compression.StatsRegex, cave.tools.bash.BashRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+    let code: i64 = 0
+    let out = ""
+    let err = ""
+    provide { std.sys.Stdio.Capture } {
+        CliFixtures.reset()
+        apply_fixture(fixture)
+        std.sys.Stdio.Capture.feed_text(stdin)
+        code = run(cave.runtime.background_context(), argv, version)
+        out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        err = std.sys.Stdio.Capture.stderr_text() ?? ""
+    }
+    run_output_json(code, out, err)
+}
+
+priv fn apply_fixture(fixture: view std.json.Value) needs { CliFixtures } {
+    match fixture.get_view("tools") {
+        .Some(list) => match list {
+            .List { items } => {
+                let tools: Vec<cave.types.ToolDefinition> = []
+                for i in 0..items.len() {
+                    tools.push(tool_from_json(items[i]))
+                }
+                CliFixtures.set_tools(tools)
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    match fixture.get_view("settings") {
+        .Some(settings) => match settings {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    CliFixtures.set(keys[i], values[i])
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+}
+
+// run_probe_op runs one probe request. Ok(raw JSON) or Err(message).
+pub fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, str> needs { std.sys.Env.TestControl, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+    match args.get_view("env") {
+        .Some(env) => apply_env_object(env),
+        .None => (),
+    }
+    // ── pure helpers ─────────────────────────────────────────────
+    if fn_name == "join_command_args" {
+        let platform: Option<str> = opt_str_field(args, "platform")
+        let joined = try {
+            std.Result<str, UsageError>.Ok(join_command_args(str_vec_field(args, "argv"), platform)?)
+        } catch {
+            e => std.Result<str, UsageError>.Err(e),
+        }
+        return match joined {
+            .Ok(text) => .Ok(json_quote(text)),
+            .Err(e) => .Ok(usage_json(e)),
+        }
+    }
+    if fn_name == "parse_boolean" {
+        let parsed = try {
+            std.Result<bool, UsageError>.Ok(parse_boolean(arg_str(args, "flag", ""), arg_str(args, "value", ""))?)
+        } catch {
+            e => std.Result<bool, UsageError>.Err(e),
+        }
+        return match parsed {
+            .Ok(v) => .Ok(if v { "true" } else { "false" }),
+            .Err(e) => .Ok(usage_json(e)),
+        }
+    }
+    if fn_name == "js_to_number" {
+        return .Ok(number_json(js_to_number(arg_str(args, "value", ""))))
+    }
+    if fn_name == "coerce" {
+        let tool = tool_from_json(field_or(args, "tool", std.json.Value.Null))
+        let schema = schema_of(tool)
+        let flag = arg_str(args, "flag", "")
+        let prop = schema.prop(flag) ?? PropSchema {}
+        let coerced = try {
+            std.Result<ArgValue, UsageError>.Ok(coerce_flag_value(flag, prop, arg_str(args, "value", ""))?)
+        } catch {
+            e => std.Result<ArgValue, UsageError>.Err(e),
+        }
+        return match coerced {
+            .Ok(v) => .Ok(ArgValue.json_text(v)),
+            .Err(e) => .Ok(usage_json(e)),
+        }
+    }
+    if fn_name == "parse_tool_args" {
+        let tool = tool_from_json(field_or(args, "tool", std.json.Value.Null))
+        let stdin = arg_str(args, "stdin", "")
+        let stdin_error = arg_bool(args, "stdinError", false)
+        let parsed = try {
+            std.Result<ParsedToolArgs, ArgError>.Ok(parse_tool_args(tool, str_vec_field(args, "argv"), { =>
+                if stdin_error {
+                    std.Result<str, std.sys.IoError>.Err(std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "" })
+                } else {
+                    std.Result<str, std.sys.IoError>.Ok(stdin.clone())
+                }
+            })?)
+        } catch {
+            e => std.Result<ParsedToolArgs, ArgError>.Err(e),
+        }
+        return match parsed {
+            .Ok(p) => .Ok("{\"ok\":true,\"help\":${if p.help { "true" } else { "false" }},\"session\":${json_quote(p.session_id)},\"hasSession\":${if p.has_session { "true" } else { "false" }},\"args\":${args_json(p.args)}}"),
+            .Err(e) => .Ok(arg_error_json(e)),
+        }
+    }
+    if fn_name == "tool_help" {
+        let tool = tool_from_json(field_or(args, "tool", std.json.Value.Null))
+        return .Ok(json_quote(tool_help(tool)))
+    }
+    if fn_name == "general_help" {
+        let tools: Vec<cave.types.ToolDefinition> = []
+        match args.get_view("tools") {
+            .Some(list) => match list {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        tools.push(tool_from_json(items[i]))
+                    }
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+        CliFixtures.set_tools(tools)
+        let help = try {
+            std.Result<str, CliError>.Ok(general_help()?)
+        } catch {
+            e => std.Result<str, CliError>.Err(e),
+        }
+        return match help {
+            .Ok(text) => .Ok(json_quote(text)),
+            .Err(e) => .Err(cli_error_message(e)),
+        }
+    }
+    if fn_name == "format_result" {
+        let result = tool_result_from_json(field_or(args, "result", std.json.Value.Null))
+        return .Ok(json_quote(format_result(result)))
+    }
+    if fn_name == "base64_byte_length" {
+        return .Ok(json_i64(base64_byte_length(arg_str(args, "data", ""))))
+    }
+    if fn_name == "first_sentence" {
+        return .Ok(json_quote(first_sentence(arg_str(args, "description", ""))))
+    }
+    if fn_name == "pad_end_js" {
+        return .Ok(json_quote(pad_end_js(arg_str(args, "value", ""), arg_i64(args, "width", 0))))
+    }
+    if fn_name == "utf16_length" {
+        return .Ok(json_i64(utf16_length_js(arg_str(args, "value", ""))))
+    }
+    if fn_name == "utf16_slice" {
+        return .Ok(json_quote(utf16_slice_js(arg_str(args, "value", ""), arg_i64(args, "start", 0), arg_i64(args, "end", 0))))
+    }
+    if fn_name == "format_compact" {
+        return .Ok(json_quote(format_compact(arg_i64(args, "n", 0), arg_i64(args, "digits", 1))))
+    }
+    if fn_name == "colored_meter" {
+        return .Ok(json_quote(colored_meter(arg_f64(args, "percent"), arg_i64(args, "width", 0), arg_bool(args, "color", false))))
+    }
+    if fn_name == "pad" {
+        return .Ok(json_quote(pad(arg_str(args, "value", ""), arg_i64(args, "width", 0), arg_bool(args, "right", false))))
+    }
+    if fn_name == "visible_len" {
+        return .Ok(json_i64(visible_len(arg_str(args, "value", ""))))
+    }
+    if fn_name == "age_string_at" {
+        return .Ok(json_quote(age_string_at(arg_i64(args, "lastUpdate", 0), arg_i64(args, "now", 0))))
+    }
+    if fn_name == "js_number_to_string" {
+        return .Ok(json_quote(js_number_to_string(arg_f64(args, "value"))))
+    }
+    if fn_name == "render_status" {
+        let input = status_render_from_json(field_or(args, "input", std.json.Value.Null))
+        return .Ok(json_quote(render_status_cli(input)))
+    }
+    if fn_name == "js_to_fixed" {
+        return .Ok(json_quote(cave.statusline.js_to_fixed(arg_f64(args, "x"), arg_i64(args, "digits", 0))))
+    }
+    if fn_name == "js_math_round" {
+        return .Ok(json_i64(cave.statusline.js_math_round(arg_f64(args, "value"))))
+    }
+    if fn_name == "go_format_g" {
+        return .Ok(json_quote(go_format_g(arg_f64(args, "x"))))
+    }
+    if fn_name == "js_display_string" {
+        return .Ok(json_quote(js_display_string(field_or(args, "value", std.json.Value.Null))))
+    }
+    if fn_name == "js_stringify_str" {
+        let out = std.bytes.Bytes.new()
+        js_stringify_str(mut out, arg_str(args, "value", ""))
+        return .Ok(json_quote(std.text.from_utf8_lossy(out.view_of())))
+    }
+    if fn_name == "decimal_mul_add" {
+        return .Ok(json_quote(decimal_mul_add(arg_str(args, "dec", "0"), arg_i64(args, "mul", 0).to_u64(), arg_i64(args, "add", 0).to_u64())))
+    }
+    if fn_name == "big_digits_to_f64" {
+        return .Ok(number_json(big_digits_to_f64(arg_str(args, "digits", ""), arg_i64(args, "base", 10).to_u32())))
+    }
+    if fn_name == "trim_zero_fraction" {
+        return .Ok(json_quote(trim_zero_fraction(arg_str(args, "value", ""))))
+    }
+    if fn_name == "js_slice" {
+        return .Ok(json_quote(js_slice(arg_str(args, "value", ""), arg_i64(args, "end", 0))))
+    }
+    if fn_name == "read_all_stdin" {
+        let hex = arg_str(args, "hex", "")
+        let bytes = try {
+            std.Result<Vec<u8>, std.Malformed>.Ok(std.enc.hex_decode_vec(hex)?)
+        } catch {
+            _ => std.Result<Vec<u8>, std.Malformed>.Err(std.Malformed { at: 0u64 }),
+        }
+        let raw = match bytes {
+            .Ok(b) => b,
+            .Err(_) => Vec.new<u8>(),
+        }
+        let text = ""
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(raw.view_of())
+            let read = try {
+                std.Result<str, std.sys.IoError>.Ok(read_all_stdin()?)
+            } catch {
+                e => std.Result<str, std.sys.IoError>.Err(e),
+            }
+            match read {
+                .Ok(t) => text = t,
+                .Err(e) => return .Err(io_error_text(e)),
+            }
+        }
+        return .Ok(json_quote(text))
+    }
+    if fn_name == "bench" {
+        let elapsed = bench_run(arg_str(args, "case", ""), arg_str(args, "text", ""), arg_i64(args, "n", 0), arg_i64(args, "digits", 0), arg_i64(args, "iterations", 1))
+        return .Ok(json_i64(elapsed))
+    }
+    if fn_name == "utf16_encode" {
+        let units = utf16_encode(arg_str(args, "value", ""))
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        for i in 0..units.len() {
+            if i > 0u64 {
+                out.push_str(",")
+            }
+            out.push_str(std.text.show(units[i]))
+        }
+        out.push_str("]")
+        return .Ok(std.text.from_utf8_lossy(out.view_of()))
+    }
+
+    // ── commands (captured stdio) ───────────────────────────────
+    if fn_name == "run" {
+        let argv = str_vec_field(args, "argv")
+        let version = arg_str(args, "version", "test")
+        let fixture = field_or(args, "fixture", std.json.Value.Null)
+        let stdin = arg_str(args, "stdin", "")
+        return .Ok(capture_output_json(stdin, fixture, argv, version))
+    }
+    if fn_name == "init_in" {
+        let dir = arg_str(args, "dir", "")
+        let code: i64 = 0
+        let out = ""
+        let err = ""
+        provide { std.sys.Stdio.Capture } {
+            code = run_init_in(dir)
+            out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        }
+        let claude = read_probe_file(std.path.join(dir, "CLAUDE.md"))
+        let agents = read_probe_file(std.path.join(dir, "AGENTS.md"))
+        return .Ok("{\"code\":${json_i64(code)},\"stdout\":${json_quote(out)},\"stderr\":${json_quote(err)},\"claude\":${json_quote(claude)},\"agents\":${json_quote(agents)}}")
+    }
+    if fn_name == "bins_run" {
+        let code: i64 = 0
+        let out = ""
+        let err = ""
+        provide { std.sys.Stdio.Capture } {
+            apply_fixture_env(field_or(args, "fixture", std.json.Value.Null))
+
+            code = run_bins_command(cave.runtime.background_context())
+            out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        }
+        return .Ok(run_output_json(code, out, err))
+    }
+    if fn_name == "jobs_run" {
+        let argv = str_vec_field(args, "argv")
+        let code: i64 = 0
+        let out = ""
+        let err = ""
+        provide { std.sys.Stdio.Capture } {
+            apply_fixture(args)
+            try {
+                seed_jobs(args)?
+            } catch {
+                e => return .Err(bsqlite.error_text(e)),
+            }
+            code = run_jobs_command(cave.runtime.background_context(), argv)
+            out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        }
+        return .Ok(run_output_json(code, out, err))
+    }
+    if fn_name == "filter_run" {
+        let argv = str_vec_field(args, "argv")
+        let stdin = arg_str(args, "stdin", "")
+        let fixture = field_or(args, "fixture", std.json.Value.Null)
+        let code: i64 = 0
+        let out = ""
+        let err = ""
+        provide { std.sys.Stdio.Capture } {
+            apply_fixture_env(fixture)
+                CliFixtures.reset()
+            apply_fixture(fixture)
+            std.sys.Stdio.Capture.feed_text(stdin)
+            code = run_filter_command(cave.runtime.background_context(), argv)
+            out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        }
+        return .Ok(run_output_json(code, out, err))
+    }
+    if fn_name == "daemon_run" {
+        let argv = str_vec_field(args, "argv")
+        let fixture = field_or(args, "fixture", std.json.Value.Null)
+        let code: i64 = 0
+        let out = ""
+        let err = ""
+        provide { std.sys.Stdio.Capture } {
+            apply_fixture_env(fixture)
+                CliFixtures.reset()
+            apply_fixture(fixture)
+            code = run_daemon_command(cave.runtime.background_context(), argv)
+            out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        }
+        return .Ok(run_output_json(code, out, err))
+    }
+    if fn_name == "status_run" {
+        let argv = str_vec_field(args, "argv")
+        let fixture = field_or(args, "fixture", std.json.Value.Null)
+        let code: i64 = 0
+        let out = ""
+        let err = ""
+        provide { std.sys.Stdio.Capture } {
+            apply_fixture_env(fixture)
+                CliFixtures.reset()
+            apply_fixture(fixture)
+            code = run_status_command(argv)
+            out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        }
+        return .Ok(run_output_json(code, out, err))
+    }
+    if fn_name == "tool_run" {
+        let short = opt_str_field(args, "short")
+        let argv = str_vec_field(args, "argv")
+        let stdin = arg_str(args, "stdin", "")
+        let fixture = field_or(args, "fixture", std.json.Value.Null)
+        let code: i64 = 0
+        let out = ""
+        let err = ""
+        provide { std.sys.Stdio.Capture } {
+            apply_fixture_env(fixture)
+                CliFixtures.reset()
+            apply_fixture(fixture)
+            std.sys.Stdio.Capture.feed_text(stdin)
+            code = run_tool_command(cave.runtime.background_context(), short, argv)
+            out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        }
+        return .Ok(run_output_json(code, out, err))
+    }
+    if fn_name == "help_run" {
+        let short = opt_str_field(args, "short")
+        let fixture = field_or(args, "fixture", std.json.Value.Null)
+        let code: i64 = 0
+        let out = ""
+        let err = ""
+        provide { std.sys.Stdio.Capture } {
+            apply_fixture_env(fixture)
+                CliFixtures.reset()
+            apply_fixture(fixture)
+            code = run_help_command(short)
+            out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        }
+        return .Ok(run_output_json(code, out, err))
+    }
+    if fn_name == "raw_run" {
+        let argv = str_vec_field(args, "argv")
+        let fixture = field_or(args, "fixture", std.json.Value.Null)
+        let code: i64 = 0
+        let out = ""
+        let err = ""
+        provide { std.sys.Stdio.Capture } {
+            apply_fixture_env(fixture)
+                CliFixtures.reset()
+            apply_fixture(fixture)
+            code = run_raw_command(cave.runtime.background_context(), argv)
+            out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        }
+        return .Ok(run_output_json(code, out, err))
+    }
+    .Err("unknown fn: ${fn_name}")
+}
+
+priv fn read_probe_file(path: str) -> str needs { std.sys.Fs } {
+    let text = ""
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        text = cave.runtime.decode_utf8_replace(bytes.view_of())
+    }
+    text
+}
+
+priv fn seed_jobs(args: view std.json.Value) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if arg_bool(args, "clearJobs", false) {
+        let existing = cave.storage.list_jobs(.None)?
+        for i in 0..existing.len() {
+            cave.storage.delete_job(existing[i].job_id)?
+        }
+    }
+    match args.get_view("seedJobs") {
+        .Some(list) => match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let row = items[i]
+                    let record = cave.storage.JobRecord {
+                        job_id: str_field(row, "jobId", ""),
+                        pid: i64_field(row, "pid", 0),
+                        session_id: str_field(row, "sessionId", ""),
+                        command: str_field(row, "command", ""),
+                        workdir: opt_str_field(row, "workdir"),
+                        started_at: i64_field(row, "startedAt", 0),
+                        ended_at: opt_i64_field(row, "endedAt"),
+                        exit_code: opt_i64_field(row, "exitCode"),
+                        signal: opt_str_field(row, "signal"),
+                        state: str_field(row, "state", ""),
+                        log_path: str_field(row, "logPath", ""),
+                    }
+                    cave.storage.insert_job(record)?
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+}
+
+pub fn opt_i64_field(v: view std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(f) => {
+            if f.is_null() || !f.is_number() {
+                .None
+            } else {
+                .Some(cave.storage.go_f64_to_i64(f.as_f64() ?? 0.0))
+            }
+        },
+        .None => .None,
+    }
+}
+
+// status_render_from_json reads the StatusRenderInput mirror.
+pub fn status_render_from_json(v: view std.json.Value) -> StatusRenderInput {
+    let input = StatusRenderInput {}
+    input.rtk_available = bool_field(v, "rtkAvailable", false)
+    input.reduction_pct = f64_field(v, "reductionPct")
+    input.hit_rate_pct = f64_field(v, "hitRatePct")
+    input.cache_hits = i64_field(v, "cacheHits", 0)
+    input.cache_misses = i64_field(v, "cacheMisses", 0)
+    input.files_tracked = i64_field(v, "filesTracked", 0)
+    input.rtk_rewrites = i64_field(v, "rtkRewrites", 0)
+    input.rtk_already_wrapped = i64_field(v, "rtkAlreadyWrapped", 0)
+    input.rtk_passthrough = i64_field(v, "rtkPassthrough", 0)
+    input.total_calls = i64_field(v, "totalCalls", 0)
+    input.raw_chars = i64_field(v, "rawChars", 0)
+    input.compressed_chars = i64_field(v, "compressedChars", 0)
+    input.compression_saved_chars = i64_field(v, "compressionSavedChars", 0)
+    input.dedup_saved_chars = i64_field(v, "dedupSavedChars", 0)
+    input.saved_chars = i64_field(v, "savedChars", 0)
+    input.tokens_saved = i64_field(v, "tokensSaved", 0)
+    input.live_sessions = i64_field(v, "liveSessions", 0)
+    input.ended_sessions = i64_field(v, "endedSessions", 0)
+    input.last_update = i64_field(v, "lastUpdate", 0)
+    input.has_data = bool_field(v, "hasData", false)
+    input.rtk_gain_skipped = bool_field(v, "rtkGainSkipped", false)
+    input.verbose = bool_field(v, "verbose", false)
+    match v.get_view("budgets") {
+        .Some(list) => match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let entry = items[i]
+                    input.budgets.push(cave.statusline.BudgetEntry {
+                        name: str_field(entry, "name", ""),
+                        value: cave.statusline.Budget {
+                            max_lines: f64_field(entry, "maxLines"),
+                            head_lines: f64_field(entry, "headLines"),
+                            tail_lines: f64_field(entry, "tailLines"),
+                        },
+                    })
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    match v.get_view("byTool") {
+        .Some(list) => match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let tool = items[i]
+                    input.by_tool.push(cave.statusline.ToolBreakdown {
+                        name: str_field(tool, "name", ""),
+                        calls: i64_field(tool, "calls", 0),
+                        raw_chars: i64_field(tool, "rawChars", 0),
+                        saved_chars: i64_field(tool, "savedChars", 0),
+                    })
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    match v.get_view("rtkGain") {
+        .Some(gain) => {
+            if !gain.is_null() {
+                input.rtk_gain = .Some(RtkGainSummary {
+                    total_commands: i64_field(gain, "totalCommands", 0),
+                    total_input: i64_field(gain, "totalInput", 0),
+                    total_output: i64_field(gain, "totalOutput", 0),
+                    total_saved: i64_field(gain, "totalSaved", 0),
+                    avg_savings_pct: f64_field(gain, "avgSavingsPct"),
+                    total_time_ms: i64_field(gain, "totalTimeMs", 0),
+                    avg_time_ms: i64_field(gain, "avgTimeMs", 0),
+                })
+            }
+        },
+        .None => (),
+    }
+    input
+}
+
+// ── JSON-lines loop ───────────────────────────────────────────────
+
+priv fn find_newline(bytes: [u8], start: u64) -> (bool, u64) {
+    let i = start
+    while i < bytes.len() {
+        if bytes[i] == 10u8 {
+            return (true, i)
+        }
+        i += 1u64
+    }
+    (false, bytes.len())
+}
+
+priv fn handle_request(line: str) -> str needs { std.sys.Env.TestControl, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+    let req = std.json.Value.parse(line) ?? std.json.Value.Null
+    if !req.is_object() {
+        return result_err("invalid JSON request")
+    }
+    let fn_name = arg_str(req, "fn", "")
+    let args_owned = field_or(req, "args", std.json.Value.Null)
+    match run_probe_op(fn_name, args_owned) {
+        .Ok(raw) => result_ok(raw),
+        .Err(message) => result_err(message),
+    }
+}
+
+pub fn cli_probe_main() -> u8 needs { std.sys.Env.TestControl, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.StatsRegex, cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, CliHost, CliRx, CliFixtures, cave.compression.StatsState, cave.compression.State, cave.runtime.ToolErrorsState, cave.storage.StorageState, cave.runtime.JobPids } {
+    let inbuf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let scanned: u64 = 0
+    loop {
+        let meta = find_newline(inbuf.view_of(), scanned)
+        if meta.0 {
+            let line = std.text.from_utf8_lossy(inbuf.view_of()[pos..meta.1])
+            pos = meta.1 + 1u64
+            scanned = pos
+            if std.text.trim(line).len() > 0u64 {
+                let out_line = handle_request(line)
+                let written = try {
+                    std.sys.Stdio.write_out(std.bytes.of_str("${out_line}\n"))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _ = written
+            }
+            continue
+        }
+        let n = inbuf.len()
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(inbuf.view_of()[pos..n])
+        let rem = n - pos
+        pos = 0
+        scanned = rem
+        let got = try {
+            std.sys.Stdio.read_in(mut next)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if next.len() > 0u64 {
+                let line = std.text.from_utf8_lossy(next.view_of())
+                if std.text.trim(line).len() > 0u64 {
+                    let out_line = handle_request(line)
+                    let written = try {
+                        std.sys.Stdio.write_out(std.bytes.of_str("${out_line}\n"))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    let _ = written
+                }
+            }
+            break
+        }
+        inbuf = next
+    }
+    0u8
+}
+
+priv fn apply_fixture_env(fixture: view std.json.Value) needs { std.sys.Env.TestControl } {
+    match fixture.get_view("env") {
+        .Some(env) => apply_env_object(env),
+        .None => (),
+    }
+}
+
+priv fn apply_env_object(env: view std.json.Value) needs { std.sys.Env.TestControl } {
+    match env {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                match values[i] {
+                    .Str { value } => std.sys.Env.Test.set(keys[i], value),
+                    .Null => std.sys.Env.Test.unset(keys[i]),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+// ── benchmarks ───────────────────────────────────────────────────
+
+// bench_once runs one benchmark case and returns a checksum so the call is
+// not dead code.
+pub fn bench_once(case_name: str, text: str, n: i64, digits: i64) -> u64 needs { CliRx } {
+    if case_name == "parse_tool_schema" {
+        return parse_tool_schema(text).props.len()
+    }
+    if case_name == "first_sentence" {
+        return first_sentence(text).len()
+    }
+    if case_name == "base64_byte_length" {
+        return base64_byte_length(text).to_u64()
+    }
+    if case_name == "js_slice" {
+        return js_slice(text, 77i64).len()
+    }
+    if case_name == "visible_len" {
+        return visible_len(text).to_u64()
+    }
+    if case_name == "pad" {
+        return pad(text, 40i64).len()
+    }
+    if case_name == "js_stringify_str" {
+        let out = std.bytes.Bytes.with_capacity(text.len() * 2u64)
+        js_stringify_str(mut out, text)
+        return out.len()
+    }
+    if case_name == "js_to_number" {
+        return js_to_number(text).to_bits()
+    }
+    if case_name == "trim_zero_fraction" {
+        return trim_zero_fraction(text).len()
+    }
+    if case_name == "format_compact" {
+        return format_compact(n, digits).len()
+    }
+    if case_name == "js_to_fixed" {
+        return cave.statusline.js_to_fixed(n.to_f64() / 7.0, digits).len()
+    }
+    if case_name == "go_format_g" {
+        return go_format_g(n.to_f64() / 7.0).len()
+    }
+    if case_name == "js_math_round" {
+        return cave.statusline.js_math_round(n.to_f64() / 7.0).to_u64()
+    }
+    if case_name == "js_number_to_string" {
+        return js_number_to_string(n.to_f64() / 7.0).len()
+    }
+    if case_name == "tool_help" {
+        let tool = cave.types.ToolDefinition { name: "cave__bench", description: "Bench tool.", input_schema: text.clone() }
+        return tool_help(tool).len()
+    }
+    if case_name == "parse_tool_args" {
+        let tool = cave.types.ToolDefinition { name: "cave__bench", description: "Bench tool.", input_schema: text.clone() }
+        let argv: Vec<str> = ["/tmp/x.txt", "--line_numbers", "--limit", "20", "--offset", "3"]
+        let parsed = try {
+            std.Result<ParsedToolArgs, ArgError>.Ok(parse_tool_args(tool, argv, { => std.Result<str, std.sys.IoError>.Ok("stdin text") })?)
+        } catch {
+            _ => std.Result<ParsedToolArgs, ArgError>.Err(ArgError.Usage { text: "" }),
+        }
+        return match parsed {
+            .Ok(p) => p.args.len(),
+            .Err(_) => 0u64,
+        }
+    }
+    0u64
+}
+
+// bench_run times iterations of one case and returns elapsed nanoseconds.
+pub fn bench_run(case_name: str, text: str, n: i64, digits: i64, iterations: i64) -> i64 needs { CliRx, std.sys.Clock } {
+    let checksum: u64 = 0u64
+    let start = std.sys.Clock.now()
+    for _ in 0..iterations {
+        checksum ^= bench_once(case_name, text, n, digits)
+    }
+    let elapsed = std.sys.Clock.now() - start
+    if checksum == std.u64.MAX {
+        return -1i64
+    }
+    elapsed.to_i64()
+}

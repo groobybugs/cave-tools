@@ -1,0 +1,1532 @@
+namespace cave.cli
+
+// Port of go/internal/cli/cli_tools.go: schema-driven flag parsing, help
+// rendering, result formatting and the raw/filter paths.
+
+// UsageError marks a command-line usage problem (exit 2).
+pub enum UsageError {
+    Message { text: str },
+}
+
+pub fn usage_error_text(e: UsageError) -> str {
+    match e {
+        .Message { text } => text.clone(),
+    }
+}
+
+// ArgError splits the two failure kinds parse_tool_args can produce: a usage
+// problem (exit 2) and a stdin read failure (exit 1).
+pub enum ArgError {
+    Usage { text: str },
+    Read { text: str },
+}
+
+pub fn arg_error_text(e: ArgError) -> str {
+    match e {
+        .Usage { text } => text.clone(),
+        .Read { text } => text.clone(),
+    }
+}
+
+pub fn arg_error_is_usage(e: ArgError) -> bool {
+    match e {
+        .Usage { .. } => true,
+        .Read { .. } => false,
+    }
+}
+
+// ── tool schema ─────────────────────────────────────────────────────
+
+// PropSchema is the slice of a JSON-schema property the CLI reads.
+pub struct PropSchema {
+    pub type_name: str = "",
+    pub description: str = "",
+    pub default: Option<std.json.Value> = .None,
+    pub has_default: bool = false,
+    pub enum_values: Vec<std.json.Value> = [],
+    pub has_enum: bool = false,
+    // items has 0 or 1 element; Blood recursion goes through Vec.
+    pub items: Vec<PropSchema> = [],
+}
+
+// ToolSchema preserves property declaration order: flags, positional
+// defaults and help rows all follow Object.keys(props).
+pub struct ToolSchema {
+    pub props: Vec<str> = [],
+    pub by_name: Map<str, PropSchema> = Map.new<str, PropSchema>(),
+    pub required: Vec<str> = [],
+}
+
+pub fn ToolSchema.prop(s: ToolSchema, name: str) -> Option<PropSchema> {
+    match s.by_name.lookup(name) {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+pub fn ToolSchema.items_type(p: PropSchema) -> str {
+    if p.items.len() == 0u64 {
+        return ""
+    }
+    p.items[0].type_name.clone()
+}
+
+// parse_prop_schema reads the fields of one property object.
+pub fn parse_prop_schema(raw: view std.json.Value) -> PropSchema {
+    let prop = PropSchema {}
+    if !raw.is_object() {
+        return prop
+    }
+    match raw.get_view("type") {
+        .Some(v) => prop.type_name = v.as_str() ?? "",
+        .None => (),
+    }
+    match raw.get_view("description") {
+        .Some(v) => prop.description = v.as_str() ?? "",
+        .None => (),
+    }
+    match raw.get_view("default") {
+        .Some(v) => {
+            prop.default = .Some(v.to_owned())
+            prop.has_default = true
+        },
+        .None => (),
+    }
+    match raw.get_view("enum") {
+        .Some(v) => {
+            prop.has_enum = true
+            match v {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        prop.enum_values.push(items[i].clone())
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    match raw.get_view("items") {
+        .Some(v) => {
+            if v.is_object() {
+                prop.items.push(parse_prop_schema(v))
+            }
+        },
+        .None => (),
+    }
+    prop
+}
+
+// parse_tool_schema decodes an inputSchema while keeping property order.
+// Malformed JSON yields an empty schema (Go's streaming decoder would keep a
+// partial prefix; CLI tool schemas are always valid JSON).
+pub fn parse_tool_schema(raw: str) -> ToolSchema {
+    let shape = ToolSchema {}
+    if raw.trim().len() == 0u64 {
+        return shape
+    }
+    let parsed = std.json.Value.parse(raw) ?? std.json.Value.Null
+    match parsed {
+        .Object { keys, values } => {
+            let i = 0u64
+            while i < keys.len() {
+                let key = keys[i]
+                if key == "properties" {
+                    match values[i] {
+                        .Object { keys: names, values: props } => {
+                            for j in 0..names.len() {
+                                shape.props.push(names[j].clone())
+                                shape.by_name.insert(names[j].clone(), parse_prop_schema(props[j]))
+                            }
+                        },
+                        _ => (),
+                    }
+                } else if key == "required" {
+                    match values[i] {
+                        .List { items } => {
+                            let required: Vec<str> = []
+                            let all_strings = true
+                            for j in 0..items.len() {
+                                match items[j] {
+                                    .Str { value } => required.push(value.clone()),
+                                    _ => all_strings = false,
+                                }
+                            }
+                            if all_strings {
+                                shape.required = required
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+                i += 1u64
+            }
+        },
+        _ => return shape,
+    }
+    shape
+}
+
+// schema_of returns the tool's parsed input schema.
+pub fn schema_of(tool: cave.types.ToolDefinition) -> ToolSchema {
+    parse_tool_schema(tool.input_schema)
+}
+
+// ── command tools ──────────────────────────────────────────────────
+
+pub const DEFAULT_CLI_DESCRIPTION: str = "cave-tools CLI"
+
+// is_command_tool ports COMMAND_TOOLS membership.
+pub fn is_command_tool(name: str) -> bool {
+    name == "cave__bash" || name == "cave__bash_start"
+}
+
+// ── joins and booleans ─────────────────────────────────────────────
+
+// join_command_args joins CLI args into one shell command without letting the
+// shell re-split or interpret them: every unsafe arg is POSIX single-quoted.
+pub fn join_command_args(argv: Vec<str>, platform: Option<str> = .None) -> str needs { CliRx } fails { UsageError } {
+    let resolved = "linux"
+    match platform {
+        .Some(value) => resolved = value.clone(),
+        .None => {
+            if is_windows_platform() {
+                resolved = "win32"
+            }
+        },
+    }
+    if resolved == "win32" {
+        fail UsageError.Message { text: "on Windows pass the command as one quoted string, e.g. \"dir | findstr x\"" }
+    }
+    let parts: Vec<str> = []
+    let safe = CliRx.rx(RX_SHELL_SAFE)
+    for i in 0..argv.len() {
+        let arg = argv[i]
+        if safe.is_match(arg) {
+            parts.push(arg.clone())
+            continue
+        }
+        parts.push("'${arg.replace("'", "'\\''")}'")
+    }
+    std.text.join(parts, " ")
+}
+
+// parse_boolean mirrors the CLI's true/1 and false/0 spellings.
+pub fn parse_boolean(flag: str, value: str) -> bool fails { UsageError } {
+    if value == "true" || value == "1" {
+        return true
+    }
+    if value == "false" || value == "0" {
+        return false
+    }
+    fail UsageError.Message { text: "--${flag} expects true or false, got \"${value}\"" }
+}
+
+// ── JS number parsing ─────────────────────────────────────────────
+
+// js_to_number mirrors Number(string) for CLI flag values: JS whitespace trim,
+// empty string 0, Infinity spellings and unsigned 0x/0b/0o prefixes.
+pub fn js_to_number(value: str) -> f64 needs { CliRx } {
+    let s = cave.jsre.trim(value)
+    if s.len() == 0u64 {
+        return 0.0
+    }
+    if s == "Infinity" || s == "+Infinity" {
+        return std.f64.INFINITY
+    }
+    if s == "-Infinity" {
+        return std.f64.NEG_INFINITY
+    }
+    let base: u32 = 0u32
+    if s.starts_with("0x") || s.starts_with("0X") {
+        base = 16u32
+    } else if s.starts_with("0b") || s.starts_with("0B") {
+        base = 2u32
+    } else if s.starts_with("0o") || s.starts_with("0O") {
+        base = 8u32
+    }
+    if base != 0u32 {
+        if s.len() == 2u64 {
+            return std.f64.NAN
+        }
+        return big_digits_to_f64(s[2..], base)
+    }
+    if !CliRx.rx(RX_DECIMAL_LITERAL).is_match(s) {
+        return std.f64.NAN
+    }
+    let number = try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => return std.f64.NAN,
+    }
+    number
+}
+
+// big_digits_to_f64 converts an arbitrary-precision base-N literal exactly:
+// the exact decimal value is built as text, then parsed (correctly rounded).
+pub fn big_digits_to_f64(digits: str, base: u32) -> f64 {
+    if base == 2u32 || base == 8u32 || base == 16u32 {
+        return pow2_digits_to_f64(digits, base)
+    }
+    let dec = "0"
+    let all_valid = for i in 0..digits.len() {
+        let d = digit_value(digits.byte(i))
+        if d < 0i64 || d.to_u64() >= base.to_u64() {
+            break false
+        }
+        dec = decimal_mul_add(dec, base.to_u64(), d.to_u64())
+    } else {
+        true
+    }
+    if !all_valid {
+        return std.f64.NAN
+    }
+    let parsed = try {
+        std.Result<f64, std.Malformed>.Ok(std.num.parse_f64(dec)?)
+    } catch {
+        _ => std.Result<f64, std.Malformed>.Err(std.Malformed { at: 0u64 }),
+    }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => std.f64.NAN,
+    }
+}
+
+// json_number_to_f64 parses one JSON number's text.
+pub fn json_number_to_f64(text: str) -> f64 {
+    let parsed = try {
+        std.Result<f64, std.Malformed>.Ok(std.num.parse_f64(text)?)
+    } catch {
+        _ => std.Result<f64, std.Malformed>.Err(std.Malformed { at: 0u64 }),
+    }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => std.f64.NAN,
+    }
+}
+
+// pow2_digits_to_f64 converts a base 2/8/16 literal in linear time: it keeps
+// the top 64 significant bits and the sticky tail, then rounds to nearest even.
+pub fn pow2_digits_to_f64(digits: str, base: u32) -> f64 {
+    let width: u32 = 1u32
+    if base == 8u32 {
+        width = 3u32
+    } else if base == 16u32 {
+        width = 4u32
+    }
+    let acc: u64 = 0u64
+    let acc_bits: u32 = 0u32
+    let tail = false
+    let total_bits: i64 = 0i64
+    let seen = false
+    for i in 0..digits.len() {
+        let d = digit_value(digits.byte(i))
+        if d < 0i64 || d.to_u64() >= base.to_u64() {
+            return std.f64.NAN
+        }
+        let value = d.to_u64()
+        let j = width
+        while j > 0u32 {
+            j -= 1u32
+            let bit = (value >> j.to_u64()) & 1u64
+            if !seen {
+                if bit == 0u64 {
+                    continue
+                }
+                seen = true
+            }
+            total_bits += 1i64
+            if acc_bits < 64u32 {
+                acc = (acc << 1u64) | bit
+                acc_bits += 1u32
+            } else if bit == 1u64 {
+                tail = true
+            }
+        }
+    }
+    if !seen {
+        return 0.0
+    }
+    let shift = total_bits - acc_bits.to_i64()
+    if acc_bits <= 53u32 {
+        return acc.to_f64() * pow2_f64(shift)
+    }
+    let drop = acc_bits - 53u32
+    let mantissa = acc >> drop.to_u64()
+    let guard = (acc >> (drop - 1u32).to_u64()) & 1u64
+    let low_mask = (1u64 << (drop - 1u32).to_u64()) - 1u64
+    let sticky = (acc & low_mask) != 0u64 || tail
+    let mut_mantissa = mantissa
+    if guard == 1u64 && (sticky || (mantissa & 1u64) == 1u64) {
+        mut_mantissa += 1u64
+    }
+    let mut_exp = shift + drop.to_i64()
+    if mut_mantissa == (1u64 << 53u64) {
+        mut_mantissa = 1u64 << 52u64
+        mut_exp += 1i64
+    }
+    mut_mantissa.to_f64() * pow2_f64(mut_exp)
+}
+
+// pow2_f64 is 2^exp for exp >= 0 (Infinity past the exponent range).
+pub fn pow2_f64(exp: i64) -> f64 {
+    if exp > 1023i64 {
+        return std.f64.INFINITY
+    }
+    if exp < -1074i64 {
+        return 0.0
+    }
+    if exp < -1022i64 {
+        return std.f64.from_bits(1u64 << (exp + 1074i64).to_u64())
+    }
+    std.f64.from_bits((exp + 1023i64).to_u64() << 52u64)
+}
+
+priv fn digit_value(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 {
+        return (c - 48u8).to_i64()
+    }
+    if c >= 97u8 && c <= 122u8 {
+        return (c - 97u8).to_i64() + 10i64
+    }
+    if c >= 65u8 && c <= 90u8 {
+        return (c - 65u8).to_i64() + 10i64
+    }
+    -1i64
+}
+
+// decimal_mul_add computes dec * mul + add on a decimal digit string.
+pub fn decimal_mul_add(dec: str, mul: u64, add: u64) -> str {
+    let out = ""
+    let carry: u64 = add
+    let i = dec.len()
+    while i > 0u64 {
+        i -= 1u64
+        let digit = (dec.byte(i) - 48u8).to_u64()
+        let value = digit * mul + carry
+        out.push(byte_digit(value % 10u64))
+        carry = value / 10u64
+    }
+    while carry > 0u64 {
+        out.push(byte_digit(carry % 10u64))
+        carry = carry / 10u64
+    }
+    let reversed = ""
+    let j = out.len()
+    while j > 0u64 {
+        j -= 1u64
+        reversed.push(out[j..j + 1u64])
+    }
+    reversed
+}
+
+priv fn byte_digit(value: u64) -> str {
+    let b: [u8; 1] = [(48u32 + value.to_u32()).to_u8()]
+    let v: Vec<u8> = []
+    v.push(b[0])
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+// ── flag coercion ─────────────────────────────────────────────────
+
+// ArgValue is one coerced CLI argument; Json keeps its JSON text.
+pub enum ArgValue {
+    Text { value: str },
+    Flag { value: bool },
+    Num { value: f64 },
+    Json { text: str },
+}
+
+// ArgValue.json_text renders the value as JSON, Go-encoding/json style for
+// numbers.
+pub fn ArgValue.json_text(v: ArgValue) -> str {
+    match v {
+        .Text { value } => json_quote(value),
+        .Flag { value } => if value { "true" } else { "false" },
+        .Num { value } => cave.types.format_go_float(value),
+        .Json { text } => text.clone(),
+    }
+}
+
+// json_quote is JSON.stringify(s) for one string.
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// coerce_flag_value converts one CLI string to the property's JS type.
+pub fn coerce_flag_value(flag: str, prop: PropSchema, value: str) -> ArgValue needs { CliRx } fails { UsageError } {
+    match prop.type_name {
+        "number" => {
+            let number = js_to_number(value)
+            if cave.jsre.trim(value).len() == 0u64 || std.f64.is_nan(number) || std.f64.is_infinite(number) {
+                fail UsageError.Message { text: "--${flag} expects a number, got \"${value}\"" }
+            }
+            return .Num { value: number }
+        },
+        "boolean" => return .Flag { value: parse_boolean(flag, value)? },
+        "array" => {
+            let parsed = try {
+                std.Result<std.json.Value, cave.jsjson.Error>.Ok(cave.jsjson.parse(value)?)
+            } catch {
+                _ => std.Result<std.json.Value, cave.jsjson.Error>.Err(cave.jsjson.Error { message: "" }),
+            }
+            match parsed {
+                .Ok(v) => {
+                    if v.is_array() {
+                        return .Json { text: cave.jsjson.stringify(v) }
+                    }
+                },
+                .Err(_) => (),
+            }
+            if ToolSchema.items_type(prop) == "string" {
+                return .Json { text: "[${json_quote(value)}]" }
+            }
+            fail UsageError.Message { text: "--${flag} expects a JSON array" }
+        },
+        "object" => {
+            let parsed = try {
+                std.Result<std.json.Value, cave.jsjson.Error>.Ok(cave.jsjson.parse(value)?)
+            } catch {
+                _ => std.Result<std.json.Value, cave.jsjson.Error>.Err(cave.jsjson.Error { message: "" }),
+            }
+            match parsed {
+                .Ok(v) => {
+                    if v.is_object() {
+                        match v {
+                            .Object { keys, .. } => {
+                                if keys.len() >= 0u64 {
+                                    return .Json { text: cave.jsjson.stringify(v) }
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                },
+                .Err(_) => (),
+            }
+            fail UsageError.Message { text: "--${flag} expects a JSON object" }
+        },
+        _ => .Text { value: value.clone() },
+    }
+}
+
+// ── argument parsing ─────────────────────────────────────────────
+
+// ParsedToolArgs is the parsed form of one `<tool> [positional...]` command.
+pub struct ParsedToolArgs {
+    pub args: Map<str, ArgValue> = Map.new<str, ArgValue>(),
+    pub session_id: str = "",
+    pub has_session: bool = false,
+    pub help: bool = false,
+}
+
+// RawFlag keeps flag insertion order: stdin resolution depends on which "-"
+// value comes first.
+pub struct RawFlag {
+    pub name: str = "",
+    pub value: str = "",
+    pub boolean: bool = false,
+    pub is_bool: bool = false,
+}
+
+// set_raw_flag replaces an existing flag or appends it.
+pub fn set_raw_flag(mut flags: Vec<RawFlag>, flag: RawFlag) {
+    for i in 0..flags.len() {
+        if flags[i].name == flag.name {
+            flags[i] = flag.clone()
+            return
+        }
+    }
+    flags.push(flag.clone())
+}
+
+// resolve_value turns "-" into one stdin read; only the first "-" may read.
+pub fn resolve_value(value: str, stdin_used: bool, read_stdin: || -> std.Result<str, std.sys.IoError> from { read_stdin }) -> (str, bool) fails { ArgError } {
+    if value != "-" {
+        return (value.clone(), stdin_used)
+    }
+    if stdin_used {
+        fail ArgError.Usage { text: "only one value can be read from stdin (-)" }
+    }
+    let text = match read_stdin() {
+        .Ok(t) => t,
+        .Err(e) => fail ArgError.Read { text: io_error_text(e) },
+    }
+    (text, true)
+}
+
+// parse_tool_args parses the flags and positionals of one tool invocation.
+pub fn parse_tool_args(tool: cave.types.ToolDefinition, argv: Vec<str>, read_stdin: || -> std.Result<str, std.sys.IoError> from { read_stdin }) -> ParsedToolArgs needs { CliRx } fails { ArgError } {
+    let schema = schema_of(tool)
+    let command_tool = is_command_tool(tool.name)
+    let flags: Vec<RawFlag> = []
+    let positionals: Vec<str> = []
+    let session_id = ""
+    let has_session = false
+    let help = false
+    let flags_done = false
+
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let token = argv[i]
+        if !flags_done && token == "--" {
+            flags_done = true
+            i += 1u64
+            continue
+        }
+        if flags_done || !token.starts_with("--") {
+            positionals.push(token.clone())
+            if command_tool {
+                flags_done = true
+            }
+            i += 1u64
+            continue
+        }
+        let eq: i64 = -1i64
+        let b: [u8] = token
+        for j in 0..b.len() {
+            if b[j] == 61u8 {
+                eq = j.to_i64()
+                break
+            }
+        }
+        let flag = if eq == -1i64 { token[2..].clone() } else { token[2..eq.to_u64()].clone() }
+        let inline = if eq == -1i64 { "" } else { token[eq.to_u64() + 1u64..].clone() }
+        let has_inline = eq != -1i64
+        let name = flag.replace("-", "_")
+        if name == "help" {
+            help = true
+            i += 1u64
+            continue
+        }
+        if name == "session" {
+            let value = ""
+            if has_inline {
+                value = inline
+            } else {
+                if i + 1u64 >= argv.len() {
+                    fail ArgError.Usage { text: "--${flag} needs a value" }
+                }
+                i += 1u64
+                value = argv[i].clone()
+            }
+            session_id = value
+            has_session = true
+            i += 1u64
+            continue
+        }
+        let prop = match schema.prop(name) {
+            .Some(p) => p,
+            .None => fail ArgError.Usage { text: "unknown flag --${flag}" },
+        }
+        if prop.type_name == "boolean" {
+            let value = true
+            if has_inline {
+                value = try {
+                    parse_boolean(flag, inline)?
+                } catch {
+                    UsageError.Message { text } => fail ArgError.Usage { text },
+                }
+            } else if i + 1u64 < argv.len() && (argv[i + 1u64] == "true" || argv[i + 1u64] == "false") {
+                i += 1u64
+                value = argv[i] == "true"
+            }
+            set_raw_flag(mut flags, RawFlag { name, boolean: value, is_bool: true })
+            i += 1u64
+            continue
+        }
+        let value = ""
+        if has_inline {
+            value = inline
+        } else {
+            if i + 1u64 >= argv.len() {
+                fail ArgError.Usage { text: "--${flag} needs a value" }
+            }
+            i += 1u64
+            value = argv[i].clone()
+        }
+        set_raw_flag(mut flags, RawFlag { name, value })
+        i += 1u64
+    }
+    if help {
+        return ParsedToolArgs { args: Map.new<str, ArgValue>(), session_id, has_session, help: true }
+    }
+
+    let args = Map.new<str, ArgValue>()
+    let stdin_used = false
+    for i in 0..flags.len() {
+        let flag = flags[i].clone()
+        if flag.is_bool {
+            args.insert(flag.name, ArgValue.Flag { value: flag.boolean })
+            continue
+        }
+        let resolved = resolve_value(flag.value, stdin_used, read_stdin)?
+        stdin_used = resolved.1
+        let coerced = try {
+            coerce_flag_value(flag.name, schema.prop(flag.name) ?? PropSchema {}, resolved.0)?
+        } catch {
+            UsageError.Message { text } => fail ArgError.Usage { text },
+        }
+        args.insert(flag.name, coerced)
+    }
+
+    if command_tool {
+        if positionals.len() > 0u64 {
+            if args.contains("command") {
+                fail ArgError.Usage { text: "give the command either positionally or with --command" }
+            }
+            if positionals.len() == 1u64 {
+                let resolved = resolve_value(positionals[0], stdin_used, read_stdin)?
+                stdin_used = resolved.1
+                args.insert("command", ArgValue.Text { value: resolved.0 })
+            } else {
+                let joined = try {
+                    join_command_args(positionals, .None)?
+                } catch {
+                    UsageError.Message { text } => fail ArgError.Usage { text },
+                }
+                args.insert("command", ArgValue.Text { value: joined })
+            }
+        }
+        if !args.contains("description") {
+            args.insert("description", ArgValue.Text { value: DEFAULT_CLI_DESCRIPTION })
+        }
+    } else {
+        // Positionals fill required props, then optional ones, in schema order.
+        let order: Vec<str> = []
+        for i in 0..schema.required.len() {
+            order.push(schema.required[i].clone())
+        }
+        for i in 0..schema.props.len() {
+            if !contains_string(schema.required, schema.props[i]) {
+                order.push(schema.props[i].clone())
+            }
+        }
+        let p: u64 = 0u64
+        for i in 0..order.len() {
+            let key = order[i].clone()
+            if args.contains(key) {
+                continue
+            }
+            if p >= positionals.len() {
+                break
+            }
+            let prop = schema.prop(key) ?? PropSchema {}
+            if prop.type_name == "array" {
+                let rest: Vec<str> = []
+                for j in p..positionals.len() {
+                    let resolved = resolve_value(positionals[j], stdin_used, read_stdin)?
+                    stdin_used = resolved.1
+                    rest.push(resolved.0)
+                }
+                if ToolSchema.items_type(prop) == "string" {
+                    let out = std.bytes.Bytes.new()
+                    out.push_str("[")
+                    for j in 0..rest.len() {
+                        if j > 0u64 {
+                            out.push_str(",")
+                        }
+                        std.json.push_str(mut out, rest[j])
+                    }
+                    out.push_str("]")
+                    args.insert(key, ArgValue.Json { text: std.text.from_utf8_lossy(out.view_of()) })
+                } else {
+                    let items = if prop.items.len() > 0u64 { prop.items[0].clone() } else { PropSchema {} }
+                    let out = std.bytes.Bytes.new()
+                    out.push_str("[")
+                    for j in 0..rest.len() {
+                        let coerced = try {
+                            coerce_flag_value(key, items, rest[j])?
+                        } catch {
+                            UsageError.Message { text } => fail ArgError.Usage { text },
+                        }
+                        if j > 0u64 {
+                            out.push_str(",")
+                        }
+                        out.push_str(ArgValue.json_text(coerced))
+                    }
+                    out.push_str("]")
+                    args.insert(key, ArgValue.Json { text: std.text.from_utf8_lossy(out.view_of()) })
+                }
+                p = positionals.len()
+                continue
+            }
+            let resolved = resolve_value(positionals[p], stdin_used, read_stdin)?
+            stdin_used = resolved.1
+            p += 1u64
+            let coerced = try {
+                coerce_flag_value(key, prop, resolved.0)?
+            } catch {
+                UsageError.Message { text } => fail ArgError.Usage { text },
+            }
+            args.insert(key, coerced)
+        }
+        if p < positionals.len() {
+            fail ArgError.Usage { text: "unexpected argument \"${positionals[p]}\"" }
+        }
+    }
+
+    let missing: Vec<str> = []
+    for i in 0..schema.required.len() {
+        let key = schema.required[i]
+        if !args.contains(key) {
+            missing.push(key.clone())
+        }
+    }
+    if missing.len() > 0u64 {
+        fail ArgError.Usage { text: "missing required: ${std.text.join(missing, ", ")}" }
+    }
+    ParsedToolArgs { args, session_id, has_session, help: false }
+}
+
+// args_value turns the parsed arguments into one JSON object value.
+pub fn args_value(args: Map<str, ArgValue>) -> std.json.Value {
+    let text = args_json(args)
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+// args_json renders the arguments as a JSON object with sorted keys (Go
+// marshals map[string]any with sorted keys).
+pub fn args_json(args: Map<str, ArgValue>) -> str {
+    let keys: Vec<str> = []
+    for key in args.keys_view() {
+        keys.push(key.clone())
+    }
+    keys.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0..keys.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        std.json.push_str(mut out, keys[i])
+        out.push_str(":")
+        match args.lookup(keys[i]) {
+            .Some(v) => match v {
+                .Text { value } => std.json.push_str(mut out, value),
+                .Flag { value } => out.push_str(if value { "true" } else { "false" }),
+                .Num { value } => out.push_str(cave.types.format_go_float(value)),
+                .Json { text } => out.push_str(text),
+            },
+            .None => (),
+        }
+    }
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ── help ─────────────────────────────────────────────────────────
+
+// short_tool_name strips the MCP namespace.
+pub fn short_tool_name(name: str) -> str {
+    if name.starts_with("cave__") {
+        return name[6..].clone()
+    }
+    name.clone()
+}
+
+// usage_line renders the one-line usage for a tool.
+pub fn usage_line(tool: cave.types.ToolDefinition, schema: ToolSchema) -> str {
+    let command_tool = is_command_tool(tool.name)
+    let parts: Vec<str> = ["cave-tools", short_tool_name(tool.name)]
+    if command_tool {
+        parts.push("<command...>")
+    } else {
+        for i in 0..schema.required.len() {
+            let key = schema.required[i]
+            let prop = schema.prop(key) ?? PropSchema {}
+            if prop.type_name == "array" {
+                parts.push("<${key}...>")
+            } else {
+                parts.push("<${key}>")
+            }
+        }
+    }
+    for i in 0..schema.props.len() {
+        let key = schema.props[i]
+        if command_tool {
+            if key == "command" {
+                continue
+            }
+        } else if contains_string(schema.required, key) {
+            continue
+        }
+        let prop = schema.prop(key) ?? PropSchema {}
+        if prop.type_name == "boolean" {
+            parts.push("[--${key}]")
+            continue
+        }
+        let kind = "value"
+        if prop.type_name.len() > 0u64 {
+            kind = prop.type_name
+        }
+        parts.push("[--${key} <${kind}>]")
+    }
+    std.text.join(parts, " ")
+}
+
+// js_display_string mirrors String(value) for enum values as Go spells them:
+// %g for numbers (strconv.FormatFloat 'g', -1, 64).
+pub fn js_display_string(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Str { value } => value.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => go_format_g(json_number_to_f64(value.text)),
+        .List { .. } => "[object Array]",
+        .Object { .. } => "[object Object]",
+    }
+}
+
+// go_format_g is strconv.FormatFloat(x, 'g', -1, 64): shortest round-trip
+// digits, scientific when exp < -4 or exp >= digit count, exponent at least
+// two digits.
+pub fn go_format_g(x: f64) -> str {
+    if std.f64.is_nan(x) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(x) {
+        if x > 0.0 {
+            return "+Inf"
+        }
+        return "-Inf"
+    }
+    if x == 0.0 {
+        if std.f64.copysign(1.0, x) < 0.0 {
+            return "-0"
+        }
+        return "0"
+    }
+    let js = cave.runtime.js_number_string(x)
+    let negative = js.starts_with("-")
+    let body = if negative { js[1..].clone() } else { js.clone() }
+    let mantissa = body.clone()
+    let exp: i64 = 0
+    let e_at: i64 = -1
+    for i in 0..body.len() {
+        if body.byte(i) == 101u8 {
+            e_at = i.to_i64()
+            break
+        }
+    }
+    if e_at >= 0i64 {
+        mantissa = body[0..e_at.to_u64()].clone()
+        exp = std.num.parse_i64(body[e_at.to_u64() + 1u64..]) ?? 0i64
+    }
+    let dot: i64 = -1
+    for i in 0..mantissa.len() {
+        if mantissa.byte(i) == 46u8 {
+            dot = i.to_i64()
+            break
+        }
+    }
+    let int_part_len: i64 = if dot >= 0i64 { dot } else { mantissa.len().to_i64() }
+    let digits = ""
+    for i in 0..mantissa.len() {
+        if mantissa.byte(i) != 46u8 {
+            digits.push(mantissa[i..i + 1u64])
+        }
+    }
+    let lead: i64 = 0
+    while lead < digits.len().to_i64() && digits.byte(lead.to_u64()) == 48u8 {
+        lead += 1i64
+    }
+    if lead >= digits.len().to_i64() {
+        return "0"
+    }
+    let significant = digits[lead.to_u64()..].clone()
+    while significant.len() > 1u64 && significant.ends_with("0") {
+        significant = significant[0..significant.len() - 1u64].clone()
+    }
+    let k = int_part_len - lead + exp
+    let n = significant.len().to_i64()
+    let exponent = k - 1i64
+    let out = ""
+    if negative {
+        out.push("-")
+    }
+    if exponent < -4i64 || exponent >= n {
+        out.push(significant[0..1u64])
+        if significant.len() > 1u64 {
+            out.push(".")
+            out.push(significant[1..])
+        }
+        out.push("e")
+        if exponent < 0i64 {
+            out.push("-")
+        } else {
+            out.push("+")
+        }
+        let mag = if exponent < 0i64 { -exponent } else { exponent }
+        if mag < 10i64 {
+            out.push("0")
+        }
+        out.push(std.text.show(mag))
+    } else if k <= 0i64 {
+        out.push("0.")
+        for _ in 0..(-k) {
+            out.push("0")
+        }
+        out.push(significant)
+    } else if k >= n {
+        out.push(significant)
+        for _ in 0..(k - n) {
+            out.push("0")
+        }
+    } else {
+        out.push(significant[0..k.to_u64()])
+        out.push(".")
+        out.push(significant[k.to_u64()..])
+    }
+    out
+}
+
+// compact_json is JSON.stringify(parsed default) for scalar defaults.
+pub fn compact_json(value: std.json.Value) -> str {
+    cave.jsjson.stringify(value)
+}
+
+// tool_help renders `cave-tools help <tool>`.
+pub fn tool_help(tool: cave.types.ToolDefinition) -> str needs { CliRx } {
+    let schema = schema_of(tool)
+    let command_tool = is_command_tool(tool.name)
+    let rows: Vec<str> = []
+    for i in 0..schema.props.len() {
+        let key = schema.props[i]
+        let prop_opt = schema.prop(key)
+        let bits: Vec<str> = ["any"]
+        match prop_opt {
+            .Some(prop) => {
+                if prop.type_name.len() > 0u64 {
+                    bits[0] = prop.type_name.clone()
+                }
+                if contains_string(schema.required, key) && !(command_tool && key == "description") {
+                    bits.push("required")
+                }
+                if prop.has_default {
+                    match prop.default {
+                        .Some(v) => bits.push("default ${compact_json(v)}"),
+                        .None => (),
+                    }
+                }
+                if prop.has_enum {
+                    let values: Vec<str> = []
+                    for j in 0..prop.enum_values.len() {
+                        values.push(js_display_string(prop.enum_values[j]))
+                    }
+                    bits.push("one of ${std.text.join(values, "|")}")
+                }
+            },
+            .None => (),
+        }
+        let mut_row = "  --${pad(key, 24)} ${std.text.join(bits, ", ")}"
+        match prop_opt {
+            .Some(prop) => {
+                if prop.description.len() > 0u64 {
+                    mut_row.push(" — ")
+                    mut_row.push(prop.description)
+                }
+            },
+            .None => (),
+        }
+        rows.push(mut_row)
+    }
+    let lines: Vec<str> = ["${short_tool_name(tool.name)}: ${tool.description}", "", "usage: ${usage_line(tool, schema)}", ""]
+    for i in 0..rows.len() {
+        lines.push(rows[i].clone())
+    }
+    lines.push("")
+    if command_tool {
+        lines.push("One argument runs verbatim as shell (e.g. \"ls | wc -l\"); several arguments are each quoted, so shell syntax inside them stays literal.")
+    } else {
+        lines.push("Positionals fill required params, then optional ones, in the order above.")
+    }
+    lines.push("A value of - reads that param from stdin. --session <id> reuses read state across calls (needs CAVE_TOOLS_DAEMON=1).")
+    std.text.join(lines, "\n")
+}
+
+// first_sentence is `(description ?? "").split(/(?<=\.)\s/)[0]`: the first
+// chunk ends at a dot followed by JS whitespace.
+pub fn first_sentence(description: str) -> str {
+    let index: u64 = 0u64
+    while index < description.len() {
+        if description.byte(index) != 46u8 {
+            index += 1u64
+            continue
+        }
+        let after = index + 1u64
+        if after >= description.len() {
+            return description.clone()
+        }
+        let decoded = std.text.decode_char(description, after)
+        if cave.jsre.is_space(decoded.c) {
+            return description[0..after].clone()
+        }
+        index += 1u64
+    }
+    description.clone()
+}
+
+// general_help renders `cave-tools help`.
+pub fn general_help() -> str needs { CliHost, CliRx } fails { CliError } {
+    let lines: Vec<str> = ["cave-tools <tool> [args...] [--param value...]   (run `cave-tools help <tool>` for params)", ""]
+    let names = CliHost.tool_names()
+    for i in 0..names.len() {
+        let name = names[i]
+        let tool = CliHost.load_tool(name)?
+        lines.push("  ${pad(short_tool_name(name), 12)} ${first_sentence(tool.description)}")
+    }
+    lines.push("")
+    lines.push("The status tool runs as `cave-tools tool status` (`cave-tools status` is the savings report).")
+    lines.push("Other commands: mcp, status, jobs, bins, init, raw <command...> (no rewrite or compression), filter --json (compress given output).")
+    std.text.join(lines, "\n")
+}
+
+// ── result formatting ────────────────────────────────────────────
+
+// base64_byte_length mirrors Buffer.from(data, "base64").length: non-alphabet
+// characters are ignored and padding is optional (lenient trailing bits).
+pub fn base64_byte_length(data: str) -> i64 {
+    let cleaned = ""
+    let b: [u8] = data
+    for i in 0..b.len() {
+        let c = b[i]
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 47u8 || c == 61u8 {
+            cleaned.push(data[i..i + 1u64])
+        }
+    }
+    let decoded = try {
+        std.Result<Vec<u8>, std.Malformed>.Ok(std.enc.base64_decode_vec_with(std.bytes.of_str(cleaned), std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?)
+    } catch {
+        _ => std.Result<Vec<u8>, std.Malformed>.Err(std.Malformed { at: 0u64 }),
+    }
+    match decoded {
+        .Ok(v) => v.len().to_i64(),
+        .Err(_) => 0i64,
+    }
+}
+
+// format_result is the CLI's content-block renderer.
+pub fn format_result(result: cave.types.ToolResult) -> str {
+    let parts: Vec<str> = []
+    for i in 0..result.content.len() {
+        match result.content[i] {
+            .Text(t) => parts.push(t.text.clone()),
+            .Image(img) => parts.push("[image ${img.mime_type} ${base64_byte_length(img.data)} B]"),
+            .Resource(res) => {
+                let mime_type = res.resource.mime_type
+                if mime_type.len() == 0u64 {
+                    mime_type = "unknown"
+                }
+                parts.push("[resource ${mime_type} ${base64_byte_length(res.resource.blob)} B]")
+            },
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+// read_all_stdin reads stdin like process.stdin.setEncoding("utf8"): invalid
+// UTF-8 becomes U+FFFD once per maximal invalid subpart.
+pub fn read_all_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    cave.runtime.decode_utf8_replace(data.view_of())
+}
+
+// read_stdin_result packages one stdin read for the lazy "-" resolver.
+pub fn read_stdin_result() -> std.Result<str, std.sys.IoError> needs { std.sys.Stdio } {
+    try {
+        std.Result<str, std.sys.IoError>.Ok(read_all_stdin()?)
+    } catch {
+        e => std.Result<str, std.sys.IoError>.Err(e),
+    }
+}
+
+// finish is the controlled CLI exit funnel: persist the last tool failure
+// best-effort before writing, then report the exit code to the caller.
+pub fn finish_out(text: str, code: i64) -> i64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, cave.runtime.ToolErrorsState } {
+    cave.runtime.flush_tool_error_queue()
+    let out = finish_text(text)
+    let written = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = written
+    code
+}
+
+pub fn finish_err(text: str, code: i64) -> i64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, cave.runtime.ToolErrorsState } {
+    cave.runtime.flush_tool_error_queue()
+    let out = finish_text(text)
+    let written = try {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(out))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = written
+    code
+}
+
+priv fn finish_text(text: str) -> str {
+    if text.len() > 0u64 && !text.ends_with("\n") {
+        return "${text}\n"
+    }
+    text.clone()
+}
+
+// new_cli_session_id mirrors `cli-${process.pid}-${randomBytes(4).toString("hex")}`.
+pub fn new_cli_session_id() -> str needs { std.sys.Random, std.sys.FsSys } {
+    let pid = std.sys.FsSys.getpid().to_i64()
+    let buf = try {
+        std.Result<Vec<u8>, std.os.Errno>.Ok(std.sys.Random.bytes(4)?)
+    } catch {
+        _ => std.Result<Vec<u8>, std.os.Errno>.Err(std.os.Errno { code: 0i32 }),
+    }
+    match buf {
+        .Ok(bytes) => "cli-${pid}-${hex_encode_lower(bytes.view_of())}",
+        .Err(_) => "cli-${pid}-00000000",
+    }
+}
+
+// hex_encode_lower is hex.EncodeToString.
+pub fn hex_encode_lower(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    let hd = "0123456789abcdef"
+    for i in 0..bytes.len() {
+        out.push_byte(hd.byte((bytes[i] >> 4u8).to_u64()))
+        out.push_byte(hd.byte((bytes[i] & 15u8).to_u64()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// js_int_value converts a JS number-ish JSON value to an exit code.
+pub fn js_int_value(value: std.json.Value) -> i64 {
+    match value {
+        .Number { .. } => {
+            let n = value.as_f64() ?? 0.0
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) {
+                return 0
+            }
+            n.to_i64()
+        },
+        _ => 0i64,
+    }
+}
+
+// ── commands ────────────────────────────────────────────────────────
+
+// run_tool_command runs one MCP tool in-process (or through the daemon).
+pub fn run_tool_command(ctx: cave.runtime.CallContext, short: Option<str>, argv: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.FsSys, cave.runtime.ToolErrorsState, cave.compression.StatsState, cave.tools.bash.BashRegex, CliHost, CliRx } {
+    cave.compression.suppress_subagent_env_log()
+    let short_name = match short {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let name = "cave__${short_name}"
+    if short.is_none() || !CliHost.is_tool_name(name) {
+        return finish_err("cave-tools: unknown tool \"${short_name}\". Run `cave-tools help` for the list.", 2)
+    }
+    let tool = try {
+        CliHost.load_tool(name)?
+    } catch {
+        e => return finish_err("cave-tools ${short_name}: ${cli_error_message(e)}", 1),
+    }
+    let parsed = try {
+        parse_tool_args(tool, argv, { => read_stdin_result() })?
+    } catch {
+        e => {
+            if !arg_error_is_usage(e) {
+                return finish_err("cave-tools ${short_name}: ${arg_error_text(e)}", 1)
+            }
+            return finish_err("cave-tools ${short_name}: ${arg_error_text(e)}\nusage: ${usage_line(tool, schema_of(tool))}", 2)
+        },
+    }
+    if parsed.help {
+        return finish_out(tool_help(tool), 0)
+    }
+    if name == "cave__bash" && (std.sys.Env.var("CAVE_RAW") ?? "") == "1" {
+        let command = match parsed.args.lookup("command") {
+            .Some(v) => arg_value_text(v),
+            .None => "",
+        }
+        let workdir: Option<str> = .None
+        match parsed.args.lookup("workdir") {
+            .Some(v) => {
+                match v.clone() {
+                    .Text { value } => workdir = .Some(value),
+                    _ => (),
+                }
+            },
+            .None => (),
+        }
+        return run_raw(ctx, command, workdir)
+    }
+    if name == "cave__bash" {
+        parsed.args.insert("__cli", ArgValue.Flag { value: true })
+    }
+    let session_id = if parsed.has_session { parsed.session_id.clone() } else { new_cli_session_id() }
+    let result = cave.types.ToolResult { content: [] }
+    let ran_locally = false
+    let outcome = DaemonCallOutcome { sent: false, result: cave.types.ToolResult { content: [] } }
+    let call_error: Option<CliError> = .None
+    if CliHost.daemon_enabled() {
+        let call_ctx = cave.runtime.local_context(session_id)
+        let daemon = try {
+            std.Result<DaemonCallOutcome, CliError>.Ok(CliHost.daemon_call(ctx, name, args_value(parsed.args), call_ctx, parsed.has_session)?)
+        } catch {
+            e => std.Result<DaemonCallOutcome, CliError>.Err(e),
+        }
+        match daemon {
+            .Ok(o) => outcome = o,
+            .Err(e) => call_error = .Some(e),
+        }
+    }
+    if call_error.is_none() && !outcome.sent {
+        ran_locally = true
+        let call_ctx = cave.runtime.CallContext { session_id }
+        let local = try {
+            std.Result<cave.types.ToolResult, CliError>.Ok(CliHost.call_tool(ctx, name, args_value(parsed.args), call_ctx)?)
+        } catch {
+            e => std.Result<cave.types.ToolResult, CliError>.Err(e),
+        }
+        match local {
+            .Ok(r) => result = r,
+            .Err(e) => call_error = .Some(e),
+        }
+    }
+    if call_error is .Some(_) {
+        if ran_locally {
+            cave.compression.flush_stats()
+        }
+        let message = match call_error {
+            .Some(e) => cli_error_message(e),
+            .None => "",
+        }
+        return finish_err("cave-tools ${short_name}: ${message}", 1)
+    }
+    if ran_locally {
+        cave.compression.flush_stats()
+    }
+    if outcome.sent {
+        result = outcome.result
+    }
+    let meta_cli: Option<std.json.Value> = .None
+    match result.meta.get_view("caveCli") {
+        .Some(v) => {
+            if v.is_object() {
+                meta_cli = .Some(v.to_owned())
+            }
+        },
+        .None => (),
+    }
+    match meta_cli {
+        .Some(meta) => {
+            let meta_stderr = match meta.get_view("stderr") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            if meta_stderr.len() > 0u64 {
+                let text = if meta_stderr.ends_with("\n") { meta_stderr.clone() } else { "${meta_stderr}\n" }
+                let written = try {
+                    std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _ = written
+            }
+            let exit = match meta.get_view("exitCode") {
+                .Some(v) => js_int_value(v.to_owned()),
+                .None => 0i64,
+            }
+            return finish_out(format_result(result), exit)
+        },
+        .None => (),
+    }
+    if result.is_error {
+        return finish_err(format_result(result), 1)
+    }
+    finish_out(format_result(result), 0)
+}
+
+// arg_value_text is the string form of one argument (Go type assertion .(string)).
+pub fn arg_value_text(value: ArgValue) -> str {
+    match value {
+        .Text { value } => value.clone(),
+        _ => "",
+    }
+}
+
+// run_help_command ports `cave-tools help [tool]`.
+pub fn run_help_command(short: Option<str>) -> i64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, cave.runtime.ToolErrorsState, CliHost, CliRx } {
+    match short {
+        .None => {
+            let text = try {
+                std.Result<str, CliError>.Ok(general_help()?)
+            } catch {
+                e => std.Result<str, CliError>.Err(e),
+            }
+            match text {
+                .Ok(t) => finish_out(t, 0),
+                .Err(e) => finish_err("cave-tools help: ${cli_error_message(e)}", 1),
+            }
+        },
+        .Some(s) => {
+            let name = "cave__${s}"
+            if !CliHost.is_tool_name(name) {
+                return finish_err("cave-tools: unknown tool \"${s}\". Run `cave-tools help` for the list.", 2)
+            }
+            let tool = try {
+                CliHost.load_tool(name)?
+            } catch {
+                e => return finish_err("cave-tools help: ${cli_error_message(e)}", 1),
+            }
+            finish_out(tool_help(tool), 0)
+        },
+    }
+}
+
+// run_raw_command ports `cave-tools raw [--] <command...>`: one arg runs
+// verbatim as shell, several are quoted individually.
+pub fn run_raw_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.FsSys, std.sys.Clock, std.sys.Fs, cave.runtime.ToolErrorsState, cave.tools.bash.BashRegex, CliHost, CliRx } {
+    let rest: Vec<str> = []
+    let start: u64 = if argv.len() > 0u64 && argv[0] == "--" { 1u64 } else { 0u64 }
+    for i in start..argv.len() {
+        rest.push(argv[i].clone())
+    }
+    if rest.len() == 0u64 {
+        return finish_err("usage: cave-tools raw [--] <command...>", 2)
+    }
+    let command = ""
+    if rest.len() == 1u64 {
+        command = rest[0].clone()
+    } else {
+        command = try {
+            join_command_args(rest, .None)?
+        } catch {
+            UsageError.Message { text } => return finish_err("cave-tools raw: ${text}", 2),
+        }
+    }
+    run_raw(ctx, command, .None)
+}
+
+// run_filter_command ports `cave-tools filter --json [--session <id>]`: reads
+// {command, stdout, stderr, exitCode?} on stdin, runs the cave__bash post-run
+// pipeline (nothing is executed), writes {stdout, stderr} JSON.
+pub fn run_filter_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 needs { cave.compression.StructuredState, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Random, cave.compression.StatsState, cave.compression.State, cave.compression.StatsRegex, cave.runtime.ToolErrorsState, CliHost } {
+    cave.compression.suppress_subagent_env_log()
+    let json_output = false
+    let session_id = new_cli_session_id()
+    let i: u64 = 0u64
+    while i < argv.len() {
+        if argv[i] == "--json" {
+            json_output = true
+        } else if i + 1u64 < argv.len() && argv[i] == "--session" {
+            i += 1u64
+            session_id = argv[i].clone()
+        } else {
+            return finish_err("cave-tools filter: unexpected argument \"${argv[i]}\"\nusage: cave-tools filter --json [--session <id>]", 2)
+        }
+        i += 1u64
+    }
+    if !json_output {
+        return finish_err("usage: cave-tools filter --json [--session <id>]", 2)
+    }
+    let text = try {
+        read_all_stdin()?
+    } catch {
+        e => return finish_err("cave-tools filter: ${io_error_text(e)}", 1),
+    }
+    let parsed = try {
+        std.Result<std.json.Value, cave.jsjson.Error>.Ok(cave.jsjson.parse(text)?)
+    } catch {
+        e => std.Result<std.json.Value, cave.jsjson.Error>.Err(e),
+    }
+    let input = match parsed {
+        .Ok(v) => v,
+        .Err(e) => {
+            let message = e.message
+            let v8_message = cave.jsjson.syntax_error_message(text)
+            if v8_message.len() > 0u64 {
+                message = v8_message
+            }
+            return finish_err("cave-tools filter: ${message}", 1)
+        },
+    }
+    let keys = match input {
+        .Object { keys, .. } => keys.clone(),
+        _ => {
+            return finish_err("cave-tools filter: stdin must be JSON {command, stdout, stderr?, exitCode?}", 1)
+        },
+    }
+    let values = match input {
+        .Object { values, .. } => values.clone(),
+        _ => {
+            return finish_err("cave-tools filter: stdin must be JSON {command, stdout, stderr?, exitCode?}", 1)
+        },
+    }
+    let command: Option<str> = .None
+    let stdout_text: Option<str> = .None
+    let stderr_text = ""
+    let exit_code: Option<i64> = .None
+    for j in 0..keys.len() {
+        if keys[j] == "command" {
+            match values[j] {
+                .Str { value } => command = .Some(value.clone()),
+                _ => command = .None,
+            }
+        } else if keys[j] == "stdout" {
+            match values[j] {
+                .Str { value } => stdout_text = .Some(value.clone()),
+                _ => stdout_text = .None,
+            }
+        } else if keys[j] == "stderr" {
+            match values[j] {
+                .Str { value } => stderr_text = value.clone(),
+                _ => (),
+            }
+        } else if keys[j] == "exitCode" {
+            match values[j] {
+                .Number { .. } => {
+                    let value = values[j].as_f64() ?? 0.0
+                    let converted = 0i64
+                    if !std.f64.is_infinite(value) && !std.f64.is_nan(value) && value >= -9223372036854775808.0 && value < 9223372036854775808.0 {
+                        converted = value.to_i64()
+                    }
+                    exit_code = .Some(converted)
+                },
+                _ => (),
+            }
+        }
+    }
+    if command.is_none() || stdout_text.is_none() {
+        return finish_err("cave-tools filter: stdin must be JSON {command, stdout, stderr?, exitCode?}", 1)
+    }
+    let shell_output = cave.tools.bash.ShellOutput {
+        command: command ?? "",
+        stdout: stdout_text ?? "",
+        stderr: stderr_text,
+        exit_code,
+    }
+    let call = derive_local_context(ctx, session_id)
+    let output = cave.tools.bash.filter_shell_output(call, shell_output)
+    cave.compression.flush_stats()
+    let encoded = std.bytes.Bytes.new()
+    encoded.push_str("{\"stdout\":")
+    js_stringify_str(mut encoded, output.stdout)
+    encoded.push_str(",\"stderr\":")
+    js_stringify_str(mut encoded, output.stderr)
+    encoded.push_str("}")
+    finish_out(std.text.from_utf8_lossy(encoded.view_of()), 0)
+}
+
+// js_stringify_str is the CLI's JSON string encoder: Go's encoder with
+// SetEscapeHTML(false), which also escapes U+2028/U+2029.
+pub fn js_stringify_str(mut out: std.bytes.Bytes, s: str) {
+    cave.types.push_json_str_opts(mut out, s, false)
+}
+
