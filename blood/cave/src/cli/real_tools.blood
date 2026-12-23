@@ -1,145 +1,27 @@
 namespace cave.cli
 
-// The real merged tool registry. The free functions hold the implementation so
-// more than one CliHost layer can back onto them; CliHost.RealTools is the
-// production-shaped layer and CliHost.Hybrid (probe support) uses the same
-// code when no fixture registry is installed.
-
-pub const REAL_TOOL_NAMES: [str; 17] = [
-    "cave__read",
-    "cave__bash",
-    "cave__bash_start",
-    "cave__bash_status",
-    "cave__bash_stop",
-    "cave__grep",
-    "cave__find",
-    "cave__ls",
-    "cave__write",
-    "cave__invalidate",
-    "cave__edit",
-    "cave__apply_patch",
-    "cave__websearch",
-    "cave__webfetch",
-    "cave__compress",
-    "cave__status",
-    "cave__configure",
-]
-
-priv fn real_tool_at(index: u64) -> str {
-    REAL_TOOL_NAMES[index].clone()
-}
-
-priv fn real_tool_known(name: str) -> bool {
-    for i in 0..17u64 {
-        if real_tool_at(i) == name {
-            return true
-        }
-    }
-    false
-}
-
-priv fn real_tool_names() -> Vec<str> {
-    let names: Vec<str> = []
-    for i in 0..17u64 {
-        names.push(real_tool_at(i))
-    }
-    names
-}
-
-priv fn real_tool_definition(name: str) -> cave.types.ToolDefinition needs { std.sys.Clock } {
-    if name == "cave__read" { return cave.tools.read.definition() }
-    if name == "cave__bash" { return cave.tools.bash.definition() }
-    if name == "cave__bash_start" { return cave.tools.bashstart.definition() }
-    if name == "cave__bash_status" { return cave.tools.bashstatus.definition() }
-    if name == "cave__bash_stop" { return cave.tools.bashstop.definition() }
-    if name == "cave__grep" { return cave.tools.grep.definition() }
-    if name == "cave__find" { return cave.tools.find.definition() }
-    if name == "cave__ls" { return cave.tools.ls.definition() }
-    if name == "cave__write" { return cave.tools.write.definition() }
-    if name == "cave__invalidate" { return cave.tools.invalidate.definition() }
-    if name == "cave__edit" { return cave.tools.edit.definition() }
-    if name == "cave__apply_patch" { return cave.tools.applypatch.definition() }
-    if name == "cave__websearch" { return cave.tools.websearch.definition() }
-    if name == "cave__webfetch" { return cave.tools.webfetch.definition() }
-    if name == "cave__compress" { return cave.tools.compress.definition() }
-    if name == "cave__status" { return cave.tools.status.definition() }
-    if name == "cave__configure" { return cave.tools.configure.definition() }
-    cave.types.ToolDefinition { name: "unknown", description: "", input_schema: "" }
-}
-
-priv fn real_load_tool(name: str) -> cave.types.ToolDefinition needs { std.sys.Clock } fails { CliError } {
-    if !real_tool_known(name) {
-        fail CliError.Failed { message: "unknown tool" }
-    }
-    real_tool_definition(name)
-}
-
-priv fn real_tool_error_text(e: cave.runtime.RuntimeError) -> str {
-    e.message.clone()
-}
+// The real tool registry: cave.server owns the tool list and the dispatcher.
+// The free function holds the call so more than one CliHost layer can use it.
 
 priv fn real_call_tool(name: str, args: std.json.Value, call: cave.runtime.CallContext) -> cave.types.ToolResult needs { cave.runtime.ProgressState,
     std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock,
     std.sys.Process, std.sys.ProcSys, std.sys.Random, cave.runtime.Posix,
     cave.compression.StatsState, cave.compression.StatsRegex,
     cave.compression.State, cave.compression.StructuredState,
-    cave.compression.Snapshots, cave.runtime.ReadRegistry,
+    cave.compression.Snapshots, cave.runtime.ReadRegistry, cave.runtime.ToolErrorsState,
     cave.runtime.CancelState, cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes, cave.runtime.FileMutation,
     cave.runtime.JobPids, cave.storage.StorageState, cave.web.WebRx,
 } fails { CliError } {
-    if name == "cave__read" {
-        return try { cave.tools.read.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
+    // Like Go's CLI, the call names only its session: the dispatcher fills the
+    // directory and the environment from this process.
+    let partial = call.clone()
+    partial.has_call = true
+    try {
+        cave.server.call_tool_with_env_state(partial, name, args, cave.server.ArgsState.Present, partial, true)?
+    } catch {
+        e => fail CliError.Failed { message: e.message },
     }
-    if name == "cave__bash" {
-        return try { cave.tools.bash.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__bash_start" {
-        return try { cave.tools.bashstart.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__bash_status" {
-        return try { cave.tools.bashstatus.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__bash_stop" {
-        return try { cave.tools.bashstop.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__grep" {
-        return try { cave.tools.grep.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__find" {
-        return try { cave.tools.find.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__ls" {
-        return try { cave.tools.ls.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__write" {
-        return try { cave.tools.write.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__invalidate" {
-        return try { cave.tools.invalidate.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__edit" {
-        return try { cave.tools.edit.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__apply_patch" {
-        return try { cave.tools.applypatch.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__websearch" {
-        return try { cave.tools.websearch.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__webfetch" {
-        return try { cave.tools.webfetch.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__compress" {
-        return try { cave.tools.compress.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__status" {
-        return try { cave.tools.status.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    if name == "cave__configure" {
-        return try { cave.tools.configure.handle(call, args)? } catch { e => fail CliError.Failed { message: real_tool_error_text(e) } }
-    }
-    fail CliError.Failed { message: "unknown tool" }
 }
 
 pub layer CliHost.RealTools: CliHost needs {
@@ -147,19 +29,23 @@ pub layer CliHost.RealTools: CliHost needs {
     std.sys.Process, std.sys.ProcSys, std.sys.Random, cave.runtime.Posix,
     cave.compression.StatsState, cave.compression.StatsRegex,
     cave.compression.State, cave.compression.StructuredState,
-    cave.compression.Snapshots, cave.runtime.ReadRegistry,
+    cave.compression.Snapshots, cave.runtime.ReadRegistry, cave.runtime.ToolErrorsState,
     cave.runtime.CancelState, cave.runtime.ProgressState, cave.tools.bash.BashRegex,
     cave.tools.bashstatus.Regexes, cave.runtime.FileMutation,
     cave.runtime.JobPids, cave.storage.StorageState, cave.web.WebRx,
 } {
     fn tool_names() -> Vec<str> {
-        real_tool_names()
+        cave.server.tool_names()
     }
     fn is_tool_name(name: str) -> bool {
-        real_tool_known(name)
+        cave.server.is_tool_name(name)
     }
     fn load_tool(name: str) -> cave.types.ToolDefinition fails { CliError } {
-        real_load_tool(name)?
+        try {
+            cave.server.load_tool(name)?
+        } catch {
+            e => fail CliError.Failed { message: e.message },
+        }
     }
     fn call_tool(ctx: cave.runtime.CallContext, name: str, args: std.json.Value, call: cave.runtime.CallContext) -> cave.types.ToolResult fails { CliError } {
         real_call_tool(name, args, call)?
