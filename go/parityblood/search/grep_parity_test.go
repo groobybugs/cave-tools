@@ -51,6 +51,7 @@ func checkDefinition(t *testing.T, p *probe, tool, wantName, wantDescription, wa
 func TestGrepParity(t *testing.T) {
 	dir := fixture(t)
 	p := startProbe(t)
+	resetStates(t, p, dir, processEnv())
 	cases := []struct {
 		name      string
 		args      string
@@ -151,17 +152,24 @@ func TestGrepDefinitionParity(t *testing.T) {
 		`{"type":"object","properties":{"pattern":{"type":"string","description":"Regex by default; literal text with literal=true"},"path":{"type":"string","description":"File or directory to search (default: cwd)"},"glob":{"type":"string","description":"File filter, e.g. '*.ts'"},"ignoreCase":{"type":"boolean","description":"Case-insensitive search"},"literal":{"type":"boolean","description":"Treat pattern as literal text, not regex"},"context":{"type":"number","description":"Lines around each match"},"limit":{"type":"number","description":"Max matches (default 100)"}},"required":["pattern"]}`)
 }
 
-// TestGrepArchiveNotice checks the limit notice text that the archive handle
-// would follow; the handle itself is a jobs-lane integration point.
+// TestGrepArchiveNotice checks that a real long output is budgeted and gets
+// the archive handle pointing at the archived full output.
 func TestGrepArchiveNotice(t *testing.T) {
-	dir := fixture(t)
+	dir, _ := makeLongGrepFixture(t)
 	p := startProbe(t)
-	checkHandle(t, p, dir, "grep", map[string]any{"pattern": "HIT_TOKEN", "path": "many.ts", "limit": float64(3)})
+	env := processEnv()
+	resetStates(t, p, dir, env)
+	_, bloodValue := checkHandle(t, p, dir, "grep", map[string]any{"pattern": "ALPHA", "path": "long.txt", "limit": float64(10000)})
+	text := resultText(bloodValue)
+	if !strings.Contains(text, "[cave: full output (400 lines) at ") {
+		t.Fatalf("grep output missing archive handle:\n%s", text)
+	}
 }
 
 func TestGrepNoMatchMessage(t *testing.T) {
 	dir := fixture(t)
 	p := startProbe(t)
+	resetStates(t, p, dir, processEnv())
 	reply := p.call(t, map[string]any{
 		"fn": "handle", "tool": "grep",
 		"args": map[string]any{"pattern": "NO_SUCH_TOKEN", "path": "."},

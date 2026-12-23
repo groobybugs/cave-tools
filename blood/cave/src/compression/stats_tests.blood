@@ -158,7 +158,7 @@ test "compression bounce and dedup stats" {
 }
 
 test "compression file cache dedup and persistence" {
-    provide { std.sys.Host, StatsState.Live, StatsRegex.Live } {
+    provide { std.sys.Host, StatsState.Live, StatsRegex.Live, Snapshots.Live, cave.runtime.ReadRegistry.Live } {
         let tmp = std.r#test.TempDir.with_prefix("cave-stats-cache")?
         defer tmp.close_quiet()
         let home = "${tmp.path()}/home"
@@ -252,34 +252,102 @@ test "compression subagent detection" {
 }
 
 test "compression StatsState counts from parallel tasks" {
-    provide { std.sys.Host, StatsState.Live, StatsRegex.Live, std.tasks.PoolTasks } {
-        let ctx = cave.runtime.CallContext {
-            session_id: "parallel-session",
-            cwd: "/tmp",
-            client_id: "parallel",
-            has_call: true,
-        }
-        reset_stats(ctx)
-        reset_cache(ctx)
-        let items: Vec<i64> = [0, 1, 2, 3, 4, 5, 6, 7]
-        std.tasks.par_for(items.view_of(), { worker: i64 => {
-            for i in 0..25 {
-                record_dedup_diagnostic(ctx, DEDUP_HIT)
-                let _ = apply_budget(ctx, "one\ntwo\nthree", "read")
-                let path = "/virtual/${worker}_${i}.txt"
-                update_file_cache(ctx, path, "parallel", FileCacheUpdate {
-                    content: .Some(std.bytes.of_str("parallel-content")),
-                    mtime_ms: .Some(1.0),
-                })
+    provide { std.sys.Host, StatsState.Live, StatsRegex.Live, Snapshots.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-stats-parallel")?
+        defer tmp.close_quiet()
+        let home = "${tmp.path()}/home"
+        let data = "${tmp.path()}/data"
+        let claude = "${tmp.path()}/claude"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            let ctx = cave.runtime.CallContext {
+                session_id: "parallel-session",
+                cwd: "/tmp",
+                client_id: "parallel",
+                has_call: true,
             }
-        } })
-        let diag = get_dedup_diagnostics(ctx)
-        assert diag.hit == 200
-        let cache_stats = get_cache_stats(ctx)
-        assert cache_stats.misses == 200
-        assert cache_stats.files_tracked == 200
-        let savings = get_savings_stats(ctx)
-        assert savings.total_calls == 200
+            reset_stats(ctx)
+            reset_cache(ctx)
+            let content_hash = hash_content(std.bytes.of_str("parallel-content"))
+            let items: Vec<i64> = [0, 1, 2, 3, 4, 5, 6, 7]
+            std.tasks.par_for(items.view_of(), { worker: i64 => {
+                for i in 0..25 {
+                    record_dedup_diagnostic(ctx, DEDUP_HIT)
+                    let _ = apply_budget(ctx, "one\ntwo\nthree", "read")
+                    let path = "/virtual/${worker}_${i}.txt"
+                    StatsState.file_cache_update(ctx, path, "parallel", content_hash, 1.0, DEFAULT_DELIVERY_KEY, 16)
+                }
+            } })
+            let diag = get_dedup_diagnostics(ctx)
+            assert diag.hit == 200
+            let cache_stats = get_cache_stats(ctx)
+            assert cache_stats.misses == 200
+            assert cache_stats.files_tracked == 200
+            let savings = get_savings_stats(ctx)
+            assert savings.total_calls == 200
+
+            save_pending_stats()
+            let my_pid = std.sys.Process.pid().to_i64()
+            let found: bool = false
+            for row in cave.storage.list_session_stats(true) ?? [] {
+                if row.stats.pid == my_pid {
+                    found = true
+                    assert row.stats.cache.misses == 200
+                    assert row.stats.savings.total_calls == 200
+                }
+            }
+            assert found
+        }
+    }
+}
+
+test "compression save pending stats is cheap when idle" {
+    provide { std.sys.Host, StatsState.Live, StatsRegex.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-stats-save")?
+        defer tmp.close_quiet()
+        let home = "${tmp.path()}/home"
+        let data = "${tmp.path()}/data"
+        let claude = "${tmp.path()}/claude"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            save_pending_stats()
+            assert !(std.sys.Fs.exists(cave.storage.db_path())?)
+
+            let ctx = cave.runtime.background_context()
+            let _ = apply_budget(ctx, "one\ntwo\nthree", "read")
+            save_pending_stats()
+            assert (std.sys.Fs.exists(cave.storage.db_path())?)
+            let my_pid = std.sys.Process.pid().to_i64()
+            let found: bool = false
+            for row in cave.storage.list_session_stats(true) ?? [] {
+                if row.stats.pid == my_pid {
+                    found = true
+                    assert row.stats.savings.total_calls == 1
+                }
+            }
+            assert found
+
+            // Nothing changed since the last save: no dirty bucket, no writes.
+            save_pending_stats()
+            let found2: bool = false
+            for row in cave.storage.list_session_stats(true) ?? [] {
+                if row.stats.pid == my_pid {
+                    found2 = true
+                    assert row.stats.savings.total_calls == 1
+                }
+            }
+            assert found2
+        }
     }
 }
 
