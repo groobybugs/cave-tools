@@ -1,0 +1,1193 @@
+namespace cave.compression
+
+// Port of go/internal/compression/utils.go statistics state and
+// go/internal/compression/utils_unix.go process checks.
+// All package-level maps Go guards with utilsMu live in one shareable
+// service, StatsState, whose Live layer owns one Shared<Mutex<StatsData>>.
+
+pub const DEFAULT_SESSION: str = "default"
+pub const DEFAULT_DELIVERY_KEY: str = "default"
+pub const READ_STUB: str = "<file unchanged since last read>"
+pub const BUDGET_FAST_PATH_MAX_BYTES: i64 = 51200
+
+pub const DEDUP_COLD_FIRST: str = "coldFirst"
+pub const DEDUP_FORCED_BYPASSED: str = "forcedBypassed"
+pub const DEDUP_REPEATED_MISS: str = "repeatedMiss"
+pub const DEDUP_HIT: str = "hit"
+
+// PascalCase aliases matching the Go exported constant names.
+pub const DefaultSession: str = "default"
+pub const DefaultDeliveryKey: str = "default"
+pub const ReadStub: str = "<file unchanged since last read>"
+pub const BudgetFastPathMaxBytes: i64 = 51200
+pub const DedupColdFirst: str = "coldFirst"
+pub const DedupForcedBypassed: str = "forcedBypassed"
+pub const DedupRepeatedMiss: str = "repeatedMiss"
+pub const DedupHit: str = "hit"
+
+priv const ST_MAX_DELIVERIES_PER_FILE: i64 = 256
+priv const ST_RTK_TOP_PASSTHROUGH_CAP: i64 = 50
+priv const ST_BOUNCE_WINDOW: i64 = 5
+priv const ST_EDIT_FORCE_WINDOW: i64 = 10
+priv const ST_BOUNCE_RATE_THRESHOLD: f64 = 0.3
+priv const ST_RUN_LENGTH_MIN: i64 = 4
+priv const ST_RUN_MARKER_PREFIX: str = "[... "
+priv const ST_GLOBAL_MAX_LINES: f64 = 500.0
+priv const ST_GLOBAL_HEAD_LINES: f64 = 200.0
+priv const ST_GLOBAL_TAIL_LINES: f64 = 100.0
+priv const ST_CHAR_MARKER_RESERVE: f64 = 48.0
+priv const ST_MAX_STRUCTURED_INPUT_BYTES: f64 = 4194304.0
+priv const ST_RTK_REWRITE_TIMEOUT_NS: u64 = 3000000000u64
+priv const ST_RTK_TOKEN_MAX_LEN: i64 = 80
+priv const ST_READ_EVENTS_KEEP: i64 = 10
+
+// FileCacheUpdate is the optional update payload for update_file_cache.
+// Go: compression.FileCacheUpdate.
+pub struct FileCacheUpdate {
+    pub delivery_key: Option<str> = .None,
+    pub content: Option<Vec<u8>> = .None,
+    pub hash: str = "",
+    pub mtime_ms: Option<f64> = .None,
+    pub emitted_chars: Option<i64> = .None,
+}
+
+// StatsBucket is one stats row's in-memory counters: this process, or one
+// daemon client process (keyed by CallContext.client_pid).
+pub struct StatsBucket {
+    priv pid: i64 = 0,
+    priv session_start: i64 = 0,
+    priv cache_hits: i64 = 0,
+    priv cache_misses: i64 = 0,
+    priv dedup_cold_first: i64 = 0,
+    priv dedup_forced_bypassed: i64 = 0,
+    priv dedup_repeated_miss: i64 = 0,
+    priv dedup_hit: i64 = 0,
+    priv dedup_saved_chars: i64 = 0,
+    priv range_echo_saved_chars: i64 = 0,
+    priv range_edit_count: i64 = 0,
+    priv rtk_rewrites: i64 = 0,
+    priv rtk_already_wrapped: i64 = 0,
+    priv rtk_passthrough: i64 = 0,
+    priv rtk_top_passthrough: StatsOrderedCounts = StatsOrderedCounts {},
+    priv total_bounces: i64 = 0,
+    priv total_wasted_chars: i64 = 0,
+    priv per_extension: Map<str, cave.storage.BounceStats> = Map.new<str, cave.storage.BounceStats>(),
+    priv per_extension_order: Vec<str> = Vec.new<str>(),
+    priv savings_by_tool: Map<str, cave.storage.ToolSavings> = Map.new<str, cave.storage.ToolSavings>(),
+}
+
+// DedupDiagnostics holds the separate in-memory dedup counters.
+pub struct DedupDiagnostics {
+    pub cold_first: i64 = 0,
+    pub forced_bypassed: i64 = 0,
+    pub repeated_miss: i64 = 0,
+    pub hit: i64 = 0,
+}
+
+// RtkPassthroughEntry is one tracked rtk passthrough prefix.
+pub struct RtkPassthroughEntry {
+    pub prefix: str = "",
+    pub count: i64 = 0,
+}
+
+// RangeEditStats is the line-range edit savings summary.
+pub struct RangeEditStats {
+    pub edits: i64 = 0,
+    pub echo_saved_chars: i64 = 0,
+    pub estimated_tokens_saved: i64 = 0,
+}
+
+// BounceStatsView is get_bounce_stats plus TS's Map insertion order for the
+// per-extension object.
+pub struct BounceStatsView {
+    pub summary: cave.storage.BounceSummary = cave.storage.BounceSummary {},
+    pub order: Vec<str> = Vec.new<str>(),
+}
+
+// BudgetEntry is one ordered Tool => BudgetConfig pair.
+pub struct BudgetEntry {
+    pub name: str = "",
+    pub budget: cave.storage.BudgetConfig = cave.storage.BudgetConfig {},
+}
+
+priv struct StatsOrderedCounts {
+    order: Vec<str> = Vec.new<str>(),
+    values: Map<str, i64> = Map.new<str, i64>(),
+}
+
+priv struct StatsDeliveries {
+    order: Vec<str> = Vec.new<str>(),
+    values: Map<str, i64> = Map.new<str, i64>(),
+}
+
+priv struct StatsCacheEntry {
+    hash: str = "",
+    mtime: f64 = 0.0,
+    deliveries: StatsDeliveries = StatsDeliveries {},
+    read_count: i64 = 0,
+}
+
+priv struct StatsBounceEvent {
+    seq: i64 = 0,
+    was_compressed: bool = false,
+    chars_sent: i64 = 0,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct StatsBucketKey {
+    local: bool = false,
+    pid: i64 = 0,
+}
+
+priv struct StatsData {
+    file_cache: Map<str, Map<str, StatsCacheEntry>> = Map.new<str, Map<str, StatsCacheEntry>>(),
+    subagent_context_cache: Map<str, bool> = Map.new<str, bool>(),
+    unknown_subagent_env_logged: bool = false,
+    recent_reads: Map<str, Vec<StatsBounceEvent>> = Map.new<str, Vec<StatsBounceEvent>>(),
+    recently_edited: Map<str, i64> = Map.new<str, i64>(),
+    seq_counter: i64 = 0,
+    delivery_seqs: Map<str, Map<str, Map<str, i64>>> = Map.new<str, Map<str, Map<str, i64>>>(),
+    buckets: Map<StatsBucketKey, StatsBucket> = Map.new<StatsBucketKey, StatsBucket>(),
+    budgets: Map<str, cave.storage.BudgetConfig> = Map.new<str, cave.storage.BudgetConfig>(),
+    budget_order: Vec<str> = Vec.new<str>(),
+    rtk_available_cache: Option<bool> = .None,
+    stats_persist_scheduled: bool = false,
+    dirty_buckets: Vec<StatsBucketKey> = Vec.new<StatsBucketKey>(),
+    pending_read_paths: Map<str, str> = Map.new<str, str>(),
+}
+
+// st_default_budgets mirrors Go's package-level budgets map literal.
+priv fn st_default_budgets() -> Map<str, cave.storage.BudgetConfig> {
+    let m = Map.new<str, cave.storage.BudgetConfig>()
+    m.insert("bash", cave.storage.BudgetConfig { max_lines: 50.0, head_lines: 15.0, tail_lines: 35.0, max_chars: .Some(6000.0) })
+    m.insert("read", cave.storage.BudgetConfig { max_lines: 200.0, head_lines: 100.0, tail_lines: 100.0, max_chars: .None })
+    m.insert("grep", cave.storage.BudgetConfig { max_lines: 60.0, head_lines: 30.0, tail_lines: 30.0, max_chars: .Some(6000.0) })
+    m.insert("web", cave.storage.BudgetConfig { max_lines: 120.0, head_lines: 60.0, tail_lines: 60.0, max_chars: .Some(8000.0) })
+    m.insert("find", cave.storage.BudgetConfig { max_lines: 120.0, head_lines: 60.0, tail_lines: 60.0, max_chars: .None })
+    m.insert("ls", cave.storage.BudgetConfig { max_lines: 60.0, head_lines: 30.0, tail_lines: 30.0, max_chars: .None })
+    m
+}
+
+priv fn st_default_budget_order() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("bash")
+    v.push("read")
+    v.push("grep")
+    v.push("web")
+    v.push("find")
+    v.push("ls")
+    v
+}
+
+priv fn st_wall_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000i64
+}
+
+priv fn st_new_bucket(pid: i64) -> StatsBucket needs { std.sys.Clock } {
+    StatsBucket {
+        pid: pid,
+        session_start: st_wall_ms(),
+        rtk_top_passthrough: StatsOrderedCounts {},
+        per_extension: Map.new<str, cave.storage.BounceStats>(),
+        per_extension_order: Vec.new<str>(),
+        savings_by_tool: Map.new<str, cave.storage.ToolSavings>(),
+    }
+}
+
+priv fn st_bucket_key(ctx: cave.runtime.CallContext) -> StatsBucketKey {
+    if ctx.has_call {
+        if ctx.client_pid is .Some(pid) {
+            return StatsBucketKey { local: false, pid: pid }
+        }
+    }
+    StatsBucketKey { local: true, pid: 0 }
+}
+
+priv fn st_ensure_bucket_locked(mut st: StatsData, key: StatsBucketKey) needs { std.sys.Process, std.sys.Clock } {
+    if !st.buckets.contains(key) {
+        let pid = if key.local { std.sys.Process.pid().to_i64() } else { key.pid }
+        st.buckets.insert(key, st_new_bucket(pid))
+    }
+}
+
+priv fn st_dirty_contains(keys: Vec<StatsBucketKey>, key: StatsBucketKey) -> bool {
+    for candidate in keys {
+        if candidate == key {
+            return true
+        }
+    }
+    false
+}
+
+// st_persist_mark_locked mirrors persistStatsLocked's coalescing mark: the
+// bucket is added to dirty_buckets and one burst is scheduled. The actual DB
+// upsert runs outside the state lock via take_dirty_stats.
+priv fn st_persist_mark_locked(mut st: StatsData, ctx: cave.runtime.CallContext) needs { std.sys.Process, std.sys.Clock } {
+    let key = st_bucket_key(ctx)
+    st_ensure_bucket_locked(mut st, key)
+    if !st_dirty_contains(st.dirty_buckets, key) {
+        st.dirty_buckets.push(key)
+    }
+    if !st.stats_persist_scheduled {
+        st.stats_persist_scheduled = true
+    }
+}
+
+priv fn st_delivery_has(d: StatsDeliveries, key: str) -> bool {
+    d.values.contains(key)
+}
+
+priv fn st_delivery_get(d: StatsDeliveries, key: str) -> Option<i64> {
+    d.values.get_cloned(key)
+}
+
+priv fn st_delivery_set(mut d: StatsDeliveries, key: str, value: i64) {
+    if !d.values.contains(key) {
+        d.order.push(key.clone())
+    }
+    d.values.insert(key.clone(), value)
+}
+
+priv fn st_delivery_size(d: StatsDeliveries) -> i64 {
+    d.order.len().to_i64()
+}
+
+priv fn st_delivery_delete_oldest(mut d: StatsDeliveries) {
+    if d.order.len() == 0 {
+        return
+    }
+    let oldest = d.order[0].clone()
+    let rest: Vec<str> = Vec.with_capacity<str>(d.order.len() - 1u64)
+    for i in 1..d.order.len() {
+        rest.push(d.order[i].clone())
+    }
+    d.order = move rest
+    let _ = d.values.remove(oldest)
+}
+
+priv fn st_ordered_counts_get(o: StatsOrderedCounts, key: str) -> Option<i64> {
+    o.values.get_cloned(key)
+}
+
+priv fn st_ordered_counts_set(mut o: StatsOrderedCounts, key: str, value: i64) {
+    if !o.values.contains(key) {
+        o.order.push(key.clone())
+    }
+    o.values.insert(key.clone(), value)
+}
+
+priv fn st_ordered_counts_delete(mut o: StatsOrderedCounts, key: str) {
+    if !o.values.contains(key) {
+        return
+    }
+    let _ = o.values.remove(key)
+    let kept: Vec<str> = Vec.with_capacity<str>(o.order.len())
+    let removed: bool = false
+    for candidate in o.order {
+        if !removed && candidate == key {
+            removed = true
+            continue
+        }
+        kept.push(candidate.clone())
+    }
+    o.order = move kept
+}
+
+priv fn st_tracked_file_count(st: StatsData) -> i64 {
+    let n: i64 = 0
+    for session_map in st.file_cache.values_view() {
+        n += session_map.len().to_i64()
+    }
+    n
+}
+
+// st_extension_of returns the lowercased extension including the dot.
+// Go uses strings.LastIndex and strings.ToLower (simple Unicode lowercase).
+priv fn st_extension_of(file_path: str) -> str {
+    let dot: u64 = try {
+        std.text.rfind(file_path, ".")?
+    } catch {
+        std.NotFound { .. } => return ""
+    }
+    if dot > 0u64 {
+        return std.text.lower(file_path[dot..file_path.len()].clone())
+    }
+    ""
+}
+
+priv fn st_estimate_tokens(char_count: i64) -> i64 {
+    std.f64.round(char_count.to_f64() / 4.0).to_i64()
+}
+
+priv fn st_js_number_truthy(value: f64) -> bool {
+    return value != 0.0 && !std.f64.is_nan(value)
+}
+
+priv fn st_parse_decimal_u64(key: str) -> Option<u64> {
+    let value: u64 = 0
+    for i in 0..key.len() {
+        let digit = (key.byte(i) - 48u8).to_u64()
+        if value > 1844674407370955161u64 {
+            return .None
+        }
+        let next = value * 10u64
+        if next > 18446744073709551615u64 - digit {
+            return .None
+        }
+        value = next + digit
+    }
+    .Some(value)
+}
+
+priv fn st_is_js_array_index(key: str) -> bool {
+    let n = key.len()
+    if n == 0u64 {
+        return false
+    }
+    if n > 1u64 && key.byte(0u64) == 48u8 {
+        return false
+    }
+    for i in 0..n {
+        let c = key.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+    }
+    match st_parse_decimal_u64(key) {
+        .Some(value) => value < 4294967295u64,
+        .None => false,
+    }
+}
+
+priv fn st_js_array_index_value(key: str) -> u64 {
+    st_parse_decimal_u64(key) ?? 0u64
+}
+
+priv fn st_get_budget_locked(st: StatsData, tool_name: str) -> cave.storage.BudgetConfig {
+    if st.budgets.get_view(tool_name) is .Some(b) {
+        return b.to_owned()
+    }
+    cave.storage.BudgetConfig { max_lines: 100.0, head_lines: 50.0, tail_lines: 50.0, max_chars: .None }
+}
+
+priv fn st_get_all_budgets_locked(st: StatsData) -> Map<str, cave.storage.BudgetConfig> {
+    let out = Map.new<str, cave.storage.BudgetConfig>()
+    for name in st.budgets.keys_view() {
+        if st.budgets.get_view(name) is .Some(b) {
+            out.insert(name.clone(), b.to_owned())
+        }
+    }
+    out
+}
+
+priv fn st_get_all_budget_entries_locked(st: StatsData) -> Vec<BudgetEntry> {
+    let out: Vec<BudgetEntry> = Vec.with_capacity<BudgetEntry>(st.budgets.len())
+    let seen = Map.new<str, bool>()
+    let numeric: Vec<str> = Vec.new<str>()
+    let rest: Vec<str> = Vec.new<str>()
+    for name in st.budget_order {
+        if seen.contains(name) {
+            continue
+        }
+        if !st.budgets.contains(name) {
+            continue
+        }
+        seen.insert(name.clone(), true)
+        if st_is_js_array_index(name) {
+            numeric.push(name.clone())
+        } else {
+            rest.push(name.clone())
+        }
+    }
+    numeric.sort_by({ a, b => {
+        let av = st_js_array_index_value(a)
+        let bv = st_js_array_index_value(b)
+        if av < bv { .Less } else if av > bv { .Greater } else { .Equal }
+    } })
+    for name in numeric {
+        if st.budgets.get_view(name) is .Some(b) {
+            out.push(BudgetEntry { name: name.clone(), budget: b.to_owned() })
+        }
+    }
+    for name in rest {
+        if st.budgets.get_view(name) is .Some(b) {
+            out.push(BudgetEntry { name: name.clone(), budget: b.to_owned() })
+        }
+    }
+    out
+}
+
+priv fn st_get_bounce_stats_bucket(bucket: StatsBucket) -> cave.storage.BounceSummary {
+    let by_extension = Map.new<str, cave.storage.BounceStats>()
+    for ext in bucket.per_extension.keys_view() {
+        if bucket.per_extension.get_view(ext) is .Some(b) {
+            by_extension.insert(ext.clone(), b.to_owned())
+        }
+    }
+    cave.storage.BounceSummary {
+        total_bounces: bucket.total_bounces,
+        total_wasted_chars: bucket.total_wasted_chars,
+        by_extension: by_extension,
+    }
+}
+
+priv fn st_build_stats_locked(st: StatsData, b: StatsBucket) -> cave.storage.PersistedStats needs { std.sys.Clock } {
+    let cache_total = b.cache_hits + b.cache_misses
+    let raw_chars: i64 = 0
+    let compressed_chars: i64 = 0
+    let compression_saved_chars: i64 = 0
+    let total_calls: i64 = 0
+    for tool_name in b.savings_by_tool.keys_view() {
+        if b.savings_by_tool.get_view(tool_name) is .Some(tool) {
+            raw_chars += tool.raw_chars
+            compressed_chars += tool.compressed_chars
+            compression_saved_chars += tool.saved_chars
+            total_calls += tool.calls
+        }
+    }
+    let saved_chars = compression_saved_chars + b.dedup_saved_chars
+    let hit_rate = if cache_total > 0 { b.cache_hits.to_f64() / cache_total.to_f64() } else { 0.0 }
+    let by_tool = Map.new<str, cave.storage.ToolSavings>()
+    for tool_name in b.savings_by_tool.keys_view() {
+        if b.savings_by_tool.get_view(tool_name) is .Some(tool) {
+            by_tool.insert(tool_name.clone(), tool.to_owned())
+        }
+    }
+    cave.storage.PersistedStats {
+        pid: b.pid,
+        session_start: b.session_start,
+        updated_at: st_wall_ms(),
+        cache: cave.storage.CacheStats {
+            hits: b.cache_hits,
+            misses: b.cache_misses,
+            total: cache_total,
+            hit_rate: hit_rate,
+            files_tracked: st_tracked_file_count(st),
+        },
+        savings: cave.storage.SavingsStats {
+            total_calls: total_calls,
+            raw_chars: raw_chars,
+            compressed_chars: compressed_chars,
+            compression_saved_chars: compression_saved_chars,
+            dedup_saved_chars: b.dedup_saved_chars,
+            saved_chars: saved_chars,
+            estimated_tokens_saved: st_estimate_tokens(saved_chars),
+            by_tool: by_tool,
+        },
+        rtk: cave.storage.RtkStats {
+            rewrites: b.rtk_rewrites,
+            already_wrapped: b.rtk_already_wrapped,
+            passthrough: b.rtk_passthrough,
+        },
+        budgets: st_get_all_budgets_locked(st),
+        bounces: st_get_bounce_stats_bucket(b),
+    }
+}
+
+priv fn st_get_bucket_locked(mut st: StatsData, ctx: cave.runtime.CallContext) -> StatsBucket needs { std.sys.Process, std.sys.Clock } {
+    let key = st_bucket_key(ctx)
+    st_ensure_bucket_locked(mut st, key)
+    st.buckets.get_cloned(key) ?? StatsBucket {}
+}
+
+pub shareable service StatsState {
+    fn suppress_subagent_env_log()
+    fn reset_subagent_context_cache()
+    fn subagent_cached(client_id: str) -> Option<bool>
+    fn subagent_record(client_id: str, detected: bool, unknown: Vec<str>) -> Option<str>
+    fn build_stats(ctx: cave.runtime.CallContext, b: Option<StatsBucket>) -> cave.storage.PersistedStats
+    fn build_local_stats() -> cave.storage.PersistedStats
+    fn build_client_stats(pid: i64) -> Option<cave.storage.PersistedStats>
+    fn remove_client_bucket(pid: i64)
+    fn take_dirty_stats() -> Vec<cave.storage.PersistedStats>
+    fn take_pending_read_paths() -> Vec<(str, str)>
+    fn cache_lookup(session_id: str, file_path: str) -> Option<(str, f64)>
+    fn cache_refresh_and_delivery(session_id: str, file_path: str, mtime: f64, delivery_key: str) -> Option<i64>
+    fn cache_record_hit(ctx: cave.runtime.CallContext, saved_chars: i64)
+    fn file_cache_update(ctx: cave.runtime.CallContext, file_path: str, session_id: str, hash: str, mtime: f64, delivery_key: str, emitted_chars: i64)
+    fn mark_full_delivered(file_path: str, session_id: str)
+    fn read_stub_for(file_path: str, session_id: str) -> str
+    fn invalidate_file_cache(ctx: cave.runtime.CallContext, file_path: str)
+    fn reset_cache(ctx: cave.runtime.CallContext)
+    fn reset_stats(ctx: cave.runtime.CallContext)
+    fn has_delivered_since_last_edit(file_path: str, session_id: str, delivery_key: str) -> bool
+    fn has_cache_entry(file_path: str, session_id: str) -> bool
+    fn record_read(ctx: cave.runtime.CallContext, file_path: str, was_compressed: bool, chars_sent: i64)
+    fn record_edit(ctx: cave.runtime.CallContext, file_path: str)
+    fn record_range_echo_saved(ctx: cave.runtime.CallContext, chars: i64)
+    fn get_range_edit_stats(ctx: cave.runtime.CallContext) -> RangeEditStats
+    fn should_force_full(ctx: cave.runtime.CallContext, file_path: str) -> bool
+    fn get_bounce_stats(ctx: cave.runtime.CallContext) -> cave.storage.BounceSummary
+    fn get_bounce_stats_view(ctx: cave.runtime.CallContext) -> BounceStatsView
+    fn get_budget(tool_name: str) -> cave.storage.BudgetConfig
+    fn set_budget(ctx: cave.runtime.CallContext, tool_name: str, max_lines: f64, head_lines: f64, tail_lines: f64, max_chars: Option<f64>)
+    fn get_all_budgets() -> Map<str, cave.storage.BudgetConfig>
+    fn get_all_budget_entries() -> Vec<BudgetEntry>
+    fn get_cache_stats(ctx: cave.runtime.CallContext) -> cave.storage.CacheStats
+    fn get_savings_stats(ctx: cave.runtime.CallContext) -> cave.storage.SavingsStats
+    fn get_rtk_stats(ctx: cave.runtime.CallContext) -> cave.storage.RtkStats
+    fn get_rtk_top_entries(ctx: cave.runtime.CallContext) -> Vec<RtkPassthroughEntry>
+    fn record_dedup_diagnostic(ctx: cave.runtime.CallContext, kind: str)
+    fn get_dedup_diagnostics(ctx: cave.runtime.CallContext) -> DedupDiagnostics
+    fn record_budget_savings(ctx: cave.runtime.CallContext, tool_name: str, raw_length: i64, result_length: i64)
+    fn record_rtk_outcome(ctx: cave.runtime.CallContext, already_wrapped: bool)
+    fn note_passthrough_record(ctx: cave.runtime.CallContext, key: str) -> i64
+    fn rtk_available_cached() -> Option<bool>
+    fn set_rtk_available(value: bool)
+    fn reset_rtk_available_cache()
+}
+
+pub layer StatsState.Live(): StatsState needs { std.sys.Process, std.sys.Clock } {
+    let cell: std.sync.Shared<std.sync.Mutex<StatsData>> = std.sync.Shared.new_mutex<StatsData>(StatsData {
+        budgets: st_default_budgets(),
+        budget_order: st_default_budget_order(),
+    })
+
+    fn suppress_subagent_env_log() {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            st.unknown_subagent_env_logged = true
+        })
+    }
+
+    fn reset_subagent_context_cache() {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            st.subagent_context_cache = Map.new<str, bool>()
+            st.unknown_subagent_env_logged = false
+        })
+    }
+
+    fn subagent_cached(client_id: str) -> Option<bool> {
+        std.sync.Shared.with_mutex<StatsData, Option<bool>>(cell, |mut st: StatsData| {
+            st.subagent_context_cache.get_cloned(client_id)
+        })
+    }
+
+    fn subagent_record(client_id: str, detected: bool, unknown: Vec<str>) -> Option<str> {
+        std.sync.Shared.with_mutex<StatsData, Option<str>>(cell, |mut st: StatsData| {
+            let log_line: Option<str> = .None
+            if !st.unknown_subagent_env_logged {
+                st.unknown_subagent_env_logged = true
+                if unknown.len() > 0 {
+                    let sorted: Vec<str> = unknown.clone()
+                    sorted.sort()
+                    let joined = std.text.join(sorted, ", ")
+                    log_line = .Some("cave-tools: unknown subagent-like env keys (ignored; not forcing fresh): ${joined}")
+                }
+            }
+            st.subagent_context_cache.insert(client_id.clone(), detected)
+            log_line
+        })
+    }
+
+    fn build_stats(ctx: cave.runtime.CallContext, b: Option<StatsBucket>) -> cave.storage.PersistedStats {
+        std.sync.Shared.with_mutex<StatsData, cave.storage.PersistedStats>(cell, |mut st: StatsData| {
+            let bucket = match b {
+                .Some(explicit) => explicit,
+                .None => st_get_bucket_locked(mut st, ctx),
+            }
+            st_build_stats_locked(st, bucket)
+        })
+    }
+
+    fn build_local_stats() -> cave.storage.PersistedStats {
+        std.sync.Shared.with_mutex<StatsData, cave.storage.PersistedStats>(cell, |mut st: StatsData| {
+            let bucket = st_get_bucket_locked(mut st, cave.runtime.background_context())
+            st_build_stats_locked(st, bucket)
+        })
+    }
+
+    fn build_client_stats(pid: i64) -> Option<cave.storage.PersistedStats> {
+        std.sync.Shared.with_mutex<StatsData, Option<cave.storage.PersistedStats>>(cell, |mut st: StatsData| {
+            let key = StatsBucketKey { local: false, pid: pid }
+            let .Some(bucket) = st.buckets.get_cloned(key) else { return .None }
+            .Some(st_build_stats_locked(st, bucket))
+        })
+    }
+
+    fn remove_client_bucket(pid: i64) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            let _ = st.buckets.remove(StatsBucketKey { local: false, pid: pid })
+        })
+    }
+
+    fn take_dirty_stats() -> Vec<cave.storage.PersistedStats> {
+        std.sync.Shared.with_mutex<StatsData, Vec<cave.storage.PersistedStats>>(cell, |mut st: StatsData| {
+            let out: Vec<cave.storage.PersistedStats> = Vec.new<cave.storage.PersistedStats>()
+            if st.dirty_buckets.len() == 0 {
+                st.stats_persist_scheduled = false
+                return out
+            }
+            let keys: Vec<StatsBucketKey> = st.dirty_buckets.clone()
+            st.dirty_buckets = Vec.new<StatsBucketKey>()
+            st.stats_persist_scheduled = false
+            for key in keys {
+                if st.buckets.get_view(key) is .Some(b) {
+                    out.push(st_build_stats_locked(st, b.to_owned()))
+                }
+            }
+            out
+        })
+    }
+
+    fn take_pending_read_paths() -> Vec<(str, str)> {
+        std.sync.Shared.with_mutex<StatsData, Vec<(str, str)>>(cell, |mut st: StatsData| {
+            let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(st.pending_read_paths.len())
+            if st.pending_read_paths.len() == 0 {
+                return out
+            }
+            let keys = st.pending_read_paths.keys()
+            for key in keys {
+                let value = st.pending_read_paths.get_cloned(key) ?? ""
+                out.push((key.clone(), value))
+            }
+            st.pending_read_paths = Map.new<str, str>()
+            out
+        })
+    }
+
+    fn cache_lookup(session_id: str, file_path: str) -> Option<(str, f64)> {
+        std.sync.Shared.with_mutex<StatsData, Option<(str, f64)>>(cell, |mut st: StatsData| {
+            let .Some(session_map) = st.file_cache.get_view(session_id) else { return .None }
+            let .Some(entry) = session_map.get_view(file_path) else { return .None }
+            .Some((entry.hash.clone(), entry.mtime))
+        })
+    }
+
+    fn cache_refresh_and_delivery(session_id: str, file_path: str, mtime: f64, delivery_key: str) -> Option<i64> {
+        std.sync.Shared.with_mutex<StatsData, Option<i64>>(cell, |mut st: StatsData| {
+            let result: Option<i64> = .None
+            let _ = std.Map.modify(mut st.file_cache, session_id, |mut session_map: Map<str, StatsCacheEntry>| {
+                let _ = std.Map.modify(mut session_map, file_path, |mut entry: StatsCacheEntry| {
+                    if mtime != entry.mtime {
+                        entry.mtime = mtime
+                    }
+                    result = st_delivery_get(entry.deliveries, delivery_key)
+                })
+            })
+            result
+        })
+    }
+
+    fn cache_record_hit(ctx: cave.runtime.CallContext, saved_chars: i64) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            let key = st_bucket_key(ctx)
+            st_ensure_bucket_locked(mut st, key)
+            let _ = std.Map.modify(mut st.buckets, key, |mut b: StatsBucket| {
+                b.cache_hits += 1
+                b.dedup_saved_chars += saved_chars
+            })
+            st_persist_mark_locked(mut st, ctx)
+        })
+    }
+
+    fn file_cache_update(ctx: cave.runtime.CallContext, file_path: str, session_id: str, hash: str, mtime: f64, delivery_key: str, emitted_chars: i64) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            if !st.file_cache.contains(session_id) {
+                st.file_cache.insert(session_id.clone(), Map.new<str, StatsCacheEntry>())
+            }
+            let existing: Option<StatsCacheEntry> = match st.file_cache.get_view(session_id) {
+                .Some(session_map) => session_map.get_cloned(file_path),
+                .None => .None,
+            }
+            let read_count: i64 = match existing {
+                .Some(e) => e.read_count + 1,
+                .None => 1,
+            }
+            let same_hash = match existing {
+                .Some(e) => e.hash == hash,
+                .None => false,
+            }
+            let mut_deliveries = if same_hash {
+                match existing {
+                    .Some(e) => e.deliveries,
+                    .None => StatsDeliveries {},
+                }
+            } else {
+                StatsDeliveries {}
+            }
+            if existing is .Some(e) {
+                if e.hash != hash {
+                    let _ = std.Map.modify(mut st.delivery_seqs, session_id, |mut by_file: Map<str, Map<str, i64>>| {
+                        let _ = by_file.remove(file_path)
+                    })
+                }
+            }
+            if !st_delivery_has(mut_deliveries, delivery_key) && st_delivery_size(mut_deliveries) >= ST_MAX_DELIVERIES_PER_FILE {
+                if st_delivery_size(mut_deliveries) > 0 {
+                    let oldest = mut_deliveries.order[0].clone()
+                    let _ = std.Map.modify(mut st.delivery_seqs, session_id, |mut by_file: Map<str, Map<str, i64>>| {
+                        if by_file.contains(file_path) {
+                            let _ = std.Map.modify(mut by_file, file_path, |mut by_key: Map<str, i64>| {
+                                let _ = by_key.remove(oldest)
+                            })
+                        }
+                    })
+                }
+                st_delivery_delete_oldest(mut mut_deliveries)
+            }
+            st_delivery_set(mut mut_deliveries, delivery_key, emitted_chars)
+            st_note_delivery_locked(mut st, session_id, file_path, delivery_key)
+            let entry = StatsCacheEntry {
+                hash: hash.clone(),
+                mtime: mtime,
+                deliveries: mut_deliveries,
+                read_count: read_count,
+            }
+            let _ = std.Map.modify(mut st.file_cache, session_id, |mut session_map: Map<str, StatsCacheEntry>| {
+                session_map.insert(file_path.clone(), entry.clone())
+            })
+            let key = st_bucket_key(ctx)
+            st_ensure_bucket_locked(mut st, key)
+            let _ = std.Map.modify(mut st.buckets, key, |mut b: StatsBucket| {
+                b.cache_misses += 1
+            })
+            st.pending_read_paths.insert(file_path.clone(), hash.clone())
+            st_persist_mark_locked(mut st, ctx)
+        })
+    }
+
+    fn mark_full_delivered(file_path: str, session_id: str) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            let .Some(session_map) = st.file_cache.get_view(session_id) else { return }
+            let .Some(_entry) = session_map.get_view(file_path) else { return }
+            // Update in place: the delivery key only changes when absent.
+            let mut_added = false
+            let _ = std.Map.modify(mut st.file_cache, session_id, |mut sm: Map<str, StatsCacheEntry>| {
+                let _ = std.Map.modify(mut sm, file_path, |mut entry: StatsCacheEntry| {
+                    if !st_delivery_has(entry.deliveries, DEFAULT_DELIVERY_KEY) {
+                        st_delivery_set(mut entry.deliveries, DEFAULT_DELIVERY_KEY, 0)
+                        mut_added = true
+                    }
+                })
+            })
+            if mut_added {
+                st_note_delivery_locked(mut st, session_id, file_path, DEFAULT_DELIVERY_KEY)
+            }
+        })
+    }
+
+    fn read_stub_for(file_path: str, session_id: str) -> str {
+        std.sync.Shared.with_mutex<StatsData, str>(cell, |mut st: StatsData| {
+            let read_count: i64 = 0
+            if st.file_cache.get_view(session_id) is .Some(session_map) {
+                if session_map.get_view(file_path) is .Some(entry) {
+                    read_count = entry.read_count
+                }
+            }
+            let tag = if session_id == DEFAULT_SESSION { "default" } else { session_id.clone() }
+            "<file unchanged since read #${read_count} (session ${tag}). Use force=true to re-read.>"
+        })
+    }
+
+    fn invalidate_file_cache(ctx: cave.runtime.CallContext, file_path: str) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            let cache_keys = st.file_cache.keys()
+            for session_id in cache_keys {
+                let _ = std.Map.modify(mut st.file_cache, session_id, |mut session_map: Map<str, StatsCacheEntry>| {
+                    let _ = session_map.remove(file_path)
+                })
+            }
+            let seq_keys = st.delivery_seqs.keys()
+            for session_id in seq_keys {
+                let _ = std.Map.modify(mut st.delivery_seqs, session_id, |mut by_file: Map<str, Map<str, i64>>| {
+                    let _ = by_file.remove(file_path)
+                })
+            }
+            st_persist_mark_locked(mut st, ctx)
+        })
+    }
+
+    fn reset_cache(ctx: cave.runtime.CallContext) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            st.file_cache = Map.new<str, Map<str, StatsCacheEntry>>()
+            st.delivery_seqs = Map.new<str, Map<str, Map<str, i64>>>()
+            st_persist_mark_locked(mut st, ctx)
+        })
+    }
+
+    fn reset_stats(ctx: cave.runtime.CallContext) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            let key = st_bucket_key(ctx)
+            st_ensure_bucket_locked(mut st, key)
+            let _ = std.Map.modify(mut st.buckets, key, |mut b: StatsBucket| {
+                b.cache_hits = 0
+                b.cache_misses = 0
+                b.dedup_cold_first = 0
+                b.dedup_forced_bypassed = 0
+                b.dedup_repeated_miss = 0
+                b.dedup_hit = 0
+                b.dedup_saved_chars = 0
+                b.range_echo_saved_chars = 0
+                b.range_edit_count = 0
+                b.rtk_rewrites = 0
+                b.rtk_already_wrapped = 0
+                b.rtk_passthrough = 0
+                b.rtk_top_passthrough = StatsOrderedCounts {}
+                b.total_bounces = 0
+                b.total_wasted_chars = 0
+                b.per_extension = Map.new<str, cave.storage.BounceStats>()
+                b.per_extension_order = Vec.new<str>()
+                b.savings_by_tool = Map.new<str, cave.storage.ToolSavings>()
+            })
+            st.rtk_available_cache = .None
+            st.seq_counter = 0
+            st.recent_reads = Map.new<str, Vec<StatsBounceEvent>>()
+            st.recently_edited = Map.new<str, i64>()
+            st_persist_mark_locked(mut st, ctx)
+        })
+    }
+
+    fn has_delivered_since_last_edit(file_path: str, session_id: str, delivery_key: str) -> bool {
+        std.sync.Shared.with_mutex<StatsData, bool>(cell, |mut st: StatsData| {
+            let .Some(by_file) = st.delivery_seqs.get_view(session_id) else { return false }
+            let .Some(by_key) = by_file.get_view(file_path) else { return false }
+            let .Some(seq) = by_key.get_view(delivery_key) else { return false }
+            let edit_seq = st.recently_edited.get_cloned(file_path)
+            match edit_seq {
+                .Some(edit) => seq.to_owned() >= edit,
+                .None => true,
+            }
+        })
+    }
+
+    fn has_cache_entry(file_path: str, session_id: str) -> bool {
+        std.sync.Shared.with_mutex<StatsData, bool>(cell, |mut st: StatsData| {
+            let .Some(session_map) = st.file_cache.get_view(session_id) else { return false }
+            session_map.contains(file_path)
+        })
+    }
+
+    fn record_read(ctx: cave.runtime.CallContext, file_path: str, was_compressed: bool, chars_sent: i64) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            let key = st_bucket_key(ctx)
+            st_ensure_bucket_locked(mut st, key)
+            st.seq_counter += 1
+            let mut_events: Vec<StatsBounceEvent> = st.recent_reads.get_cloned(file_path) ?? Vec.new<StatsBounceEvent>()
+            let mut_bucket = st.buckets.get_cloned(key) ?? StatsBucket {}
+            if !was_compressed && mut_events.len() > 0 {
+                let last = mut_events[mut_events.len() - 1u64]
+                if last.was_compressed && st.seq_counter - last.seq <= ST_BOUNCE_WINDOW {
+                    mut_bucket.total_bounces += 1
+                    mut_bucket.total_wasted_chars += last.chars_sent
+                    let ext = st_extension_of(file_path)
+                    if ext != "" {
+                        let stats = mut_bucket.per_extension.get_cloned(ext) ?? cave.storage.BounceStats {}
+                        if !mut_bucket.per_extension.contains(ext) {
+                            mut_bucket.per_extension_order.push(ext.clone())
+                        }
+                        let updated = cave.storage.BounceStats {
+                            total_reads: stats.total_reads,
+                            bounces: stats.bounces + 1,
+                            wasted_chars: stats.wasted_chars + last.chars_sent,
+                        }
+                        mut_bucket.per_extension.insert(ext, updated)
+                    }
+                }
+            }
+            mut_events.push(StatsBounceEvent { seq: st.seq_counter, was_compressed: was_compressed, chars_sent: chars_sent })
+            if mut_events.len().to_i64() > ST_READ_EVENTS_KEEP {
+                let kept: Vec<StatsBounceEvent> = Vec.with_capacity<StatsBounceEvent>(ST_READ_EVENTS_KEEP.to_u64())
+                for i in 1..mut_events.len() {
+                    kept.push(mut_events[i].clone())
+                }
+                mut_events = move kept
+            }
+            st.recent_reads.insert(file_path.clone(), mut_events)
+            let ext = st_extension_of(file_path)
+            if ext != "" {
+                let stats = mut_bucket.per_extension.get_cloned(ext) ?? cave.storage.BounceStats {}
+                if !mut_bucket.per_extension.contains(ext) {
+                    mut_bucket.per_extension_order.push(ext.clone())
+                }
+                let updated = cave.storage.BounceStats {
+                    total_reads: stats.total_reads + 1,
+                    bounces: stats.bounces,
+                    wasted_chars: stats.wasted_chars,
+                }
+                mut_bucket.per_extension.insert(ext, updated)
+            }
+            st.buckets.insert(key, mut_bucket)
+            st_persist_mark_locked(mut st, ctx)
+        })
+    }
+
+    fn record_edit(ctx: cave.runtime.CallContext, file_path: str) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            st.seq_counter += 1
+            st.recently_edited.insert(file_path.clone(), st.seq_counter)
+            st_persist_mark_locked(mut st, ctx)
+        })
+    }
+
+    fn record_range_echo_saved(ctx: cave.runtime.CallContext, chars: i64) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            let key = st_bucket_key(ctx)
+            st_ensure_bucket_locked(mut st, key)
+            let _ = std.Map.modify(mut st.buckets, key, |mut b: StatsBucket| {
+                if chars > 0 {
+                    b.range_echo_saved_chars += chars
+                }
+                b.range_edit_count += 1
+            })
+            st_persist_mark_locked(mut st, ctx)
+        })
+    }
+
+    fn get_range_edit_stats(ctx: cave.runtime.CallContext) -> RangeEditStats {
+        std.sync.Shared.with_mutex<StatsData, RangeEditStats>(cell, |mut st: StatsData| {
+            let b = st_get_bucket_locked(mut st, ctx)
+            RangeEditStats {
+                edits: b.range_edit_count,
+                echo_saved_chars: b.range_echo_saved_chars,
+                estimated_tokens_saved: st_estimate_tokens(b.range_echo_saved_chars),
+            }
+        })
+    }
+
+    fn should_force_full(ctx: cave.runtime.CallContext, file_path: str) -> bool {
+        std.sync.Shared.with_mutex<StatsData, bool>(cell, |mut st: StatsData| {
+            if st.recently_edited.get_cloned(file_path) is .Some(edit_seq) {
+                if st.seq_counter - edit_seq <= ST_EDIT_FORCE_WINDOW {
+                    return true
+                }
+            }
+            let ext = st_extension_of(file_path)
+            if ext == "" {
+                return false
+            }
+            let b = st_get_bucket_locked(mut st, ctx)
+            let .Some(ext_stats) = b.per_extension.get_cloned(ext) else { return false }
+            if ext_stats.total_reads < 3 {
+                return false
+            }
+            ext_stats.bounces.to_f64() / ext_stats.total_reads.to_f64() >= ST_BOUNCE_RATE_THRESHOLD
+        })
+    }
+
+    fn get_bounce_stats(ctx: cave.runtime.CallContext) -> cave.storage.BounceSummary {
+        std.sync.Shared.with_mutex<StatsData, cave.storage.BounceSummary>(cell, |mut st: StatsData| {
+            let b = st_get_bucket_locked(mut st, ctx)
+            st_get_bounce_stats_bucket(b)
+        })
+    }
+
+    fn get_bounce_stats_view(ctx: cave.runtime.CallContext) -> BounceStatsView {
+        std.sync.Shared.with_mutex<StatsData, BounceStatsView>(cell, |mut st: StatsData| {
+            let b = st_get_bucket_locked(mut st, ctx)
+            let order: Vec<str> = b.per_extension_order.clone()
+            BounceStatsView { summary: st_get_bounce_stats_bucket(b), order: order }
+        })
+    }
+
+    fn get_budget(tool_name: str) -> cave.storage.BudgetConfig {
+        std.sync.Shared.with_mutex<StatsData, cave.storage.BudgetConfig>(cell, |mut st: StatsData| {
+            st_get_budget_locked(st, tool_name)
+        })
+    }
+
+    fn set_budget(ctx: cave.runtime.CallContext, tool_name: str, max_lines: f64, head_lines: f64, tail_lines: f64, max_chars: Option<f64>) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            let budget = cave.storage.BudgetConfig { max_lines: max_lines, head_lines: head_lines, tail_lines: tail_lines, max_chars: .None }
+            if max_chars is .Some(value) {
+                if st_js_number_truthy(value) {
+                    let mut_budget = budget
+                    mut_budget.max_chars = .Some(value)
+                    st.budgets.insert(tool_name.clone(), mut_budget)
+                } else {
+                    st.budgets.insert(tool_name.clone(), budget)
+                }
+            } else {
+                st.budgets.insert(tool_name.clone(), budget)
+            }
+            if !st.budget_order.contains(tool_name) {
+                st.budget_order.push(tool_name.clone())
+            }
+            st_persist_mark_locked(mut st, ctx)
+        })
+    }
+
+    fn get_all_budgets() -> Map<str, cave.storage.BudgetConfig> {
+        std.sync.Shared.with_mutex<StatsData, Map<str, cave.storage.BudgetConfig>>(cell, |mut st: StatsData| {
+            st_get_all_budgets_locked(st)
+        })
+    }
+
+    fn get_all_budget_entries() -> Vec<BudgetEntry> {
+        std.sync.Shared.with_mutex<StatsData, Vec<BudgetEntry>>(cell, |mut st: StatsData| {
+            st_get_all_budget_entries_locked(st)
+        })
+    }
+
+    fn get_cache_stats(ctx: cave.runtime.CallContext) -> cave.storage.CacheStats {
+        std.sync.Shared.with_mutex<StatsData, cave.storage.CacheStats>(cell, |mut st: StatsData| {
+            let b = st_get_bucket_locked(mut st, ctx)
+            let total = b.cache_hits + b.cache_misses
+            let hit_rate = if total > 0 { b.cache_hits.to_f64() / total.to_f64() } else { 0.0 }
+            cave.storage.CacheStats {
+                hits: b.cache_hits,
+                misses: b.cache_misses,
+                total: total,
+                hit_rate: hit_rate,
+                files_tracked: st_tracked_file_count(st),
+            }
+        })
+    }
+
+    fn get_savings_stats(ctx: cave.runtime.CallContext) -> cave.storage.SavingsStats {
+        std.sync.Shared.with_mutex<StatsData, cave.storage.SavingsStats>(cell, |mut st: StatsData| {
+            let bucket = st_get_bucket_locked(mut st, ctx)
+            st_build_stats_locked(st, bucket).savings
+        })
+    }
+
+    fn get_rtk_stats(ctx: cave.runtime.CallContext) -> cave.storage.RtkStats {
+        std.sync.Shared.with_mutex<StatsData, cave.storage.RtkStats>(cell, |mut st: StatsData| {
+            let bucket = st_get_bucket_locked(mut st, ctx)
+            st_build_stats_locked(st, bucket).rtk
+        })
+    }
+
+    fn get_rtk_top_entries(ctx: cave.runtime.CallContext) -> Vec<RtkPassthroughEntry> {
+        std.sync.Shared.with_mutex<StatsData, Vec<RtkPassthroughEntry>>(cell, |mut st: StatsData| {
+            let b = st_get_bucket_locked(mut st, ctx)
+            let entries: Vec<RtkPassthroughEntry> = Vec.with_capacity<RtkPassthroughEntry>(b.rtk_top_passthrough.order.len())
+            for prefix in b.rtk_top_passthrough.order {
+                let count = b.rtk_top_passthrough.values.get_cloned(prefix) ?? 0
+                entries.push(RtkPassthroughEntry { prefix: prefix.clone(), count: count })
+            }
+            entries
+        })
+    }
+
+    fn record_dedup_diagnostic(ctx: cave.runtime.CallContext, kind: str) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            let key = st_bucket_key(ctx)
+            st_ensure_bucket_locked(mut st, key)
+            let _ = std.Map.modify(mut st.buckets, key, |mut b: StatsBucket| {
+                if kind == DEDUP_COLD_FIRST {
+                    b.dedup_cold_first += 1
+                } else if kind == DEDUP_FORCED_BYPASSED {
+                    b.dedup_forced_bypassed += 1
+                } else if kind == DEDUP_REPEATED_MISS {
+                    b.dedup_repeated_miss += 1
+                } else if kind == DEDUP_HIT {
+                    b.dedup_hit += 1
+                }
+            })
+            st_persist_mark_locked(mut st, ctx)
+        })
+    }
+
+    fn get_dedup_diagnostics(ctx: cave.runtime.CallContext) -> DedupDiagnostics {
+        std.sync.Shared.with_mutex<StatsData, DedupDiagnostics>(cell, |mut st: StatsData| {
+            let b = st_get_bucket_locked(mut st, ctx)
+            DedupDiagnostics {
+                cold_first: b.dedup_cold_first,
+                forced_bypassed: b.dedup_forced_bypassed,
+                repeated_miss: b.dedup_repeated_miss,
+                hit: b.dedup_hit,
+            }
+        })
+    }
+
+    fn record_budget_savings(ctx: cave.runtime.CallContext, tool_name: str, raw_length: i64, result_length: i64) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            let key = st_bucket_key(ctx)
+            st_ensure_bucket_locked(mut st, key)
+            let _ = std.Map.modify(mut st.buckets, key, |mut b: StatsBucket| {
+                let tool = b.savings_by_tool.get_cloned(tool_name) ?? cave.storage.ToolSavings {}
+                let saved = raw_length - result_length
+                b.savings_by_tool.insert(tool_name.clone(), cave.storage.ToolSavings {
+                    calls: tool.calls + 1,
+                    raw_chars: tool.raw_chars + raw_length,
+                    compressed_chars: tool.compressed_chars + result_length,
+                    saved_chars: tool.saved_chars + (if saved > 0 { saved } else { 0 }),
+                })
+            })
+            st_persist_mark_locked(mut st, ctx)
+        })
+    }
+
+    fn record_rtk_outcome(ctx: cave.runtime.CallContext, already_wrapped: bool) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            let key = st_bucket_key(ctx)
+            st_ensure_bucket_locked(mut st, key)
+            let _ = std.Map.modify(mut st.buckets, key, |mut b: StatsBucket| {
+                if already_wrapped {
+                    b.rtk_already_wrapped += 1
+                } else {
+                    b.rtk_rewrites += 1
+                }
+            })
+            st_persist_mark_locked(mut st, ctx)
+        })
+    }
+
+    fn note_passthrough_record(ctx: cave.runtime.CallContext, key: str) -> i64 {
+        std.sync.Shared.with_mutex<StatsData, i64>(cell, |mut st: StatsData| {
+            let bucket_key = st_bucket_key(ctx)
+            st_ensure_bucket_locked(mut st, bucket_key)
+            let result: i64 = 0
+            let _ = std.Map.modify(mut st.buckets, bucket_key, |mut b: StatsBucket| {
+                b.rtk_passthrough += 1
+                if key != "" {
+                    if st_ordered_counts_get(b.rtk_top_passthrough, key) is .Some(prev) {
+                        st_ordered_counts_set(mut b.rtk_top_passthrough, key, prev + 1)
+                    } else if b.rtk_top_passthrough.order.len().to_i64() < ST_RTK_TOP_PASSTHROUGH_CAP {
+                        st_ordered_counts_set(mut b.rtk_top_passthrough, key, 1)
+                    } else {
+                        let min_key = ""
+                        let min_count: i64 = 9223372036854775807i64
+                        for candidate in b.rtk_top_passthrough.order {
+                            let count = b.rtk_top_passthrough.values.get_cloned(candidate) ?? 0
+                            if count < min_count {
+                                min_count = count
+                                min_key = candidate.clone()
+                            }
+                        }
+                        if min_key != "" {
+                            st_ordered_counts_delete(mut b.rtk_top_passthrough, min_key)
+                            st_ordered_counts_set(mut b.rtk_top_passthrough, key, 1)
+                        }
+                    }
+                    result = st_ordered_counts_get(b.rtk_top_passthrough, key) ?? 0
+                }
+            })
+            st_persist_mark_locked(mut st, ctx)
+            result
+        })
+    }
+
+    fn rtk_available_cached() -> Option<bool> {
+        std.sync.Shared.with_mutex<StatsData, Option<bool>>(cell, |mut st: StatsData| {
+            st.rtk_available_cache
+        })
+    }
+
+    fn set_rtk_available(value: bool) {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            st.rtk_available_cache = .Some(value)
+        })
+    }
+
+    fn reset_rtk_available_cache() {
+        std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
+            st.rtk_available_cache = .None
+        })
+    }
+}
+
+priv fn st_note_delivery_locked(mut st: StatsData, session_id: str, file_path: str, delivery_key: str) {
+    if !st.delivery_seqs.contains(session_id) {
+        st.delivery_seqs.insert(session_id.clone(), Map.new<str, Map<str, i64>>())
+    }
+    let seq = st.seq_counter
+    let _ = std.Map.modify(mut st.delivery_seqs, session_id, |mut by_file: Map<str, Map<str, i64>>| {
+        if !by_file.contains(file_path) {
+            by_file.insert(file_path.clone(), Map.new<str, i64>())
+        }
+        let _ = std.Map.modify(mut by_file, file_path, |mut by_key: Map<str, i64>| {
+            by_key.insert(delivery_key.clone(), seq)
+        })
+    })
+}

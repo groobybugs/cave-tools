@@ -1,0 +1,397 @@
+namespace cave.compression
+
+// Port of go/internal/compression/utils.go dedup cache, delivery sequences,
+// stats bucket entry points and process pruning.
+
+// Integration point: go/internal/runtime/read_registry.go's
+// rt.RegisterReadPathCompat is owned by the mutation lane
+// (cave.runtime.register_read_path_compat). Until that file is merged this is
+// the single place to add the synchronous flat-registry barrier call.
+priv fn stats_register_read_path_compat(ctx: cave.runtime.CallContext, file_path: str) {
+    let _ = ctx
+    let _ = file_path
+}
+
+// Integration point: go/internal/compression/snapshots.go's ResetSnapshots is
+// owned by the mutation lane (cave.compression.reset_snapshots). Until that
+// file is merged this is the single place to add the call.
+priv fn stats_reset_snapshots() {
+    // cave.compression.reset_snapshots()
+}
+
+// stats_register_db_read_path is Go's goroutine calling
+// storage.RegisterReadPath(filePath, &capturedHash). The merged storage port
+// exists; run it outside the state lock like Go.
+priv fn stats_register_db_read_path(file_path: str, hash: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    cave.storage.register_read_path(file_path, .Some(hash.clone()))
+}
+
+priv fn st_mtime_ms_from_stat(info: std.sys.Stat) -> f64 {
+    info.modified.ns.to_f64() / 1000000.0
+}
+
+// SuppressSubagentEnvLog suppresses the one-time unknown-subagent env warning.
+pub fn suppress_subagent_env_log() needs { StatsState } {
+    StatsState.suppress_subagent_env_log()
+}
+
+// IsSubagentContext reports whether the caller's env marks it as a subagent.
+pub fn is_subagent_context(ctx: cave.runtime.CallContext) -> bool
+    needs { StatsState, StatsRegex, std.sys.Env, std.sys.Stdio } {
+    let client_id = cave.runtime.get_client_id(ctx)
+    match StatsState.subagent_cached(client_id) {
+        .Some(value) => return value,
+        .None => (),
+    }
+    let env = cave.runtime.get_env(ctx)
+    let force = env.get_cloned_str("CAVE_TOOLS_FORCE_FRESH") ?? ""
+    let triggered: Vec<str> = Vec.new<str>()
+    let detected: bool = false
+    if force == "1" || force == "true" {
+        detected = true
+        triggered.push("CAVE_TOOLS_FORCE_FRESH")
+    }
+    for i in 0..env.len() {
+        let key = env.keys_view()[i]
+        let value = env.get_cloned_str(key) ?? ""
+        if value == "" {
+            continue
+        }
+        let known = key == "CLINE_TASK_ID" || key == "CLAUDE_CODE_SUBAGENT" ||
+            key == "ANTHROPIC_SUBAGENT" || key == "CURSOR_TASK_ID" ||
+            StatsRegex.is_task_id_style(key)
+        if !known {
+            continue
+        }
+        detected = true
+        triggered.push(key.clone())
+    }
+    let unknown: Vec<str> = Vec.new<str>()
+    for i in 0..env.len() {
+        let key = env.keys_view()[i]
+        if triggered.contains(key) {
+            continue
+        }
+        if !StatsRegex.is_unknown_subagent_candidate(key) {
+            continue
+        }
+        let value = env.get_cloned_str(key) ?? ""
+        if value == "" {
+            continue
+        }
+        unknown.push(key.clone())
+    }
+    let log_line = StatsState.subagent_record(client_id, detected, unknown)
+    if log_line is .Some(line) {
+        std.sys.Stdio.eprintln(line)
+    }
+    detected
+}
+
+// ResetSubagentContextCache clears the subagent detection cache (test hook).
+pub fn reset_subagent_context_cache() needs { StatsState } {
+    StatsState.reset_subagent_context_cache()
+}
+
+// ReleaseClientStats drops a disconnected daemon client's bucket after writing
+// its row.
+pub fn release_client_stats(ctx: cave.runtime.CallContext, pid: i64)
+    needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let _ = ctx
+    let built = StatsState.build_client_stats(pid)
+    match built {
+        .Some(stats) => {
+            let _ = cave.storage.upsert_session_stats(stats) ?? ()
+            StatsState.remove_client_bucket(pid)
+        },
+        .None => (),
+    }
+    stats_persist_pending()
+}
+
+// BuildStats renders one bucket as the PersistedStats row. None means the
+// current call context's bucket (Go's nil default argument).
+pub fn build_stats(ctx: cave.runtime.CallContext, b: Option<StatsBucket>) -> cave.storage.PersistedStats needs { StatsState } {
+    StatsState.build_stats(ctx, b)
+}
+
+// FlushStats writes the local bucket's stats snapshot synchronously.
+pub fn flush_stats() needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    stats_persist_pending()
+    let stats = StatsState.build_local_stats()
+    let _ = cave.storage.upsert_session_stats(stats) ?? ()
+}
+
+// GetLifetimeStats returns banked lifetime totals, or zeros when unavailable.
+pub fn get_lifetime_stats() -> cave.storage.LifetimeStats needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    stats_persist_pending()
+    cave.storage.get_lifetime_stats() ?? cave.storage.LifetimeStats {}
+}
+
+// ListSessionStats lists stats rows, optionally including ended sessions.
+pub fn list_session_stats(include_ended: bool) -> Vec<cave.storage.SessionStatsRow> needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    stats_persist_pending()
+    cave.storage.list_session_stats(include_ended) ?? Vec.new<cave.storage.SessionStatsRow>()
+}
+
+// PruneDeadSessions marks rows whose process is gone as ended.
+pub fn prune_dead_sessions() -> i64 needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+    stats_persist_pending()
+    let removed: i64 = 0
+    let my_pid = std.sys.Process.pid().to_i64()
+    for session in list_session_stats(false) {
+        let pid = session.stats.pid
+        if pid == my_pid {
+            continue
+        }
+        if !st_process_alive(pid) {
+            let changed = cave.storage.mark_session_ended(pid, .None) ?? false
+            if changed {
+                removed += 1
+            }
+        }
+    }
+    removed
+}
+
+// processAlive mirrors process.kill(pid, 0): nil or EPERM means alive.
+priv fn st_process_alive(pid: i64) -> bool needs { std.sys.ProcSys } {
+    let alive = try {
+        std.sys.ProcSys.send_signal(pid.to_i32(), 0i32)? == 0i32
+    } catch {
+        std.os.Errno { code } => code == std.os.EPERM
+    }
+    alive
+}
+
+// HashContent is sha256(content) in lowercase hex.
+pub fn hash_content(content: [u8]) -> str {
+    cave.runtime.sha256_hex(content)
+}
+
+// GetFileHash returns the sha256 of a file, or None when it cannot be read.
+pub fn get_file_hash(file_path: str) -> Option<str> needs { std.sys.Fs } {
+    let data = try {
+        std.sys.Fs.read(file_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(hash_content(data.view_of()))
+}
+
+// HasDeliveredSinceLastEdit reports whether this session received this exact
+// delivery key at or after the last recorded edit seq for the file.
+pub fn has_delivered_since_last_edit(file_path: str, session_id: str, delivery_key: str) -> bool needs { StatsState } {
+    StatsState.has_delivered_since_last_edit(file_path, session_id, delivery_key)
+}
+
+// HasCacheEntry reports whether the session has any cache entry for the file.
+pub fn has_cache_entry(file_path: str, session_id: str) -> bool needs { StatsState } {
+    StatsState.has_cache_entry(file_path, session_id)
+}
+
+// RecordDedupDiagnostic records one dedup diagnostic at the shouldForceFull
+// decision point.
+pub fn record_dedup_diagnostic(ctx: cave.runtime.CallContext, kind: str) needs { StatsState } {
+    StatsState.record_dedup_diagnostic(ctx, kind)
+}
+
+// GetDedupDiagnostics returns the separate in-memory dedup counters.
+pub fn get_dedup_diagnostics(ctx: cave.runtime.CallContext) -> DedupDiagnostics needs { StatsState } {
+    StatsState.get_dedup_diagnostics(ctx)
+}
+
+// IsFileUnchanged reports whether this session already delivered this exact
+// representation of an unchanged file.
+pub fn is_file_unchanged(ctx: cave.runtime.CallContext, file_path: str, session_id: str, delivery_key: str) -> bool
+    needs { StatsState, StatsRegex, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    if is_subagent_context(ctx) {
+        return false
+    }
+    let entry = match StatsState.cache_lookup(session_id, file_path) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let entry_hash = entry.0
+    let entry_mtime = entry.1
+
+    // stat + re-hash run outside the state lock.
+    let info = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file_path))?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let mtime = st_mtime_ms_from_stat(info)
+    if mtime != entry_mtime {
+        match get_file_hash(file_path) {
+            .Some(current_hash) => {
+                if current_hash != entry_hash {
+                    return false
+                }
+            },
+            .None => return false,
+        }
+    }
+
+    let would_emit = match StatsState.cache_refresh_and_delivery(session_id, file_path, mtime, delivery_key) {
+        .Some(value) => value,
+        .None => return false,
+    }
+
+    stats_register_read_path_compat(ctx, file_path)
+
+    let saved = would_emit - cave.runtime.utf16_length(READ_STUB)
+    let saved_chars = if saved > 0 { saved } else { 0 }
+    StatsState.cache_record_hit(ctx, saved_chars)
+    true
+}
+
+// UpdateFileCache records a delivered file representation for a session.
+pub fn update_file_cache(ctx: cave.runtime.CallContext, file_path: str, session_id: str, update: FileCacheUpdate)
+    needs { StatsState, StatsRegex, std.sys.Fs } {
+    let content: Option<Vec<u8>> = update.content.clone()
+    let hash = update.hash.clone()
+    let mtime_opt: Option<f64> = update.mtime_ms
+    let emitted_opt: Option<i64> = update.emitted_chars
+    let delivery_opt: Option<str> = update.delivery_key.clone()
+
+    let mut_content = content
+    let mut_hash = hash
+    if mut_hash == "" {
+        if mut_content is .None {
+            let data = try {
+                std.sys.Fs.read(file_path)?
+            } catch {
+                std.sys.IoError { .. } => return
+            }
+            mut_content = .Some(data)
+        }
+        match mut_content {
+            .Some(data) => {
+                mut_hash = hash_content(data.view_of())
+            },
+            .None => (),
+        }
+    }
+    let mtime: f64 = match mtime_opt {
+        .Some(value) => value,
+        .None => {
+            let info = try {
+                std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file_path))?)
+            } catch {
+                e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e)
+            }
+            match info {
+                .Ok(found) => st_mtime_ms_from_stat(found),
+                .Err(_) => 0.0,
+            }
+        },
+    }
+    let emitted_chars: i64 = if emitted_opt is .Some(value) {
+        value
+    } else if mut_content is .Some(data) {
+        let text = std.text.from_utf8_lossy(data.view_of())
+        cave.runtime.utf16_length(budgeted_text(text, "read"))
+    } else {
+        0i64
+    }
+    let delivery_key = match delivery_opt {
+        .Some(value) => value,
+        .None => DEFAULT_DELIVERY_KEY,
+    }
+    StatsState.file_cache_update(ctx, file_path, session_id, mut_hash, mtime, delivery_key, emitted_chars)
+
+    stats_register_read_path_compat(ctx, file_path)
+}
+
+// MarkFullDelivered marks the default representation as delivered.
+pub fn mark_full_delivered(file_path: str, session_id: str) needs { StatsState } {
+    StatsState.mark_full_delivered(file_path, session_id)
+}
+
+// ReadStubFor renders the dynamic "unchanged since read #N" stub.
+pub fn read_stub_for(file_path: str, session_id: str) -> str needs { StatsState } {
+    StatsState.read_stub_for(file_path, session_id)
+}
+
+// InvalidateFileCache drops a path from every session's cache.
+pub fn invalidate_file_cache(ctx: cave.runtime.CallContext, file_path: str) needs { StatsState } {
+    StatsState.invalidate_file_cache(ctx, file_path)
+}
+
+// GetCacheStats returns the current bucket's dedup cache counters.
+pub fn get_cache_stats(ctx: cave.runtime.CallContext) -> cave.storage.CacheStats needs { StatsState } {
+    StatsState.get_cache_stats(ctx)
+}
+
+// GetSavingsStats returns the current bucket's savings block.
+pub fn get_savings_stats(ctx: cave.runtime.CallContext) -> cave.storage.SavingsStats needs { StatsState } {
+    StatsState.get_savings_stats(ctx)
+}
+
+// GetRtkStats returns the current bucket's rtk accounting.
+pub fn get_rtk_stats(ctx: cave.runtime.CallContext) -> cave.storage.RtkStats needs { StatsState } {
+    StatsState.get_rtk_stats(ctx)
+}
+
+// GetRtkTopPassthrough lists passthrough prefixes, count desc then prefix asc
+// in locale order.
+pub fn get_rtk_top_passthrough(ctx: cave.runtime.CallContext) -> Vec<RtkPassthroughEntry> needs { StatsState, std.sys.Env } {
+    let entries = StatsState.get_rtk_top_entries(ctx)
+    entries.sort_by({ a: RtkPassthroughEntry, b: RtkPassthroughEntry => {
+        if a.count != b.count {
+            if a.count > b.count { .Less } else { .Greater }
+        } else {
+            let cmp = cave.runtime.locale_compare(a.prefix, b.prefix)
+            if cmp < 0 { .Less } else if cmp > 0 { .Greater } else { .Equal }
+        }
+    } })
+    entries
+}
+
+// ResetCache clears the dedup cache and snapshots.
+pub fn reset_cache(ctx: cave.runtime.CallContext) needs { StatsState } {
+    StatsState.reset_cache(ctx)
+    stats_reset_snapshots()
+}
+
+// ResetStats zeroes the current bucket's counters.
+pub fn reset_stats(ctx: cave.runtime.CallContext) needs { StatsState } {
+    StatsState.reset_stats(ctx)
+}
+
+// RecordRead records one read for bounce tracking.
+pub fn record_read(ctx: cave.runtime.CallContext, file_path: str, was_compressed: bool, chars_sent: i64)
+    needs { StatsState } {
+    StatsState.record_read(ctx, file_path, was_compressed, chars_sent)
+}
+
+// RecordEdit records an edit sequence for the force-full window.
+pub fn record_edit(ctx: cave.runtime.CallContext, file_path: str) needs { StatsState } {
+    StatsState.record_edit(ctx, file_path)
+}
+
+// RecordRangeEchoSaved records chars of an old span not re-emitted.
+pub fn record_range_echo_saved(ctx: cave.runtime.CallContext, chars: i64) needs { StatsState } {
+    StatsState.record_range_echo_saved(ctx, chars)
+}
+
+// GetRangeEditStats returns the range-edit counters.
+pub fn get_range_edit_stats(ctx: cave.runtime.CallContext) -> RangeEditStats needs { StatsState } {
+    StatsState.get_range_edit_stats(ctx)
+}
+
+// ShouldForceFull reports whether the file should bypass compressed reads.
+pub fn should_force_full(ctx: cave.runtime.CallContext, file_path: str) -> bool needs { StatsState } {
+    StatsState.should_force_full(ctx, file_path)
+}
+
+// GetBounceStats returns the current bucket's bounce counters.
+pub fn get_bounce_stats(ctx: cave.runtime.CallContext) -> cave.storage.BounceSummary needs { StatsState } {
+    StatsState.get_bounce_stats(ctx)
+}
+
+// GetBounceStatsView returns the bounce counters and their TS insertion order.
+pub fn get_bounce_stats_view(ctx: cave.runtime.CallContext) -> BounceStatsView needs { StatsState } {
+    StatsState.get_bounce_stats_view(ctx)
+}
