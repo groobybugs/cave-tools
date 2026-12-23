@@ -403,6 +403,23 @@ func TestApplyPatchDuplicateUpdatesCoalesce(t *testing.T) {
 	}
 }
 
+func TestApplyPatchAppendAfterReplacedLastBlankLine(t *testing.T) {
+	dir := t.TempDir()
+	for _, tt := range []struct{ name, before, body, want string }{
+		{"replace two lines", "a\nb\n\n", "@@\n-b\n-\n+B\n+C\n@@\n+tail1\n+tail2\n", "a\nB\nC\ntail1\ntail2\n"},
+		{"replace only the blank line", "a\n\n", "@@ a\n-\n+B\n@@\n+tail\n", "a\nB\ntail\n"},
+		{"two appends keep order", "a\n\n", "@@\n+one\n@@\n+two\n", "a\none\ntwo\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := writeFile(t, filepath.Join(dir, "overlap.txt"), tt.before)
+			mustSucceed(t, patch(t, dir, "*** Begin Patch\n*** Update File: "+file+"\n"+tt.body+"*** End Patch"), tt.name)
+			if got := readFile(t, file); got != tt.want {
+				t.Fatalf("content = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestApplyPatchHeredoc(t *testing.T) {
 	dir := t.TempDir()
 
