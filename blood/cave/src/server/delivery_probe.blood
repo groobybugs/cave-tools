@@ -232,7 +232,7 @@ priv fn dp_unit_arg(a: std.json.Value, key: str) -> Option<u16> {
 
 // Dispatches one request inside an Env.Test scope seeded from args.env.
 priv fn dp_dispatch(fn_name: str, a: std.json.Value) -> str
-    needs { cave.web.WebRx, cave.runtime.Posix, cave.runtime.ProgressState, cave.runtime.FileMutation,
+    needs { std.os.Libc, std.sys.Poll, cave.web.WebRx, cave.runtime.Posix, cave.runtime.ProgressState, cave.runtime.FileMutation,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         DeliveryEnv,
@@ -693,7 +693,7 @@ priv fn dp_dispatch(fn_name: str, a: std.json.Value) -> str
 }
 
 pub fn delivery_probe_dispatch(line: str) -> str
-    needs { cave.web.WebRx, cave.runtime.Posix, cave.runtime.ProgressState, cave.runtime.FileMutation,
+    needs { std.os.Libc, std.sys.Poll, cave.web.WebRx, cave.runtime.Posix, cave.runtime.ProgressState, cave.runtime.FileMutation,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         DeliveryEnv,
@@ -991,7 +991,7 @@ pub layer cave.mcp.ToolDispatch.Delivery: cave.mcp.ToolDispatch needs {
 }
 
 pub fn delivery_mcp_main() -> u8
-    needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
+    needs { std.os.Libc, std.sys.Poll, cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         DeliveryEnv,
@@ -1024,7 +1024,7 @@ pub fn delivery_mcp_main() -> u8
 }
 
 pub fn delivery_probe_main() -> u8
-    needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
+    needs { std.os.Libc, std.sys.Poll, cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         DeliveryEnv,

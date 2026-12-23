@@ -1,6 +1,6 @@
 namespace serverpool
 
-pub fn main() -> u8 needs { cave.runtime.Posix,
+pub fn main() -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll,
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.FsSys,

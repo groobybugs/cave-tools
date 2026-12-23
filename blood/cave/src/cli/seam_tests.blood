@@ -15,6 +15,7 @@ test "CliHost holds the real read and bash tools" {
         cave.runtime.ProgressState.Live, cave.tools.bash.BashRegex.Live,
         cave.tools.bashstatus.Regexes.Live, cave.web.WebRx.Live, cave.runtime.FileMutation.Live, cave.runtime.JobPids.Live, cave.storage.StorageState.Live,
         cave.runtime.ToolErrorsState.Live,
+        cave.server.ServerLauncher.None,
     } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             let dir = std.r#test.TempDir.with_prefix("cli-seam")?

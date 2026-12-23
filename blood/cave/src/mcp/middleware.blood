@@ -28,8 +28,8 @@ pub fn production_record_metric(
     state: Option<cave.server.CallMetricState>,
     result: Option<cave.types.ToolResult>,
     has_error: bool,
-) needs { cave.server.CallMetrics, std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    cave.server.call_metric_state_record_fs(state, result, has_error)
+) needs { cave.server.CallMetrics, std.sys.Clock, std.os.Libc } {
+    cave.server.call_metric_state_record(state, result, has_error)
 }
 
 pub fn production_apply_piggyback(
@@ -63,8 +63,12 @@ pub fn production_apply_piggyback(
     }
 }
 
-pub fn production_schedule_statusline() needs { cave.statusline.EmitterState, std.sys.Env } {
+pub fn production_schedule_statusline(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>) needs { cave.statusline.EmitterState, std.sys.Env, std.sys.Clock } {
     cave.statusline.schedule()
+    if cave.statusline.EmitterState.pending() {
+        let deadline = std.sys.Clock.now() + cave.statusline.EmitterState.delay()
+        Shared.with_mutex(lock) { mut s => s.statusline_deadline_ns = deadline }
+    }
 }
 
 pub fn production_notify_stats() needs { cave.server.StatsWriter } {

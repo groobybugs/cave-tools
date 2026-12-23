@@ -2,12 +2,16 @@ namespace cave.server
 
 // Server-owned background statistics persistence. A tool call marks pending
 // statistics dirty and returns without waiting for SQLite; one writer task
-// merges pending bucket snapshots into a save and the server flushes once more
-// at shutdown so nothing is lost on EOF or a signal.
+// blocks on a wake pipe until notify() or stop(), merges dirty bucket snapshots
+// into a save, and the server flushes once more at shutdown so nothing is lost
+// on EOF or a signal.
 
 pub struct StatsWriterState {
     pub dirty: bool = false,
     pub stopped: bool = false,
+    pub wake_pending: bool = false,
+    pub read_fd: i32 = -1i32,
+    pub write_fd: i32 = -1i32,
 }
 
 pub shareable service StatsWriter default StatsWriter.None {
@@ -16,6 +20,7 @@ pub shareable service StatsWriter default StatsWriter.None {
     fn take_dirty() -> bool
     fn stop()
     fn stopped() -> bool
+    fn wait_event()
     fn flush()
 }
 
@@ -25,7 +30,37 @@ pub layer StatsWriter.None: StatsWriter {
     fn take_dirty() -> bool { false }
     fn stop() {}
     fn stopped() -> bool { true }
+    fn wait_event() {}
     fn flush() {}
+}
+
+priv fn sw_make_pipe() -> std.sys.PipePair needs { std.sys.ProcSys } {
+    let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let _ = try {
+        std.sys.ProcSys.pipe(mut pair)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    pair
+}
+
+priv fn sw_wake_write(fd: i32) needs { std.os.Libc } {
+    let _ = try {
+        std.os.write_raw_all(fd, [1u8])?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn sw_wake_read(fd: i32) needs { std.os.Libc } {
+    let buf = [0u8]
+    let _: u64 = try {
+        std.sys.read_raw(fd, mut buf)?
+    } catch {
+        std.os.Errno { .. } => 0u64,
+    }
 }
 
 pub layer StatsWriter.Live: StatsWriter needs {
@@ -34,18 +69,30 @@ pub layer StatsWriter.Live: StatsWriter needs {
     cave.runtime.ToolErrorsState,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.ProcSys,
+    std.os.Libc,
 } {
     let cell: std.sync.Shared<std.sync.Mutex<StatsWriterState>> =
         std.sync.Shared.new_mutex<StatsWriterState>(StatsWriterState {})
     fn reset() {
         std.sync.Shared.with_mutex<StatsWriterState, ()>(cell, |mut s: StatsWriterState| {
+            if s.read_fd < 0i32 {
+                let pair = sw_make_pipe()
+                s.read_fd = pair.read
+                s.write_fd = pair.write
+            }
             s.dirty = false
             s.stopped = false
+            s.wake_pending = false
         })
     }
     fn notify() {
         std.sync.Shared.with_mutex<StatsWriterState, ()>(cell, |mut s: StatsWriterState| {
             s.dirty = true
+            if !s.wake_pending {
+                s.wake_pending = true
+                sw_wake_write(s.write_fd)
+            }
         })
     }
     fn take_dirty() -> bool {
@@ -60,10 +107,21 @@ pub layer StatsWriter.Live: StatsWriter needs {
     fn stop() {
         std.sync.Shared.with_mutex<StatsWriterState, ()>(cell, |mut s: StatsWriterState| {
             s.stopped = true
+            if !s.wake_pending {
+                s.wake_pending = true
+                sw_wake_write(s.write_fd)
+            }
         })
     }
     fn stopped() -> bool {
         std.sync.Shared.with_mutex<StatsWriterState, bool>(cell, |mut s: StatsWriterState| s.stopped)
+    }
+    fn wait_event() {
+        let fd = std.sync.Shared.with_mutex<StatsWriterState, i32>(cell, |mut s: StatsWriterState| s.read_fd)
+        sw_wake_read(fd)
+        std.sync.Shared.with_mutex<StatsWriterState, ()>(cell, |mut s: StatsWriterState| {
+            s.wake_pending = false
+        })
     }
     fn flush() {
         let env_map = cave.server.DeliveryEnv.snapshot()
@@ -74,14 +132,19 @@ pub layer StatsWriter.Live: StatsWriter needs {
     }
 }
 
-// One background writer owned by the server: coalesces all pending dirty
-// statistics into a single save and exits promptly when stopped.
-pub fn stats_writer_loop() needs { StatsWriter, std.sys.Clock } {
-    while !StatsWriter.stopped() {
+// One background writer owned by the server: blocks reading the wake pipe
+// until a tool call dirties statistics or shutdown stops it; a burst merges
+// into one dirty snapshot and one save.
+pub fn stats_writer_loop() needs { StatsWriter } {
+    while true {
         if StatsWriter.take_dirty() {
             StatsWriter.flush()
+            continue
         }
-        std.time.sleep(std.time.millis(2))
+        if StatsWriter.stopped() {
+            break
+        }
+        StatsWriter.wait_event()
     }
     if StatsWriter.take_dirty() {
         StatsWriter.flush()

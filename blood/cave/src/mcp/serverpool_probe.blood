@@ -125,7 +125,7 @@ pub layer cave.mcp.PingResponder.Probe: cave.mcp.PingResponder needs { cave.runt
     }
 }
 
-pub fn serverpool_probe_run() -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, cave.mcp.JobTaskHost, cave.mcp.ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, cave.mcp.PingResponder } {
+pub fn serverpool_probe_run() -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, cave.mcp.JobTaskHost, cave.mcp.ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, cave.mcp.PingResponder } {
     let opts = cave.mcp.default_options()
     let version = std.sys.Env.var("CAVE_MCP_VERSION") ?? "1.2.3"
     let code = cave.mcp.serve_real(serverpool_tools(), version, opts)

@@ -1,7 +1,7 @@
 namespace delivery_probe
 
 pub fn main() -> u8
-needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
+needs { std.os.Libc, std.sys.Poll, cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
     cave.server.JobPiggybackTracker,
     cave.server.DeliveryEnv,
     cave.runtime.CancelState,

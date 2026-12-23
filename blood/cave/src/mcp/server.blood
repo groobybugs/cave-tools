@@ -389,6 +389,7 @@ pub fn trailing_separator_ok(pending: [u8], end_pos: u64) -> bool {
 pub struct StdinMsg {
     pub kind: u8,
     pub data: Vec<u8>,
+    pub code: i64,
 }
 
 fn stdin_reader_loop(move snk: std.sync.Sink<StdinMsg>) needs { std.sys.Stdio } {
@@ -397,19 +398,83 @@ fn stdin_reader_loop(move snk: std.sync.Sink<StdinMsg>) needs { std.sys.Stdio } 
         let buf = std.bytes.Bytes.with_capacity(65536u64)
         match read_stdin_max(mut buf, 65536u64) {
             .None => {
-                let _ = snk.try_send(StdinMsg { kind: 2u8, data: Vec.new<u8>() })
+                let _ = snk.send(StdinMsg { kind: 2u8, data: Vec.new<u8>(), code: 0i64 })
                 break
             },
             .Some(n) => {
                 if n == 0u64 {
-                    let _ = snk.try_send(StdinMsg { kind: 1u8, data: Vec.new<u8>() })
+                    let _ = snk.send(StdinMsg { kind: 1u8, data: Vec.new<u8>(), code: 0i64 })
                     break
                 }
                 let data: Vec<u8> = buf.view_of().to_vec()
-                let _ = snk.try_send(StdinMsg { kind: 0u8, data })
+                let sent = snk.send(StdinMsg { kind: 0u8, data, code: 0i64 })
+                if sent.is_err() { break }
             },
         }
     }
+}
+
+pub struct SignalTaskState {
+    pub stop: bool = false,
+    pub waiting: bool = false,
+    pub signal_num: i32 = 0i32,
+}
+
+fn signal_reader_loop(
+    move snk: std.sync.Sink<StdinMsg>,
+    move state: std.sync.Shared<std.sync.Mutex<SignalTaskState>>,
+) needs { std.sys.Signals } {
+    defer std.sync.Sink.release(move snk)
+    defer std.sync.Shared.release_mutex(move state)
+    let wr: std.Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        std.Result<std.sys.SignalWatcher, std.sys.IoError>.Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        e => std.Result<std.sys.SignalWatcher, std.sys.IoError>.Err(e),
+    }
+    let w = match wr {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    loop {
+        let stop_before = std.sync.Shared.with_mutex<SignalTaskState, bool>(state, |mut s: SignalTaskState| {
+            if s.stop { true } else { s.waiting = true; false }
+        })
+        if stop_before { break }
+        let sig_opt: std.Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(w, std.Option.None)?
+        } catch {
+            std.sys.IoError { .. } => std.Option.None,
+        }
+        let stop_after = std.sync.Shared.with_mutex<SignalTaskState, bool>(state, |mut s: SignalTaskState| {
+            s.waiting = false
+            s.stop
+        })
+        if stop_after { break }
+        match sig_opt {
+            .Some(sig) => {
+                let sn = sig.number()
+                std.sync.Shared.with_mutex<SignalTaskState, ()>(state, |mut s: SignalTaskState| {
+                    s.signal_num = sn
+                })
+                let sent = snk.send(StdinMsg { kind: 3u8, data: Vec.new<u8>(), code: sn.to_i64() })
+                if sent.is_err() { break }
+            },
+            .None => break,
+        }
+    }
+    // Drain a shutdown wake signal (if any) so close restores default disposition cleanly.
+    loop {
+        let drained: std.Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(w)?
+        } catch {
+            std.sys.IoError { .. } => std.Option.None,
+        }
+        match drained {
+            .Some(_) => (),
+            .None => break,
+        }
+    }
+    let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 fn serve_impl(
@@ -418,7 +483,7 @@ fn serve_impl(
     opts: ServerOptions,
     exit_process: bool,
     real_dispatch: bool,
-) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
+) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
     std.sys.Stdio.eprintln(BOOT_LINE_DEFAULT)
     let names = Map.new<str, bool>()
     for i in 0..tools.len() {
@@ -436,19 +501,16 @@ fn serve_impl(
     let lock = std.sync.Shared.new_mutex(new_server_core(opts, version.clone(), jobs_dir, tools_arr, move names, real_dispatch))
     let work_ch = std.sync.Channel.unbounded<WorkItem>()
     let out_ch = std.sync.Channel.unbounded<cave.runtime.OutputItem>()
-    let done_ch = std.sync.Channel.unbounded<u64>()
     let ready_ch = std.sync.Channel.unbounded<u64>()
-    let stdin_ch = std.sync.Channel.unbounded<StdinMsg>()
+    let stdin_ch = std.sync.Channel.new<StdinMsg>(64u64)
     let work_snk = work_ch.sink()
     let out_snk = out_ch.sink()
-    let done_snk = done_ch.sink()
     let ready_snk = ready_ch.sink()
     let stdin_snk = stdin_ch.sink()
 
     let code = std.sync.Channel.with_receiver(work_ch) { work_rx =>
         std.sync.Channel.with_receiver(out_ch) { out_rx =>
-            std.sync.Channel.with_receiver(done_ch) { done_rx =>
-                std.sync.Channel.with_receiver(ready_ch) { ready_rx =>
+            std.sync.Channel.with_receiver(ready_ch) { ready_rx =>
                     std.sync.Channel.with_receiver(stdin_ch) { stdin_rx =>
                     scope {
                         let w_res: std.Result<std.sys.SignalWatcher, std.sys.IoError> = try {
@@ -471,6 +533,8 @@ fn serve_impl(
                                 cave.server.Housekeeper.run_once()
                             }
                         }
+                        let sig_state = std.sync.Shared.new_mutex<SignalTaskState>(SignalTaskState {})
+                        let signal_task = fork { signal_reader_loop(std.sync.Sink.share(stdin_snk), sig_state.share()) }
                         let tr = new_task_tracker()
                         let pending = std.bytes.Bytes.with_capacity(65536)
                         let sc = new_json_scanner()
@@ -487,12 +551,15 @@ fn serve_impl(
                         let signal_num: i32 = 0i32
                         let max_line = opts.max_line_length
                         let uid_base = 1000u64
-
                         while !eof && !fatal && !crash_now && signal_num == 0i32 {
                             if real_dispatch {
                                 cave.statusline.tick()
                             }
-                            let _ = tracker_reap_nonblocking(mut tr, done_rx)
+                            let pending_sig = Shared.with_mutex(sig_state) { s => s.signal_num }
+                            if pending_sig != 0i32 {
+                                signal_num = pending_sig
+                                break
+                            }
                             if msg_pos < pending_msgs.len() {
                                 let route = batch_routes[msg_pos]
                                 let h = handle_one_message(pending_msgs[msg_pos], route, lock, out_snk, uid_base)
@@ -502,7 +569,7 @@ fn serve_impl(
                                     let wuid = it.work_uid
                                     let isync = it.is_sync
                                     let _ = work_snk.try_send(move it)
-                                    let t = fork { pool_worker(work_rx.share(), lock.share(), std.sync.Sink.share(out_snk), std.sync.Sink.share(done_snk), std.sync.Sink.share(ready_snk)) }
+                                    let t = fork { pool_worker(work_rx.share(), lock.share(), std.sync.Sink.share(out_snk), std.sync.Sink.share(stdin_snk), std.sync.Sink.share(ready_snk)) }
                                     tracker_record(mut tr, wuid, move t, isync)
                                     wait_worker_ready(ready_rx)
                                 }
@@ -590,51 +657,40 @@ fn serve_impl(
                                         let msg_ok = false
                                         let msg_kind: u8 = 0u8
                                         let msg_data: Vec<u8> = Vec.new<u8>()
-                                        if real_dispatch {
-                                            while !msg_ok && signal_num == 0i32 {
-                                                cave.statusline.tick()
-                                                let sig_opt: std.Option<std.sys.Signal> = try {
-                                                    std.sys.Signals.try_recv(w)?
-                                                } catch {
-                                                    std.sys.IoError { .. } => std.Option.None,
-                                                }
-                                                match sig_opt {
-                                                    .Some(sig) => {
-                                                        signal_num = sig.number()
-                                                        break
-                                                    },
-                                                    .None => (),
-                                                }
-                                                match stdin_rx.recv_timeout(20000000u64) {
-                                                    .Ok(m) => {
-                                                        msg_ok = true
-                                                        msg_kind = m.kind
-                                                        msg_data = m.data.clone()
-                                                    },
-                                                    .Err(.Timeout) => (),
-                                                    .Err(.Closed) => {
-                                                        msg_ok = true
-                                                        msg_kind = 1u8
-                                                    },
-                                                }
+                                        let ev_opt: std.Option<StdinMsg> = if real_dispatch && cave.statusline.EmitterState.pending() {
+                                            let now = std.sys.Clock.now()
+                                            let stored = Shared.with_mutex(lock) { s => s.statusline_deadline_ns }
+                                            let target = if stored > 0u64 { stored } else { now + cave.statusline.EmitterState.delay() }
+                                            let rem = if target > now { target - now } else { 0u64 }
+                                            match stdin_rx.recv_timeout(rem) {
+                                                .Ok(m) => std.Option.Some(StdinMsg { kind: m.kind, data: m.data.clone(), code: m.code }),
+                                                .Err(.Timeout) => std.Option.None,
+                                                .Err(.Closed) => std.Option.Some(StdinMsg { kind: 1u8, data: Vec.new<u8>(), code: 0i64 }),
                                             }
                                         } else {
-                                            let recv_r: std.Result<StdinMsg, std.sync.ChannelClosed> = try {
-                                                std.Result<StdinMsg, std.sync.ChannelClosed>.Ok(stdin_rx.recv()?)
+                                            try {
+                                                let m = stdin_rx.recv()?
+                                                std.Option.Some(StdinMsg { kind: m.kind, data: m.data.clone(), code: m.code })
                                             } catch {
-                                                e => std.Result<StdinMsg, std.sync.ChannelClosed>.Err(e),
+                                                std.sync.ChannelClosed { .. } => std.Option.Some(StdinMsg { kind: 1u8, data: Vec.new<u8>(), code: 0i64 }),
                                             }
-                                            match recv_r {
-                                                .Ok(m) => {
+                                        }
+                                        match ev_opt {
+                                            .None => (),
+                                            .Some(ev) => {
+                                                if ev.kind == 0u8 {
                                                     msg_ok = true
-                                                    msg_kind = m.kind
-                                                    msg_data = m.data.clone()
-                                                },
-                                                .Err(_) => {
+                                                    msg_kind = 0u8
+                                                    msg_data = ev.data.clone()
+                                                } else if ev.kind == 1u8 || ev.kind == 2u8 {
                                                     msg_ok = true
-                                                    msg_kind = 1u8
-                                                },
-                                            }
+                                                    msg_kind = ev.kind
+                                                } else if ev.kind == 3u8 {
+                                                    signal_num = ev.code.to_i32()
+                                                } else if ev.kind == 4u8 {
+                                                    let _ = tracker_complete_uid(mut tr, ev.code.to_u64())
+                                                }
+                                            },
                                         }
                                         if signal_num == 0i32 && msg_ok {
                                             if msg_kind == 2u8 {
@@ -670,9 +726,20 @@ fn serve_impl(
                             }
                         }
 
-                        // Close the signal watcher (restores dispositions/masks).
-                        let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+                        // Close the event slot and signal watcher (restores dispositions/masks).
                         let final_code: u8 = if signal_num != 0i32 {
+                            // Stop the signal task: close the event channel, wake wait if
+                            // needed, join, then close the barrier watcher last.
+                            let need_wake_sig = Shared.with_mutex(sig_state) { mut s => {
+                                s.stop = true
+                                s.waiting
+                            } }
+                            std.sync.Channel.close(stdin_ch)
+                            if need_wake_sig {
+                                let _ = try { std.sys.ProcSys.send_signal(std.sys.Process.pid().to_i32(), 15i32)?; true } catch { std.os.Errno { .. } => false }
+                            }
+                            std.tasks.Task.join_ok(move signal_task)
+                            let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
                             // Signal exit still flushes pending statistics, waits for the
                             // startup housekeeping task, and writes a pending statusline.
                             cave.server.StatsWriter.stop()
@@ -694,9 +761,18 @@ fn serve_impl(
                             Shared.with_mutex(lock) { mut s => s.closing = true }
                             if !crash_now {
                                 signal_all_inflight_flags(lock)
-                                let _ = tracker_drain_sync(mut tr, done_rx)
-                                let _ = tracker_reap_nonblocking(mut tr, done_rx)
+                                let _ = tracker_drain_sync(mut tr, stdin_rx)
                             }
+                            let need_wake_sig = Shared.with_mutex(sig_state) { mut s => {
+                                s.stop = true
+                                s.waiting
+                            } }
+                            std.sync.Channel.close(stdin_ch)
+                            if need_wake_sig {
+                                let _ = try { std.sys.ProcSys.send_signal(std.sys.Process.pid().to_i32(), 15i32)?; true } catch { std.os.Errno { .. } => false }
+                            }
+                            std.tasks.Task.join_ok(move signal_task)
+                            let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
                             std.sync.Channel.close(out_ch)
                             std.tasks.Task.join_ok(move writer_task)
                             cave.server.StatsWriter.stop()
@@ -721,26 +797,22 @@ fn serve_impl(
                             code_v
                         }
                         tracker_cancel_leftover(move tr)
+                        std.sync.Shared.release_mutex(move sig_state)
                         final_code
                     }
                     }
                 }
             }
         }
-    }
 
     std.sync.Channel.close(work_ch)
     std.sync.Channel.release(move work_ch)
     std.sync.Channel.release(move out_ch)
-    std.sync.Channel.close(done_ch)
-    std.sync.Channel.release(move done_ch)
     std.sync.Channel.close(ready_ch)
     std.sync.Channel.release(move ready_ch)
-    std.sync.Channel.close(stdin_ch)
     std.sync.Channel.release(move stdin_ch)
     std.sync.Sink.release(move work_snk)
     std.sync.Sink.release(move out_snk)
-    std.sync.Sink.release(move done_snk)
     std.sync.Sink.release(move ready_snk)
     std.sync.Sink.release(move stdin_snk)
     release_core_handle(move lock)
@@ -753,7 +825,7 @@ pub fn run_stdio(
     tools: Vec<cave.types.ToolDefinition>,
     version: str,
     opts: ServerOptions,
-) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
+) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
     serve_impl(tools, version, opts, true, false)
 }
 
@@ -763,7 +835,7 @@ pub fn serve(
     tools: Vec<cave.types.ToolDefinition>,
     version: str,
     opts: ServerOptions,
-) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
+) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
     serve_impl(tools, version, opts, false, false)
 }
 
@@ -772,6 +844,6 @@ pub fn serve_real(
     tools: Vec<cave.types.ToolDefinition>,
     version: str,
     opts: ServerOptions,
-) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
+) -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.tasks.Tasks, JobTaskHost, ToolDispatch, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.server.CallMetrics, cave.server.JobPiggybackTracker, cave.server.StatsWriter, cave.server.Housekeeper, cave.statusline.EmitterState, cave.storage.StorageState, cave.runtime.JobPids, PingResponder } {
     serve_impl(tools, version, opts, false, true)
 }
