@@ -1,0 +1,346 @@
+namespace cave.tools
+
+// Probe driver for go/parityblood/editengine. Built via probes/edit_engine.blood.
+
+@derive(std.Json)
+priv struct ProbeReq {
+    f: str,
+    env: std.Map<str, str>,
+    s1: str = "",
+    s2: str = "",
+    s3: str = "",
+    b1: bool = false,
+    i1: i64 = 0,
+    i2: i64 = 0,
+    i3: i64 = 0,
+    lines1: Vec<str> = [],
+    lines2: Vec<str> = [],
+    ints1: Vec<i64> = [],
+    tags: Option<bool> = .None,
+}
+
+priv fn pb_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn pb_i64(mut out: std.bytes.Bytes, v: i64) {
+    out.push_i64(v)
+}
+
+priv fn pb_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => std.json.push_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn pb_opt_i64(mut out: std.bytes.Bytes, v: Option<i64>) {
+    match v {
+        .Some(n) => out.push_i64(n),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn pb_spans(mut out: std.bytes.Bytes, spans: [EditSpan]) {
+    out.push_str("[")
+    for i in 0..spans.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("{\"Start\":")
+        out.push_i64(spans[i].start)
+        out.push_str(",\"End\":")
+        out.push_i64(spans[i].end)
+        out.push_str("}")
+    }
+    out.push_str("]")
+}
+
+priv fn pb_applied(mut out: std.bytes.Bytes, items: [EditApplied]) {
+    out.push_str("[")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("{\"Start\":")
+        out.push_i64(items[i].start)
+        out.push_str(",\"End\":")
+        out.push_i64(items[i].end)
+        out.push_str(",\"Replacement\":")
+        std.json.push_str(mut out, items[i].replacement)
+        out.push_str("}")
+    }
+    out.push_str("]")
+}
+
+priv fn pb_edit_result(mut out: std.bytes.Bytes, r: EditResult, fuzzy_flag: Option<bool>) {
+    out.push_str("{\"OK\":")
+    pb_bool(mut out, r.ok)
+    out.push_str(",\"Matches\":")
+    if r.matches.is_empty() {
+        out.push_str("null")
+    } else {
+        pb_spans(mut out, r.matches)
+    }
+    out.push_str(",\"Applied\":")
+    if !r.applied.is_empty() {
+        pb_applied(mut out, r.applied)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"Replacements\":")
+    out.push_i64(r.replacements)
+    out.push_str(",\"Updated\":")
+    std.json.push_str(mut out, r.updated)
+    out.push_str(",\"EndingsOnly\":")
+    pb_bool(mut out, r.endings_only)
+    out.push_str(",\"Error\":")
+    std.json.push_str(mut out, r.error)
+    out.push_str(",\"NonUnique\":")
+    pb_bool(mut out, r.non_unique)
+    if fuzzy_flag is .Some(fz) {
+        out.push_str(",\"Fuzzy\":")
+        pb_bool(mut out, fz)
+    }
+    out.push_str("}")
+}
+
+priv fn probe_dispatch(req: ProbeReq, mut out: std.bytes.Bytes) {
+    let f = req.f
+    if f == "normalize_for_match" {
+        std.json.push_str(mut out, normalize_for_match(req.s1))
+        return
+    }
+    if f == "find_occurrences" {
+        pb_spans(mut out, find_occurrences(req.s1, req.s2))
+        return
+    }
+    if f == "find_line_occurrences" {
+        pb_spans(mut out, find_line_occurrences(req.s1, req.s2))
+        return
+    }
+    if f == "line_ending" {
+        std.json.push_str(mut out, line_ending(req.s1, req.s2))
+        return
+    }
+    if f == "align_lines" {
+        let r = align_lines(req.lines1, req.lines2)
+        out.push_str("[")
+        for i in 0..r.len() {
+            if i > 0 {
+                out.push_str(",")
+            }
+            out.push_i64(r[i])
+        }
+        out.push_str("]")
+        return
+    }
+    if f == "with_region_endings" {
+        std.json.push_str(mut out, with_region_endings(req.s1, req.s2, req.s3))
+        return
+    }
+    if f == "count_before" {
+        out.push_i64(count_before(req.ints1, req.i1))
+        return
+    }
+    if f == "is_endings_only_change" {
+        pb_bool(mut out, is_endings_only_change(req.s1, req.s2))
+        return
+    }
+    if f == "match_view" {
+        let mv = match_view(req.s1, req.s2, req.s3)
+        out.push_str("{\"Matches\":")
+        pb_spans(mut out, mv.matches)
+        out.push_str(",\"Replaced\":[")
+        for i in 0..mv.matches.len() {
+            if i > 0 {
+                out.push_str(",")
+            }
+            std.json.push_str(mut out, mv.replace(mv.matches[i]))
+        }
+        out.push_str("]}")
+        return
+    }
+    if f == "compute_edit" {
+        pb_edit_result(mut out, compute_edit(req.s1, req.s2, req.s3, req.b1), .None)
+        return
+    }
+    if f == "detect_eol" {
+        std.json.push_str(mut out, detect_eol(req.s1))
+        return
+    }
+    if f == "to_lf_lines" {
+        let lines = to_lf_lines(req.s1)
+        out.push_str("[")
+        for i in 0..lines.len() {
+            if i > 0 {
+                out.push_str(",")
+            }
+            std.json.push_str(mut out, lines[i])
+        }
+        out.push_str("]")
+        return
+    }
+    if f == "from_lf_lines" {
+        std.json.push_str(mut out, from_lf_lines(req.lines1, req.s1))
+        return
+    }
+    if f == "line_tag" {
+        std.json.push_str(mut out, line_tag(req.s1))
+        return
+    }
+    if f == "range_checksum" {
+        std.json.push_str(mut out, range_checksum(req.lines1, req.i1, req.i2))
+        return
+    }
+    if f == "format_numbered_line" {
+        let s = match req.tags {
+            .Some(t) => format_numbered_line(req.i1, req.s1, t),
+            .None => format_numbered_line(req.i1, req.s1),
+        }
+        std.json.push_str(mut out, s)
+        return
+    }
+    if f == "format_numbered_window" {
+        let s = match req.tags {
+            .Some(t) => format_numbered_window(req.lines1, req.i1, req.i2, t),
+            .None => format_numbered_window(req.lines1, req.i1, req.i2),
+        }
+        std.json.push_str(mut out, s)
+        return
+    }
+    if f == "apply_range_edit" {
+        let r = apply_range_edit(req.s1, req.i1, req.i2, req.s2)
+        out.push_str("{\"OK\":")
+        pb_bool(mut out, r.ok)
+        out.push_str(",\"Content\":")
+        std.json.push_str(mut out, r.content)
+        out.push_str(",\"LineCount\":")
+        out.push_i64(r.line_count)
+        out.push_str(",\"ReplacedChars\":")
+        out.push_i64(r.replaced_chars)
+        out.push_str(",\"Error\":")
+        std.json.push_str(mut out, r.error)
+        out.push_str("}")
+        return
+    }
+    if f == "apply_move_lines" {
+        let r = apply_move_lines(req.s1, req.i1, req.i2, req.i3)
+        out.push_str("{\"OK\":")
+        pb_bool(mut out, r.ok)
+        out.push_str(",\"Content\":")
+        std.json.push_str(mut out, r.content)
+        out.push_str(",\"MovedChars\":")
+        out.push_i64(r.moved_chars)
+        out.push_str(",\"Error\":")
+        std.json.push_str(mut out, r.error)
+        out.push_str("}")
+        return
+    }
+    if f == "verify_range_checksum" {
+        let r = verify_range_checksum(req.s1, req.i1, req.i2, req.s2)
+        out.push_str("{\"OK\":")
+        pb_bool(mut out, r.ok)
+        out.push_str(",\"Actual\":")
+        std.json.push_str(mut out, r.actual)
+        out.push_str(",\"Window\":")
+        std.json.push_str(mut out, r.window)
+        out.push_str(",\"Error\":")
+        std.json.push_str(mut out, r.error)
+        out.push_str("}")
+        return
+    }
+    if f == "active_edit_mode" {
+        std.json.push_str(mut out, active_edit_mode(req.env))
+        return
+    }
+    if f == "find_replacement" {
+        let r = find_replacement(req.env, req.s1, req.s2, req.b1)
+        out.push_str("{\"Search\":")
+        pb_opt_str(mut out, r.search)
+        out.push_str(",\"Index\":")
+        pb_opt_i64(mut out, r.index)
+        out.push_str(",\"Error\":")
+        std.json.push_str(mut out, r.error)
+        out.push_str(",\"NonUnique\":")
+        pb_bool(mut out, r.non_unique)
+        out.push_str("}")
+        return
+    }
+    if f == "compute_edit_result" {
+        let r = compute_edit_result(req.env, req.s1, req.s2, req.s3, req.b1)
+        pb_edit_result(mut out, EditResult {
+            ok: r.ok,
+            matches: r.matches,
+            applied: r.applied,
+            replacements: r.replacements,
+            updated: r.updated,
+            endings_only: r.endings_only,
+            error: r.error,
+            non_unique: r.non_unique,
+        }, .Some(r.fuzzy))
+        return
+    }
+    out.push_str("{\"probe_error\":\"unknown fn\"}")
+}
+
+priv fn probe_read_stdin() -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    let chunk: [u8; 65536] = [0u8; 65536]
+    loop {
+        let n = std.os.Libc.read(0, mut chunk)?
+        if n <= 0 {
+            break
+        }
+        out.push_bytes(chunk[0..n.to_u64()])
+    }
+    out
+}
+
+priv fn probe_write_stdout(bytes: [u8]) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let n = std.os.Libc.write(1, bytes[pos..])?
+        if n <= 0 {
+            fail std.os.Errno { code: 5 }
+        }
+        pos += n.to_u64()
+    }
+}
+
+priv fn probe_run() -> u8 needs { std.os.Libc } fails { std.os.Errno } {
+    let data = probe_read_stdin()?
+    let text = std.text.from_utf8_lossy(data.view_of())
+    let out = std.bytes.Bytes.new()
+    for line in text.split("\n") {
+        if line.is_empty() {
+            continue
+        }
+        let one = std.bytes.Bytes.with_capacity(256)
+        let decoded = try {
+            std.Result<ProbeReq, std.json.Bad>.Ok(std.json.decode<ProbeReq>(line)?)
+        } catch {
+            std.json.Bad { .. } => std.Result<ProbeReq, std.json.Bad>.Err(std.json.Bad { at: 0, expected: "request", found: std.json.Token.Other })
+        }
+        match decoded {
+            .Ok(req) => probe_dispatch(req, mut one),
+            .Err(_) => out.push_str("{\"probe_error\":\"bad request json\"}"),
+        }
+        out.push_bytes(one.view_of())
+        out.push_byte('\n')
+    }
+    probe_write_stdout(out.view_of())?
+    0
+}
+
+pub fn edit_engine_probe_main() -> u8 needs { std.os.Libc } {
+    try {
+        probe_run()?
+    } catch {
+        std.os.Errno { .. } => 1u8
+    }
+}
