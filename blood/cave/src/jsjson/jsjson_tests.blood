@@ -1,0 +1,62 @@
+namespace cave.jsjson
+
+fn parse_fails_bad(s: str) -> bool {
+    try {
+        let _v = parse(s)?
+        false
+    } catch {
+        cave.jsjson.Error { .. } => true,
+    }
+}
+
+test "jsjson syntax_error_message matches V8 templates" {
+    assert syntax_error_message("") == "Unexpected end of JSON input"
+    assert syntax_error_message(" ") == "Unexpected end of JSON input"
+    assert syntax_error_message("not json") == "Unexpected token 'o', \"not json\" is not valid JSON"
+    assert syntax_error_message("{") == "Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+    assert syntax_error_message(r#"{"a":1,}"#) == "Expected double-quoted property name in JSON at position 7 (line 1 column 8)"
+    assert syntax_error_message("[1,]") == "Unexpected token ']', \"[1,]\" is not valid JSON"
+    assert syntax_error_message("1.") == "Unterminated fractional number in JSON at position 2 (line 1 column 3)"
+    assert syntax_error_message(r#""\q""#) == "Bad escaped character in JSON at position 2 (line 1 column 3)"
+    assert syntax_error_message(r#""\u12g4""#) == "Bad Unicode escape in JSON at position 5 (line 1 column 6)"
+    assert syntax_error_message("[\"é\",1 2]") == "Expected ',' or ']' after array element in JSON at position 7 (line 1 column 8)"
+    assert syntax_error_message("😀abc") == "Unexpected token '\u{FFFD}', \"😀abc\" is not valid JSON"
+    assert syntax_error_message("\r\n\r\n{") == "Expected property name or '}' in JSON at position 5 (line 3 column 2)"
+    assert syntax_error_message(r#""\uD800""#) == ""
+    assert syntax_error_message("null") == ""
+}
+
+test "jsjson parse float64 semantics and stringify_value" {
+    let inf_v = parse("1e400")?
+    let inf_f = value_as_f64(inf_v) ?? 0.0
+    assert !std.f64.is_finite(inf_f) && inf_f > 0.0
+    assert stringify(inf_v) == "null"
+
+    let neg_inf = parse("{\"x\":-1e400}")?
+    assert stringify(neg_inf) == r#"{"x":null}"#
+
+    let nz = parse("-0")?
+    let nzf = value_as_f64(nz) ?? 1.0
+    assert nzf == 0.0 && (std.f64.to_bits(nzf) >> 63) != 0
+    assert stringify(nz) == "0"
+
+    let big = parse("9007199254740993")?
+    assert value_as_f64(big) == .Some(9007199254740992.0)
+    assert big.as_f64() == .Some(9007199254740992.0)
+
+    assert parse_fails_bad("{} x")
+    assert parse_fails_bad("01")
+    assert parse_fails_bad("")
+}
+
+test "jsjson stringify_value copies and normalizes without mutating input" {
+    let src_num = std.json.Value.Number { value: std.json.Number { text: "1e400" } }
+    let cleaned = stringify_value(src_num)
+    assert cleaned.is_null()
+    assert src_num.encode() == "1e400"
+
+    let obj_in = parse(r#"{"b":2,"a":1,"b":3,"negzero":-0,"big":1e999}"#)?
+    assert stringify(obj_in) == r#"{"a":1,"b":3,"big":null,"negzero":0}"#
+    let nested = parse(r#""\uD800""#)?
+    assert nested.as_str() == .Some("\u{FFFD}")
+}

@@ -1,0 +1,216 @@
+namespace cave.jsre
+
+// decode_scalar_at decodes one UTF-8 scalar at byte index i of valid-UTF-8 `s`,
+// returning (codepoint, byte width). Callers must pass i < s.len() on a char boundary.
+fn decode_scalar_at(s: str, i: u64) -> (u32, u64) {
+    let b0: u32 = s.byte(i).to_u32()
+    if b0 < 0x80 {
+        return (b0, 1)
+    }
+    if b0 < 0xE0 {
+        let b1: u32 = s.byte(i + 1).to_u32() & 0x3F
+        return (((b0 & 0x1F) << 6) | b1, 2)
+    }
+    if b0 < 0xF0 {
+        let b1: u32 = s.byte(i + 1).to_u32() & 0x3F
+        let b2: u32 = s.byte(i + 2).to_u32() & 0x3F
+        return (((b0 & 0x0F) << 12) | (b1 << 6) | b2, 3)
+    }
+    let b1: u32 = s.byte(i + 1).to_u32() & 0x3F
+    let b2: u32 = s.byte(i + 2).to_u32() & 0x3F
+    let b3: u32 = s.byte(i + 3).to_u32() & 0x3F
+    (((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3, 4)
+}
+
+// is_space reports JavaScript WhiteSpace or LineTerminator (ECMAScript `\s` and trim set).
+pub fn is_space(r: u32) -> bool {
+    match r {
+        0x9 | 0xA | 0xB | 0xC | 0xD | 0x20 | 0xA0 | 0x1680 | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 | 0xFEFF => true,
+        _ => r >= 0x2000 && r <= 0x200A,
+    }
+}
+
+// trim mirrors JavaScript String.prototype.trim.
+pub fn trim(s: str) -> str {
+    let start: u64 = 0
+    let n: u64 = s.len()
+    while start < n {
+        let (r, w) = decode_scalar_at(s, start)
+        if !is_space(r) { break }
+        start += w
+    }
+    let end: u64 = start
+    let pos: u64 = start
+    while pos < n {
+        let (r, w) = decode_scalar_at(s, pos)
+        if !is_space(r) { end = pos + w }
+        pos += w
+    }
+    s[start..end].clone()
+}
+
+// trim_start mirrors JavaScript String.prototype.trimStart.
+pub fn trim_start(s: str) -> str {
+    let start: u64 = 0
+    let n: u64 = s.len()
+    while start < n {
+        let (r, w) = decode_scalar_at(s, start)
+        if !is_space(r) { break }
+        start += w
+    }
+    s[start..n].clone()
+}
+
+// trim_end mirrors JavaScript String.prototype.trimEnd.
+pub fn trim_end(s: str) -> str {
+    let n: u64 = s.len()
+    let pos: u64 = 0
+    let end: u64 = 0
+    while pos < n {
+        let (r, w) = decode_scalar_at(s, pos)
+        if !is_space(r) { end = pos + w }
+        pos += w
+    }
+    s[0..end].clone()
+}
+
+// split_ws mirrors JavaScript s.split(/\s+/), keeping leading and trailing empty strings.
+pub fn split_ws(s: str) -> Vec<str> {
+    let parts: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    let i: u64 = 0
+    let seg_start: u64 = 0
+    while i < n {
+        let (r, size) = decode_scalar_at(s, i)
+        if !is_space(r) {
+            i += size
+            continue
+        }
+        parts.push(s[seg_start..i].clone())
+        i += size
+        while i < n {
+            let (nr, nsize) = decode_scalar_at(s, i)
+            if !is_space(nr) { break }
+            i += nsize
+        }
+        seg_start = i
+    }
+    parts.push(s[seg_start..n].clone())
+    parts
+}
+
+// in_u32_ranges reports whether cp lies in one of the sorted disjoint inclusive [lo, hi] pairs.
+fn in_u32_ranges(rs: [u32], cp: u32) -> bool {
+    let count: u64 = rs.len() / 2
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let rlo: u32 = rs[mid * 2]
+        let rhi: u32 = rs[mid * 2 + 1]
+        if cp < rlo {
+            hi = mid
+        } else if cp > rhi {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+fn lookup_lower(cp: u32) -> u32 {
+    let count: u64 = LOWER_PAIRS.len() / 2
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let k: u32 = LOWER_PAIRS[mid * 2]
+        if cp < k {
+            hi = mid
+        } else if cp > k {
+            lo = mid + 1
+        } else {
+            return LOWER_PAIRS[mid * 2 + 1]
+        }
+    }
+    cp
+}
+
+fn is_cased_js(cp: u32) -> bool {
+    in_u32_ranges(CASED_RANGES, cp)
+}
+
+fn is_case_ignorable_js(cp: u32) -> bool {
+    in_u32_ranges(CASE_IGNORABLE_RANGES, cp)
+}
+
+fn is_final_sigma(runes: [u32], i: u64) -> bool {
+    let cased_before: bool = false
+    loop (k: u64 = i) {
+        if k == 0 { break }
+        let r: u32 = runes[k - 1]
+        if is_case_ignorable_js(r) {
+            continue(k - 1)
+        }
+        cased_before = is_cased_js(r)
+        break
+    }
+    if !cased_before { return false }
+    loop (k: u64 = i + 1) {
+        if k >= runes.len() {
+            return true
+        }
+        let r: u32 = runes[k]
+        if is_case_ignorable_js(r) {
+            continue(k + 1)
+        }
+        return !is_cased_js(r)
+    }
+}
+
+// to_lower_js mirrors JavaScript String.prototype.toLowerCase as ported in go/internal/jsre.
+pub fn to_lower_js(s: str) -> str {
+    let bytes: [u8] = s
+    if std.bytes.is_ascii(bytes) {
+        return std.text.ascii_lower_str(s)
+    }
+    let runes: Vec<u32> = Vec.new<u32>()
+    let has_sigma: bool = false
+    let si: u64 = 0
+    while si < s.len() {
+        let (c, cw) = decode_scalar_at(s, si)
+        runes.push(c)
+        if c == 0x3A3 { has_sigma = true }
+        si += cw
+    }
+    let b = std.text.Builder.with_capacity(s.len())
+    if !has_sigma {
+        for r in runes {
+            if r == 0x130 {
+                std.text.Builder.push_scalar(mut b, 0x69)
+                std.text.Builder.push_scalar(mut b, 0x307)
+            } else {
+                std.text.Builder.push_scalar(mut b, lookup_lower(r))
+            }
+        }
+        return std.text.Builder.finish(b)
+    }
+    let rv: [u32] = runes.view_of()
+    for i in 0..runes.len() {
+        let r: u32 = rv[i]
+        if r == 0x130 {
+            std.text.Builder.push_scalar(mut b, 0x69)
+            std.text.Builder.push_scalar(mut b, 0x307)
+        } else if r == 0x3A3 {
+            if is_final_sigma(rv, i) {
+                std.text.Builder.push_scalar(mut b, 0x3C2)
+            } else {
+                std.text.Builder.push_scalar(mut b, 0x3C3)
+            }
+        } else {
+            std.text.Builder.push_scalar(mut b, lookup_lower(r))
+        }
+    }
+    std.text.Builder.finish(b)
+}
