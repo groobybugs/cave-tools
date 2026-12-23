@@ -12,9 +12,33 @@ namespace cave.runtime
 // Every call is POSIX MT-Safe and reaches no process-global mutable state, so
 // the service is shareable and forked workers may call it.
 
+// PollFdRaw is C `struct pollfd` (8 bytes): the descriptor, the events wanted and the
+// ones the kernel reported. Field order is the ABI, so it is @repr(C).
+@repr(C)
+pub struct PollFdRaw {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+// POLLIN is the C `<poll.h>` read-readiness bit (1 on every supported target).
+pub const POLLIN: i16 = 1
+
+// PipeFds is the two descriptors C `pipe(int fds[2])` writes: read end first.
+@repr(C)
+pub struct PipeFds {
+    pub read_fd: i32,
+    pub write_fd: i32,
+}
+
 pub shareable extern service Posix {
     /// The real uid of the process (`getuid`).
     fn getuid() -> u32 = "getuid";
+    /// Waits for readiness on up to sixteen descriptors. `mut fds: [PollFdRaw]` crosses as
+    /// `(struct pollfd *, size_t)`, which is exactly C `poll(fds, nfds, timeout)`.
+    fn poll(mut fds: [PollFdRaw], timeout: i32) -> i32 fails { std.os.Errno } = "poll";
+    /// Creates a pipe (`pipe(2)`); the flat mut struct crosses as `int[2] *`.
+    fn pipe(mut fds: PipeFds) -> i32 fails { std.os.Errno } = "pipe";
     /// Checks `path` against `mode` (`F_OK`, `R_OK`, `W_OK`, `X_OK`).
     fn access(path: std.ffi.CStr, mode: i32) -> i32 fails { std.os.Errno } = "access";
     /// Metadata of `path`, following a final symbolic link.
@@ -45,6 +69,64 @@ pub fn chmod_path(path: str, mode: u32) needs { Posix } fails { std.os.Errno } {
         let c = posix_cstr(std.path.OsPath.from_str(path)) ?? fail std.os.Errno { code: std.os.EINVAL }
         let _ = Posix.chmod(c, mode)?
     }
+}
+
+// create_wake_pipe makes a non-blocking pipe used to wake a polling task. Both ends are
+// O_NONBLOCK: signalling never blocks (a full pipe is already a pending wakeup) and a drain
+// stops at EAGAIN instead of waiting for a writer.
+pub fn create_wake_pipe() -> Option<PipeFds> needs { Posix, std.os.Libc } {
+    let fds = PipeFds { read_fd: -1, write_fd: -1 }
+    let ok = try {
+        let _ = Posix.pipe(mut fds)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok || fds.read_fd < 0 || fds.write_fd < 0 {
+        return .None
+    }
+    let rr = std.os.from_raw(fds.read_fd)
+    std.os.set_nonblocking(rr) ?? ()
+    let keep_r = std.os.into_raw(move rr)
+    let _ = keep_r
+    let wr = std.os.from_raw(fds.write_fd)
+    std.os.set_nonblocking(wr) ?? ()
+    let keep_w = std.os.into_raw(move wr)
+    let _ = keep_w
+    .Some(fds)
+}
+
+// wake_write signals a wake pipe; EAGAIN means a wakeup is already pending.
+pub fn wake_write(fd: i32) needs { std.os.Libc } {
+    if fd < 0 {
+        return
+    }
+    let one: [u8] = [1u8]
+    let _ = std.os.Libc.write(fd, one) ?? 0i64
+}
+
+// wake_drain empties a wake pipe after a poll reports it readable.
+pub fn wake_drain(fd: i32) needs { std.os.Libc } {
+    if fd < 0 {
+        return
+    }
+    let buf = std.bytes.Bytes.zeroed(64u64)
+    loop {
+        let r = try std.os.Libc.read(fd, mut buf.slice_mut(0u64, 64u64))
+        match r {
+            .Ok(n) => {
+                if n <= 0 {
+                    return
+                }
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+// poll_wait is poll(2) over `fds`: ready count, 0 on timeout, -1 on error or a signal.
+pub fn poll_wait(mut fds: [PollFdRaw], timeout: i32) -> i32 needs { Posix } {
+    Posix.poll(mut fds, timeout) ?? -1i32
 }
 
 // st_owner_uid reads st_uid from a filled struct stat.

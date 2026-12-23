@@ -311,7 +311,7 @@ fn probe_encode_decode_result(r_opt: Option<cave.types.ToolResult>) -> str {
     pr_ok_raw(b.to_str() ?? "{}")
 }
 
-fn probe_dispatch(fn_name: str, args: std.json.Value) -> str needs { DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, cave.runtime.Posix, std.sys.Fs, cave.compression.StatsState, cave.runtime.JobPids, cave.storage.StorageState, std.sys.Stdio, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StatsRegex, cave.compression.StructuredState, cave.compression.Snapshots, cave.daemon.ScenarioJobs } {
+fn probe_dispatch(fn_name: str, args: std.json.Value) -> str needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.ToolErrorsState, std.sys.Random, cave.runtime.FileMutation, cave.tools.bashstatus.Regexes, DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, cave.runtime.Posix, std.sys.Fs, cave.compression.StatsState, cave.runtime.JobPids, cave.storage.StorageState, std.sys.Stdio, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StatsRegex, cave.compression.StructuredState, cave.compression.Snapshots, cave.daemon.ScenarioJobs } {
     if fn_name == "daemon_enabled" {
         if pv_bool(args, "no_arg", false) {
             return pr_ok_bool(daemon_enabled(.None))
@@ -558,7 +558,7 @@ fn probe_dispatch(fn_name: str, args: std.json.Value) -> str needs { DaemonClien
     pr_err("unknown probe fn: ${fn_name}")
 }
 
-fn probe_handle_line(line_b: [u8]) -> str needs { DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, cave.runtime.Posix, std.sys.Fs, cave.compression.StatsState, cave.runtime.JobPids, cave.storage.StorageState, std.sys.Stdio, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StatsRegex, cave.compression.StructuredState, cave.compression.Snapshots, cave.daemon.ScenarioJobs } {
+fn probe_handle_line(line_b: [u8]) -> str needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.ToolErrorsState, std.sys.Random, cave.runtime.FileMutation, cave.tools.bashstatus.Regexes, DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, cave.runtime.Posix, std.sys.Fs, cave.compression.StatsState, cave.runtime.JobPids, cave.storage.StorageState, std.sys.Stdio, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StatsRegex, cave.compression.StructuredState, cave.compression.Snapshots, cave.daemon.ScenarioJobs } {
     let text = std.text.from_utf8_lossy(line_b)
     match (try std.json.Value.parse(text)) {
         .Ok(root) => {
@@ -584,7 +584,7 @@ fn has_daemon_start_args(args: [str]) -> bool {
     false
 }
 
-pub fn probe_main() -> u8 needs { ScenarioJobs, DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.os.Argv, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, cave.compression.StatsState, cave.runtime.JobPids, cave.storage.StorageState, cave.runtime.Posix, std.sys.Fs, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StatsRegex, cave.compression.StructuredState, cave.compression.Snapshots } {
+pub fn probe_main() -> u8 needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.ToolErrorsState, std.sys.Random, cave.runtime.FileMutation, cave.tools.bashstatus.Regexes, ScenarioJobs, DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.os.Argv, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, cave.compression.StatsState, cave.runtime.JobPids, cave.storage.StorageState, cave.runtime.Posix, std.sys.Fs, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StatsRegex, cave.compression.StructuredState, cave.compression.Snapshots } {
     std.sys.Process.ignore_sigpipe()
     let args = raw_os_args()
     if has_daemon_start_args(args) {
@@ -1165,7 +1165,7 @@ fn bench_env_with_payload(key: str, payload: str) -> std.sys.EnvMap needs { std.
     }
 }
 
-pub fn run_bench_start_cycle(args: std.json.Value) -> str needs { DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks, cave.runtime.Posix, std.sys.Fs, cave.compression.StatsState, cave.runtime.JobPids, std.sys.ProcSys, cave.storage.StorageState, std.sys.Stdio, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StatsRegex, cave.compression.StructuredState, cave.compression.Snapshots } {
+pub fn run_bench_start_cycle(args: std.json.Value) -> str needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.ToolErrorsState, std.sys.Random, cave.runtime.FileMutation, cave.tools.bashstatus.Regexes, DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks, cave.runtime.Posix, std.sys.Fs, cave.compression.StatsState, cave.runtime.JobPids, std.sys.ProcSys, cave.storage.StorageState, std.sys.Stdio, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StatsRegex, cave.compression.StructuredState, cave.compression.Snapshots } {
     let iters: i64 = pv_i64(args, "iters", 5i64)
     let bg = cave.runtime.CallContext { has_call: false }
     let sp = socket_path() ?? ""
@@ -1189,7 +1189,7 @@ pub fn run_bench_start_cycle(args: std.json.Value) -> str needs { DaemonClients,
     pr_ok_raw(b.to_str() ?? "{}")
 }
 
-fn run_one_server_cycle(sp: str, bg: cave.runtime.CallContext) -> () needs {  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } {
+fn run_one_server_cycle(sp: str, bg: cave.runtime.CallContext) -> () needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.ToolErrorsState, std.sys.Random, cave.runtime.FileMutation, cave.tools.bashstatus.Regexes,  DaemonClients, DaemonState, cave.runtime.CancelState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, cave.runtime.Posix, cave.compression.StatsState, cave.compression.StatsRegex, cave.storage.StorageState, cave.runtime.JobPids, std.tasks.Tasks, cave.compression.State, cave.runtime.ReadRegistry, cave.tools.bash.BashRegex, cave.compression.StructuredState, cave.compression.Snapshots } {
     scope {
         let killer = fork {
             let mut_w: i32 = 0

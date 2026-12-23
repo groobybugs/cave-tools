@@ -398,6 +398,36 @@ fn read_lines_step(raw_fd: i32, timeout_ms: i32, mut rd: NLineReader, mut out: V
     }
 }
 
+// read_lines_blocking is read_lines_step for a descriptor in blocking mode: it waits in
+// read(2) instead of polling, so a request is seen the moment it arrives. .Closed on EOF
+// or a fatal error (a partial tail is dropped like Go bufio.Reader.ReadString).
+fn read_lines_blocking(raw_fd: i32, mut rd: NLineReader, mut out: Vec<str>) -> LineStep needs { std.os.Libc } {
+    if drain_complete_lines(mut rd, mut out) {
+        return .Lines
+    }
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    loop {
+        let rr = try std.os.Libc.read(raw_fd, mut scratch.slice_mut(0, 65536))
+        match rr {
+            .Ok(n) => {
+                if n <= 0 {
+                    return .Closed
+                }
+                rd.buf.push_bytes(scratch.view_of()[0..n.to_u64()])
+                if drain_complete_lines(mut rd, mut out) {
+                    return .Lines
+                }
+            },
+            .Err(e) => {
+                if e.name() == "EINTR" {
+                    continue
+                }
+                return .Closed
+            },
+        }
+    }
+}
+
 // socket_send_once performs one socket send(2) via std.os.send without taking ownership of raw_fd.
 // std.os.send passes MSG_NOSIGNAL on Linux (fails EPIPE instead of raising SIGPIPE on closed peers).
 fn socket_send_once(raw_fd: i32, bytes: [u8]) -> std.Result<u64, std.os.Errno> needs { std.os.Libc } {

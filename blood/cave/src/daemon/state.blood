@@ -4,13 +4,27 @@ namespace cave.daemon
 // Contract: pub shareable service + Live layer owning Shared<Mutex<T>>.
 
 struct CallTaskPayload {
-    pub conn_raw: i32 = -1,
+    // conn_id is the unique connection identity, never the raw descriptor: the kernel
+    // reuses descriptor numbers after a close, so a call that outlives its connection
+    // must not reach whichever client later gets the same number.
+    pub conn_id: u64 = 0,
     pub tool: str = "",
     pub args: std.json.Value = .Null,
     pub call_ctx: cave.runtime.CallContext = cave.runtime.CallContext {},
     pub req_id_raw: str = "",
     pub map_key: str = "",
     pub cancel_key: str = "",
+}
+
+// ConnShared is one accepted connection, keyed by its unique id. raw is valid only
+// while open and writers holds the number of write-lock holders (0 or 1). A closer
+// clears open first, then waits for writers to reach 0 before the descriptor is closed,
+// so a descriptor number is never closed under a writer and never written after close.
+struct ConnShared {
+    pub id: u64 = 0,
+    pub raw: i32 = -1,
+    pub open: bool = true,
+    pub write_held: bool = false,
 }
 
 struct ServerShared {
@@ -26,8 +40,9 @@ struct ServerShared {
     pub idle_armed: bool = false,
     pub idle_at_ns: u64 = 0,
     pub pid_connections: Map<i64, i64> = Map.new<i64, i64>(),
-    pub conns: Map<i32, bool> = Map.new<i32, bool>(),
-    pub conn_write_held: Map<i32, bool> = Map.new<i32, bool>(),
+    pub conns: Map<u64, ConnShared> = Map.new<u64, ConnShared>(),
+    pub next_conn_id: u64 = 1,
+    pub wake_fd: i32 = -1,
     pub in_flight_cancels: Map<str, str> = Map.new<str, str>(),
     pub pending_slots: Vec<i64> = Vec.new<i64>(),
     pub has_accept_err: bool = false,
@@ -82,15 +97,17 @@ fn ss_touch_idle(mut s: ServerShared) -> () {
 }
 
 pub shareable service DaemonState {
-    fn create_server(build: str, path: str, log_path: str, idle_ns: i64, move tools: Vec<cave.types.ToolDefinition>) -> u64
-    fn remove_server(id: u64)
-    fn add_conn(id: u64, raw: i32)
+    fn create_server(build: str, path: str, log_path: str, idle_ns: i64, wake_fd: i32, move tools: Vec<cave.types.ToolDefinition>) -> u64
+    fn remove_server(id: u64) -> i32
+    fn add_conn(id: u64, raw: i32) -> u64
+    fn conn_raw(id: u64, conn_id: u64) -> Option<i32>
     fn add_client_pid(id: u64, pid: i64)
-    fn remove_conn(id: u64, raw: i32, pid: Option<i64>) -> Option<i64>
-    fn drop_conn_lock_entry(id: u64, raw: i32)
-    fn conn_open(id: u64, raw: i32) -> bool
-    fn try_lock_write(id: u64, raw: i32) -> bool
-    fn unlock_write(id: u64, raw: i32)
+    fn remove_conn(id: u64, conn_id: u64, pid: Option<i64>) -> Option<i64>
+    fn conn_open(id: u64, conn_id: u64) -> bool
+    fn try_lock_write(id: u64, conn_id: u64) -> Option<i32>
+    fn unlock_write(id: u64, conn_id: u64)
+    fn close_step(id: u64, conn_id: u64) -> (bool, i32)
+    fn wake_fd(id: u64) -> i32
     fn enqueue_call(id: u64, slot: i64, move payload: CallTaskPayload)
     fn take_pending_slots(id: u64, max_n: u64) -> Vec<i64>
     fn end_call(id: u64, map_key: str)
@@ -109,7 +126,7 @@ pub shareable service DaemonState {
 pub layer DaemonState.Live(): DaemonState {
     let cell: std.sync.Shared<std.sync.Mutex<DaemonStateData>> = std.sync.Shared.new_mutex<DaemonStateData>(DaemonStateData {})
 
-    fn create_server(build: str, path: str, log_path: str, idle_ns: i64, move tools: Vec<cave.types.ToolDefinition>) -> u64 {
+    fn create_server(build: str, path: str, log_path: str, idle_ns: i64, wake_fd: i32, move tools: Vec<cave.types.ToolDefinition>) -> u64 {
         cell.with_mutex(|mut d: DaemonStateData| -> u64 {
             let id = d.next_server_id
             d.next_server_id += 1u64
@@ -118,6 +135,7 @@ pub layer DaemonState.Live(): DaemonState {
                 path: path.clone(),
                 log_path: log_path.clone(),
                 idle_ns,
+                wake_fd,
                 tools: move tools,
             }
             ss_touch_idle(mut s)
@@ -125,21 +143,44 @@ pub layer DaemonState.Live(): DaemonState {
             id
         })
     }
-    fn remove_server(id: u64) {
-        cell.with_mutex(|mut d: DaemonStateData| -> () {
-            let _ = d.servers.remove(id)
+    fn remove_server(id: u64) -> i32 {
+        cell.with_mutex(|mut d: DaemonStateData| -> i32 {
+            match d.servers.remove(id) {
+                .Some(s) => s.wake_fd,
+                .None => -1i32,
+            }
         })
     }
-    fn add_conn(id: u64, raw: i32) {
-        cell.with_mutex(|mut d: DaemonStateData| -> () {
+    fn add_conn(id: u64, raw: i32) -> u64 {
+        cell.with_mutex(|mut d: DaemonStateData| -> u64 {
             match d.servers.remove(id) {
                 .Some(s) => {
+                    let cid = s.next_conn_id
+                    s.next_conn_id += 1u64
                     s.connections += 1i64
-                    s.conns.insert(raw, true)
+                    s.conns.insert(cid, ConnShared { id: cid, raw, open: true, write_held: false })
                     ss_touch_idle(mut s)
                     d.servers.insert(id, s)
+                    cid
                 },
-                .None => (),
+                .None => 0u64,
+            }
+        })
+    }
+    fn conn_raw(id: u64, conn_id: u64) -> Option<i32> {
+        cell.with_mutex(|mut d: DaemonStateData| -> Option<i32> {
+            match d.servers.get_view(id) {
+                .Some(s) => match s.conns.get_view(conn_id) {
+                    .Some(c) => {
+                        if c.open {
+                            .Some(c.raw)
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                },
+                .None => .None,
             }
         })
     }
@@ -155,7 +196,7 @@ pub layer DaemonState.Live(): DaemonState {
             }
         })
     }
-    fn remove_conn(id: u64, raw: i32, pid: Option<i64>) -> Option<i64> {
+    fn remove_conn(id: u64, conn_id: u64, pid: Option<i64>) -> Option<i64> {
         cell.with_mutex(|mut d: DaemonStateData| -> Option<i64> {
             match d.servers.remove(id) {
                 .Some(s) => {
@@ -163,7 +204,14 @@ pub layer DaemonState.Live(): DaemonState {
                     if s.connections < 0i64 {
                         s.connections = 0i64
                     }
-                    let _ = s.conns.remove(raw)
+                    // Keep the entry until the descriptor is really closed: a writer may
+                    // still hold it. open=false stops any new writer from taking it.
+                    match s.conns.remove(conn_id) {
+                        .Some(c) => {
+                            let _ = s.conns.insert(conn_id, ConnShared { open: false, ..c })
+                        },
+                        .None => (),
+                    }
                     ss_touch_idle(mut s)
                     let out: Option<i64> = .None
                     if pid is .Some(p) {
@@ -184,57 +232,88 @@ pub layer DaemonState.Live(): DaemonState {
             }
         })
     }
-    fn drop_conn_lock_entry(id: u64, raw: i32) {
-        cell.with_mutex(|mut d: DaemonStateData| -> () {
-            match d.servers.remove(id) {
-                .Some(s) => {
-                    let _ = s.conn_write_held.remove(raw)
-                    d.servers.insert(id, s)
-                },
-                .None => (),
-            }
-        })
-    }
-    fn conn_open(id: u64, raw: i32) -> bool {
+    fn conn_open(id: u64, conn_id: u64) -> bool {
         cell.with_mutex(|mut d: DaemonStateData| -> bool {
             match d.servers.get_view(id) {
-                .Some(s) => s.conns.contains(raw),
-                .None => false,
-            }
-        })
-    }
-    fn try_lock_write(id: u64, raw: i32) -> bool {
-        cell.with_mutex(|mut d: DaemonStateData| -> bool {
-            match d.servers.remove(id) {
-                .Some(s) => {
-                    if !s.conns.contains(raw) {
-                        d.servers.insert(id, s)
-                        false
-                    } else {
-                        let held = s.conn_write_held.get_cloned(raw) ?? false
-                        if held {
-                            // Someone else holds this connection's write lock: keep it held!
-                            d.servers.insert(id, s)
-                            false
-                        } else {
-                            s.conn_write_held.insert(raw, true)
-                            d.servers.insert(id, s)
-                            true
-                        }
-                    }
+                .Some(s) => match s.conns.get_view(conn_id) {
+                    .Some(c) => c.open,
+                    .None => false,
                 },
                 .None => false,
             }
         })
     }
-    fn unlock_write(id: u64, raw: i32) {
+    fn try_lock_write(id: u64, conn_id: u64) -> Option<i32> {
+        cell.with_mutex(|mut d: DaemonStateData| -> Option<i32> {
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    let out: Option<i32> = .None
+                    match s.conns.remove(conn_id) {
+                        .Some(c) => {
+                            if c.open && !c.write_held {
+                                out = .Some(c.raw)
+                                s.conns.insert(conn_id, ConnShared { write_held: true, ..c })
+                            } else {
+                                s.conns.insert(conn_id, c)
+                            }
+                        },
+                        .None => (),
+                    }
+                    d.servers.insert(id, s)
+                    out
+                },
+                .None => .None,
+            }
+        })
+    }
+    fn unlock_write(id: u64, conn_id: u64) {
         cell.with_mutex(|mut d: DaemonStateData| -> () {
             match d.servers.remove(id) {
                 .Some(s) => {
-                    let _ = s.conn_write_held.remove(raw)
+                    match s.conns.remove(conn_id) {
+                        .Some(c) => {
+                            let _ = s.conns.insert(conn_id, ConnShared { write_held: false, ..c })
+                        },
+                        .None => (),
+                    }
                     d.servers.insert(id, s)
                 },
                 .None => (),
+            }
+        })
+    }
+    // close_step reports whether the connection entry may be dropped. While a writer holds
+    // it, the entry stays with open=false and the caller retries later. When done, the raw
+    // descriptor is returned exactly once and the entry is gone, so a reused descriptor
+    // number can never be reached through the old connection id.
+    fn close_step(id: u64, conn_id: u64) -> (bool, i32) {
+        cell.with_mutex(|mut d: DaemonStateData| -> (bool, i32) {
+            match d.servers.remove(id) {
+                .Some(s) => {
+                    let out: (bool, i32) = (true, -1i32)
+                    match s.conns.remove(conn_id) {
+                        .Some(c) => {
+                            if c.write_held {
+                                s.conns.insert(conn_id, ConnShared { open: false, ..c })
+                                out = (false, -1i32)
+                            } else {
+                                out = (true, c.raw)
+                            }
+                        },
+                        .None => (),
+                    }
+                    d.servers.insert(id, s)
+                    out
+                },
+                .None => (true, -1i32),
+            }
+        })
+    }
+    fn wake_fd(id: u64) -> i32 {
+        cell.with_mutex(|mut d: DaemonStateData| -> i32 {
+            match d.servers.get_view(id) {
+                .Some(s) => s.wake_fd,
+                .None => -1i32,
             }
         })
     }
@@ -261,10 +340,16 @@ pub layer DaemonState.Live(): DaemonState {
             match d.servers.remove(id) {
                 .Some(s) => {
                     let lim = if max_n > 256u64 { 256u64 } else { max_n }
+                    // Arrival order: callers enqueue with push and must start oldest first
+                    // (pop would start the newest call first).
                     while out.len() < lim && !s.pending_slots.is_empty() {
-                        let sl = s.pending_slots.pop() ?? -1i64
-                        if sl >= 0i64 {
-                            out.push(sl)
+                        match std.Vec.try_remove(mut s.pending_slots, 0u64) {
+                            .Some(sl) => {
+                                if sl >= 0i64 {
+                                    out.push(sl)
+                                }
+                            },
+                            .None => break,
                         }
                     }
                     d.servers.insert(id, s)
@@ -344,7 +429,10 @@ pub layer DaemonState.Live(): DaemonState {
                         let raws: Vec<i32> = Vec.new()
                         let ks = s.conns.keys()
                         for i in 0..ks.len() {
-                            raws.push(ks[i])
+                            match s.conns.get_view(ks[i]) {
+                                .Some(c) => raws.push(c.raw),
+                                .None => (),
+                            }
                         }
                         let path_copy = s.path.clone()
                         let log_copy = s.log_path.clone()

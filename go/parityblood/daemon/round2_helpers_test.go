@@ -16,27 +16,17 @@ import (
 
 	"github.com/groobybugs/cave-tools/go/internal/compression"
 	"github.com/groobybugs/cave-tools/go/internal/runtime"
+	"github.com/groobybugs/cave-tools/go/internal/server"
 	"github.com/groobybugs/cave-tools/go/internal/storage"
-	"github.com/groobybugs/cave-tools/go/internal/tools/bash"
-	"github.com/groobybugs/cave-tools/go/internal/tools/grep"
-	"github.com/groobybugs/cave-tools/go/internal/tools/read"
 	"github.com/groobybugs/cave-tools/go/internal/types"
 )
 
 func realToolDefs() []types.ToolDefinition {
-	return []types.ToolDefinition{read.Tool, bash.Tool, grep.Tool}
+	return server.AllTools
 }
 
 func realToolCall(ctx context.Context, tool string, args map[string]any, call *runtime.CallContext) (types.ToolResult, error) {
-	td, ok := map[string]types.ToolDefinition{
-		"cave__read": read.Tool,
-		"cave__bash": bash.Tool,
-		"cave__grep": grep.Tool,
-	}[tool]
-	if !ok || td.Handler == nil {
-		return types.ToolResult{}, fmt.Errorf("Unknown tool: %s", tool)
-	}
-	return td.Handler(ctx, args)
+	return server.CallTool(ctx, tool, args, call)
 }
 
 func runDBSeedRole() {

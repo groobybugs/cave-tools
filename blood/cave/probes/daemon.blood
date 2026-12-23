@@ -1,6 +1,6 @@
 namespace daemon_probe
 
-pub fn main() -> u8 needs {
+pub fn main() -> u8 needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.ToolErrorsState, std.sys.Random, cave.runtime.FileMutation, cave.tools.bashstatus.Regexes,
     std.os.Libc,
     std.os.Argv,
     std.sys.ProcSys,
@@ -51,6 +51,14 @@ pub fn main() -> u8 needs {
         cave.daemon.DaemonClients.Live,
         cave.daemon.DaemonState.Live,
         cave.daemon.ScenarioJobs.Live,
+        // Explicit layers: relying on these services' defaults made the native
+        // binary solver report "unsupported generics" for main.
+        cave.tools.bashstatus.Regexes.Live,
+        cave.runtime.ProgressState.Live,
+        cave.runtime.ToolErrorsState.Live,
+        std.sys.Random.Live,
+        cave.runtime.FileMutation.Live,
+        cave.web.WebRx.Live,
     } {
         return cave.daemon.probe_main()
     }
