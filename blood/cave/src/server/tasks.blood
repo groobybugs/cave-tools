@@ -1,0 +1,246 @@
+namespace cave.server
+
+// Port of go/internal/server/tasks.go.
+//
+// MCP Tasks extension (io.modelcontextprotocol/tasks, spec 2026-07-28).
+//
+// A tools/call that declares the extension in its per-request client
+// capabilities, targets a task-eligible tool, and is still running after the
+// threshold is answered with a task handle instead of a result. The call keeps
+// running in the background and the client polls tasks/get for the outcome.
+// Requests that do not declare the extension (legacy clients, opencode, Codex
+// today) are never answered with a task: their behavior is unchanged.
+//
+// The protocol engine (task records, promotion, tasks/get|update|cancel, and
+// the ServerCore state machine) lives in cave.mcp (src/mcp/state.blood,
+// src/mcp/worker.blood, src/mcp/methods.blood, src/mcp/server.blood). This
+// file carries the server-level, Go-named task configuration/helpers and thin
+// wrappers over those merged primitives.
+
+pub const TASKS_EXTENSION: str = "io.modelcontextprotocol/tasks"
+
+pub const DEFAULT_TASK_AFTER_MS: i64 = 10000i64
+pub const DEFAULT_TASK_AFTER_NS: i64 = 10000000000i64
+// taskRetention keeps a finished task answerable for an hour, as the
+// Claude Code server-author docs ask.
+pub const TASK_RETENTION_MS: i64 = 3600000i64
+pub const TASK_RETENTION_NS: i64 = 3600000000000i64
+
+pub const TASK_POLL_FAST: i64 = 2000i64
+pub const TASK_POLL_SLOW: i64 = 10000i64
+
+pub const TASK_WORKING: str = "working"
+pub const TASK_COMPLETED: str = "completed"
+pub const TASK_FAILED: str = "failed"
+pub const TASK_CANCELLED: str = "cancelled"
+
+// Shareable environment snapshot for server helpers that run inside parallel
+// MCP workers: std.sys.Env is not a shareable service, so the root captures
+// one EnvMap and workers locally provide std.sys.Env.Fixed from it.
+pub shareable service DeliveryEnv default DeliveryEnv.Empty {
+    fn snapshot() -> std.sys.EnvMap;
+}
+
+pub layer DeliveryEnv.Fixed(move env_map: std.sys.EnvMap): DeliveryEnv {
+    fn snapshot() -> std.sys.EnvMap {
+        env_map.clone()
+    }
+}
+
+pub layer DeliveryEnv.Empty: DeliveryEnv {
+    fn snapshot() -> std.sys.EnvMap {
+        std.sys.EnvMap.empty()
+    }
+}
+
+// tasksEnabled reports whether the Tasks extension is on. CAVE_TOOLS_TASKS=0
+// turns it off (no task handles, no capability advertised).
+pub fn tasks_enabled() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("CAVE_TOOLS_TASKS") ?? "") != "0"
+}
+
+@overflow(wrap)
+priv fn task_ms_to_ns(ms: i64) -> i64 {
+    ms * 1000000i64
+}
+
+// taskAfterMs is the millisecond form of Go's taskAfter() time.Duration.
+// CAVE_TOOLS_TASK_AFTER_MS overrides the 10s default when strconv.Atoi parses
+// a non-negative integer.
+pub fn task_after_ms() -> i64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("CAVE_TOOLS_TASK_AFTER_MS") ?? ""
+    if raw != "" {
+        let parsed: Option<i64> = try {
+            .Some(std.text.parse_i64(raw)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        match parsed {
+            .Some(ms) => {
+                if ms >= 0i64 {
+                    return ms
+                }
+            },
+            .None => (),
+        }
+    }
+    DEFAULT_TASK_AFTER_MS
+}
+
+// taskAfter is Go's taskAfter() time.Duration in nanoseconds, including Go's
+// wrapping int64 multiplication for out-of-range millisecond values.
+pub fn task_after() -> i64 needs { std.sys.Env } {
+    task_ms_to_ns(task_after_ms())
+}
+
+// requestDeclaresTasks reports whether this request's own per-request client
+// capabilities include the Tasks extension. Session-level (initialize)
+// capabilities are deliberately ignored: the spec binds task results to the
+// declaration on the request itself.
+pub fn request_declares_tasks(meta: std.json.Value) -> bool {
+    match meta {
+        .Object { keys, values } => {
+            let caps_idx: Option<u64> = .None
+            for i in 0..keys.len() {
+                if keys[i] == cave.mcp.META_KEY_CLIENT_CAPS {
+                    caps_idx = .Some(i)
+                }
+            }
+            let ci = match caps_idx {
+                .Some(i) => i,
+                .None => return false,
+            }
+            let ckeys = match values[ci] {
+                .Object { keys: ck, .. } => ck,
+                _ => return false,
+            }
+            let extensions_idx: Option<u64> = .None
+            for j in 0..ckeys.len() {
+                if ckeys[j] == "extensions" {
+                    extensions_idx = .Some(j)
+                }
+            }
+            let ei = match extensions_idx {
+                .Some(j) => j,
+                .None => return false,
+            }
+            let ekeys = match values[ci] {
+                .Object { values: cvalues, .. } => match cvalues[ei] {
+                    .Object { keys: ek, .. } => ek,
+                    _ => return false,
+                },
+                _ => return false,
+            }
+            let found = false
+            for i in 0..ekeys.len() {
+                if ekeys[i] == TASKS_EXTENSION {
+                    found = true
+                }
+            }
+            found
+        },
+        _ => false,
+    }
+}
+
+// request_declares_tasks_params is the raw params JSON form already implemented
+// by cave.mcp.request_declares_tasks_params.
+pub fn request_declares_tasks_params(params_raw: str) -> bool {
+    cave.mcp.request_declares_tasks_params(params_raw)
+}
+
+// taskEligibleTools are the tools whose long calls may become tasks.
+pub fn is_task_eligible_tool(name: str) -> bool {
+    name == "cave__bash"
+}
+
+// newTaskID mints "cave-" + 16 random bytes as lowercase hex.
+pub fn new_task_id() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16) ?? Vec.new<u8>()
+    let buf = Vec.new<u8>()
+    for i in 0..16u64 {
+        if i < raw.len() {
+            buf.push(raw[i])
+        } else {
+            buf.push(0u8)
+        }
+    }
+    "cave-${cave.mcp.hex_encode_lower(buf.view_of())}"
+}
+
+pub fn unknown_task_message(task_id: str) -> str {
+    "Unknown task: ${task_id}"
+}
+
+// ---------------------------------------------------------------------------
+// Thin Go-named entry points over the merged cave.mcp task store.
+
+// create_task inserts a working in-memory task under the server core lock.
+// minted_id == "" uses the core's deterministic/random id policy.
+pub fn create_task(
+    lock: std.sync.Shared<std.sync.Mutex<cave.mcp.ServerCore>>,
+    session_id: str,
+    cancel_key: str,
+    now_ns: i64,
+    minted_id: str,
+) -> (str, cave.mcp.TaskWire) {
+    cave.mcp.create_mem_task(lock, session_id, cancel_key, now_ns, minted_id)
+}
+
+// finish_task records a call's outcome unless the task already left working.
+pub fn finish_task(
+    lock: std.sync.Shared<std.sync.Mutex<cave.mcp.ServerCore>>,
+    task_id: str,
+    now_ns: i64,
+    is_err: bool,
+    err_code: i64,
+    err_msg: str,
+    result: cave.types.ToolResult,
+) {
+    cave.mcp.finish_mem_task(lock, task_id, now_ns, is_err, err_code, err_msg, result)
+}
+
+// prune_tasks drops finished in-memory tasks past the one-hour retention
+// window (taskStore.pruneLocked).
+pub fn prune_tasks(lock: std.sync.Shared<std.sync.Mutex<cave.mcp.ServerCore>>, now_ns: i64) {
+    std.sync.Shared.with_mutex(lock) { mut s =>
+        cave.mcp.prune_mem_tasks_locked(mut s, now_ns)
+    }
+}
+
+// task_snapshot_for resolves an in-memory task first, then a durable job task.
+// Both lookups enforce session ownership.
+pub fn task_snapshot_for(
+    lock: std.sync.Shared<std.sync.Mutex<cave.mcp.ServerCore>>,
+    task_id: str,
+    session_id: str,
+    jobs_dir: str,
+) -> (bool, cave.mcp.TaskWire, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, cave.mcp.JobTaskHost } {
+    cave.mcp.snapshot_task_for(lock, task_id, session_id, jobs_dir)
+}
+
+// cancel_task_for cancels an in-memory task or stops a job-backed task.
+pub fn cancel_task_for(
+    lock: std.sync.Shared<std.sync.Mutex<cave.mcp.ServerCore>>,
+    task_id: str,
+    session_id: str,
+    jobs_dir: str,
+) -> (bool, str)
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Env,
+        std.sys.ProcSys,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+    } {
+    let now_ns = cave.mcp.core_now_ns(lock)
+    let (mem_found, _) = cave.mcp.cancel_mem_task(lock, task_id, session_id, now_ns)
+    if mem_found {
+        return (true, "")
+    }
+    cancel_job_task(jobs_dir, task_id, session_id)
+}
