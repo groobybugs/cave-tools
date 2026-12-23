@@ -292,10 +292,6 @@ priv fn st_js_string_slice(s: str, start: f64, end: Option<f64>) -> str {
     out
 }
 
-priv fn st_js_number_to_string(value: f64) -> str {
-    cave.runtime.js_number_string(value)
-}
-
 // TruncateLines keeps head and tail lines around a truncation marker.
 pub fn truncate_lines(text: str, max_lines: f64, head_lines: f64, tail_lines: f64) -> str {
     let lines = text.split("\n")
@@ -310,7 +306,7 @@ pub fn truncate_lines(text: str, max_lines: f64, head_lines: f64, tail_lines: f6
     for line in head {
         joined.push(line.clone())
     }
-    joined.push("\n... (${st_js_number_to_string(omitted)} lines truncated) ...\n")
+    joined.push("\n... (${cave.jsval.js_number_to_string(omitted)} lines truncated) ...\n")
     for line in tail {
         joined.push(line.clone())
     }
@@ -396,7 +392,7 @@ pub fn truncate_chars(text: str, max_chars: f64, head_lines: f64, tail_lines: f6
     }
 
     let dropped = text_len.to_f64() - cave.runtime.utf16_length(head).to_f64() - cave.runtime.utf16_length(tail).to_f64()
-    let marker = "... (${st_js_number_to_string(dropped)} chars truncated) ..."
+    let marker = "... (${cave.jsval.js_number_to_string(dropped)} chars truncated) ..."
     let parts: Vec<str> = Vec.with_capacity<str>(3u64)
     if head != "" {
         parts.push(head)

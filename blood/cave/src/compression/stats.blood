@@ -352,7 +352,7 @@ priv fn st_estimate_tokens(char_count: i64) -> i64 {
 }
 
 priv fn st_js_number_truthy(value: f64) -> bool {
-    return value != 0.0 && !std.f64.is_nan(value)
+    cave.jsval.js_number_truthy(value)
 }
 
 priv fn st_parse_decimal_u64(key: str) -> Option<u64> {

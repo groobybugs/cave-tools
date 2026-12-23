@@ -77,15 +77,15 @@ priv fn limit_incremental_lines(bytes: [u8], max_lines: f64) -> (str, i64, bool)
     while line.to_f64() < max_lines {
         let index = std.bytes.find_byte(bytes, end, bytes.len(), 10u8)
         if index == bytes.len() {
-            return (std.text.from_utf8_lossy(bytes), bytes.len().to_i64(), false)
+            return (cave.runtime.decode_utf8_go(bytes), bytes.len().to_i64(), false)
         }
         end = index + 1u64
         line += 1
     }
     if end >= bytes.len() {
-        return (std.text.from_utf8_lossy(bytes), bytes.len().to_i64(), false)
+        return (cave.runtime.decode_utf8_go(bytes), bytes.len().to_i64(), false)
     }
-    (std.text.from_utf8_lossy(bytes[0..end]), end.to_i64(), true)
+    (cave.runtime.decode_utf8_go(bytes[0..end]), end.to_i64(), true)
 }
 
 priv fn cursor_for_read(cursor: f64) -> i64 {
@@ -304,7 +304,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         let has_more = next_cursor < chunk.file_size
         let notes: Vec<str> = Vec.with_capacity<str>(2u64)
         if chunk.cursor_reset {
-            notes.push("cursor_reset: ${cave.types.js_number_string(cursor)} exceeded log size; resumed at 0")
+            notes.push("cursor_reset: ${cave.jsval.js_number_to_string(cursor)} exceeded log size; resumed at 0")
         }
         if has_more {
             let reason = if limited { "line limit" } else { "${tail_read_bytes}-byte read limit" }
@@ -325,7 +325,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         let log_size = cave.runtime.file_byte_size(job.log_path)
         let start = if log_size - tail_read_bytes < 0i64 { 0i64 } else { log_size - tail_read_bytes }
         let chunk = cave.runtime.read_file_chunk(job.log_path, start, tail_read_bytes)
-        let tail = chunk.text.clone()
+        let tail = cave.runtime.decode_utf8_go(chunk.raw.view_of())
         let lines = tail.split("\n")
         let line_truncated = lines.len().to_f64() > tail_lines_final
         let tail_final = if line_truncated {

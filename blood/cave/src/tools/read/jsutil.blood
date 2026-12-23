@@ -17,162 +17,42 @@ pub fn arg_or_null(args: std.json.Value, key: str) -> std.json.Value {
 }
 
 pub fn json_number_f64(number: std.json.Number) -> f64 {
-    std.num.parse_f64(number.text) ?? std.f64.NAN
+    cave.jsval.json_number_f64(number)
 }
 
 pub fn is_decimal_literal(s: str) -> bool {
-    let b: [u8] = s
-    let n = b.len()
-    if n == 0u64 {
-        return false
-    }
-    let pos: u64 = 0u64
-    if pos < n && (b[pos] == 43u8 || b[pos] == 45u8) {
-        pos += 1u64
-    }
-    let digits_before: u64 = 0u64
-    while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
-        digits_before += 1u64
-        pos += 1u64
-    }
-    let digits_after: u64 = 0u64
-    if pos < n && b[pos] == 46u8 {
-        pos += 1u64
-        while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
-            digits_after += 1u64
-            pos += 1u64
-        }
-    }
-    if digits_before == 0u64 && digits_after == 0u64 {
-        return false
-    }
-    if pos < n && (b[pos] == 101u8 || b[pos] == 69u8) {
-        pos += 1u64
-        if pos < n && (b[pos] == 43u8 || b[pos] == 45u8) {
-            pos += 1u64
-        }
-        let exp_digits: u64 = 0u64
-        while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
-            exp_digits += 1u64
-            pos += 1u64
-        }
-        if exp_digits == 0u64 {
-            return false
-        }
-    }
-    pos == n
+    cave.jsval.is_decimal_literal(s)
 }
 
 // parse_radix_float accumulates 0x/0b/0o literals in float64, matching JS's
 // precision loss for oversized values.
 pub fn parse_radix_float(digits: str, radix: f64) -> f64 {
-    if digits == "" {
-        return std.f64.NAN
-    }
-    let b: [u8] = digits
-    let value: f64 = 0.0
-    for i in 0..b.len() {
-        let c = b[i]
-        let digit: i64 = if c >= 48u8 && c <= 57u8 {
-            (c - 48u8).to_i64()
-        } else if c >= 97u8 && c <= 102u8 {
-            (c - 97u8).to_i64() + 10
-        } else if c >= 65u8 && c <= 70u8 {
-            (c - 65u8).to_i64() + 10
-        } else {
-            -1
-        }
-        if digit < 0 || digit.to_f64() >= radix {
-            return std.f64.NAN
-        }
-        value = value * radix + digit.to_f64()
-    }
-    value
+    cave.jsval.parse_radix_float(digits, radix)
 }
 
 // string_to_number implements the StringNumericLiteral subset Number() accepts.
 pub fn string_to_number(value: str) -> f64 {
-    let trimmed = cave.jsre.trim(value)
-    if trimmed == "" {
-        return 0.0
-    }
-    if trimmed == "Infinity" || trimmed == "+Infinity" {
-        return std.f64.INFINITY
-    }
-    if trimmed == "-Infinity" {
-        return std.f64.NEG_INFINITY
-    }
-    let b: [u8] = trimmed
-    if b.len() > 2u64 && b[0] == 48u8 {
-        let c = b[1]
-        if c == 120u8 || c == 88u8 {
-            return parse_radix_float(trimmed[2..], 16.0)
-        }
-        if c == 98u8 || c == 66u8 {
-            return parse_radix_float(trimmed[2..], 2.0)
-        }
-        if c == 111u8 || c == 79u8 {
-            return parse_radix_float(trimmed[2..], 8.0)
-        }
-    }
-    if !is_decimal_literal(trimmed) {
-        return std.f64.NAN
-    }
-    std.num.parse_f64(trimmed) ?? std.f64.NAN
+    cave.jsval.string_to_number(value)
 }
 
 // js_string mirrors String(value) for the JSON value shapes a tool argument can
 // hold. A missing key or JSON null reads as nil in Go, hence "undefined" here.
 pub fn js_string(value: std.json.Value) -> str {
-    match value {
-        .Null => "undefined",
-        .Str { value: text } => text.clone(),
-        .Bool { value: b } => if b { "true" } else { "false" },
-        .Number { value: number } => js_number_string(json_number_f64(number)),
-        .List { items } => {
-            let parts = Vec.new<str>()
-            for i in 0..items.len() {
-                let item = items[i]
-                match item {
-                    .Null => parts.push(""),
-                    _ => parts.push(js_string(item)),
-                }
-            }
-            std.text.join(parts, ",")
-        },
-        .Object { .. } => "[object Object]",
-    }
+    cave.jsval.js_string_undefined(value)
 }
 
 // js_number mirrors Number(value), including NaN for non-numeric strings.
 pub fn js_number(value: std.json.Value) -> f64 {
-    match value {
-        .Null => std.f64.NAN,
-        .Bool { value: b } => if b { 1.0 } else { 0.0 },
-        .Number { value: number } => json_number_f64(number),
-        .Str { value: text } => string_to_number(text),
-        .List { items } => if items.len() == 0u64 { 0.0 } else { string_to_number(js_string(value)) },
-        .Object { .. } => std.f64.NAN,
-    }
+    cave.jsval.js_number_undefined(value)
 }
 
 // is_falsy mirrors JS truthiness for `value || fallback`.
 pub fn is_falsy(value: std.json.Value) -> bool {
-    match value {
-        .Null => true,
-        .Bool { value: b } => !b,
-        .Number { value: n } => {
-            let f = json_number_f64(n)
-            f == 0.0 || std.f64.is_nan(f)
-        },
-        .Str { value: text } => text == "",
-        .List { .. } => false,
-        .Object { .. } => false,
-    }
+    cave.jsval.js_is_falsy(value)
 }
 
 pub fn js_number_string(value: f64) -> str {
-    cave.runtime.js_number_string(value)
+    cave.jsval.js_number_to_string(value)
 }
 
 pub fn utf16_len(value: str) -> i64 {

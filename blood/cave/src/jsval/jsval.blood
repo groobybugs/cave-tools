@@ -1,0 +1,459 @@
+namespace cave.jsval
+
+// Shared JavaScript value conversions matching the Go reference helpers.
+//
+// The Go port contains several copies of the JS `Number(string)`,
+// `Number(value)`, `String(value)`, `Number::toString` and truthiness helpers.
+// They are mostly identical, but two groups genuinely differ and are kept as
+// separate entry points here:
+//
+//   - read's Go helper parses 0x/0b/0o with parseRadixFloat and treats nil as
+//     Number(undefined) = NaN. The grep/find/ls/bash/bashstatus/web helpers
+//     parse radix literals with strconv.ParseUint(..., 64) (overflow is NaN)
+//     and treat nil as Number(null) = 0.
+//   - compression/structured's jsNumberString renders non-finite values as
+//     the JSON literal "null", while the ordinary Number::toString helper
+//     renders NaN/Infinity/-Infinity.
+//
+// `string_to_number` / `js_number` are the JavaScript semantics (matching
+// read's Go helper); the `_u64` variants are the ParseUint(64) behaviour used
+// by the other Go tool packages; `js_number_undefined` is read's nil=NaN form.
+
+// is_decimal_literal reports whether s matches
+// [+-]?(digits[.digits?]|.digits)([eE][+-]?digits)?
+pub fn is_decimal_literal(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    if n == 0u64 {
+        return false
+    }
+    let pos: u64 = 0u64
+    if pos < n && (b[pos] == 43u8 || b[pos] == 45u8) {
+        pos += 1u64
+    }
+    let digits_before: u64 = 0u64
+    while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
+        digits_before += 1u64
+        pos += 1u64
+    }
+    let digits_after: u64 = 0u64
+    if pos < n && b[pos] == 46u8 {
+        pos += 1u64
+        while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
+            digits_after += 1u64
+            pos += 1u64
+        }
+    }
+    if digits_before == 0u64 && digits_after == 0u64 {
+        return false
+    }
+    if pos < n && (b[pos] == 101u8 || b[pos] == 69u8) {
+        pos += 1u64
+        if pos < n && (b[pos] == 43u8 || b[pos] == 45u8) {
+            pos += 1u64
+        }
+        let exp_digits: u64 = 0u64
+        while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
+            exp_digits += 1u64
+            pos += 1u64
+        }
+        if exp_digits == 0u64 {
+            return false
+        }
+    }
+    pos == n
+}
+
+// parse_radix_float accumulates 0x/0b/0o literals in float64, matching JS's
+// precision loss for oversized values (go/internal/tools/read/jsutil.go).
+pub fn parse_radix_float(digits: str, radix: f64) -> f64 {
+    if digits == "" {
+        return std.f64.NAN
+    }
+    let b: [u8] = digits
+    let value: f64 = 0.0
+    for i in 0..b.len() {
+        let c = b[i]
+        let digit: i64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_i64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 97u8).to_i64() + 10
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 65u8).to_i64() + 10
+        } else {
+            -1
+        }
+        if digit < 0 || digit.to_f64() >= radix {
+            return std.f64.NAN
+        }
+        value = value * radix + digit.to_f64()
+    }
+    value
+}
+
+// parse_radix_u64 is Go strconv.ParseUint(digits, radix, 64): no sign prefix,
+// no separators, and overflow returns None.
+pub fn parse_radix_u64(digits: str, radix: u64) -> Option<u64> {
+    if digits == "" {
+        return .None
+    }
+    let b: [u8] = digits
+    let acc: u64 = 0u64
+    for i in 0..b.len() {
+        let c = b[i]
+        let digit: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 122u8 {
+            (c - 97u8).to_u64() + 10u64
+        } else if c >= 65u8 && c <= 90u8 {
+            (c - 65u8).to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if digit >= radix {
+            return .None
+        }
+        if acc > (std.u64.MAX - digit) / radix {
+            return .None
+        }
+        acc = acc * radix + digit
+    }
+    .Some(acc)
+}
+
+priv fn literal_is_negative(s: str) -> bool {
+    s.len() > 0 && s.byte(0) == 45u8
+}
+
+priv fn literal_exponent_negative(s: str) -> bool {
+    let b: [u8] = s
+    let epos = std.bytes.find_byte(b, 0, b.len(), 101u8)
+    let epos2 = std.bytes.find_byte(b, 0, b.len(), 69u8)
+    let at = if epos < b.len() { epos } else { epos2 }
+    at + 1 < b.len() && b[at + 1] == 45u8
+}
+
+// string_to_number implements JS Number(string) with float radix accumulation
+// (Go read's jsStringToNumber).
+pub fn string_to_number(value: str) -> f64 {
+    string_to_number_with(value, false)
+}
+
+// string_to_number_u64 implements the Go helpers that parse radix literals with
+// strconv.ParseUint(..., 64) (grep/find/ls/bash/bashstatus/webfetch/websearch).
+pub fn string_to_number_u64(value: str) -> f64 {
+    string_to_number_with(value, true)
+}
+
+pub fn number_from_string(value: str) -> f64 {
+    string_to_number(value)
+}
+
+pub fn number_from_string_u64(value: str) -> f64 {
+    string_to_number_u64(value)
+}
+
+pub fn string_to_number_with(value: str, radix_u64: bool) -> f64 {
+    let s = cave.jsre.trim(value)
+    if s.is_empty() {
+        return 0.0
+    }
+    if s == "Infinity" || s == "+Infinity" {
+        return std.f64.INFINITY
+    }
+    if s == "-Infinity" {
+        return std.f64.NEG_INFINITY
+    }
+    if radix_u64 {
+        if s.starts_with("0x") || s.starts_with("0X") {
+            return match parse_radix_u64(s[2..], 16u64) {
+                .Some(n) => n.to_f64(),
+                .None => std.f64.NAN,
+            }
+        }
+        if s.starts_with("0b") || s.starts_with("0B") {
+            return match parse_radix_u64(s[2..], 2u64) {
+                .Some(n) => n.to_f64(),
+                .None => std.f64.NAN,
+            }
+        }
+        if s.starts_with("0o") || s.starts_with("0O") {
+            return match parse_radix_u64(s[2..], 8u64) {
+                .Some(n) => n.to_f64(),
+                .None => std.f64.NAN,
+            }
+        }
+    } else if s.len() > 2u64 && s.byte(0) == 48u8 {
+        let c = s.byte(1)
+        if c == 120u8 || c == 88u8 {
+            return parse_radix_float(s[2..], 16.0)
+        }
+        if c == 98u8 || c == 66u8 {
+            return parse_radix_float(s[2..], 2.0)
+        }
+        if c == 111u8 || c == 79u8 {
+            return parse_radix_float(s[2..], 8.0)
+        }
+    }
+    if !is_decimal_literal(s) {
+        return std.f64.NAN
+    }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(number) => number,
+        .None => {
+            // Preserve Go strconv.ParseFloat's overflow/underflow values.
+            if literal_is_negative(s) {
+                if literal_exponent_negative(s) {
+                    -0.0
+                } else {
+                    std.f64.NEG_INFINITY
+                }
+            } else if literal_exponent_negative(s) {
+                0.0
+            } else {
+                std.f64.INFINITY
+            }
+        },
+    }
+}
+
+// json_number_f64 converts a JSON number token's exact text to the float64
+// decoded JSON produces (Go strconv.ParseFloat accepting ErrRange).
+pub fn json_number_f64(number: std.json.Number) -> f64 {
+    parse_json_number(number.text) ?? std.f64.NAN
+}
+
+priv fn parse_json_number(text: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn number_text_to_f64(text: str) -> f64 {
+    parse_json_number(text) ?? std.f64.NAN
+}
+
+pub fn number_text_to_string(text: str) -> str {
+    match parse_json_number(text) {
+        .Some(number) => js_number_to_string(number),
+        .None => text.clone(),
+    }
+}
+
+// js_number implements ECMAScript Number(value): null becomes 0 and strings
+// use the float radix parser.
+pub fn js_number(value: view std.json.Value) -> f64 {
+    js_number_with(value, false, false)
+}
+
+// js_number_u64 is Number(value) for Go helpers using ParseUint(64) for radix
+// literals (grep/find/ls/bash/bashstatus/web). Only string/array coercion uses
+// the ParseUint radix parser; every other value is the canonical JS Number.
+pub fn js_number_u64(value: view std.json.Value) -> f64 {
+    match value {
+        .Str { value: text } => string_to_number_u64(text),
+        .List { items } => if items.len() == 0u64 {
+            0.0
+        } else {
+            string_to_number_u64(js_string(value))
+        },
+        _ => js_number(value),
+    }
+}
+
+// js_number_undefined is Number(value) where nil is undefined (NaN), as the Go
+// read helper uses.
+pub fn js_number_undefined(value: view std.json.Value) -> f64 {
+    js_number_with(value, true, false)
+}
+
+priv fn js_number_with(value: view std.json.Value, null_is_nan: bool, radix_u64: bool) -> f64 {
+    match value {
+        .Null => if null_is_nan { std.f64.NAN } else { 0.0 },
+        .Bool { value: b } => if b { 1.0 } else { 0.0 },
+        .Number { value: number } => parse_json_number(number.text) ?? std.f64.NAN,
+        .Str { value: text } => string_to_number_with(text, radix_u64),
+        .List { items } => {
+            if items.len() == 0u64 {
+                0.0
+            } else {
+                string_to_number_with(js_string(value), radix_u64)
+            }
+        },
+        .Object { .. } => std.f64.NAN,
+    }
+}
+
+pub fn js_string(value: view std.json.Value) -> str {
+    js_string_with(value, "null")
+}
+
+pub fn js_string_undefined(value: view std.json.Value) -> str {
+    js_string_with(value, "undefined")
+}
+
+pub fn js_string_with(value: view std.json.Value, null_text: str) -> str {
+    match value {
+        .Null => null_text.clone(),
+        .Str { value: text } => text.clone(),
+        .Bool { value: b } => if b { "true" } else { "false" },
+        .Number { value: number } => number_text_to_string(number.text),
+        .List { items } => {
+            let out = std.bytes.Bytes.with_capacity(items.len() * 4u64)
+            for i in 0..items.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                match items[i] {
+                    .Null => (),
+                    item => out.push_str(js_string_with(item, "null")),
+                }
+            }
+            out.to_str() ?? ""
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+pub fn js_truthy(value: view std.json.Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool { value: b } => b,
+        .Str { value: text } => !text.is_empty(),
+        .Number { value: number } => match parse_json_number(number.text) {
+            .Some(x) => x != 0.0 && !std.f64.is_nan(x),
+            .None => true,
+        },
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+pub fn js_is_falsy(value: view std.json.Value) -> bool {
+    !js_truthy(value)
+}
+
+pub fn js_number_truthy(value: f64) -> bool {
+    value != 0.0 && !std.f64.is_nan(value)
+}
+
+// js_number_to_string implements ECMAScript Number::toString(10) (radix 10).
+pub fn js_number_to_string(value: f64) -> str {
+    if std.f64.is_nan(value) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(value) {
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }
+    }
+    if value == 0.0 {
+        return "0"
+    }
+    let enc = std.json.encode(value)
+    let sb: [u8] = enc
+    let n = sb.len()
+    let epos = std.bytes.find_byte(sb, 0, n, 101u8)
+    let neg = sb[0] == 45u8
+    let mstart: u64 = if neg { 1 } else { 0 }
+    let mend = epos
+    let exp: i64 = if epos < n {
+        let estart: u64 = if sb[epos + 1] == 43u8 || sb[epos + 1] == 45u8 { epos + 2 } else { epos + 1 }
+        let esign: i64 = if sb[epos + 1] == 45u8 { -1i64 } else { 1i64 }
+        let acc: i64 = 0
+        for j in estart..n {
+            acc = acc * 10 + (sb[j] - 48u8).to_i64()
+        }
+        acc * esign
+    } else {
+        0
+    }
+    let digits = std.bytes.Bytes.with_capacity(mend - mstart + 1)
+    let digits_before: i64 = 0
+    let seen_dot = false
+    for j in mstart..mend {
+        if sb[j] == 46u8 {
+            seen_dot = true
+        } else {
+            digits.push_byte(sb[j])
+            if !seen_dot {
+                digits_before += 1
+            }
+        }
+    }
+    let dv: [u8] = digits.view_of()
+    let dn = dv.len()
+    let point = digits_before + exp
+    let dstart: u64 = 0
+    while dstart + 1 < dn && dv[dstart] == 48u8 {
+        dstart += 1
+        point -= 1
+    }
+    let dend = dn
+    while dend > dstart && dv[dend - 1] == 48u8 {
+        dend -= 1
+    }
+    let sci_exp = point - 1
+    let out = std.bytes.Bytes.with_capacity(dn + 32)
+    if neg {
+        out.push_byte(45u8)
+    }
+    if sci_exp >= -6 && sci_exp < 21 {
+        if point <= 0 {
+            out.push_str("0.")
+            let zeros = -point
+            let z: u64 = 0
+            while z < zeros.to_u64() {
+                out.push_byte(48u8)
+                z += 1
+            }
+            out.push_bytes(dv[dstart..dend])
+        } else if point >= (dend - dstart).to_i64() {
+            out.push_bytes(dv[dstart..dend])
+            let zeros = (point - (dend - dstart).to_i64()).to_u64()
+            let z: u64 = 0
+            while z < zeros {
+                out.push_byte(48u8)
+                z += 1
+            }
+        } else {
+            let p_u = point.to_u64()
+            out.push_bytes(dv[dstart..dstart + p_u])
+            out.push_byte(46u8)
+            out.push_bytes(dv[dstart + p_u..dend])
+        }
+    } else {
+        out.push_byte(dv[dstart])
+        if dend - dstart > 1 {
+            out.push_byte(46u8)
+            out.push_bytes(dv[dstart + 1..dend])
+        }
+        out.push_byte(101u8)
+        if sci_exp >= 0 {
+            out.push_byte(43u8)
+            out.push_i64(sci_exp)
+        } else {
+            out.push_byte(45u8)
+            out.push_i64(-sci_exp)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn js_number_string(value: f64) -> str {
+    js_number_to_string(value)
+}
+
+// js_number_to_string_json matches go/internal/compression/structured.go:
+// non-finite numbers render as the JSON literal "null".
+pub fn js_number_to_string_json(value: f64) -> str {
+    if std.f64.is_nan(value) || std.f64.is_infinite(value) {
+        return "null"
+    }
+    js_number_to_string(value)
+}

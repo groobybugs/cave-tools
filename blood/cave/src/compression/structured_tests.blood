@@ -178,17 +178,17 @@ test "structured json model key order numbers and escapes" {
     }
     let out = marshal_json_indent(v)
     assert out == "{\n  \"b\": 2,\n  \"a\": [\n    1e+21,\n    1e-7,\n    0,\n    0.000001,\n    1.5e+300,\n    null\n  ],\n  \"c\": \"a\\n\u{e9}\u{1f600}\u{fffd}x\"\n}"
-    assert js_number_string(1.0) == "1"
-    assert js_number_string(12.7) == "12.7"
-    assert js_number_string(1e20) == "100000000000000000000"
-    assert js_number_string(1e21) == "1e+21"
-    assert js_number_string(1e-6) == "0.000001"
-    assert js_number_string(1e-7) == "1e-7"
-    assert js_number_string(-0.0) == "0"
-    assert js_number_string(0.0) == "0"
-    assert js_number_string(std.f64.INFINITY) == "null"
-    assert js_number_string(std.f64.NAN) == "null"
-    assert js_number_string(1e21) == "1e+21"
+    assert cave.jsval.js_number_to_string_json(1.0) == "1"
+    assert cave.jsval.js_number_to_string_json(12.7) == "12.7"
+    assert cave.jsval.js_number_to_string_json(1e20) == "100000000000000000000"
+    assert cave.jsval.js_number_to_string_json(1e21) == "1e+21"
+    assert cave.jsval.js_number_to_string_json(1e-6) == "0.000001"
+    assert cave.jsval.js_number_to_string_json(1e-7) == "1e-7"
+    assert cave.jsval.js_number_to_string_json(-0.0) == "0"
+    assert cave.jsval.js_number_to_string_json(0.0) == "0"
+    assert cave.jsval.js_number_to_string_json(std.f64.INFINITY) == "null"
+    assert cave.jsval.js_number_to_string_json(std.f64.NAN) == "null"
+    assert cave.jsval.js_number_to_string_json(1e21) == "1e+21"
 
     assert utf16_length("abc") == 3u64
     assert utf16_length("\u{1f600}") == 2u64
