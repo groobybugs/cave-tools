@@ -214,7 +214,7 @@ priv fn stp_summary_in(v: view std.json.Value) -> Summary {
     }
 }
 
-priv fn stp_apply_env(args: view std.json.Value, outer_home: str, outer_claude: str, outer_data: str) needs { std.sys.Env.TestControl } {
+priv fn stp_apply_env(args: view std.json.Value, outer_home: str, outer_claude: str, outer_data: str, outer_path: str) needs { std.sys.Env.TestControl } {
     let home = stp_a_str(args, "home", outer_home)
     let claude = stp_a_str(args, "claudeDir", outer_claude)
     let data = stp_a_str(args, "dataDir", outer_data)
@@ -222,6 +222,8 @@ priv fn stp_apply_env(args: view std.json.Value, outer_home: str, outer_claude: 
     std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
     std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
     std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+    // The rtk lookup reads PATH, which the test environment starts without.
+    std.sys.Env.Test.set("PATH", outer_path)
     match args.get_view("ascii") {
         .Some(v) => {
             if v.as_bool() ?? false {
@@ -455,14 +457,15 @@ priv fn stp_handle_request(line: str) -> str needs {
     let outer_home = std.sys.Env.var("HOME") ?? ""
     let outer_claude = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
     let outer_data = std.sys.Env.var("CAVE_TOOLS_DATA_DIR") ?? ""
+    let outer_path = std.sys.Env.var("PATH") ?? ""
     provide { std.sys.Env.Test } {
         let raw = match req.get_view("args") {
             .Some(args) => {
-                stp_apply_env(args, outer_home, outer_claude, outer_data)
+                stp_apply_env(args, outer_home, outer_claude, outer_data, outer_path)
                 stp_dispatch(fn_name, args)
             },
             .None => {
-                stp_apply_env(empty_obj, outer_home, outer_claude, outer_data)
+                stp_apply_env(empty_obj, outer_home, outer_claude, outer_data, outer_path)
                 stp_dispatch(fn_name, empty_obj)
             },
         }
