@@ -1,0 +1,39 @@
+namespace cave.cli
+
+// Port of go/internal/cli/status_summary.go: wrappers over the statusline
+// module (cave.statusline).
+
+// build_status_summary aggregates lifetime + visible-session stats.
+pub fn build_status_summary() -> cave.statusline.Summary needs { cave.compression.StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+    cave.statusline.build()
+}
+
+// format_statusline_suffix renders the compact statusline badge.
+pub fn format_statusline_suffix(summary: cave.statusline.Summary) -> str needs { std.sys.Env } {
+    cave.statusline.format(summary)
+}
+
+// build_statusline_suffix aggregates only what the badge needs (no rtk probe).
+pub fn build_statusline_suffix() -> str needs { cave.compression.StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+    cave.statusline.build_suffix()
+}
+
+// write_statusline_suffix writes the badge file atomically.
+pub fn write_statusline_suffix(suffix: str) needs { std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
+    cave.statusline.write(suffix)
+}
+
+// budget_entries flattens the budget table into render order.
+pub fn budget_entries(budgets: Map<str, cave.storage.BudgetConfig>) -> Vec<cave.statusline.BudgetEntry> {
+    cave.statusline.budget_entries(budgets)
+}
+
+// js_to_fixed mirrors Number.prototype.toFixed.
+pub fn js_to_fixed(x: f64, digits: i64) -> str {
+    cave.statusline.js_to_fixed(x, digits)
+}
+
+// js_math_round mirrors Math.round.
+pub fn js_math_round(value: f64) -> i64 {
+    cave.statusline.js_math_round(value)
+}
