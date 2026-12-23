@@ -5,6 +5,7 @@ package dispatchparity
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -235,11 +236,16 @@ func TestWebToolsLocalHTTPWireAndBudgetParity(t *testing.T) {
 		if strings.Contains(wireFirstText(bw), "result line 070 short") {
 			t.Fatalf("%s: output over the budget was not cut", oc.label)
 		}
+		// The archive lives in each side's own data directory.
+		gw = archiveRootRE.ReplaceAllString(gw, "at <DATA>/archives/")
+		bw = archiveRootRE.ReplaceAllString(bw, "at <DATA>/archives/")
 		if gw != bw {
 			t.Fatalf("%s differs:\ngo   =%s\nblood=%s", oc.label, gw, bw)
 		}
 	}
 }
+
+var archiveRootRE = regexp.MustCompile(`at /[^ ]*/data/archives/`)
 
 func wireFirstText(wire string) string {
 	var wr struct {
