@@ -213,11 +213,15 @@ pub fn run_init_in(dir: str) -> i64 needs { std.sys.Stdio, std.sys.Fs } {
 }
 
 // write_if_missing ports writeIfMissing's exists/created result.
+// The file is created like os.WriteFile with perm 0666: the umask decides the
+// final mode (0664 under the usual 002), and an existing file is left untouched.
 pub fn write_if_missing(file: str, content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(file)? {
         return "exists"
     }
-    std.sys.Fs.write(file, std.bytes.of_str(content))?
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), std.sys.OpenHow.Truncate, 0o666u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
     "created"
 }
 
