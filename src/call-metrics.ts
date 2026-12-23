@@ -19,7 +19,7 @@ import { join } from "path";
 // allowlisted fields are ever written: no arguments, identifiers, paths or
 // content. Recording is best-effort and must never affect a tool response.
 
-export const FALLBACK_METRIC_VERSION = "0.7.0";
+export const FALLBACK_METRIC_VERSION = "0.8.0";
 
 export type MetricsHost = "codex" | "opencode" | "cursor" | "claude" | "unknown";
 export type MetricsRuntime = "ts" | "go" | "blood" | "hook";

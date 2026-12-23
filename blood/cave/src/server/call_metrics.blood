@@ -4,7 +4,7 @@ namespace cave.server
 // Pure sanitization, host detection, metric record/JSON line and schema validation live here;
 // rooted daily file append, pruning and racing record writers live in call_metrics_fs.blood.
 
-pub const FALLBACK_CALL_METRIC_VERSION: str = "0.7.0"
+pub const FALLBACK_CALL_METRIC_VERSION: str = "0.8.0"
 
 pub const CALL_METRIC_RUNTIME_TS: str = "ts"
 pub const CALL_METRIC_RUNTIME_GO: str = "go"

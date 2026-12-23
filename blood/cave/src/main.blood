@@ -1,6 +1,6 @@
 namespace cave
 
-pub const VERSION: str = "0.7.0"
+pub const VERSION: str = "0.8.0"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.os.Libc, std.sys.Poll } {
     provide { cave.runtime.Posix, std.tasks.PoolTasks, std.sys.Signals.Live } {

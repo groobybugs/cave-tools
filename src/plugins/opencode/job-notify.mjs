@@ -107,7 +107,7 @@ const METRICS_KEYS = new Set([
   "lagMs",
 ]);
 const METRICS_RUNTIME = "hook";
-const METRICS_FALLBACK_VERSION = "0.7.0";
+const METRICS_FALLBACK_VERSION = "0.8.0";
 const METRICS_PACKAGE_NAME = "@groobybugs/cave-tools";
 const METRICS_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const METRICS_FILE_PATTERN = /^\d{4}-\d{2}-\d{2}\.jsonl$/;

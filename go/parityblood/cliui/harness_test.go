@@ -189,7 +189,7 @@ func runTestMain(m *testing.M) int {
 		if err != nil {
 			goTool = filepath.Join(os.Getenv("GOROOT"), "bin", "go")
 		}
-		cmd := exec.Command(goTool, "build", "-ldflags", "-X main.version=0.7.0", "-o", goCLIBin, "./cmd/cave-tools-go")
+		cmd := exec.Command(goTool, "build", "-ldflags", "-X main.version=0.8.0", "-o", goCLIBin, "./cmd/cave-tools-go")
 		cmd.Dir = filepath.Join(repoRoot, "go")
 		cmd.Env = cleanBuildEnv()
 		out, err := runCmdTimeout(cmd, 8*time.Minute)
