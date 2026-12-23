@@ -1,0 +1,300 @@
+namespace cave.storage
+
+priv fn stest_budget_cfg() -> BudgetConfig {
+    BudgetConfig { max_lines: 1e-6, head_lines: -0.0, tail_lines: 1e20, max_chars: .None }
+}
+
+test "js trim data dir paths and float json helpers" {
+    let s_bom = "\u{feff}\u{00a0}/var/tmp/cave-data\u{00a0}\u{feff}"
+    assert js_trim(s_bom) == "/var/tmp/cave-data"
+    assert js_trim("\u{85}/var/tmp/keep-nel") == "\u{85}/var/tmp/keep-nel"
+    assert js_trim("   ") == ""
+    assert cave_tools_data_dir_of("  /x  ", "/h") == "/x"
+    assert cave_tools_data_dir_of(" \u{feff} ", "/h") == filepath_join(filepath_join("/h", ".cache"), "cave-tools")
+    assert filepath_join("/a", "/b") == "/a/b"
+    assert filepath_join("a//b", "c/../d") == "a/b/d"
+    assert filepath_join("", "") == ""
+    assert filepath_join("", ".cache/cave-tools") == ".cache/cave-tools"
+
+    assert go_json_float(0.0) == "0"
+    assert go_json_float(-0.0) == "-0"
+    assert go_json_float(1e-6) == "0.000001"
+    assert go_json_float(1e-7) == "1e-7"
+    assert go_json_float(1e20) == "100000000000000000000"
+    assert go_json_float(1e21) == "1e+21"
+    assert go_json_float(12.7) == "12.7"
+    assert go_json_float(std.f64.INFINITY) == "null"
+    assert go_f64_to_i64(1e20) == -9223372036854775808
+    assert go_f64_to_i64(-1e20) == -9223372036854775808
+    assert go_f64_to_i64(12.9) == 12
+    assert go_f64_to_i64(-1.9) == -1
+
+    let c1 = budget_config_json(BudgetConfig { max_lines: 12.7, head_lines: 2.5, tail_lines: 1.25, max_chars: .Some(-5.5) })
+    assert c1 == r#"{"maxLines":12.7,"headLines":2.5,"tailLines":1.25,"maxChars":-5.5}"#
+    let c2 = budget_config_json(BudgetConfig { max_lines: std.f64.INFINITY, head_lines: std.f64.NAN, tail_lines: -std.f64.INFINITY, max_chars: .None })
+    assert c2 == r#"{"maxLines":null,"headLines":null,"tailLines":null}"#
+}
+
+test "budget json nonfinite maxChars and map escaping" {
+    let cfgInfMC = BudgetConfig { max_lines: 10.0, head_lines: 5.0, tail_lines: 5.0, max_chars: .Some(std.f64.INFINITY) }
+    assert budget_config_json(cfgInfMC) == r#"{"maxLines":10,"headLines":5,"tailLines":5,"maxChars":null}"#
+    assert cfgInfMC.marshal_json() == budget_config_json(cfgInfMC)
+    let m = Map.new<str, BudgetConfig>()
+    m.insert("<&>", stest_budget_cfg())
+    m.insert("a", BudgetConfig { max_lines: 1.0, head_lines: 2.0, tail_lines: 3.0, max_chars: .None })
+    let mj = marshal_budgets(m)
+    let expected = r#"{"\u003c\u0026\u003e":{"maxLines":0.000001,"headLines":-0,"tailLines":100000000000000000000},"a":{"maxLines":1,"headLines":2,"tailLines":3}}"#
+    assert mj == expected
+    let qbuf = std.bytes.Bytes.new()
+    json_quote_into(mut qbuf, "a\u{0008}\u{000c}\u{0001}<>&\u{2028}")
+    assert std.text.from_utf8_lossy(qbuf.view_of()) == r#""a\b\f\u0001\u003c\u003e\u0026\u2028""#
+
+    // parse_budgets Go unmarshal semantics: null value -> zero config, escaped key, bad occurrence rejects whole map.
+    let p1 = parse_budgets(r#"{"\u0041":null,"b":{"maxLines":12.5,"maxLines":null}}"#)
+    assert p1.len() == 2u64
+    let .Some(a_cfg) = p1.lookup("A") else { fail bsqlite.Error.Mismatch }
+    assert a_cfg.max_lines == 0.0 && a_cfg.max_chars is .None
+    let .Some(b_cfg) = p1.lookup("b") else { fail bsqlite.Error.Mismatch }
+    assert b_cfg.max_lines == 12.5
+    assert parse_budgets(r#"{"a":{"maxLines":"bad"},"b":{"maxLines":3}}"#).len() == 0u64
+    assert parse_budgets("null").len() == 0u64
+}
+
+test "public db-less session lifetime and pragmas in isolated env" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-storage-env")?
+        defer tmp.close_quiet()
+        let home = filepath_join(tmp.path(), "home")
+        let data = filepath_join(tmp.path(), "data")
+        let claude = filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+
+            assert db_path() == filepath_join(data, "cave-tools.db")
+            assert sessions_dir() == filepath_join(data, "sessions")
+            assert lifetime_file() == filepath_join(data, "lifetime.json")
+            assert archive_dir() == filepath_join(data, "archives")
+            assert jobs_dir() == filepath_join(data, "jobs")
+            assert read_registry_file() == filepath_join(claude, "cave-tools/read-registry.txt")
+
+            let db = open_db()?
+            defer bsqlite.Database.close(move db)
+            assert pragma_text(mut db, "PRAGMA journal_mode")? == "wal"
+            assert pragma_i64(mut db, "PRAGMA synchronous")? == 1
+            assert pragma_i64(mut db, "PRAGMA busy_timeout")? == 5000
+            assert pragma_i64(mut db, "PRAGMA user_version")? == 0
+
+            let by_tool = Map.new<str, ToolSavings>()
+            by_tool.insert("read", ToolSavings { calls: 5, saved_chars: 300 })
+            let budgets = Map.new<str, BudgetConfig>()
+            budgets.insert("read", BudgetConfig { max_lines: 2000.0, head_lines: 800.0, tail_lines: 800.0, max_chars: .Some(4000.0) })
+            upsert_session_stats(PersistedStats {
+                pid: 7,
+                session_start: 1000,
+                updated_at: 2000,
+                cache: CacheStats { hits: 3, misses: 1, files_tracked: 2 },
+                savings: SavingsStats { total_calls: 10, saved_chars: 10, by_tool: by_tool },
+                budgets: budgets,
+            })?
+            upsert_session_stats(PersistedStats { pid: 8, updated_at: 1500, savings: SavingsStats { total_calls: 4, saved_chars: -10 } })?
+
+            assert list_session_stats(false)?.len() == 2u64
+            assert mark_session_ended(7, .Some(123456))?
+            assert !(mark_session_ended(7, .Some(999999)))?
+            assert !(mark_session_ended(99999999, .Some(1)))?
+            assert mark_session_ended(8, .None)?
+
+            // Re-upsert preserves ended_at via COALESCE.
+            upsert_session_stats(PersistedStats { pid: 7, updated_at: 5000 })?
+            assert list_session_stats(false)?.len() == 0u64
+            let all = list_session_stats(true)?
+            assert all.len() == 2u64
+            let lt = get_lifetime_stats()?
+            assert lt.banked_sessions == 2
+            assert lt.updated_at == 5000
+            // Estimated tokens: saved_chars 10 -> round(2.5)=3 on pid 7 (before overwrite check not needed, just type sum).
+            let _ = lt.calls
+
+            register_read_path("/tmp/a.ts", .None)
+            register_read_path("/tmp/a.ts", .Some("abc123"))
+            register_read_path("/tmp/a.ts", .None)
+            register_read_path("/tmp/a.ts", .Some(""))
+            register_read_path("/tmp/a.ts", .None)
+            let rdb = open_db()?
+            defer bsqlite.Database.close(move rdb)
+            let rrs = rdb.query_params("SELECT hash FROM read_registry WHERE path = '/tmp/a.ts'", [])?
+            assert rrs.len() == 1u64
+            assert row_opt_str(rrs, 0u64, 0u64)? is .Some("")
+        }
+    }
+}
+
+test "archives jobs three-state updates and filters" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-storage-jobs")?
+        defer tmp.close_quiet()
+        let home = filepath_join(tmp.path(), "home")
+        let data = filepath_join(tmp.path(), "data")
+        let claude = filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+
+            assert archive_stats()?.count == 0
+            record_archive(ArchiveEntry { id: "a1", command: "one", size_chars: 100, created_at: 1000, content_path: "/1.txt" })?
+            record_archive(ArchiveEntry { id: "a2", command: "two", size_chars: 250, created_at: 2000, content_path: "/2.txt" })?
+            record_archive(ArchiveEntry { id: "a1", command: "replaced", size_chars: 200, created_at: 3000, content_path: "/1.txt" })?
+            let archs = list_archives()?
+            assert archs.len() == 2u64 && archs[0].id == "a1" && archs[0].size_chars == 200
+            let atot = archive_stats()?
+            assert atot.count == 2 && atot.total_chars == 450
+            delete_archive("a1")?
+            assert archive_stats()?.count == 1
+
+            insert_job(JobRecord { job_id: "j1", pid: 11, session_id: "s1", command: "c1", workdir: .Some("/w"), started_at: 1000, state: JobRunning, log_path: "" })?
+            insert_job(JobRecord { job_id: "j2", pid: 12, session_id: "", command: "", workdir: .Some(""), started_at: 2000, ended_at: .Some(2500), exit_code: .Some(0), signal: .Some("SIGTERM"), state: JobExited, log_path: "/j2.log" })?
+            assert get_job("missing")? is .None
+            let .Some(gj1) = get_job("j1")? else { fail bsqlite.Error.Mismatch }
+            assert gj1.workdir is .Some("/w") && gj1.ended_at is .None
+            assert list_jobs(.None)?.len() == 2u64
+            assert list_jobs(.Some("s1"))?.len() == 1u64
+            assert list_jobs(.Some(""))?.len() == 1u64
+            assert list_running_jobs()?.len() == 1u64
+
+            // Duplicate job id fails.
+            let dup = try { insert_job(JobRecord { job_id: "j1", session_id: "x", command: "", started_at: 1, state: JobRunning, log_path: "" })?; true }
+            assert dup.is_err()
+
+            update_job_state("j1", JobUpdate { state: JobKilled, ended_at: some_i64(3000), signal: some_str("SIGKILL") })?
+            let .Some(u1) = get_job("j1")? else { fail bsqlite.Error.Mismatch }
+            assert u1.state == "killed" && u1.ended_at is .Some(3000) && u1.signal is .Some("SIGKILL")
+            assert u1.exit_code is .None
+
+            // State-only update keeps fields; explicit NULL clears chosen field.
+            update_job_state("j2", JobUpdate { state: JobLost })?
+            let .Some(u2) = get_job("j2")? else { fail bsqlite.Error.Mismatch }
+            assert u2.state == "lost" && u2.ended_at is .Some(2500) && u2.exit_code is .Some(0)
+            update_job_state("j2", JobUpdate { state: JobExited, exit_code: null_i64() })?
+            let .Some(u3) = get_job("j2")? else { fail bsqlite.Error.Mismatch }
+            assert u3.exit_code is .None && u3.signal is .Some("SIGTERM")
+
+            // started_at < cutoff and state != 'running'.
+            assert list_jobs_ended_before(1000)?.len() == 0u64
+            assert list_jobs_ended_before(1001)?.len() == 1u64
+            assert list_jobs_ended_before(10000)?.len() == 2u64
+
+            delete_job("j1")?
+            delete_job("j1")?
+            assert get_job("j1")? is .None
+        }
+    }
+}
+
+test "legacy migration normalize JS trim and marker idempotency" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-storage-mig")?
+        defer tmp.close_quiet()
+        let home = filepath_join(tmp.path(), "home")
+        let data = filepath_join(tmp.path(), "data")
+        let claude = filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+
+            std.sys.Fs.make_dir_all(sessions_dir())?
+            std.sys.Fs.make_dir_all(filepath_join(archive_dir(), "ab"))?
+            std.sys.Fs.make_dir_all(filepath_join(claude, "cave-tools"))?
+            std.sys.Fs.write(lifetime_file(), std.bytes.of_str(r#"{"bankedSessions":2,"calls":10,"savedChars":60}"#))?
+            std.sys.Fs.write(filepath_join(sessions_dir(), "a.json"), std.bytes.of_str(r#"{"pid":99,"sessionStart":1,"savings":{"totalCalls":3}}"#))?
+            std.sys.Fs.write(filepath_join(sessions_dir(), "bad.json"), std.bytes.of_str(r#"{"pid":"99"}"#))?
+            std.sys.Fs.write(filepath_join(sessions_dir(), "broken.json"), std.bytes.of_str("{"))?
+            std.sys.Fs.write(read_registry_file(), std.bytes.of_str("  /tmp/one.ts  \n\u{feff}/tmp/bom.ts\n/tmp/nel.ts\u{85}\n\n"))?
+            std.sys.Fs.write(filepath_join(filepath_join(archive_dir(), "ab"), "m.meta.json"), std.bytes.of_str(r#"{"id":"m1","command":"ls","sizeChars":7,"createdAt":55}"#))?
+            std.sys.Fs.write(filepath_join(filepath_join(archive_dir(), "ab"), "bad.meta.json"), std.bytes.of_str(r#"{"id":"f","sizeChars":1.0}"#))?
+
+            let rows = list_session_stats(true)?
+            assert rows.len() == 1u64 && rows[0].stats.pid == 99
+            assert rows[0].stats.savings.total_calls == 3
+            assert get_lifetime_stats()?.banked_sessions == 2
+            assert archive_stats()?.count == 1
+            assert list_archives()?[0].id == "m1"
+
+            let rdb = open_db()?
+            defer bsqlite.Database.close(move rdb)
+            let rrs = rdb.query_params("SELECT path FROM read_registry ORDER BY path", [])?
+            assert rrs.len() == 3u64
+
+            // Reopen after adding another legacy file -> marker prevents second import.
+            std.sys.Fs.write(filepath_join(sessions_dir(), "later.json"), std.bytes.of_str(r#"{"pid":12345}"#))?
+            assert list_session_stats(true)?.len() == 1u64
+        }
+    }
+}
+
+test "sessions path ENOTDIR fails open like Go" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-storage-enotdir")?
+        defer tmp.close_quiet()
+        let home = filepath_join(tmp.path(), "home")
+        let data = filepath_join(tmp.path(), "data")
+        let claude = filepath_join(tmp.path(), "claude")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.write(filepath_join(data, "sessions"), std.bytes.of_str("x"))?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            let r = try { let _ = list_session_stats(true)?; true }
+            assert r.is_err()
+        }
+    }
+}
+
+test "list_session_stats groups child maps without cross-pid leakage" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-storage-grp")?
+        defer tmp.close_quiet()
+        let db = open_db_at(filepath_join(tmp.path(), "t.db"))?
+        defer bsqlite.Database.close(move db)
+        let _ = db.transaction(|mut tx: bsqlite.Database| -> bool {
+            for i in 0i64..200i64 {
+                let bt = Map.new<str, ToolSavings>()
+                for k in 0i64..5i64 {
+                    let name = "tool-${k}-pid-${i}"
+                    bt.insert(name, ToolSavings { calls: i * 10 + k })
+                }
+                upsert_session_with_db(mut tx, PersistedStats {
+                    pid: i + 1,
+                    updated_at: 1000i64 - i,
+                    savings: SavingsStats { by_tool: bt },
+                }, .None)?
+            }
+            true
+        })?
+        let rows = list_session_stats_with_db(mut db, true)?
+        assert rows.len() == 200u64
+        for i in 0i64..200i64 {
+            let r = rows[i.to_u64()]
+            assert r.stats.pid == i + 1
+            assert r.stats.savings.by_tool.len() == 5u64
+            let .Some(t) = r.stats.savings.by_tool.lookup("tool-3-pid-${i}") else { fail bsqlite.Error.Mismatch }
+            assert t.calls == i * 10 + 3
+        }
+    }
+}

@@ -1,0 +1,7 @@
+namespace storage_probe
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
+        cave.storage.probe_main()
+    }
+}
