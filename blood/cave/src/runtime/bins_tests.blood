@@ -29,7 +29,7 @@ test "bins platform, exe_name, archive spec table and sha256" {
 }
 
 test "bins bin_dir, cached path, which_on_path, is_executable on disk" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.Posix } {
         let dir = std.r#test.TempDir.with_prefix("rt-bins")?
         defer std.r#test.TempDir.close(move dir)?
         let home = dir.path()

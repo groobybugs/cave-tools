@@ -167,6 +167,39 @@ func TestBuildParity(t *testing.T) {
 	}
 }
 
+func TestWriteSymlinkedConfigDirParity(t *testing.T) {
+	pe := newProbeEnv(t)
+	rootA := t.TempDir()
+	rootB := t.TempDir()
+	targetA := filepath.Join(rootA, "target")
+	targetB := filepath.Join(rootB, "target")
+	linkA := filepath.Join(rootA, "claude")
+	linkB := filepath.Join(rootB, "claude")
+	for _, dir := range []string{targetA, targetB} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(targetA, linkA); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if err := os.Symlink(targetB, linkB); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	runProbe(t, pe.env, []map[string]any{replyRequest("write", map[string]any{"suffix": "badge", "claudeDir": linkA, "home": pe.home})})
+	t.Setenv("CLAUDE_CONFIG_DIR", linkB)
+	statusline.Write("badge")
+	got := treeSnapshot(t, targetA)
+	want := treeSnapshot(t, targetB)
+	if got != want {
+		t.Fatalf("symlinked config dir tree mismatch:\n blood %s\n    go %s", got, want)
+	}
+	content, err := os.ReadFile(filepath.Join(targetA, ".cave-tools-statusline-suffix"))
+	if err != nil || string(content) != "badge" {
+		t.Fatalf("badge not written through the symlinked config dir: %q, %v", content, err)
+	}
+}
+
 // treeSnapshot is a deterministic dump of a directory tree: relative path,
 // kind, permission bits and content.
 func treeSnapshot(t *testing.T, root string) string {

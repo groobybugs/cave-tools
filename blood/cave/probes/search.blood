@@ -1,6 +1,6 @@
 namespace search_probe
 
-pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock, cave.runtime.Posix } {
     provide {
         std.sys.SystemFs,
         std.sys.FsSys,
@@ -8,6 +8,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.
         std.sys.SystemStdio,
         std.sys.SystemProcess,
         std.sys.Clock.Live,
+        cave.runtime.Posix,
     } {
         return cave.tools.search_probe.search_probe_main()
     }

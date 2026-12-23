@@ -43,6 +43,11 @@ test "js_math_round matches Math.round" {
     assert js_math_round(std.f64.NAN) == 0i64
     assert js_math_round(std.f64.INFINITY) == 0i64
     assert js_math_round(-std.f64.INFINITY) == 0i64
+    // Out of int64 range: Go on amd64 converts to the minimum int64.
+    assert js_math_round(1e20) == -9223372036854775808i64
+    assert js_math_round(-1e20) == -9223372036854775808i64
+    assert js_math_round(9223372036854775808.0) == -9223372036854775808i64
+    assert js_math_round(-9223372036854775808.0) == -9223372036854775808i64
 }
 
 test "format badge" {
@@ -147,7 +152,7 @@ test "suffix_path follows the config dir rules" {
 }
 
 test "write badge atomically with mode 600" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
         let dir = std.r#test.TempDir.with_prefix("statusline-write")?
         defer dir.close_quiet()
         let claude = std.path.join(dir.path(), "claude")
@@ -170,7 +175,7 @@ test "write badge atomically with mode 600" {
 }
 
 test "write refuses symlink target" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
         let dir = std.r#test.TempDir.with_prefix("statusline-symlink")?
         defer dir.close_quiet()
         let victim = std.path.join(dir.path(), "victim")
@@ -197,9 +202,9 @@ test "schedule honours the savings opt-out" {
     }
 }
 
-test "write refuses a symlinked config dir without uid checking" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys } {
-        let dir = std.r#test.TempDir.with_prefix("statusline-dirlink")?
+test "write follows a config dir symlink owned by the user" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("statusline-dirlink-ok")?
         defer dir.close_quiet()
         let target = std.path.join(dir.path(), "target")
         std.sys.Fs.make_dir_all(target)?
@@ -208,15 +213,86 @@ test "write refuses a symlinked config dir without uid checking" {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", link)
             write("badge")
-            // Go checks the target's owner and writes; Blood has no getuid and
-            // refuses. Documented difference.
-            assert std.sys.Fs.list(target)?.len() == 0u64
+            assert std.sys.Fs.read_text(std.path.join(target, SUFFIX_NAME))? == "badge"
+            let entries = std.sys.Fs.list(target)?
+            assert entries.len() == 1u64
+        }
+    }
+}
+
+test "write refuses a config dir symlink owned by another uid" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        if cave.runtime.current_uid() == 0u32 {
+            return
+        }
+        let dir = std.r#test.TempDir.with_prefix("statusline-dirlink-other")?
+        defer dir.close_quiet()
+        let link = std.path.join(dir.path(), "claude")
+        // /tmp is root-owned and world-writable: exactly the case the owner
+        // check exists for.
+        std.sys.Fs.symlink("/tmp", link)?
+        let badge = "/tmp/.cave-tools-statusline-suffix"
+        let before = std.sys.Fs.exists(badge)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", link)
+            write("badge")
+        }
+        let after = std.sys.Fs.exists(badge)?
+        if after && !before {
+            let _ = std.sys.Fs.remove(badge) ?? ()
+        }
+        assert before == after
+    }
+}
+
+test "write survives a dangling config dir symlink" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("statusline-dirlink-dangling")?
+        defer dir.close_quiet()
+        let link = std.path.join(dir.path(), "claude")
+        std.sys.Fs.symlink(std.path.join(dir.path(), "missing"), link)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", link)
+            write("badge")
+            assert std.sys.Fs.exists(std.path.join(dir.path(), "missing"))? == false
+        }
+    }
+}
+
+test "write survives a config dir symlink loop" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("statusline-dirlink-loop")?
+        defer dir.close_quiet()
+        let a = std.path.join(dir.path(), "a")
+        let b = std.path.join(dir.path(), "b")
+        std.sys.Fs.symlink(b, a)?
+        std.sys.Fs.symlink(a, b)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", a)
+            write("badge")
+            assert std.sys.Fs.exists(std.path.join(dir.path(), ".cave-tools-statusline-suffix"))? == false
+        }
+    }
+}
+
+test "write refuses a config dir symlink to a file" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("statusline-dirlink-file")?
+        defer dir.close_quiet()
+        let file = std.path.join(dir.path(), "plain")
+        std.sys.write_text(file, "keep")?
+        let link = std.path.join(dir.path(), "claude")
+        std.sys.Fs.symlink(file, link)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", link)
+            write("badge")
+            assert std.sys.Fs.read_text(file)? == "keep"
         }
     }
 }
 
 test "write is silent when the config dir cannot be made" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix } {
         let dir = std.r#test.TempDir.with_prefix("statusline-badcfg")?
         defer dir.close_quiet()
         let blocker = std.path.join(dir.path(), "claude")
@@ -230,7 +306,7 @@ test "write is silent when the config dir cannot be made" {
 }
 
 test "build and build_suffix aggregate a seeded session" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.compression.StatsState.Live } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.runtime.Posix, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("statusline-build")?
         defer dir.close_quiet()
         let claude = std.path.join(dir.path(), "claude")

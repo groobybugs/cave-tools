@@ -49,7 +49,7 @@ test "ripgrep glob matcher and line windows" {
 }
 
 test "ripgrep read_window_lines, read_line_window and find_with_node on temp tree" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.Posix } {
         let dir = std.r#test.TempDir.with_prefix("rt-rg")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -77,7 +77,7 @@ test "ripgrep read_window_lines, read_line_window and find_with_node on temp tre
 }
 
 test "ripgrep rg_grep and rg_files with mock scripts" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.Posix } {
         let dir = std.r#test.TempDir.with_prefix("rt-rg-mock")?
         defer std.r#test.TempDir.close(move dir)?
         let bin = dir.path()

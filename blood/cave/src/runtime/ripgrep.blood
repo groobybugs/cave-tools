@@ -570,7 +570,7 @@ priv fn rt_spawn_bin_impl(ctx: CallContext, command: str, args: [str], cwd: str)
     }
 }
 
-priv fn rt_rg_files_impl(ctx: CallContext, cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+priv fn rt_rg_files_impl(ctx: CallContext, cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } fails { RuntimeError } {
     let bins = rt_ensure_bins_impl(ctx, { msg => { let _ = msg } })
     let fd = bins.fd
     if fd != "" {
@@ -618,7 +618,7 @@ priv fn rt_rg_files_impl(ctx: CallContext, cwd: str, pattern: str, limit: f64, h
     rt_parse_path_lines_impl(result.stdout, limit)
 }
 
-pub fn rg_files(ctx: CallContext, cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+pub fn rg_files(ctx: CallContext, cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } fails { RuntimeError } {
     rt_rg_files_impl(ctx, cwd, pattern, limit, hidden)?
 }
 
@@ -731,7 +731,7 @@ priv fn rt_rg_json_line_matches(line_b: [u8]) -> (bool, GrepMatch) fails { Runti
     (true, GrepMatch { path: relative, line: mut_ln, text: final_text })
 }
 
-priv fn rt_rg_grep_impl(ctx: CallContext, input: RgGrepInput) -> RgGrepResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+priv fn rt_rg_grep_impl(ctx: CallContext, input: RgGrepInput) -> RgGrepResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } fails { RuntimeError } {
     let args = Vec.new<str>()
     args.push("--no-config")
     args.push("--json")
@@ -803,7 +803,7 @@ priv fn rt_rg_grep_impl(ctx: CallContext, input: RgGrepInput) -> RgGrepResult ne
     }
 }
 
-pub fn rg_grep(ctx: CallContext, input: RgGrepInput) -> RgGrepResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+pub fn rg_grep(ctx: CallContext, input: RgGrepInput) -> RgGrepResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } fails { RuntimeError } {
     rt_rg_grep_impl(ctx, input)?
 }
 

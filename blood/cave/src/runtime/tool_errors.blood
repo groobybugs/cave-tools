@@ -1077,7 +1077,7 @@ priv fn te_path_exists_follow(path: str) -> bool needs { std.sys.Fs } {
 
 priv fn te_make_dir(path: str) -> bool needs { std.sys.Fs } {
     try {
-        std.sys.Fs.make_dir_all(path)?
+        cave.runtime.mkdir_all_mode(path, 0o700u32)?
         true
     } catch {
         std.sys.IoError { .. } => false,

@@ -161,18 +161,13 @@ priv fn rt_bins_exists_sync(path: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-// isExecutable (bins_unix.go): access(path, X_OK). Without access in allowed FFI
-// symbols, checks stat() (following symlinks) and any execute bit set.
-priv fn rt_is_executable_impl(path: str) -> bool needs { std.sys.Fs } {
-    let st = try {
-        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
-    } catch {
-        std.sys.IoError { .. } => return false,
-    }
-    (st.mode & 0o111u16) != 0u16
+// isExecutable (bins_unix.go): access(path, X_OK), the kernel's own answer
+// (effective bits, root, ACLs), not a stat() guess.
+priv fn rt_is_executable_impl(path: str) -> bool needs { cave.runtime.Posix } {
+    cave.runtime.can_access(std.path.OsPath.from_str(path), cave.runtime.X_OK)
 }
 
-pub fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+pub fn is_executable(path: str) -> bool needs { cave.runtime.Posix } {
     rt_is_executable_impl(path)
 }
 
@@ -465,7 +460,8 @@ priv fn rt_make_temp_work_dir(tool: str) -> str needs { std.sys.Fs, std.sys.Env,
     while attempt < 256 {
         let candidate = rt_path_join2(base, "cave-${tool}-${pid}-${attempt}")
         let made = try {
-            std.sys.Fs.create_dir(candidate)?
+            // os.MkdirTemp creates 0700, unlike create_dir's 0777.
+            std.sys.Fs.create_dir_mode(candidate, 0o700u32)?
             true
         } catch {
             std.sys.IoError { .. } => false,
@@ -557,7 +553,7 @@ priv fn rt_install_from_github(ctx: CallContext, tool: str, log: (str) -> () fro
     dest
 }
 
-priv fn rt_resolve_tool(ctx: CallContext, tool: str, user_path: str, log: (str) -> () from { log }) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn rt_resolve_tool(ctx: CallContext, tool: str, user_path: str, log: (str) -> () from { log }) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     if user_path != "" {
         return user_path.clone()
     }
@@ -585,7 +581,7 @@ priv fn rt_resolve_tool(ctx: CallContext, tool: str, user_path: str, log: (str) 
 // ensureBins (bins.go:EnsureBins). Without mutable globals in Blood there is no
 // per-PATH process cache; resolution checks user PATH and cached bin dir each
 // time and only downloads when both are absent, yielding identical results.
-priv fn rt_ensure_bins_impl(ctx: CallContext, log: (str) -> () from { log }) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn rt_ensure_bins_impl(ctx: CallContext, log: (str) -> () from { log }) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     let rg_names = Vec.new<str>()
     if std.os.target() is std.os.Os.Windows {
         rg_names.push("rg.exe")
@@ -604,19 +600,19 @@ priv fn rt_ensure_bins_impl(ctx: CallContext, log: (str) -> () from { log }) -> 
     BinResolution { rg, fd }
 }
 
-pub fn ensure_bins_with_log(ctx: CallContext, options: EnsureBinsOptions, log: (str) -> () from { log }) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn ensure_bins_with_log(ctx: CallContext, options: EnsureBinsOptions, log: (str) -> () from { log }) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     rt_ensure_bins_impl(ctx, log)
 }
 
-pub fn ensure_bins(ctx: CallContext, options: EnsureBinsOptions) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn ensure_bins(ctx: CallContext, options: EnsureBinsOptions) -> BinResolution needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     rt_ensure_bins_impl(ctx, { msg => { let _ = msg } })
 }
 
-pub fn resolve_rg(ctx: CallContext) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn resolve_rg(ctx: CallContext) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     rt_ensure_bins_impl(ctx, { msg => { let _ = msg } }).rg
 }
 
-pub fn resolve_fd(ctx: CallContext) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn resolve_fd(ctx: CallContext) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
     rt_ensure_bins_impl(ctx, { msg => { let _ = msg } }).fd
 }
 
