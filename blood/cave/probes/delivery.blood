@@ -45,6 +45,7 @@ needs { std.os.Libc, std.sys.Poll, cave.web.WebRx, cave.runtime.ProgressState, c
         std.sys.SystemStdio,
         std.sys.Random.Live,
         std.tasks.PoolTasks,
+        cave.daemon.DaemonClients.Live,
     } {
         let env_snapshot = std.sys.Env.snapshot()
         return provide {

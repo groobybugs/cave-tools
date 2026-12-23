@@ -1,10 +1,7 @@
 namespace cave.server
 
-// Single "try the daemon first" seam for tools/list and tools/call. The
-// daemon lane (src/daemon) is being ported in parallel; this seam currently
-// reports whether CAVE_TOOLS_DAEMON opts in and always answers "not sent",
-// so callers fall back to the in-process path exactly like Go after a daemon
-// error or when the daemon is disabled.
+// Single "try the daemon first" seam for tools/list and tools/call, matching
+// Go's listToolsForRequest/callToolForRequest in go/internal/server/index.go.
 
 pub const DAEMON_OP_LIST: u8 = 0u8
 pub const DAEMON_OP_CALL: u8 = 1u8
@@ -12,31 +9,144 @@ pub const DAEMON_OP_CALL: u8 = 1u8
 pub struct DaemonAttempt {
     pub enabled: bool,
     pub sent: bool,
+    pub failed: bool,
+    pub error_code: i64,
+    pub error_message: str,
     pub tools: Vec<cave.types.ToolDefinition>,
     pub result: cave.types.ToolResult,
 }
 
-// try_daemon_first: Go's daemon first call/list attempt when CAVE_TOOLS_DAEMON
-// is enabled. Currently answers sent=false (not sent) for both operations.
+fn idle_attempt(enabled: bool) -> DaemonAttempt {
+    DaemonAttempt {
+        enabled,
+        sent: false,
+        failed: false,
+        error_code: 0i64,
+        error_message: "",
+        tools: Vec.new<cave.types.ToolDefinition>(),
+        result: cave.types.ToolResult { content: Vec.new<cave.types.Content>() },
+    }
+}
+
+fn params_arguments_raw(params_raw: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if params_raw == "" {
+        return out
+    }
+    let pb = cave.mcp.str_bytes_pub(params_raw)
+    let parsed = cave.mcp.parse_jtree(pb, 1000u64)
+    let t = match parsed {
+        .Some(tree) => tree,
+        .None => return out,
+    }
+    let proot = cave.mcp.jtree_root(t)
+    if proot == cave.mcp.J_NONE || t.nodes.len() == 0u64 || t.nodes[proot].kind != cave.mcp.J_OBJ {
+        return out
+    }
+    let aidx = cave.mcp.j_find_key(t, proot, "arguments")
+    if aidx == cave.mcp.J_NONE {
+        return out
+    }
+    let raw = cave.mcp.j_raw_str(t, aidx)
+    out.push_bytes(cave.mcp.str_bytes_pub(raw))
+    out
+}
+
+// try_daemon_first: Go's daemon-first call/list attempt when the daemon is
+// enabled. List errors fall back to the in-process list; call errors that Go
+// returns to the client (context cancellation/deadline) are marked failed.
 pub fn try_daemon_first(
     op: u8,
     params_raw: str,
     args: std.json.Value,
     call: cave.runtime.CallContext,
     version: str,
-) -> DaemonAttempt needs { std.sys.Env } {
-    let _ = op
-    let _ = params_raw
-    let _ = args
-    let _ = call
+) -> DaemonAttempt needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.os.Libc, cave.runtime.Posix, cave.runtime.CancelState, cave.daemon.DaemonClients } {
     let _ = version
-    let value = std.sys.Env.var("CAVE_TOOLS_DAEMON") ?? ""
-    let trimmed = std.text.ascii_lower_str(cave.jsre.trim(value))
-    let enabled = trimmed != "" && trimmed != "0" && trimmed != "false" && trimmed != "off"
-    DaemonAttempt {
-        enabled,
-        sent: false,
-        tools: Vec.new<cave.types.ToolDefinition>(),
-        result: cave.types.ToolResult { content: [] },
+    let enabled = cave.daemon.daemon_enabled()
+    if !enabled {
+        return idle_attempt(false)
+    }
+    let client = cave.daemon.get_daemon_client(cave.daemon.HelloOptions {})
+    if op == DAEMON_OP_LIST {
+        let res: std.Result<Option<Vec<cave.types.ToolDefinition>>, cave.daemon.DaemonError> = try {
+            std.Result<Option<Vec<cave.types.ToolDefinition>>, cave.daemon.DaemonError>.Ok(client.list(call.clone())?)
+        } catch {
+            e => std.Result<Option<Vec<cave.types.ToolDefinition>>, cave.daemon.DaemonError>.Err(e),
+        }
+        match res {
+            .Ok(.Some(tools)) => {
+                let filtered = cave.server.filter_tools_by_profile(tools.view_of(), [])
+                let a = idle_attempt(true)
+                a.sent = true
+                a.tools = filtered
+                a
+            },
+            _ => idle_attempt(true),
+        }
+    } else if op == DAEMON_OP_CALL {
+        let raw_args = params_arguments_raw(params_raw)
+        let decoded: std.Result<(std.json.Value, ArgsState, Option<std.bytes.Bytes>), JsonRpcError> = try {
+            std.Result<(std.json.Value, ArgsState, Option<std.bytes.Bytes>), JsonRpcError>.Ok(cave.server.decode_call_arguments_detailed(raw_args.view_of())?)
+        } catch {
+            e => std.Result<(std.json.Value, ArgsState, Option<std.bytes.Bytes>), JsonRpcError>.Err(e),
+        }
+        let (args_clean, clean_raw) = match decoded {
+            .Ok(pair) => (pair.0, pair.2),
+            .Err(e) => {
+                let a = idle_attempt(true)
+                a.sent = true
+                a.failed = true
+                a.error_code = e.code
+                a.error_message = e.message
+                return a
+            },
+        }
+        let raw_args_str = match clean_raw {
+            .Some(cb) => std.bytes.to_str(cb.view_of()) ?? "",
+            .None => "",
+        }
+        let tool = cave.mcp.tool_name_of_params(params_raw)
+        let mut_call = call.clone()
+        mut_call.has_call = true
+        mut_call.session_id = cave.mcp.session_id_from_params(params_raw)
+        if mut_call.cwd == "" {
+            mut_call.cwd = cave.server.process_cwd()
+        }
+        if !call.has_call {
+            let env_map = Map.new<str, str>()
+            let vars = std.sys.Env.vars()
+            for i in 0..vars.len() {
+                env_map.insert(vars[i].0.clone(), vars[i].1.clone())
+            }
+            mut_call.env = env_map
+        }
+        let _ = args
+        let outcome: std.Result<cave.daemon.CallOutcome, cave.daemon.DaemonError> = try {
+            std.Result<cave.daemon.CallOutcome, cave.daemon.DaemonError>.Ok(client.call_raw_cancelable(call.clone(), tool, args_clean, raw_args_str, mut_call)?)
+        } catch {
+            e => std.Result<cave.daemon.CallOutcome, cave.daemon.DaemonError>.Err(e),
+        }
+        match outcome {
+            .Ok(o) => {
+                if !o.sent {
+                    return idle_attempt(true)
+                }
+                let a = idle_attempt(true)
+                a.sent = true
+                a.result = o.result
+                a
+            },
+            .Err(e) => {
+                let a = idle_attempt(true)
+                a.sent = true
+                a.failed = true
+                a.error_code = -32603i64
+                a.error_message = e.message.clone()
+                a
+            },
+        }
+    } else {
+        idle_attempt(true)
     }
 }

@@ -15,6 +15,9 @@ pub const ADOPTED_JOB_POLL_MS: i64 = 100
 /// argv[1] that dispatches to run_job_worker: the durable worker re-executes
 /// the current binary, exactly like Go's JobWorkerCommand.
 pub const JOB_WORKER_COMMAND: str = "__job-worker"
+/// Internal prefix telling a worker process to spawn the detached job process
+/// and hand its pid back, so long-lived callers never own an unreaped child.
+pub const JOB_SUPERVISOR_PREFIX: str = "supervise:"
 
 /// startJob's argument object.
 pub struct StartJobInput {
@@ -143,6 +146,7 @@ pub fn start_job(ctx: CallContext, input: StartJobInput) -> cave.storage.JobReco
     let outcome = cave.storage.with_shared_db { mut db =>
         try {
             cave.storage.insert_job_with_db(mut db, record.clone())?
+            settle_job_from_result_with_db(mut db, record.job_id.clone(), result_path_for(record.job_id.clone()))?
             std.Result<(), bsqlite.Error>.Ok(())
         } catch {
             e => std.Result<(), bsqlite.Error>.Err(e),
@@ -240,6 +244,7 @@ pub fn start_job_with_db(mut db: bsqlite.Database, ctx: CallContext, input: Star
             fail e
         },
     }
+    settle_job_from_result_with_db(mut db, record.job_id.clone(), result_path_for(record.job_id.clone()))?
     record
 }
 
@@ -259,19 +264,25 @@ pub fn prepare_job(ctx: CallContext, input: StartJobInput) -> cave.storage.JobRe
         .Some(w) => w.clone(),
         .None => "",
     }
+    let launch_id = "${JOB_SUPERVISOR_PREFIX}${job_id}"
     let handle = start_durable_background_command(ctx, input.command.clone(), StartDurableBackgroundOptions {
         cwd: workdir,
         shell: default_shell(ctx),
         worker_path: JOB_WORKER_COMMAND.clone(),
-        job_id: job_id.clone(),
+        job_id: launch_id,
         log_path: log_path.clone(),
         result_path: result_path.clone(),
     })
-    persist_job_identity(job_id, handle.pid)
+    let (_supervisor_code, _supervisor_signal) = BackgroundHandle.wait(mut handle)
+    let worker_pid = read_launch_pid(result_path.clone())
+    if worker_pid <= 0 && handle.pid > 0 {
+        worker_pid = handle.pid
+    }
+    persist_job_identity(job_id, worker_pid)
 
     let record = cave.storage.JobRecord {
         job_id: job_id.clone(),
-        pid: handle.pid,
+        pid: worker_pid,
         session_id: input.session_id.clone(),
         command: input.command.clone(),
         workdir: input.workdir.clone(),
@@ -280,6 +291,102 @@ pub fn prepare_job(ctx: CallContext, input: StartJobInput) -> cave.storage.JobRe
         log_path: log_path,
     }
     record
+}
+
+/// Path where a supervisor hands its detached worker pid to prepare_job.
+pub fn launch_pid_path(result_path: str) -> str {
+    "${result_path}.launch"
+}
+
+priv fn read_launch_pid(result_path: str) -> i64 needs { std.sys.Fs } {
+    let path = launch_pid_path(result_path)
+    let text = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return 0,
+        std.Malformed { .. } => return 0,
+    }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 { return 0 }
+    match parse_digits_i64(trimmed) {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+}
+
+priv fn job_settled_state(mut db: bsqlite.Database, job_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    match cave.storage.get_job_with_db(mut db, job_id)? {
+        .Some(current) => if current.state == cave.storage.JobKilled { cave.storage.JobKilled } else { cave.storage.JobExited },
+        .None => cave.storage.JobExited,
+    }
+}
+
+/// Settles a job row from a completion sidecar if the worker already finished
+/// before start_job committed its row.
+pub fn settle_job_from_result_with_db(mut db: bsqlite.Database, job_id: str, result_path: str) -> () needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    match recover_from_result(job_id, result_path) {
+        .Some(durable) => {
+            let state = job_settled_state(mut db, job_id)?
+            cave.storage.update_job_state_with_db(mut db, job_id, cave.storage.JobUpdate {
+                state,
+                ended_at: cave.storage.some_i64(durable.ended_at),
+                exit_code: opt_i64_field(durable.exit_code),
+                signal: opt_str_field(durable.signal),
+            })?
+            remove_job_identity(job_id)
+        },
+        .None => (),
+    }
+}
+
+priv fn settle_job_completion_with_db(mut db: bsqlite.Database, job_id: str, ended_at: i64, exit_code: Option<i64>, signal: Option<str>) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = job_settled_state(mut db, job_id)?
+    cave.storage.update_job_state_with_db(mut db, job_id, cave.storage.JobUpdate {
+        state,
+        ended_at: cave.storage.some_i64(ended_at),
+        exit_code: opt_i64_field(exit_code),
+        signal: opt_str_field(signal),
+    })?
+}
+
+// settle_job_completion is the worker-side completion callback: it updates the
+// job row in the background process itself, preserving a killed outcome, and
+// removes the identity sidecar. It touches no database when none exists so
+// direct worker invocations stay side-effect free.
+pub fn settle_job_completion(job_id: str, ended_at: i64, exit_code: Option<i64>, signal: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let db_path = cave.storage.db_path()
+    let has_db = try {
+        std.sys.Fs.stat(db_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !has_db {
+        return
+    }
+    let opened: std.Result<bsqlite.Database, bsqlite.Error> = try {
+        std.Result<bsqlite.Database, bsqlite.Error>.Ok(cave.storage.open_db()?)
+    } catch {
+        e => std.Result<bsqlite.Database, bsqlite.Error>.Err(e),
+    }
+    match opened {
+        .Ok(db) => {
+            let settled: std.Result<(), bsqlite.Error> = try {
+                settle_job_completion_with_db(mut db, job_id, ended_at, exit_code, signal)?
+                std.Result<(), bsqlite.Error>.Ok(())
+            } catch {
+                e => std.Result<(), bsqlite.Error>.Err(e),
+            }
+            match settled {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            bsqlite.Database.close(move db)
+            remove_job_identity(job_id)
+        },
+        .Err(_) => (),
+    }
 }
 
 /// Returns the freshest view of a job. Rows still marked "running" from a
@@ -835,6 +942,7 @@ priv fn force_kill_script(identity_path: str, pid: i64, grace_ms: i64) -> str {
     script.push("want=$(sed -n 's/.*\"startTime\":\"\\([0-9][0-9]*\\)\".*/\\1/p' \"$$id\" 2>/dev/null)\n")
     script.push("cur=$(sed 's/^.*) //' /proc/${pid}/stat 2>/dev/null | awk '{print $20}')\n")
     script.push("if [ -n \"$$want\" ] && [ \"$$want\" = \"$$cur\" ]; then kill -KILL -${pid} 2>/dev/null; fi\n")
+    script.push("rm -f \"$$id\" 2>/dev/null\n")
     script
 }
 

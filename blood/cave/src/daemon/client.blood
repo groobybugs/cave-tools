@@ -1436,6 +1436,186 @@ pub fn DaemonClient.call_raw(
     client_call_impl(c, ctx, tool, args, raw_args, call)?
 }
 
+// client_request_on_cancelable mirrors client_request_on but also observes the
+// live CancelState token carried by ctx, so an MCP notifications/cancelled
+// signal cancels the daemon request it targets.
+fn client_request_on_cancelable(
+    h: str,
+    raw: i32,
+    ctx: cave.runtime.CallContext,
+    method: str,
+    fields_json: str,
+    timeout_ms: i64,
+    payload_valid: bool,
+) -> ClientReqResult needs { DaemonClients, std.os.Libc, cave.runtime.CancelState } {
+    let id = DaemonClients.next_id_and_pending(h)
+    if !payload_valid {
+        DaemonClients.remove_waiter(h, id)
+        return ClientReqResult { code: 1i64 }
+    }
+    let out = std.bytes.Bytes.with_capacity(fields_json.len() + method.len() + 64u64)
+    out.push_str("{\"id\":")
+    out.push_i64(id)
+    out.push_str(",\"method\":")
+    cave.types.push_json_str_opts(mut out, method, true)
+    if fields_json != "" {
+        out.push_byte(44u8)
+        out.push_str(fields_json)
+    }
+    out.push_str("}\n")
+    if !client_write_line(h, raw, out.view_of()) {
+        DaemonClients.remove_waiter(h, id)
+        let g0 = DaemonClients.conn_snapshot(h).1
+        let _ = lose_client_conn(h, g0)
+        return ClientReqResult { code: 1i64 }
+    }
+
+    let start_ns = std.perf.now_ns()
+    let has_timer = timeout_ms > 0i64
+    let deadline_ns = if has_timer { start_ns + timeout_ms.to_u64() * 1000000u64 } else { 0u64 }
+    let cancel_gen0 = DaemonClients.cancel_gen_of(h)
+    let gen = DaemonClients.conn_snapshot(h).1
+    let scratch = std.bytes.Bytes.zeroed(65536u64)
+
+    loop {
+        match DaemonClients.take_completed(h, id) {
+            .Some(rep) => {
+                if rep.lost {
+                    return ClientReqResult { code: 1i64 }
+                }
+                return ClientReqResult { code: 0i64, reply: rep }
+            },
+            .None => (),
+        }
+        let now = std.perf.now_ns()
+        let cg = DaemonClients.cancel_gen_of(h)
+        let ctx_cancelled = cave.runtime.is_cancelled(ctx)
+        let deadline_hit = ctx.cancel_after_ms >= 0i64 && (now - start_ns) >= ctx.cancel_after_ms.to_u64() * 1000000u64
+        if ctx_cancelled || deadline_hit || cg != cancel_gen0 {
+            DaemonClients.remove_waiter(h, id)
+            let cl = "{\"method\":\"cancel\",\"targetId\":${id}}\n"
+            let clb: [u8] = cl
+            let _ = client_write_line(h, raw, clb)
+            let msg = if ctx_cancelled || cg != cancel_gen0 { "context canceled" } else { "context deadline exceeded" }
+            return ClientReqResult { code: 2i64, err_msg: msg }
+        }
+        if has_timer && now >= deadline_ns {
+            DaemonClients.remove_waiter(h, id)
+            return ClientReqResult { code: 3i64, err_msg: "timeout" }
+        }
+        let mut_poll_ms = 20i32
+        if has_timer {
+            let rem_ns = deadline_ns - now
+            if rem_ns == 0u64 {
+                mut_poll_ms = 1i32
+            } else {
+                let rem_ms = (rem_ns + 999999u64) / 1000000u64
+                if rem_ms < 20u64 {
+                    mut_poll_ms = if rem_ms == 0u64 { 1i32 } else { rem_ms.to_i32() }
+                }
+            }
+        }
+        let _ = pump_client_socket(h, raw, gen, mut scratch, mut_poll_ms)
+    }
+}
+
+fn client_call_impl_cancelable(
+    c: DaemonClient,
+    ctx: cave.runtime.CallContext,
+    tool: str,
+    args: std.json.Value,
+    raw_args: str,
+    call: cave.runtime.CallContext,
+) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs, cave.runtime.CancelState } fails { DaemonError } {
+    match ctx_precheck_err(ctx) {
+        .Some(msg) => fail DaemonError { message: msg, sent: false },
+        .None => (),
+    }
+    if cave.runtime.is_cancelled(ctx) {
+        fail DaemonError { message: "context canceled", sent: false }
+    }
+    let raw = ensure_conn(c)
+    if raw < 0 {
+        return CallOutcome { sent: false }
+    }
+
+    let req_session = "default"
+    let req_cwd = ""
+    let req_env = Map.new<str, str>()
+    if call.has_call {
+        req_session = call.session_id.clone()
+        req_cwd = call.cwd.clone()
+        req_env = call.env.clone()
+    } else {
+        let wd = std.sys.cwd() ?? ""
+        req_cwd = wd
+        req_session = "default"
+        let vars = std.sys.Env.vars()
+        for i in 0..vars.len() {
+            req_env.insert(vars[i].0.clone(), vars[i].1.clone())
+        }
+    }
+    if req_cwd == "" {
+        req_cwd = std.sys.cwd() ?? ""
+    }
+    let cbuf = std.bytes.Bytes.with_capacity(128u64 + req_env.len() * 16u64)
+    cbuf.push_str("{\"sessionId\":")
+    cave.types.push_json_str_opts(mut cbuf, req_session, true)
+    cbuf.push_str(",\"cwd\":")
+    cave.types.push_json_str_opts(mut cbuf, req_cwd, true)
+    cbuf.push_str(",\"env\":")
+    encode_env_json(req_env, mut cbuf, true)
+    cbuf.push_byte(125u8)
+    let ctx_json = cbuf.to_str() ?? "{}"
+
+    let payload_valid = true
+    let args_json = ""
+    if raw_args.len() > 0u64 {
+        match cave.types.compact_raw_json(raw_args, true) {
+            .Some(comp) => args_json = comp,
+            .None => payload_valid = false,
+        }
+    } else {
+        let args_clean = if args.is_null() { empty_object_value() } else { args }
+        args_json = cave.jsjson.stringify(args_clean)
+    }
+
+    let fbuf = std.bytes.Bytes.with_capacity(args_json.len() + ctx_json.len() + tool.len() + 64u64)
+    fbuf.push_str("\"args\":")
+    fbuf.push_str(args_json)
+    fbuf.push_str(",\"ctx\":")
+    fbuf.push_str(ctx_json)
+    fbuf.push_str(",\"tool\":")
+    cave.types.push_json_str_opts(mut fbuf, tool, true)
+    let fields_json = fbuf.to_str() ?? ""
+
+    let res = client_request_on_cancelable(c.key, raw, ctx, "call", fields_json, 0i64, payload_valid)
+    if res.code == 2i64 {
+        fail DaemonError { message: res.err_msg, sent: true }
+    }
+    if res.code != 0i64 {
+        return CallOutcome { sent: true, result: error_result_d(CONNECTION_LOST_TEXT) }
+    }
+    if res.reply.has_err {
+        return CallOutcome { sent: true, result: error_result_d(res.reply.err_text) }
+    }
+    match decode_tool_result(res.reply.result_raw) {
+        .Some(tr) => CallOutcome { sent: true, result: tr },
+        .None => CallOutcome { sent: true, result: error_result_d(CONNECTION_LOST_TEXT) },
+    }
+}
+
+pub fn DaemonClient.call_raw_cancelable(
+    c: DaemonClient,
+    ctx: cave.runtime.CallContext,
+    tool: str,
+    args: std.json.Value,
+    raw_args: str,
+    call: cave.runtime.CallContext,
+) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, cave.runtime.Posix, std.sys.Fs, cave.runtime.CancelState } fails { DaemonError } {
+    client_call_impl_cancelable(c, ctx, tool, args, raw_args, call)?
+}
+
 pub fn DaemonClient.list(
     c: DaemonClient,
     ctx: cave.runtime.CallContext,

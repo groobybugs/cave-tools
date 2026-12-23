@@ -1018,6 +1018,7 @@ pub fn delivery_mcp_main() -> u8
         std.sys.Process,
         std.sys.Stdio,
         std.tasks.Tasks,
+        cave.daemon.DaemonClients,
     } {
     let opts = cave.mcp.default_options()
     cave.mcp.run_stdio(delivery_tools(), "0.1.0", opts)
@@ -1051,6 +1052,7 @@ pub fn delivery_probe_main() -> u8
         std.sys.Process,
         std.sys.Stdio,
         std.tasks.Tasks,
+        cave.daemon.DaemonClients,
     } {
     let args = std.os.args()
     if args.len() > 0u64 && args[0] == cave.runtime.JOB_WORKER_COMMAND {

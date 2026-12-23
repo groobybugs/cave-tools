@@ -24,6 +24,10 @@ pub fn run_job_worker(args: Vec<str>) -> i64 needs { std.sys.Fs, std.sys.ProcSys
         std.sys.Stdio.eprintln("cave job worker: invalid arguments")
         return 1
     }
+    if args[0].starts_with(JOB_SUPERVISOR_PREFIX) {
+        let job_id = args[0][JOB_SUPERVISOR_PREFIX.len()..]
+        return spawn_detached_worker(job_id, args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone())
+    }
     let worker = JobWorker {
         job_id: args[0].clone(),
         log_path: args[1].clone(),
@@ -32,9 +36,69 @@ pub fn run_job_worker(args: Vec<str>) -> i64 needs { std.sys.Fs, std.sys.ProcSys
     worker.run(args[3].clone(), args[4].clone())
 }
 
+// spawn_detached_worker is the short-lived supervisor launched by prepare_job.
+// It starts the real worker in its own session/process group, publishes the
+// worker pid for prepare_job, and exits so the long-lived caller never owns an
+// unreaped worker child.
+priv fn spawn_detached_worker(job_id: str, log_path: str, result_path: str, shell: str, command: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let exe_res: std.Result<str, std.sys.IoError> = try {
+        std.Result<str, std.sys.IoError>.Ok(std.sys.Process.self_path()?)
+    } catch {
+        e => std.Result<str, std.sys.IoError>.Err(e),
+    }
+    let exe = match exe_res {
+        .Ok(p) => p,
+        .Err(_) => return 1,
+    }
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, JOB_WORKER_COMMAND)
+    std.sys.arg(mut cmd, job_id)
+    std.sys.arg(mut cmd, log_path)
+    std.sys.arg(mut cmd, result_path.clone())
+    std.sys.arg(mut cmd, shell)
+    std.sys.arg(mut cmd, command)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.Result<std.sys.IoChild, std.sys.IoError>.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => std.Result<std.sys.IoChild, std.sys.IoError>.Err(e),
+    }
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(_) => return 1,
+    }
+    let pid = child.pid()
+    let handoff = launch_pid_path(result_path)
+    let wrote = try { write_file_mode(handoff, std.bytes.of_str("${pid}"), 0o600)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        child.abort()
+        return 1
+    }
+    match child.detach() {
+        .Ok(_) => 0,
+        .Err(err_wrap) => {
+            let std.sys.IoDetachError { child: ch, .. } = move err_wrap
+            ch.abort()
+            1
+        },
+    }
+}
+
 /// Spawns the shell command with stdout and stderr appended to the log and
 /// records completion.
 pub fn JobWorker.run(mut w: JobWorker, shell: str, command: str) -> i64 needs { std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    // The worker outlives stop_job's group signal long enough to let the shell
+    // die, record completion and preserve a killed row. The shell resets these
+    // signals to default in worker_spawn.
+    let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.sys.SIG_IGN)
+    let _ = std.sys.ProcSys.signal(std.os.SIGINT, std.sys.SIG_IGN)
     let log_fd = try { std.sys.Fs.open(w.log_path, .Append)? } catch {
         std.sys.IoError { .. } => return w.finish(.Some(SPAWN_FAILED), .None, .Some("open log failed")),
     }
@@ -80,7 +144,8 @@ priv fn worker_spawn(shell: str, command: str, log_fd: i32) -> std.Result<i32, s
         std.sys.ProcSys.attrs_init(mut attrs)
         let flags: i16 = std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
         let _ = std.sys.ProcSys.attrs_flags(mut attrs, flags)
-        let sigpipe_set = std.sys.SigSet { words: [4096u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+        // SIGPIPE (13), SIGTERM (15), SIGINT (2): the shell gets default handling.
+        let sigpipe_set = std.sys.SigSet { words: [20482u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
         let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut sigpipe_set)
         let empty_set = std.sys.SigSet { words: [0u64; 16] }
         let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut empty_set)
@@ -109,7 +174,7 @@ priv fn worker_spawn(shell: str, command: str, log_fd: i32) -> std.Result<i32, s
 /// Writes the worker-error line, the structured result sidecar and the legacy
 /// exit marker, then fixes the process exit code. Idempotent like TS's
 /// `finished` guard.
-pub fn JobWorker.finish(mut w: JobWorker, exit_code: Option<i64>, signal: Option<str>, worker_error: Option<str>) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn JobWorker.finish(mut w: JobWorker, exit_code: Option<i64>, signal: Option<str>, worker_error: Option<str>) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if w.finished {
         return w.exit_code
     }
@@ -126,10 +191,11 @@ pub fn JobWorker.finish(mut w: JobWorker, exit_code: Option<i64>, signal: Option
         .None => (),
     }
 
+    let ended_at = now_ms()
     let result = DurableJobResult {
         version: 1,
         job_id: w.job_id.clone(),
-        ended_at: now_ms(),
+        ended_at: ended_at,
         exit_code: exit_code,
         signal: signal.clone(),
     }
@@ -211,6 +277,7 @@ pub fn JobWorker.finish(mut w: JobWorker, exit_code: Option<i64>, signal: Option
     }
     marker.push_str("]\n")
     append_log(w, std.text.from_utf8_lossy(marker.view_of()))
+    settle_job_completion(w.job_id, ended_at, exit_code, signal)
 
     // notifyOrcaJobDone is a best-effort, fail-open notice to the Orca
     // terminal; it never changes the exit code and its file is not part of

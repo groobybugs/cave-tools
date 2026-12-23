@@ -29,6 +29,10 @@ pub fn start_daemon(ctx: cave.runtime.CallContext, tools: Vec<cave.types.ToolDef
         .Err(e) => fail DaemonError { message: e.kind.message() },
     }
     defer close_signal_watcher_quiet(move watcher)
+    let signal_raw = match std.sys.Signals.poll_fd(watcher) {
+        .Some(fd) => fd.raw_fd(),
+        .None => -1i32,
+    }
     let open_opt = daemon_open_listening_server(tools.clone())?
     let triple = match open_opt {
         .None => return,
@@ -95,7 +99,7 @@ pub fn start_daemon(ctx: cave.runtime.CallContext, tools: Vec<cave.types.ToolDef
                 call_slots.push(pslot)
             }
             let busy = DaemonState.pending_len(server_id) > 0u64
-            let step = daemon_loop_step(server_id, listener, wake_raw, log_path, ctx_deadline_ns, check_ctx_cancel, 50i32, busy, mut conn_tasks, mut conn_slots)
+            let step = daemon_loop_step(server_id, listener, wake_raw, signal_raw, log_path, ctx_deadline_ns, check_ctx_cancel, -1i32, busy, mut conn_tasks, mut conn_slots)
             if step.0 != 0i32 {
                 err_text = step.2
                 break
@@ -188,7 +192,7 @@ fn start_daemon_inproc(tools: Vec<cave.types.ToolDefinition>, backend: i64, ctx:
                 call_slots.push(pslot)
             }
             let busy = DaemonState.pending_len(server_id) > 0u64
-            let step = daemon_loop_step(server_id, listener, wake_raw, log_path, ctx_deadline_ns, check_ctx_cancel, -1i32, busy, mut conn_tasks, mut conn_slots)
+            let step = daemon_loop_step(server_id, listener, wake_raw, -1i32, log_path, ctx_deadline_ns, check_ctx_cancel, -1i32, busy, mut conn_tasks, mut conn_slots)
             if step.0 != 0i32 {
                 err_text = step.2
                 break
@@ -346,6 +350,7 @@ fn daemon_loop_step(
     server_id: u64,
     listener: std.os.Fd,
     wake_raw: i32,
+    signal_raw: i32,
     log_path: str,
     ctx_deadline_ns: u64,
     check_ctx_cancel: bool,
@@ -375,9 +380,10 @@ fn daemon_loop_step(
 
     let listener_raw = raw_fd_of(listener)
     let timeout_ms = daemon_poll_timeout_ms(ctx_deadline_ns, check_ctx_cancel, st, cap_ms, busy)
-    let fds: [cave.runtime.PollFdRaw; 2] = [
+    let fds: [cave.runtime.PollFdRaw; 3] = [
         cave.runtime.PollFdRaw { fd: listener_raw, events: cave.runtime.POLLIN, revents: 0i16 },
         cave.runtime.PollFdRaw { fd: wake_raw, events: cave.runtime.POLLIN, revents: 0i16 },
+        cave.runtime.PollFdRaw { fd: signal_raw, events: cave.runtime.POLLIN, revents: 0i16 },
     ]
     let p = cave.runtime.poll_wait(mut fds, timeout_ms)
     if p > 0 {

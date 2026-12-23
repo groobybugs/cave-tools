@@ -55,6 +55,7 @@ pub fn main() -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll,
         cave.runtime.JobPids.Live,
         cave.runtime.ToolErrorsState.Live,
         cave.tools.bashstatus.Regexes.Live,
+        cave.daemon.DaemonClients.Live,
     } {
         let env_snapshot = std.sys.Env.snapshot()
         return provide {
