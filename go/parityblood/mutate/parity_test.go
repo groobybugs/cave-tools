@@ -39,6 +39,7 @@ func TestParallelParity(t *testing.T) {
 	}
 	env := map[string]string{"CAVE_TOOLS_MODE": "enforce"}
 	bloodFile := filepath.Join(bloodDir, "par.txt")
+	resetMutateStates(t, probe, goDir, bloodDir, env)
 	raw, err := probe.call(t, "parallel", map[string]any{
 		"ctx": map[string]any{
 			"cwd":        bloodDir,
@@ -118,6 +119,7 @@ func TestParallelParity(t *testing.T) {
 	if string(goContentBytes) != want {
 		t.Fatalf("go parallel final content = %q, want %q", string(goContentBytes), want)
 	}
+	checkMutateStateParity(t, probe, goDir, bloodDir, env)
 }
 
 func toolResultText(result types.ToolResult) string {

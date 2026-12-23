@@ -95,6 +95,7 @@ func randomString(rng *rand.Rand) string {
 func TestRandomGrepPathArguments(t *testing.T) {
 	dir := fixture(t)
 	p := startProbe(t)
+	resetStates(t, p, dir, processEnv())
 	rng := rand.New(rand.NewSource(20261223))
 	for i := 0; i < 2000; i++ {
 		value := randomJSONValue(rng, 0)
@@ -112,6 +113,7 @@ func TestRandomGrepPathArguments(t *testing.T) {
 func TestRandomLsPagination(t *testing.T) {
 	dir := lsFixture(t)
 	p := startProbe(t)
+	resetStates(t, p, dir, processEnv())
 	rng := rand.New(rand.NewSource(5150))
 	for i := 0; i < 1000; i++ {
 		args := map[string]any{"path": ".", "offset": randomJSONValue(rng, 0), "limit": randomJSONValue(rng, 0)}
@@ -126,6 +128,7 @@ func TestRandomLsPagination(t *testing.T) {
 func TestRandomGrepLimitContext(t *testing.T) {
 	dir := fixture(t)
 	p := startProbe(t)
+	resetStates(t, p, dir, processEnv())
 	rng := rand.New(rand.NewSource(424242))
 	for i := 0; i < 300; i++ {
 		args := map[string]any{"pattern": "HIT_TOKEN", "path": "many.ts", "limit": randomJSONValue(rng, 0)}
@@ -147,6 +150,7 @@ func TestRandomFindLimit(t *testing.T) {
 	dir := fixture(t)
 	writeFixture(t, dir, "one/only.txt", "only\n")
 	p := startProbe(t)
+	resetStates(t, p, dir, processEnv())
 	rng := rand.New(rand.NewSource(777))
 	for i := 0; i < 200; i++ {
 		args := map[string]any{"pattern": "*", "path": "one", "limit": randomJSONValue(rng, 0)}

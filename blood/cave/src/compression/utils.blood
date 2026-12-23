@@ -4,11 +4,6 @@ namespace cave.compression
 
 // StatsRegex owns every compiled regex used by utils.go, compiled once when
 // the service layer is provided and shared by all calls.
-priv struct StatsRedactRule {
-    re: cave.jsre.Regexp,
-    replacement: str,
-}
-
 priv struct StatsRegexCaptures {
     task_id_style: cave.jsre.Regexp,
     unknown_subagent_candidate: cave.jsre.Regexp,
@@ -21,32 +16,6 @@ priv struct StatsRegexCaptures {
     env_name_eq: cave.jsre.Regexp,
     between_tags: cave.jsre.Regexp,
     space_run: cave.jsre.Regexp,
-    redact_rules: Vec<StatsRedactRule>,
-}
-
-priv fn st_make_redact_rule(source: str, flags: str, replacement: str) -> StatsRedactRule {
-    StatsRedactRule {
-        re: cave.jsre.must_compile(source, flags),
-        replacement: replacement.clone(),
-    }
-}
-
-priv fn st_make_redact_rules() -> Vec<StatsRedactRule> {
-    let rules: Vec<StatsRedactRule> = Vec.with_capacity<StatsRedactRule>(13u64)
-    rules.push(st_make_redact_rule(r#"(bearer\s+)([a-zA-Z0-9\-_.]{8,})"#, "gi", r#"${1}[REDACTED:Bearer token]"#))
-    rules.push(st_make_redact_rule(r#"(authorization:\s*(?:basic|bearer|token)\s+)([^\s\r\n\[]+)"#, "gi", r#"${1}[REDACTED:Authorization header]"#))
-    rules.push(st_make_redact_rule(r#"(AKIA[0-9A-Z]{16})"#, "g", "[REDACTED:AWS key]"))
-    rules.push(st_make_redact_rule(r#"((?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|token|password|passwd|pwd|secret)\s*[=:]\s*)([^\s\r\n,;&"'\[]+)"#, "gi", r#"${1}[REDACTED:API key param]"#))
-    rules.push(st_make_redact_rule(r#"(-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----)([\s\S]*?)(-----END\s+(?:RSA\s+)?PRIVATE\s+KEY-----)"#, "g", r#"${1}[REDACTED:Private key block]${3}"#))
-    rules.push(st_make_redact_rule(r#"(gh[pousr]_[a-zA-Z0-9]{20,})"#, "g", "[REDACTED:GitHub token]"))
-    rules.push(st_make_redact_rule(r#"(glpat-[A-Za-z0-9_\-]{20,})"#, "g", "[REDACTED:GitLab PAT]"))
-    rules.push(st_make_redact_rule(r#"(sk-[A-Za-z0-9]{20,})"#, "g", "[REDACTED:OpenAI key]"))
-    rules.push(st_make_redact_rule(r#"(sk-ant-[A-Za-z0-9_\-]{20,})"#, "g", "[REDACTED:Anthropic key]"))
-    rules.push(st_make_redact_rule(r#"(npm_[A-Za-z0-9]{10,})"#, "g", "[REDACTED:npm token]"))
-    rules.push(st_make_redact_rule(r#"(eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*)"#, "g", "[REDACTED:JWT]"))
-    rules.push(st_make_redact_rule(r#"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s]*:)([^\s]+)(@)"#, "g", r#"${1}[REDACTED:Database URL]${3}"#))
-    rules.push(st_make_redact_rule(r#"((?:key|token|secret|password|credential|auth)\s*[=:]\s*['"]?)([a-zA-Z0-9+/=\-_]{32,})(['"]?)"#, "gi", r#"${1}[REDACTED:Generic long secret]${3}"#))
-    rules
 }
 
 priv fn st_make_regexes() -> StatsRegexCaptures {
@@ -62,7 +31,6 @@ priv fn st_make_regexes() -> StatsRegexCaptures {
         env_name_eq: cave.jsre.must_compile(r#"^[A-Za-z_][A-Za-z0-9_]*="#, ""),
         between_tags: cave.jsre.must_compile(r#">\s+<"#, "g"),
         space_run: cave.jsre.must_compile(r#"\s{2,}"#, "g"),
-        redact_rules: st_make_redact_rules(),
     }
 }
 
@@ -78,7 +46,6 @@ pub shareable service StatsRegex {
     fn is_env_name_eq(tok: str) -> bool
     fn replace_between_tags(text: str) -> str
     fn replace_space_runs(text: str) -> str
-    fn redact_secrets(input: str) -> str
 }
 
 pub layer StatsRegex.Live(): StatsRegex {
@@ -135,15 +102,6 @@ pub layer StatsRegex.Live(): StatsRegex {
 
     fn replace_space_runs(text: str) -> str {
         cave.jsre.replace_all(caps.space_run, text, " ")
-    }
-
-    fn redact_secrets(input: str) -> str {
-        let result = input.clone()
-        for rule in caps.redact_rules {
-            let next = cave.jsre.replace_all(rule.re, result, rule.replacement)
-            result = move next
-        }
-        result
     }
 }
 
@@ -1076,7 +1034,7 @@ priv fn st_is_path_token(tok: str) -> bool needs { StatsRegex } {
 }
 
 // redact_passthrough_token clips and redacts one passthrough token.
-priv fn st_redact_passthrough_token(tok: str) -> str needs { StatsRegex } {
+priv fn st_redact_passthrough_token(tok: str) -> str needs { StatsRegex, State } {
     let clipped = tok.clone()
     if cave.runtime.utf16_length(tok) > ST_RTK_TOKEN_MAX_LEN {
         clipped = cave.runtime.truncate_utf16(tok, ST_RTK_TOKEN_MAX_LEN)
@@ -1084,11 +1042,11 @@ priv fn st_redact_passthrough_token(tok: str) -> str needs { StatsRegex } {
     if st_is_path_token(tok) {
         return "<path>"
     }
-    StatsRegex.redact_secrets(clipped)
+    cave.compression.redact_secrets(clipped)
 }
 
 // passthrough_prefix renders the first two non-ENV tokens of a command.
-priv fn st_passthrough_prefix(command: str) -> str needs { StatsRegex } {
+priv fn st_passthrough_prefix(command: str) -> str needs { StatsRegex, State } {
     let tokens: Vec<str> = Vec.with_capacity<str>(2u64)
     for part in cave.jsre.split_ws(st_js_trim(command)) {
         if part == "" {

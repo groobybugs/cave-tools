@@ -3,27 +3,16 @@ namespace cave.compression
 // Port of go/internal/compression/utils.go dedup cache, delivery sequences,
 // stats bucket entry points and process pruning.
 
-// Integration point: go/internal/runtime/read_registry.go's
-// rt.RegisterReadPathCompat is owned by the mutation lane
-// (cave.runtime.register_read_path_compat). Until that file is merged this is
-// the single place to add the synchronous flat-registry barrier call.
-priv fn stats_register_read_path_compat(ctx: cave.runtime.CallContext, file_path: str) {
-    let _ = ctx
-    let _ = file_path
+// stats_register_read_path_compat is Go's rt.RegisterReadPathCompat: the
+// synchronous flat-registry barrier before a read may be stubbed.
+priv fn stats_register_read_path_compat(ctx: cave.runtime.CallContext, file_path: str)
+    needs { cave.runtime.ReadRegistry, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    cave.runtime.register_read_path_compat(ctx, file_path)
 }
 
-// Integration point: go/internal/compression/snapshots.go's ResetSnapshots is
-// owned by the mutation lane (cave.compression.reset_snapshots). Until that
-// file is merged this is the single place to add the call.
-priv fn stats_reset_snapshots() {
-    // cave.compression.reset_snapshots()
-}
-
-// stats_register_db_read_path is Go's goroutine calling
-// storage.RegisterReadPath(filePath, &capturedHash). The merged storage port
-// exists; run it outside the state lock like Go.
-priv fn stats_register_db_read_path(file_path: str, hash: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    cave.storage.register_read_path(file_path, .Some(hash.clone()))
+// stats_reset_snapshots is Go's ResetSnapshots (snapshots.go).
+priv fn stats_reset_snapshots() needs { Snapshots } {
+    cave.compression.reset_snapshots()
 }
 
 priv fn st_mtime_ms_from_stat(info: std.sys.Stat) -> f64 {
@@ -106,7 +95,7 @@ pub fn release_client_stats(ctx: cave.runtime.CallContext, pid: i64)
         },
         .None => (),
     }
-    stats_persist_pending()
+    save_pending_stats()
 }
 
 // BuildStats renders one bucket as the PersistedStats row. None means the
@@ -117,26 +106,26 @@ pub fn build_stats(ctx: cave.runtime.CallContext, b: Option<StatsBucket>) -> cav
 
 // FlushStats writes the local bucket's stats snapshot synchronously.
 pub fn flush_stats() needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    stats_persist_pending()
+    save_pending_stats()
     let stats = StatsState.build_local_stats()
     let _ = cave.storage.upsert_session_stats(stats) ?? ()
 }
 
 // GetLifetimeStats returns banked lifetime totals, or zeros when unavailable.
 pub fn get_lifetime_stats() -> cave.storage.LifetimeStats needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    stats_persist_pending()
+    save_pending_stats()
     cave.storage.get_lifetime_stats() ?? cave.storage.LifetimeStats {}
 }
 
 // ListSessionStats lists stats rows, optionally including ended sessions.
 pub fn list_session_stats(include_ended: bool) -> Vec<cave.storage.SessionStatsRow> needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    stats_persist_pending()
+    save_pending_stats()
     cave.storage.list_session_stats(include_ended) ?? Vec.new<cave.storage.SessionStatsRow>()
 }
 
 // PruneDeadSessions marks rows whose process is gone as ended.
 pub fn prune_dead_sessions() -> i64 needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
-    stats_persist_pending()
+    save_pending_stats()
     let removed: i64 = 0
     let my_pid = std.sys.Process.pid().to_i64()
     for session in list_session_stats(false) {
@@ -204,7 +193,7 @@ pub fn get_dedup_diagnostics(ctx: cave.runtime.CallContext) -> DedupDiagnostics 
 // IsFileUnchanged reports whether this session already delivered this exact
 // representation of an unchanged file.
 pub fn is_file_unchanged(ctx: cave.runtime.CallContext, file_path: str, session_id: str, delivery_key: str) -> bool
-    needs { StatsState, StatsRegex, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    needs { StatsState, StatsRegex, cave.runtime.ReadRegistry, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     if is_subagent_context(ctx) {
         return false
     }
@@ -248,7 +237,7 @@ pub fn is_file_unchanged(ctx: cave.runtime.CallContext, file_path: str, session_
 
 // UpdateFileCache records a delivered file representation for a session.
 pub fn update_file_cache(ctx: cave.runtime.CallContext, file_path: str, session_id: str, update: FileCacheUpdate)
-    needs { StatsState, StatsRegex, std.sys.Fs } {
+    needs { StatsState, StatsRegex, cave.runtime.ReadRegistry, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let content: Option<Vec<u8>> = update.content.clone()
     let hash = update.hash.clone()
     let mtime_opt: Option<f64> = update.mtime_ms
@@ -350,7 +339,7 @@ pub fn get_rtk_top_passthrough(ctx: cave.runtime.CallContext) -> Vec<RtkPassthro
 }
 
 // ResetCache clears the dedup cache and snapshots.
-pub fn reset_cache(ctx: cave.runtime.CallContext) needs { StatsState } {
+pub fn reset_cache(ctx: cave.runtime.CallContext) needs { StatsState, Snapshots } {
     StatsState.reset_cache(ctx)
     stats_reset_snapshots()
 }

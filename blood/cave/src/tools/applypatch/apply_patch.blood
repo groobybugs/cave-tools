@@ -69,18 +69,6 @@ pub fn definition() -> cave.types.ToolDefinition {
     }
 }
 
-// Integration point: stands for go/internal/compression.InvalidateFileCache.
-priv fn ap_invalidate_file_cache(ctx: cave.runtime.CallContext, file_path: str) -> () {
-    let _ = ctx
-    let _ = file_path
-}
-
-// Integration point: stands for go/internal/compression.RecordEdit.
-priv fn ap_record_edit(ctx: cave.runtime.CallContext, file_path: str) -> () {
-    let _ = ctx
-    let _ = file_path
-}
-
 priv fn ap_ok(text: str) -> cave.types.ToolResult {
     cave.types.ToolResult {
         content: [cave.types.Content.Text(cave.types.text(text))],
@@ -1087,7 +1075,7 @@ priv fn ap_plan_patch(ctx: cave.runtime.CallContext, hunks: [ApHunk]) -> Vec<ApP
 }
 
 priv fn ap_apply_planned_changes(ctx: cave.runtime.CallContext, changes: [ApPlannedChange]) -> ()
-    needs { cave.runtime.FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
     fails { ApError } {
     let cwd = cave.runtime.get_cwd(ctx)
     for change in changes {
@@ -1101,15 +1089,15 @@ priv fn ap_apply_planned_changes(ctx: cave.runtime.CallContext, changes: [ApPlan
                 .Err(e) => fail ApError { message: e.message },
                 .Ok(_) => (),
             }
-            ap_invalidate_file_cache(ctx, change.target)
-            ap_invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
-            ap_record_edit(ctx, change.target)
+            cave.compression.invalidate_file_cache(ctx, change.target)
+            cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
+            cave.compression.record_edit(ctx, change.target)
             continue
         }
         if change.kind == "delete" {
             ap_remove(change.target)?
-            ap_invalidate_file_cache(ctx, change.target)
-            ap_invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
+            cave.compression.invalidate_file_cache(ctx, change.target)
+            cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
             continue
         }
         let payload = cave.runtime.join_bom(change.content, change.bom)
@@ -1123,9 +1111,9 @@ priv fn ap_apply_planned_changes(ctx: cave.runtime.CallContext, changes: [ApPlan
                 .Err(e) => fail ApError { message: e.message },
                 .Ok(_) => (),
             }
-            ap_invalidate_file_cache(ctx, change.target)
-            ap_invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
-            ap_record_edit(ctx, change.target)
+            cave.compression.invalidate_file_cache(ctx, change.target)
+            cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
+            cave.compression.record_edit(ctx, change.target)
             continue
         }
         let current = ap_read_file(change.target)?
@@ -1142,11 +1130,11 @@ priv fn ap_apply_planned_changes(ctx: cave.runtime.CallContext, changes: [ApPlan
             .Ok(_) => (),
         }
         ap_remove(change.target)?
-        ap_invalidate_file_cache(ctx, change.target)
-        ap_invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
-        ap_invalidate_file_cache(ctx, change.move_target)
-        ap_invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.move_path))
-        ap_record_edit(ctx, change.move_target)
+        cave.compression.invalidate_file_cache(ctx, change.target)
+        cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.path))
+        cave.compression.invalidate_file_cache(ctx, change.move_target)
+        cave.compression.invalidate_file_cache(ctx, cave.runtime.resolve_path(cwd, change.move_path))
+        cave.compression.record_edit(ctx, change.move_target)
     }
 }
 
@@ -1351,7 +1339,7 @@ priv fn ap_format_go_g(value: f64) -> str {
 }
 
 pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
-    needs { cave.runtime.FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
     fails { cave.runtime.RuntimeError } {
     let patch_text = ""
     if args.is_object() {

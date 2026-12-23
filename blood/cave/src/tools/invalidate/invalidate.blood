@@ -11,16 +11,8 @@ pub fn definition() -> cave.types.ToolDefinition {
     }
 }
 
-// Integration point: stands for go/internal/compression.InvalidateFileCache.
-// The stats lane owns compression/utils.go; this lane has no read cache, so the
-// neutral stand-in is a no-op.
-priv fn inv_invalidate_file_cache(ctx: cave.runtime.CallContext, file_path: str) -> () {
-    let _ = ctx
-    let _ = file_path
-}
-
 pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
-    needs { }
+    needs { cave.compression.StatsState }
     fails { cave.runtime.RuntimeError } {
     let paths = Vec.new<str>()
     match args {
@@ -53,7 +45,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         }
     }
     for file_path in paths {
-        inv_invalidate_file_cache(ctx, file_path)
+        cave.compression.invalidate_file_cache(ctx, file_path)
     }
     let count = paths.len()
     cave.types.ToolResult {
