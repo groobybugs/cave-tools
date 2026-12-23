@@ -1,0 +1,1288 @@
+//go:build parityblood
+
+package server
+
+// Test-only bridge generated into a temp copy of go/internal/server.
+// Calls the REAL unexported functions in job_piggyback.go, job_tasks.go and
+// tasks.go.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf16"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/groobybugs/cave-tools/go/internal/jsre"
+	"github.com/groobybugs/cave-tools/go/internal/storage"
+	"github.com/groobybugs/cave-tools/go/internal/types"
+)
+
+type dlReqMsg struct {
+	Fn   string          `json:"fn"`
+	Args json.RawMessage `json:"args"`
+}
+
+type dlRespMsg struct {
+	OK     bool        `json:"ok"`
+	Result interface{} `json:"result"`
+	Error  string      `json:"error,omitempty"`
+}
+
+type dlJob struct {
+	JobID     string  `json:"jobId"`
+	Pid       int64   `json:"pid"`
+	SessionID string  `json:"sessionId"`
+	Command   string  `json:"command"`
+	Workdir   *string `json:"workdir"`
+	StartedAt int64   `json:"startedAt"`
+	EndedAt   *int64  `json:"endedAt"`
+	ExitCode  *int64  `json:"exitCode"`
+	Signal    *string `json:"signal"`
+	State     string  `json:"state"`
+	LogPath   string  `json:"logPath"`
+}
+
+func dlToStorageJob(j dlJob) storage.JobRecord {
+	return storage.JobRecord{
+		JobID:     j.JobID,
+		Pid:       j.Pid,
+		SessionID: j.SessionID,
+		Command:   j.Command,
+		Workdir:   j.Workdir,
+		StartedAt: j.StartedAt,
+		EndedAt:   j.EndedAt,
+		ExitCode:  j.ExitCode,
+		Signal:    j.Signal,
+		State:     storage.JobState(j.State),
+		LogPath:   j.LogPath,
+	}
+}
+
+type dlContent struct {
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	Data     string `json:"data"`
+	MimeType string `json:"mimeType"`
+	URI      string `json:"uri"`
+	Blob     string `json:"blob"`
+}
+
+type dlResultSpec struct {
+	IsTool  *bool       `json:"is_tool"`
+	IsError bool        `json:"is_error"`
+	Content []dlContent `json:"content"`
+	Meta    map[string]any `json:"meta"`
+}
+
+func dlArgMap(raw json.RawMessage) map[string]json.RawMessage {
+	out := map[string]json.RawMessage{}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return out
+	}
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func dlStr(m map[string]json.RawMessage, key, def string) string {
+	raw, ok := m[key]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 {
+		return def
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return def
+	}
+	return s
+}
+
+func dlBool(m map[string]json.RawMessage, key string, def bool) bool {
+	raw, ok := m[key]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 {
+		return def
+	}
+	var b bool
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return def
+	}
+	return b
+}
+
+func dlI64(m map[string]json.RawMessage, key string, def int64) int64 {
+	raw, ok := m[key]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 {
+		return def
+	}
+	var v int64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return def
+	}
+	return v
+}
+
+func dlJobArg(m map[string]json.RawMessage, key string) (dlJob, bool) {
+	raw, ok := m[key]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return dlJob{}, false
+	}
+	var j dlJob
+	if err := json.Unmarshal(raw, &j); err != nil {
+		return dlJob{}, false
+	}
+	return j, true
+}
+
+func dlWithEnv(envRaw json.RawMessage, fn func()) {
+	saved := os.Environ()
+	os.Clearenv()
+	if len(bytes.TrimSpace(envRaw)) > 0 && string(bytes.TrimSpace(envRaw)) != "null" {
+		var env map[string]any
+		if err := json.Unmarshal(envRaw, &env); err == nil {
+			for k, v := range env {
+				if s, ok := v.(string); ok {
+					_ = os.Setenv(k, s)
+				}
+			}
+		}
+	}
+	defer func() {
+		os.Clearenv()
+		for _, kv := range saved {
+			if i := strings.IndexByte(kv, '='); i >= 0 {
+				_ = os.Setenv(kv[:i], kv[i+1:])
+			}
+		}
+	}()
+	fn()
+}
+
+type dlFakeRequest struct {
+	mcp.Request
+	clientName string
+	params     mcp.Params
+}
+
+func (r *dlFakeRequest) GetSession() mcp.Session { return nil }
+func (r *dlFakeRequest) GetParams() mcp.Params   { return r.params }
+func (r *dlFakeRequest) GetExtra() *mcp.RequestExtra { return nil }
+func (r *dlFakeRequest) ClientInfo() *mcp.Implementation {
+	if r.clientName == "" {
+		return nil
+	}
+	return &mcp.Implementation{Name: r.clientName, Version: "1"}
+}
+
+func dlBuildToolResult(spec dlResultSpec) *mcpToolCallResult {
+	content := make([]types.Content, 0, len(spec.Content))
+	for _, c := range spec.Content {
+		switch c.Type {
+		case "image":
+			content = append(content, types.Image(c.Data, c.MimeType))
+		case "resource":
+			content = append(content, types.ResourceBlock(c.URI, c.MimeType, c.Blob))
+		default:
+			content = append(content, types.Text(c.Text))
+		}
+	}
+	return &mcpToolCallResult{Content: content, IsError: spec.IsError, ResultBase: mcp.ResultBase{Meta: spec.Meta}}
+}
+
+func dlBuildParams(raw string) *mcp.CallToolParamsRaw {
+	if raw == "" {
+		return nil
+	}
+	var pm struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+		Meta      mcp.Meta        `json:"_meta"`
+	}
+	if err := json.Unmarshal([]byte(raw), &pm); err != nil {
+		return nil
+	}
+	return &mcp.CallToolParamsRaw{Meta: pm.Meta, Name: pm.Name, Arguments: pm.Arguments}
+}
+
+func dlTrimRight(s string) string { return strings.TrimRight(s, "\n") }
+
+func dlMarshalNoEscape(v interface{}) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+
+func dlBashDurMs(job storage.JobRecord) int64 {
+	end := time.Now().UnixMilli()
+	if job.EndedAt != nil {
+		end = *job.EndedAt
+	}
+	return end - job.StartedAt
+}
+
+func dlBashFormatState(job storage.JobRecord) string {
+	secs := int64(math.Floor(float64(dlBashDurMs(job))/1000 + 0.5))
+	switch job.State {
+	case storage.JobRunning:
+		return "running (" + fmt.Sprintf("%d", secs) + "s elapsed, pid " + fmt.Sprintf("%d", job.Pid) + ")"
+	case storage.JobExited:
+		code := "?"
+		if job.ExitCode != nil {
+			code = fmt.Sprintf("%d", *job.ExitCode)
+		}
+		signal := ""
+		if job.Signal != nil && *job.Signal != "" {
+			signal = ", signal " + *job.Signal
+		}
+		return "exited (code " + code + signal + ") after " + fmt.Sprintf("%d", secs) + "s"
+	case storage.JobKilled:
+		signal := "SIGTERM"
+		if job.Signal != nil {
+			signal = *job.Signal
+		}
+		return "killed (" + signal + ") after " + fmt.Sprintf("%d", secs) + "s"
+	case storage.JobLost:
+		return "lost (server restarted; exit code unrecoverable — log tail below)"
+	default:
+		return "undefined"
+	}
+}
+
+var dlWhitespaceRunRE = jsre.MustCompile(`\s+`, "g")
+
+func dlUTF16Length(s string) int {
+	count := 0
+	for _, r := range s {
+		if r > 0xffff {
+			count += 2
+		} else {
+			count++
+		}
+	}
+	return count
+}
+
+func dlSliceUTF16(s string, end int) string {
+	units := utf16.Encode([]rune(s))
+	if end < len(units) {
+		units = units[:end]
+	}
+	return string(utf16.Decode(units))
+}
+
+func dlTruncateCommand(command string) string {
+	oneLine := jsre.Trim(dlWhitespaceRunRE.ReplaceAllString(command, " "))
+	if dlUTF16Length(oneLine) > 120 {
+		return dlSliceUTF16(oneLine, 117) + "..."
+	}
+	return oneLine
+}
+
+func dlBench(m map[string]json.RawMessage) (interface{}, error) {
+	op := dlStr(m, "op", "")
+	iters := int(dlI64(m, "iters", 1))
+	if iters < 1 {
+		iters = 1
+	}
+	size := int(dlI64(m, "size", 1024))
+	if size < 1 {
+		size = 1
+	}
+	jobsDir := dlStr(m, "jobs_dir", "")
+	_ = jobsDir
+
+	outcome := func(ns int64, sink uint64) interface{} {
+		return map[string]any{"ns": ns, "sink": sink}
+	}
+	switch op {
+	case "go_trim_space":
+		s := strings.Repeat(" ", size-1) + "x"
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(strings.TrimSpace(s)))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_piggyback_notify_off":
+		_ = os.Setenv("CAVE_TOOLS_JOB_NOTIFY", strings.Repeat(" ", size-1)+"x")
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			if jobPiggybackNotifyOff() {
+				sink ^= 1
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_piggyback_enabled":
+		_ = os.Setenv("CAVE_TOOLS_JOB_PIGGYBACK", strings.Repeat(" ", size-1)+"x")
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			if jobPiggybackEnabled("unknown") {
+				sink ^= 1
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_notify_failures_only":
+		_ = os.Setenv("CAVE_TOOLS_JOB_NOTIFY_MODE", strings.Repeat(" ", size-1)+"x")
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			if jobNotifyFailuresOnly() {
+				sink ^= 1
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_notify_output_mode":
+		_ = os.Setenv("CAVE_TOOLS_JOB_NOTIFY_OUTPUT", strings.Repeat(" ", size-1)+"x")
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(jobNotifyOutputMode())
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_failed":
+		ec := int64(0)
+		sig := strings.Repeat("s", size)
+		job := storage.JobRecord{JobID: "j", State: storage.JobExited, ExitCode: &ec, Signal: &sig}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			if jobFailed(&job) {
+				sink ^= 1
+			} else {
+				sink ^= 2
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "piggyback_register":
+		id := strings.Repeat("j", size)
+		start := time.Now()
+		for i := 0; i < iters; i++ {
+			piggybackRegister("bench-s", id)
+			piggybackRemove("bench-s", id)
+		}
+		return outcome(time.Since(start).Nanoseconds(), uint64(iters)), nil
+	case "piggyback_remove":
+		id := strings.Repeat("j", size)
+		var total int64
+		for i := 0; i < iters; i++ {
+			piggybackRegister("bench-s", id)
+			start := time.Now()
+			piggybackRemove("bench-s", id)
+			total += time.Since(start).Nanoseconds()
+		}
+		return outcome(total, uint64(iters)), nil
+	case "piggyback_drain":
+		jobID := dlStr(m, "job_id", "bench-job")
+		var total int64
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			piggybackRegister("bench-s", jobID)
+			start := time.Now()
+			got := piggybackDrain("bench-s")
+			total += time.Since(start).Nanoseconds()
+			sink ^= uint64(len(got))
+		}
+		return outcome(total, sink), nil
+	case "format_job_summary":
+		j, _ := dlJobArg(m, "job")
+		jr := dlToStorageJob(j)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(formatJobSummary(&jr)))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_header_line":
+		line := "# cave-job " + strings.Repeat("h", size)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			if jobHeaderLine(line) {
+				sink ^= 1
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "piggy_utf16":
+		text := strings.Repeat("a", size)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(piggyUTF16(text)))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "piggy_from_utf16":
+		count := size / 2
+		if count == 0 {
+			count = 1
+		}
+		units := make([]uint16, count)
+		for i := range units {
+			units[i] = uint16((i % 60) + 65)
+		}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(piggyFromUTF16(units)))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "go_decode_utf8_bytes":
+		raw := make([]byte, size)
+		for i := range raw {
+			if i%3 == 0 {
+				raw[i] = 0xff
+			} else if i%3 == 1 {
+				raw[i] = 0xe2
+			} else {
+				raw[i] = 0x28
+			}
+		}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(string([]rune(string(raw)))))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "bounded_job_tail":
+		j, _ := dlJobArg(m, "job")
+		jr := dlToStorageJob(j)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(boundedJobTail(&jr)))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "detect_call_host_live":
+		name := strings.Repeat("z", size-1) + "codex"
+		meta := mcp.Meta{"io.modelcontextprotocol/clientInfo": map[string]any{"name": name}}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(detectCallHostWithClientName(meta, os.LookupEnv, "")))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "decode_call_arguments_for_piggyback":
+		filler := strings.Repeat("j", size)
+		rawArgs := []byte(`{"jobId":"` + filler + `"}`)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			args, _, _, err := decodeCallArgumentsDetailed(json.RawMessage(rawArgs))
+			if err != nil || args == nil {
+				sink ^= 2
+			} else if v, ok := args["jobId"]; ok {
+				sink ^= uint64(len(jsString(v)))
+			} else {
+				sink ^= 1
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "apply_job_piggyback", "apply_job_piggyback_parts":
+		longTool := strings.Repeat("a", size-1) + "cave__read"
+		params := &mcp.CallToolParamsRaw{
+			Name:      longTool,
+			Arguments: json.RawMessage(`{}`),
+			Meta:      mcp.Meta{"sessionID": "bench-nopending"},
+		}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			res := dlBuildToolResult(dlResultSpec{Content: []dlContent{{Type: "text", Text: "read-ok"}}})
+			got := applyJobPiggyback(res, params, &dlFakeRequest{})
+			if call, ok := got.(*mcpToolCallResult); ok {
+				sink ^= uint64(len(call.Content))
+			} else {
+				sink ^= 99
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_id_from_tool_result":
+		id := strings.Repeat("j", size)
+		res := dlBuildToolResult(dlResultSpec{Content: []dlContent{{Type: "text", Text: "jobId: " + id}}})
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(jobIDFromToolResult(res)))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "is_pending_in_memory_task_result":
+		w := &createTaskResult{ResultType: "task", taskWire: taskWire{TaskID: "t", JobID: strings.Repeat("j", size)}}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			if isPendingInMemoryTaskResult(w) {
+				sink ^= 1
+			} else {
+				sink ^= 2
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_task_key_path":
+		_ = os.Setenv("CAVE_TOOLS_DATA_DIR", strings.Repeat("d", size))
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(jobTaskKeyPath()))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_task_mac":
+		key := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+		jobID := strings.Repeat("j", size)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(jobTaskMAC(key, jobID, "s")))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "new_job_task_id":
+		jobID := strings.Repeat("j", size)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			id, err := newJobTaskID(jobID, "s")
+			if err != nil {
+				sink ^= 1
+			} else {
+				sink ^= uint64(len(id))
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_id_from_task_id":
+		jobID := strings.Repeat("j", size-1) + "x"
+		tid, err := newJobTaskID(jobID, "s")
+		if err != nil {
+			return outcome(0, 0), nil
+		}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			got, ok, err := jobIDFromTaskID(tid, "s")
+			if err == nil && ok {
+				sink ^= uint64(len(got))
+			} else {
+				sink ^= 1
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_task_info":
+		j := storage.JobRecord{JobID: strings.Repeat("j", size), SessionID: "s", StartedAt: 1, EndedAt: func() *int64 { v := int64(2); return &v }(), State: storage.JobExited}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(j.JobID))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_record_task_wire":
+		taskID := strings.Repeat("t", size)
+		j := storage.JobRecord{JobID: "bench-job", SessionID: "s", StartedAt: 1000, EndedAt: func() *int64 { v := int64(2000); return &v }(), State: storage.JobKilled}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			w, err := jobRecordTaskWire(context.Background(), taskID, &j)
+			if err != nil {
+				sink ^= 1
+			} else {
+				sink ^= uint64(len(w.TaskID))
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "parse_task_time":
+		value := "2023-11-14T22:13:20Z" + strings.Repeat("x", size-1)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			_ = parseTaskTime(value)
+			sink ^= 1
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_status_duration_ms":
+		j, _ := dlJobArg(m, "job")
+		jr := dlToStorageJob(j)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(dlBashDurMs(jr))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_status_format_state":
+		j, _ := dlJobArg(m, "job")
+		jr := dlToStorageJob(j)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(dlBashFormatState(jr)))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_status_truncate_command":
+		command := strings.Repeat(" ", size-1) + "x"
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(dlTruncateCommand(command)))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_status_unknown_result":
+		id := strings.Repeat("j", size)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			msg := "Unknown job: " + id + ". Check the jobId from cave__bash_start, or omit jobId to list session jobs."
+			if len(msg) > 0 {
+				sink ^= 1
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_status_result":
+		j, _ := dlJobArg(m, "job")
+		jr := dlToStorageJob(j)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			got, err := jobStatusResult(context.Background(), &jr)
+			if err != nil {
+				sink ^= 99
+			} else if call, ok := got.(*mcpToolCallResult); ok {
+				sink ^= uint64(len(call.Content))
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "tasks_enabled":
+		_ = os.Setenv("CAVE_TOOLS_TASKS", strings.Repeat("x", size))
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			if tasksEnabled() {
+				sink ^= 1
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "task_after_ms", "task_after":
+		_ = os.Setenv("CAVE_TOOLS_TASK_AFTER_MS", strings.Repeat("0", size-1)+"1")
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			if op == "task_after_ms" {
+				sink ^= uint64(taskAfter() / time.Millisecond)
+			} else {
+				sink ^= uint64(taskAfter())
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "request_declares_tasks":
+		meta := mcp.Meta{
+			"io.modelcontextprotocol/clientCapabilities": map[string]any{
+				"extensions": map[string]any{
+					tasksExtension: strings.Repeat("x", size),
+				},
+			},
+		}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			if requestDeclaresTasks(meta) {
+				sink ^= 1
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "request_declares_tasks_params":
+		params := []byte("{\"_meta\":{\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"other\":\"" + strings.Repeat("x", size) + "\"}}}}")
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			var parsed struct {
+				Meta mcp.Meta `json:"_meta"`
+			}
+			_ = json.Unmarshal(params, &parsed)
+			if requestDeclaresTasks(parsed.Meta) {
+				sink ^= 1
+			} else {
+				sink ^= 2
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "is_task_eligible_tool":
+		name := strings.Repeat("n", size)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			if taskEligibleTools[name] {
+				sink ^= 1
+			} else {
+				sink ^= 2
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "new_task_id":
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(newTaskID()))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "unknown_task_message":
+		id := strings.Repeat("t", size)
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(unknownTaskError(id).Error()))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "create_task":
+		session := strings.Repeat("s", size)
+		store := &taskStore{tasks: map[string]*taskRecord{}}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			rec := store.create(session, nil)
+			sink ^= uint64(len(rec.id) + len(rec.status))
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "finish_task":
+		session := strings.Repeat("s", size)
+		store := &taskStore{tasks: map[string]*taskRecord{}}
+		rec := store.create(session, nil)
+		result := dlBuildToolResult(dlResultSpec{Content: []dlContent{{Type: "text", Text: strings.Repeat("r", size)}}})
+		start := time.Now()
+		for i := 0; i < iters; i++ {
+			store.finish(rec, result, nil)
+		}
+		return outcome(time.Since(start).Nanoseconds(), uint64(iters)), nil
+	case "prune_tasks":
+		count := size / 64
+		if count == 0 {
+			count = 1
+		}
+		now := time.Unix(0, 1700000000000000000).UTC()
+		total := int64(0)
+		for iter := 0; iter < iters; iter++ {
+			store := &taskStore{tasks: make(map[string]*taskRecord, count)}
+			for k := 0; k < count; k++ {
+				id := fmt.Sprintf("cave-p-%d", k)
+				store.tasks[id] = &taskRecord{id: id, status: taskCompleted, createdAt: time.Unix(0, 0).UTC(), updatedAt: time.Unix(0, 0).UTC()}
+			}
+			start := time.Now()
+			store.mu.Lock()
+			store.pruneLocked(now)
+			store.mu.Unlock()
+			total += time.Since(start).Nanoseconds()
+		}
+		return outcome(total, uint64(count)), nil
+	case "task_snapshot_for":
+		session := strings.Repeat("s", size)
+		tasks.mu.Lock()
+		tasks.tasks = map[string]*taskRecord{
+			"cave-bench-snap": {id: "cave-bench-snap", sessionID: strings.Clone(session), status: taskWorking, createdAt: time.Unix(0, 1700000000000000000).UTC(), updatedAt: time.Unix(0, 1700000000000000000).UTC()},
+		}
+		tasks.mu.Unlock()
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			if _, ok := tasks.snapshotFor("cave-bench-snap", session); ok {
+				sink ^= 1
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "cancel_task_for":
+		session := strings.Repeat("s", size)
+		tasks.mu.Lock()
+		tasks.tasks = map[string]*taskRecord{
+			"cave-bench-cancel": {id: "cave-bench-cancel", sessionID: strings.Clone(session), status: taskWorking, createdAt: time.Unix(0, 1700000000000000000).UTC(), updatedAt: time.Unix(0, 1700000000000000000).UTC()},
+		}
+		tasks.mu.Unlock()
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			if tasks.cancelTask("cave-bench-cancel", session) {
+				sink ^= 1
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "job_task_snapshot":
+		jobID := dlStr(m, "job_id", "bench-job")
+		session := strings.Repeat("s", size)
+		tid, err := newJobTaskID(jobID, session)
+		if err != nil {
+			return outcome(0, 0), nil
+		}
+		total := int64(0)
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			start := time.Now()
+			w, ok, err := jobTaskSnapshot(context.Background(), tid, session)
+			total += time.Since(start).Nanoseconds()
+			if err == nil && ok {
+				sink ^= uint64(len(w.Status))
+			}
+		}
+		return outcome(total, sink), nil
+	case "cancel_job_task":
+		jobID := dlStr(m, "job_id", "bench-job")
+		session := strings.Repeat("s", size)
+		tid, err := newJobTaskID(jobID, session)
+		if err != nil {
+			return outcome(0, 0), nil
+		}
+		total := int64(0)
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			start := time.Now()
+			ok, err := cancelJobTask(tid, session)
+			total += time.Since(start).Nanoseconds()
+			if err == nil && ok {
+				sink ^= 1
+			}
+		}
+		return outcome(total, sink), nil
+	case "dispatch_call_tool_for_request":
+		jobID := dlStr(m, "job_id", "bench-job")
+		params := &mcp.CallToolParamsRaw{
+			Name:      "cave__bash_status",
+			Arguments: json.RawMessage(`{"jobId":"` + jobID + `"}`),
+			Meta:      mcp.Meta{"sessionID": "bench-sess"},
+		}
+		req := &dlFakeRequest{params: params}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			res, err := callToolForRequest(context.Background(), req)
+			if err != nil {
+				sink ^= 99
+			} else if call, ok := res.(*mcpToolCallResult); ok {
+				sink ^= uint64(len(call.Content))
+			} else {
+				sink ^= 98
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	case "call_bash_start_as_task":
+		params := &mcp.CallToolParamsRaw{
+			Name:      "cave__bash_start",
+			Arguments: json.RawMessage(`{"command":"true","description":"bench"}`),
+			Meta:      mcp.Meta{"sessionID": "bench-sess"},
+		}
+		req := &dlFakeRequest{params: params}
+		start := time.Now()
+		sink := uint64(0)
+		for i := 0; i < iters; i++ {
+			res, err := callBashStartAsTask(context.Background(), req, params)
+			if err != nil {
+				sink ^= 99
+			} else if handle, ok := res.(*createTaskResult); ok {
+				sink ^= uint64(len(handle.Status))
+			} else {
+				sink ^= 98
+			}
+		}
+		return outcome(time.Since(start).Nanoseconds(), sink), nil
+	default:
+		return nil, fmt.Errorf("unknown bench op %s", op)
+	}
+}
+
+func dlDispatch(fn string, m map[string]json.RawMessage) (interface{}, error) {
+	envRaw := m["env"]
+	var out interface{}
+	var callErr error
+	dlWithEnv(envRaw, func() {
+		switch fn {
+		case "bench":
+			out, callErr = dlBench(m)
+		case "job_piggyback_notify_off":
+			out = jobPiggybackNotifyOff()
+		case "job_piggyback_enabled":
+			out = jobPiggybackEnabled(dlStr(m, "host", ""))
+		case "job_notify_failures_only":
+			out = jobNotifyFailuresOnly()
+		case "job_notify_output_mode":
+			out = int(jobNotifyOutputMode())
+		case "job_failed":
+			j, ok := dlJobArg(m, "job")
+			if !ok {
+				out = false
+			} else {
+				jr := dlToStorageJob(j)
+				out = jobFailed(&jr)
+			}
+		case "job_header_line":
+			out = jobHeaderLine(dlStr(m, "line", ""))
+		case "go_trim_space":
+			out = strings.TrimSpace(dlStr(m, "text", ""))
+		case "piggy_utf16":
+			units := piggyUTF16(dlStr(m, "text", ""))
+			arr := make([]int64, len(units))
+			for i, u := range units {
+				arr[i] = int64(u)
+			}
+			out = arr
+		case "piggy_from_utf16":
+			var nums []int64
+			_ = json.Unmarshal(m["units"], &nums)
+			units := make([]uint16, len(nums))
+			for i, v := range nums {
+				units[i] = uint16(v)
+			}
+			out = piggyFromUTF16(units)
+		case "go_decode_utf8_hex":
+			s := dlStr(m, "hex", "")
+			raw := make([]byte, len(s)/2)
+			for i := 0; i < len(raw); i++ {
+				var b uint8
+				fmt.Sscanf(s[i*2:i*2+2], "%02x", &b)
+				raw[i] = b
+			}
+			out = string([]rune(string(raw)))
+		case "parse_task_time":
+			now := dlI64(m, "now_ns", 0)
+			parsed := parseTaskTime(dlStr(m, "value", ""))
+			if parsed.Equal(time.Now().UTC()) {
+				// parseTaskTime returns time.Now() on failure; detect via reparse.
+			}
+			if _, err := time.Parse(time.RFC3339Nano, dlStr(m, "value", "")); err != nil {
+				out = now
+			} else {
+				out = parsed.UnixNano()
+			}
+		case "is_pending_in_memory_task_result":
+			if !dlBool(m, "has_handle", false) {
+				out = false
+			} else {
+				out = isPendingInMemoryTaskResult(&createTaskResult{ResultType: "task", taskWire: taskWire{TaskID: "t", JobID: dlStr(m, "job_id", "")}})
+			}
+		case "tasks_enabled":
+			out = tasksEnabled()
+		case "task_after_ms":
+			out = taskAfter().Milliseconds()
+		case "task_after":
+			out = int64(taskAfter())
+		case "request_declares_tasks":
+			var meta mcp.Meta
+			if raw, ok := m["meta"]; ok && len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null" {
+				_ = json.Unmarshal(raw, &meta)
+			}
+			out = requestDeclaresTasks(meta)
+		case "is_task_eligible_tool":
+			out = taskEligibleTools[dlStr(m, "name", "")]
+		case "unknown_task_message":
+			out = unknownTaskError(dlStr(m, "task_id", "")).Error()
+		case "new_task_id":
+			_ = newTaskID()
+			out = "random"
+		case "piggyback_register":
+			piggybackRegister(dlStr(m, "session_id", ""), dlStr(m, "job_id", ""))
+			out = true
+		case "piggyback_remove":
+			piggybackRemove(dlStr(m, "session_id", ""), dlStr(m, "job_id", ""))
+			out = true
+		case "piggyback_pending":
+			jobPiggybackTracker.mu.Lock()
+			ids := append([]string(nil), jobPiggybackTracker.pending[dlStr(m, "session_id", "")]...)
+			jobPiggybackTracker.mu.Unlock()
+			if ids == nil {
+				ids = []string{}
+			}
+			out = ids
+		case "piggyback_reset":
+			jobPiggybackTracker.mu.Lock()
+			jobPiggybackTracker.pending = map[string][]string{}
+			jobPiggybackTracker.mu.Unlock()
+			out = true
+		case "seed_job":
+			j, ok := dlJobArg(m, "job")
+			if !ok {
+				callErr = fmt.Errorf("missing job")
+				return
+			}
+			if err := storage.InsertJob(dlToStorageJob(j)); err != nil {
+				callErr = err
+				return
+			}
+			out = true
+		case "delete_job":
+			if err := storage.DeleteJob(dlStr(m, "job_id", "")); err != nil {
+				callErr = err
+				return
+			}
+			out = true
+		case "bounded_job_tail":
+			j, _ := dlJobArg(m, "job")
+			jr := dlToStorageJob(j)
+			out = boundedJobTail(&jr)
+		case "format_job_summary":
+			j, _ := dlJobArg(m, "job")
+			jr := dlToStorageJob(j)
+			out = formatJobSummary(&jr)
+		case "piggyback_drain":
+			summaries := piggybackDrain(dlStr(m, "session_id", ""))
+			if summaries == nil {
+				summaries = []string{}
+			}
+			out = summaries
+		case "apply_job_piggyback":
+			var spec dlResultSpec
+			if raw, ok := m["result"]; ok {
+				_ = json.Unmarshal(raw, &spec)
+			}
+			params := dlBuildParams(dlStr(m, "params_raw", ""))
+			req := &dlFakeRequest{clientName: dlStr(m, "client_name", "")}
+			var result mcp.Result
+			isTool := true
+			if spec.IsTool != nil {
+				isTool = *spec.IsTool
+			}
+			if isTool {
+				result = dlBuildToolResult(spec)
+			} else {
+				result = &createTaskResult{ResultType: "task", taskWire: taskWire{TaskID: "t", JobID: "j"}}
+			}
+			got := applyJobPiggyback(result, params, req)
+			if _, ok := got.(*mcpToolCallResult); !ok {
+				out = map[string]any{"nonToolResult": true}
+			} else {
+				raw, err := dlMarshalNoEscape(got)
+				if err != nil {
+					callErr = err
+					return
+				}
+				out = json.RawMessage(raw)
+			}
+		case "job_task_key_path":
+			out = jobTaskKeyPath()
+		case "job_task_mac":
+			hx := dlStr(m, "key_hex", "")
+			key, err := hex.DecodeString(hx)
+			if err != nil {
+				callErr = err
+				return
+			}
+			mac := jobTaskMAC(key, dlStr(m, "job_id", ""), dlStr(m, "session_id", ""))
+			out = hex.EncodeToString(mac)
+		case "new_job_task_id":
+			id, err := newJobTaskID(dlStr(m, "job_id", ""), dlStr(m, "session_id", ""))
+			if err != nil {
+				out = nil
+			} else {
+				out = id
+			}
+		case "job_id_from_task_id":
+			jobID, ok, err := jobIDFromTaskID(dlStr(m, "task_id", ""), dlStr(m, "session_id", ""))
+			res := map[string]any{"ok": ok, "jobId": jobID, "error": ""}
+			if err != nil {
+				res["error"] = err.Error()
+			}
+			out = res
+		case "job_record_task_wire":
+			j, _ := dlJobArg(m, "job")
+			jr := dlToStorageJob(j)
+			w, err := jobRecordTaskWire(context.Background(), dlStr(m, "task_id", ""), &jr)
+			if err != nil {
+				callErr = err
+				return
+			}
+			raw, err := dlMarshalNoEscape(w)
+			if err != nil {
+				callErr = err
+				return
+			}
+			out = json.RawMessage(raw)
+		case "mem_task_snapshot_pure":
+			rec := &taskRecord{
+				id:        dlStr(m, "id", ""),
+				sessionID: dlStr(m, "session_id", ""),
+				status:    dlStr(m, "status", "working"),
+				createdAt: time.Unix(0, dlI64(m, "created_ns", 0)).UTC(),
+				updatedAt: time.Unix(0, dlI64(m, "updated_ns", 0)).UTC(),
+			}
+			if rj := dlStr(m, "result_json", ""); rj != "" {
+				rec.result = json.RawMessage(rj)
+			}
+			if dlBool(m, "has_error", false) {
+				rec.err = &taskError{Code: dlI64(m, "err_code", -32603), Message: dlStr(m, "err_message", "")}
+			}
+			w := rec.snapshotLocked(time.Unix(0, dlI64(m, "now_ns", 0)).UTC())
+			raw, err := dlMarshalNoEscape(w)
+			if err != nil {
+				callErr = err
+				return
+			}
+			out = json.RawMessage(raw)
+		case "task_store_scenario":
+			base := dlI64(m, "base_ns", 1700000000000000000)
+			mkRec := func(id, status string, created, updated int64, result string, hasErr bool) *taskRecord {
+				rec := &taskRecord{
+					id:        id,
+					sessionID: "s",
+					status:    status,
+					createdAt: time.Unix(0, created).UTC(),
+					updatedAt: time.Unix(0, updated).UTC(),
+				}
+				if result != "" {
+					rec.result = json.RawMessage(result)
+				}
+				if hasErr {
+					rec.err = &taskError{Code: -32603, Message: "e"}
+				}
+				return rec
+			}
+			store := &taskStore{tasks: map[string]*taskRecord{
+				"cave-working":          mkRec("cave-working", taskWorking, base-60000000001, base-60000000001, "", false),
+				"cave-done-old":         mkRec("cave-done-old", taskCompleted, base-7200000000000, base-3600000000001, `{"content":[]}`, false),
+				"cave-done-edge":        mkRec("cave-done-edge", taskCompleted, base-7200000000000, base-3600000000000, `{"content":[]}`, false),
+				"cave-failed-old":       mkRec("cave-failed-old", taskFailed, base-9000000000000, base-3600000000001, "", true),
+				"cave-cancelled-recent": mkRec("cave-cancelled-recent", taskCancelled, base-1000000000, base-5, "", false),
+			}}
+			now := time.Unix(0, base).UTC()
+			store.mu.Lock()
+			store.pruneLocked(now)
+			remaining := make([]string, 0, len(store.tasks))
+			for k := range store.tasks {
+				remaining = append(remaining, k)
+			}
+			store.mu.Unlock()
+			sort.Strings(remaining)
+			workingWire, err := dlMarshalNoEscape(store.tasks["cave-working"].snapshotLocked(now))
+			if err != nil {
+				callErr = err
+				return
+			}
+			doneEdgeWire, err := dlMarshalNoEscape(store.tasks["cave-done-edge"].snapshotLocked(now))
+			if err != nil {
+				callErr = err
+				return
+			}
+			cancelWrong := store.cancelTask("cave-working", "other")
+			cancelOK := store.cancelTask("cave-working", "s")
+			store.mu.Lock()
+			workingStatus := store.tasks["cave-working"].status
+			store.mu.Unlock()
+			unknownSnapshot := false
+			if _, ok := store.snapshotFor("cave-missing", "s"); ok {
+				unknownSnapshot = true
+			}
+			unknownCancel := store.cancelTask("cave-missing", "s")
+			type scenarioOut struct {
+				Remaining       []string        `json:"remaining"`
+				WorkingWire     json.RawMessage `json:"working_wire"`
+				DoneEdgeWire    json.RawMessage `json:"done_edge_wire"`
+				CancelWrong     bool            `json:"cancel_wrong"`
+				CancelOK        bool            `json:"cancel_ok"`
+				WorkingStatus   string          `json:"working_status"`
+				UnknownSnapshot bool            `json:"unknown_snapshot"`
+				UnknownCancel   bool            `json:"unknown_cancel"`
+			}
+			out = scenarioOut{
+				Remaining: remaining, WorkingWire: workingWire, DoneEdgeWire: doneEdgeWire,
+				CancelWrong: cancelWrong, CancelOK: cancelOK, WorkingStatus: workingStatus,
+				UnknownSnapshot: unknownSnapshot, UnknownCancel: unknownCancel,
+			}
+		case "job_task_snapshot":
+			w, ok, err := jobTaskSnapshot(context.Background(), dlStr(m, "task_id", ""), dlStr(m, "session_id", ""))
+			if err != nil {
+				callErr = err
+				return
+			}
+			if !ok {
+				out = nil
+			} else {
+				raw, err := dlMarshalNoEscape(w)
+				if err != nil {
+					callErr = err
+					return
+				}
+				out = json.RawMessage(raw)
+			}
+		case "task_snapshot_for":
+			w, ok, err := taskSnapshotFor(context.Background(), dlStr(m, "task_id", ""), dlStr(m, "session_id", ""))
+			if err != nil {
+				callErr = err
+				return
+			}
+			if !ok {
+				out = nil
+			} else {
+				raw, err := dlMarshalNoEscape(w)
+				if err != nil {
+					callErr = err
+					return
+				}
+				out = json.RawMessage(raw)
+			}
+		case "cancel_job_task":
+			done, err := cancelJobTask(dlStr(m, "task_id", ""), dlStr(m, "session_id", ""))
+			msg := ""
+			if err != nil {
+				msg = err.Error()
+			}
+			out = map[string]any{"done": done, "error": msg}
+		case "cancel_task_for":
+			done, err := cancelTaskFor(context.Background(), dlStr(m, "task_id", ""), dlStr(m, "session_id", ""))
+			msg := ""
+			if err != nil {
+				msg = err.Error()
+			}
+			out = map[string]any{"done": done, "error": msg}
+		case "job_status_result":
+			j, _ := dlJobArg(m, "job")
+			jr := dlToStorageJob(j)
+			got, err := jobStatusResult(context.Background(), &jr)
+			if err != nil {
+				callErr = err
+				return
+			}
+			raw, err := json.Marshal(got)
+			if err != nil {
+				callErr = err
+				return
+			}
+			out = json.RawMessage(raw)
+		default:
+			callErr = fmt.Errorf("unknown fn %s", fn)
+		}
+	})
+	return out, callErr
+}
+
+func TestDeliveryBridge(t *testing.T) {
+	reader := bufio.NewReaderSize(os.Stdin, 1<<20)
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimRight(line, "\r\n")
+			if trimmed != "" {
+				var req dlReqMsg
+				var resp dlRespMsg
+				if jerr := json.Unmarshal([]byte(trimmed), &req); jerr != nil {
+					resp = dlRespMsg{OK: false, Error: "bad bridge request: " + jerr.Error()}
+				} else {
+					args := dlArgMap(req.Args)
+					out, cerr := dlDispatch(req.Fn, args)
+					if cerr != nil {
+						resp = dlRespMsg{OK: false, Error: cerr.Error()}
+					} else {
+						resp = dlRespMsg{OK: true, Result: out}
+					}
+				}
+				fmt.Fprint(os.Stdout, "@@")
+				_ = enc.Encode(resp)
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}

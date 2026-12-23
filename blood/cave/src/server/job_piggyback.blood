@@ -1,0 +1,731 @@
+namespace cave.server
+
+// Port of go/internal/server/job_piggyback.go.
+//
+// MCP-server piggyback job notifications.
+//
+// Hosts with dedicated job hooks (opencode, codex, cursor) get notifications
+// through those hooks. For every other host, a finished cave__bash_start job
+// is summarized on the next tools/call in the same session by appending one
+// extra text content block, leaving the tool's own content untouched.
+
+pub const PIGGYBACK_TAIL_BYTES: i64 = 16384i64
+pub const PIGGYBACK_TAIL_MAX_LINES: i64 = 20i64
+pub const PIGGYBACK_TAIL_MAX_CHARS: i64 = 1500i64
+pub const PIGGYBACK_TAIL_MAX_LINE_CH: i64 = 240i64
+
+// jobOutputMode (Go: iota All, Off, Failures).
+pub const JOB_OUTPUT_ALL: i64 = 0i64
+pub const JOB_OUTPUT_OFF: i64 = 1i64
+pub const JOB_OUTPUT_FAILURES: i64 = 2i64
+
+// Go strings.TrimSpace: Unicode White_Space at both ends. std.text.trim only
+// strips ASCII whitespace, so the port uses std.text.is_whitespace explicitly.
+pub fn go_trim_space(s: str) -> str {
+    let start: u64 = 0u64
+    while start < s.len() {
+        let dec = std.text.decode_char(s, start)
+        if std.text.is_whitespace(dec.c) {
+            start += dec.len
+        } else {
+            break
+        }
+    }
+    let end: u64 = s.len()
+    while end > start {
+        let at = std.text.char_start_before(s, end)
+        let dec = std.text.decode_char(s, at)
+        if std.text.is_whitespace(dec.c) {
+            end = at
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+pub fn job_piggyback_notify_off() -> bool needs { std.sys.Env } {
+    let value = std.text.lower(go_trim_space(std.sys.Env.var("CAVE_TOOLS_JOB_NOTIFY") ?? ""))
+    value == "off" || value == "0" || value == "false"
+}
+
+pub fn job_piggyback_enabled(host: str) -> bool needs { std.sys.Env } {
+    if job_piggyback_notify_off() {
+        return false
+    }
+    let raw = std.text.lower(go_trim_space(std.sys.Env.var("CAVE_TOOLS_JOB_PIGGYBACK") ?? ""))
+    if raw == "0" || raw == "false" || raw == "off" {
+        return false
+    }
+    if raw == "1" || raw == "true" || raw == "on" || raw == "all" {
+        return true
+    }
+    // Default: auto. Dedicated host hooks already cover these hosts.
+    if host == "opencode" || host == "codex" || host == "cursor" {
+        return false
+    }
+    true
+}
+
+pub fn job_notify_failures_only() -> bool needs { std.sys.Env } {
+    let raw = go_trim_space(std.sys.Env.var("CAVE_TOOLS_JOB_NOTIFY_MODE") ?? "")
+    std.text.lower(raw) == "failures"
+}
+
+pub fn job_failed(job: Option<cave.storage.JobRecord>) -> bool {
+    match job {
+        .Some(actual) => {
+            if actual.state == cave.storage.JobLost {
+                return true
+            }
+            if actual.state == cave.storage.JobExited {
+                if actual.signal is .Some(_) {
+                    return true
+                }
+                if actual.exit_code is .None {
+                    return true
+                }
+                let code = actual.exit_code ?? 0i64
+                return code != 0i64
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn job_notify_output_mode() -> i64 needs { std.sys.Env } {
+    let raw = std.text.lower(go_trim_space(std.sys.Env.var("CAVE_TOOLS_JOB_NOTIFY_OUTPUT") ?? ""))
+    if raw == "off" || raw == "0" || raw == "false" {
+        return JOB_OUTPUT_OFF
+    }
+    if raw == "failures" {
+        return JOB_OUTPUT_FAILURES
+    }
+    JOB_OUTPUT_ALL
+}
+
+priv struct JobPiggybackTrackerData {
+    pending: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+}
+
+// Per-session pending job id tracker (Go's package-level jobPiggybackTracker).
+// All map mutations are quick; disk/database work happens outside the mutex in
+// piggyback_drain.
+pub shareable service JobPiggybackTracker {
+    fn register(session_id: str, job_id: str)
+    fn remove(session_id: str, job_id: str)
+    fn claim_pending(session_id: str) -> Vec<str>
+    fn restore_pending(session_id: str, ids: Vec<str>)
+    fn pending_ids(session_id: str) -> Vec<str>
+    fn reset()
+}
+
+pub layer JobPiggybackTracker.Live(): JobPiggybackTracker {
+    let cell: std.sync.Shared<std.sync.Mutex<JobPiggybackTrackerData>> =
+        std.sync.Shared.new_mutex<JobPiggybackTrackerData>(JobPiggybackTrackerData {})
+
+    fn register(session_id: str, job_id: str) {
+        if session_id == "" || job_id == "" {
+            return
+        }
+        std.sync.Shared.with_mutex<JobPiggybackTrackerData, ()>(cell, |mut st: JobPiggybackTrackerData| {
+            let ids = st.pending.get_cloned(session_id) ?? Vec.new<str>()
+            for existing in ids {
+                if existing == job_id {
+                    return
+                }
+            }
+            let mut_ids = ids
+            mut_ids.push(job_id.clone())
+            st.pending.insert(session_id.clone(), move mut_ids)
+        })
+    }
+
+    fn remove(session_id: str, job_id: str) {
+        std.sync.Shared.with_mutex<JobPiggybackTrackerData, ()>(cell, |mut st: JobPiggybackTrackerData| {
+            let ids = st.pending.get_cloned(session_id) ?? Vec.new<str>()
+            if ids.len() == 0u64 {
+                return
+            }
+            let remaining = Vec.new<str>()
+            for id in ids {
+                if id != job_id {
+                    remaining.push(id.clone())
+                }
+            }
+            if remaining.len() == 0u64 {
+                let _ = st.pending.remove(session_id)
+            } else {
+                st.pending.insert(session_id.clone(), move remaining)
+            }
+        })
+    }
+
+    fn claim_pending(session_id: str) -> Vec<str> {
+        std.sync.Shared.with_mutex<JobPiggybackTrackerData, Vec<str>>(cell, |mut st: JobPiggybackTrackerData| {
+            match st.pending.remove(session_id) {
+                .Some(ids) => ids,
+                .None => Vec.new<str>(),
+            }
+        })
+    }
+
+    fn restore_pending(session_id: str, ids: Vec<str>) {
+        if ids.len() == 0u64 {
+            return
+        }
+        std.sync.Shared.with_mutex<JobPiggybackTrackerData, ()>(cell, |mut st: JobPiggybackTrackerData| {
+            let existing = st.pending.get_cloned(session_id) ?? Vec.new<str>()
+            let merged = Vec.new<str>()
+            for id in ids {
+                let seen = false
+                for prior in merged.view_of() {
+                    if prior == id {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    merged.push(id.clone())
+                }
+            }
+            for id in existing {
+                let seen = false
+                for prior in merged.view_of() {
+                    if prior == id {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    merged.push(id.clone())
+                }
+            }
+            if merged.len() > 0u64 {
+                st.pending.insert(session_id.clone(), move merged)
+            }
+        })
+    }
+
+    fn pending_ids(session_id: str) -> Vec<str> {
+        std.sync.Shared.with_mutex<JobPiggybackTrackerData, Vec<str>>(cell, |mut st: JobPiggybackTrackerData| {
+            st.pending.get_cloned(session_id) ?? Vec.new<str>()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<JobPiggybackTrackerData, ()>(cell, |mut st: JobPiggybackTrackerData| {
+            st.pending = Map.new<str, Vec<str>>()
+        })
+    }
+}
+
+pub fn piggyback_register(session_id: str, job_id: str) needs { JobPiggybackTracker } {
+    JobPiggybackTracker.register(session_id, job_id)
+}
+
+pub fn piggyback_remove(session_id: str, job_id: str) needs { JobPiggybackTracker } {
+    JobPiggybackTracker.remove(session_id, job_id)
+}
+
+// piggyback_drain inspects pending jobs for session_id, removes terminal ones,
+// and returns summaries for the ones that should be reported. The fast path
+// (no tracked jobs for the session) performs no disk or database I/O.
+//
+// The pending id list is claimed under the tracker mutex, then job lookups and
+// log reads run outside it (the Blood contract forbids disk/db work inside
+// with_mutex); running jobs are restored afterwards.
+pub fn piggyback_drain(session_id: str) -> Vec<str>
+    needs {
+        JobPiggybackTracker,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.ProcSys,
+        std.sys.FsSys,
+        cave.compression.State,
+    } {
+    let ids = JobPiggybackTracker.claim_pending(session_id)
+    if ids.len() == 0u64 {
+        return Vec.new<str>()
+    }
+    let remaining = Vec.new<str>()
+    let summaries = Vec.new<str>()
+    let failures_only = job_notify_failures_only()
+    for id in ids {
+        let lookup: std.Result<Option<cave.storage.JobRecord>, bsqlite.Error> = try {
+            std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Ok(cave.runtime.get_job_info(id)?)
+        } catch {
+            e => std.Result<Option<cave.storage.JobRecord>, bsqlite.Error>.Err(e),
+        }
+        match lookup {
+            .Err(_) => remaining.push(id.clone()),
+            .Ok(.None) => (),
+            .Ok(.Some(job)) => {
+                if job.state == cave.storage.JobRunning {
+                    remaining.push(id.clone())
+                } else if job.state == cave.storage.JobKilled {
+                    // Killed jobs were stopped explicitly; never report them.
+                } else if job.state == cave.storage.JobExited {
+                    if !(failures_only && !job_failed(.Some(job.clone()))) {
+                        summaries.push(format_job_summary(job.clone()))
+                    }
+                } else if job.state == cave.storage.JobLost {
+                    summaries.push(format_job_summary(job.clone()))
+                }
+            },
+        }
+    }
+    JobPiggybackTracker.restore_pending(session_id, remaining)
+    summaries
+}
+
+pub fn format_job_summary(job: cave.storage.JobRecord) -> str
+    needs { std.sys.Env, std.sys.Fs, cave.compression.State } {
+    let header = if job.state == cave.storage.JobExited {
+        let code = if job.exit_code is .Some(_) {
+            if job.exit_code is .Some(c) { "${c}" } else { "null" }
+        } else {
+            "null"
+        }
+        let signal = if job.signal is .Some(_) {
+            if job.signal is .Some(s) {
+                if s != "" { " (signal ${s})" } else { "" }
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        "cave job ${job.job_id} exited with exit code ${code}${signal}"
+    } else if job.state == cave.storage.JobLost {
+        "cave job ${job.job_id} lost"
+    } else {
+        return ""
+    }
+
+    let include_tail = false
+    let mode = job_notify_output_mode()
+    if mode == JOB_OUTPUT_OFF {
+        include_tail = false
+    } else if mode == JOB_OUTPUT_FAILURES {
+        include_tail = job_failed(.Some(job.clone()))
+    } else {
+        include_tail = true
+    }
+    if !include_tail {
+        return header
+    }
+    let tail = bounded_job_tail(job)
+    if tail != "" {
+        return "${header}\n${tail}"
+    }
+    header
+}
+
+pub fn job_header_line(line: str) -> bool {
+    line.starts_with("# cave-job ") || line.starts_with("# command: ") || line.starts_with("# started: ")
+}
+
+// Go utf16.Encode([]rune(value)): each scalar becomes one or two UTF-16 units.
+pub fn piggy_utf16(value: str) -> Vec<u16> {
+    let units = Vec.new<u16>()
+    let n = value.len()
+    let at: u64 = 0u64
+    while at < n {
+        let dec = std.text.decode_char(value, at)
+        let c = dec.c
+        if c > 0xffffu32 {
+            let v = c - 0x10000u32
+            units.push((0xd800u32 + (v >> 10u32)).to_u16())
+            units.push((0xdc00u32 + (v & 0x3ffu32)).to_u16())
+        } else {
+            units.push(c.to_u16())
+        }
+        at += dec.len
+    }
+    units
+}
+
+// Go utf16.Decode: valid surrogate pairs combine, any unpaired surrogate
+// becomes U+FFFD (one per offending unit / pair).
+pub fn piggy_from_utf16(units: [u16]) -> str {
+    let out = std.text.with_capacity(units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        let c = units[i]
+        if c < 0xd800u16 || c >= 0xe000u16 {
+            std.text.push_scalar(mut out, c.to_u32())
+            i += 1u64
+        } else if c >= 0xd800u16 && c < 0xdc00u16 && i + 1u64 < units.len() && units[i + 1u64] >= 0xdc00u16 && units[i + 1u64] < 0xe000u16 {
+            let hi = c.to_u32() - 0xd800u32
+            let lo = units[i + 1u64].to_u32() - 0xdc00u32
+            std.text.push_scalar(mut out, 0x10000u32 + ((hi << 10u32) | lo))
+            i += 2u64
+        } else {
+            std.text.push_scalar(mut out, 0xfffdu32)
+            i += 1u64
+        }
+    }
+    out
+}
+
+// Go's []rune / encoding/json replacement for invalid UTF-8: one U+FFFD per
+// invalid byte. Blood strings must be valid UTF-8, so log bytes are decoded
+// through this before they enter string processing.
+pub fn go_decode_utf8_bytes(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let step: u64 = try {
+            std.bytes.utf8_step(bytes, i)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+        }
+        if step == 0u64 {
+            out.push_bytes([0xefu8, 0xbfu8, 0xbdu8])
+            i += 1u64
+        } else {
+            out.push_bytes(bytes[i..i + step])
+            i += step
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// bounded_job_tail reads at most the final 16 KiB of a regular, non-symlink
+// job log, removes the job preamble/raw command/paths, redacts secrets, and
+// caps lines/characters with a pointer to cave__bash_status.
+pub fn bounded_job_tail(job: cave.storage.JobRecord) -> str
+    needs { std.sys.Fs, std.sys.Env, cave.compression.State } {
+    if job.log_path == "" {
+        return ""
+    }
+    let info = try {
+        std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(job.log_path)?)
+    } catch {
+        e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e),
+    }
+    let st = match info {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    if st.kind is std.sys.FileKind.Symlink || !(st.kind is std.sys.FileKind.File) || st.len == 0u64 {
+        return ""
+    }
+    let fd = try {
+        std.Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open(job.log_path, std.sys.OpenHow.Read)?)
+    } catch {
+        e => std.Result<std.os.Fd, std.sys.IoError>.Err(e),
+    }
+    let opened = match fd {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    defer std.sys.Fs.close_quiet(move opened)
+    let stat2 = try {
+        std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat_fd(opened)?)
+    } catch {
+        e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e),
+    }
+    let opened_info = match stat2 {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    if !(opened_info.kind is std.sys.FileKind.File) || opened_info.len == 0u64 {
+        return ""
+    }
+    let size = opened_info.len.to_i64()
+    let start: i64 = if size <= PIGGYBACK_TAIL_BYTES { 0i64 } else { size - PIGGYBACK_TAIL_BYTES }
+    let length = size - start
+    if length > PIGGYBACK_TAIL_BYTES {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(length.to_u64())
+    let n = try {
+        std.sys.Fs.read_at(opened, start.to_u64(), length.to_u64(), mut buf)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if n == 0u64 {
+        return ""
+    }
+    let mut_text = go_decode_utf8_bytes(buf.view_of()[0..n])
+    if start > 0i64 {
+        // Reading a tail can begin mid-line; drop that partial line.
+        let tb: [u8] = mut_text
+        let newline = std.bytes.find_byte(tb, 0u64, tb.len(), 10u8)
+        if newline >= tb.len() {
+            return ""
+        }
+        mut_text = mut_text[newline + 1u64..].clone()
+    }
+    mut_text = mut_text.replace("\r\n", "\n")
+
+    let command = job.command.replace("\r\n", "\n")
+    if command != "" {
+        mut_text = mut_text.replace(command, "[command omitted]")
+    }
+    if job.log_path != "" {
+        mut_text = mut_text.replace(job.log_path, "[log path omitted]")
+    }
+    let data_dir = cave.storage.cave_tools_data_dir()
+    if data_dir != "" {
+        mut_text = mut_text.replace(data_dir, "[data dir omitted]")
+    }
+
+    let lines = mut_text.split("\n")
+    if lines.len() > 0u64 && job_header_line(lines[0]) {
+        let index = 0u64
+        while index < lines.len() && job_header_line(lines[index]) {
+            index += 1u64
+        }
+        if index < lines.len() && lines[index] == "" {
+            index += 1u64
+        }
+        std.Vec.drop_front(mut lines, index)
+    }
+    let redacted = cave.compression.redact_secrets(std.text.join(lines, "\n"))
+    let mut_lines = redacted.split("\n")
+    while mut_lines.len() > 0u64 && go_trim_space(mut_lines[mut_lines.len() - 1u64]) == "" {
+        std.Vec.truncate(mut mut_lines, mut_lines.len() - 1u64)
+    }
+    if mut_lines.len() == 0u64 {
+        return ""
+    }
+
+    let truncated = false
+    if mut_lines.len() > PIGGYBACK_TAIL_MAX_LINES.to_u64() {
+        std.Vec.drop_front(mut mut_lines, mut_lines.len() - PIGGYBACK_TAIL_MAX_LINES.to_u64())
+        truncated = true
+    }
+    for i in 0..mut_lines.len() {
+        if cave.runtime.utf16_length(mut_lines[i]) > PIGGYBACK_TAIL_MAX_LINE_CH {
+            let prefix = cave.runtime.truncate_utf16(mut_lines[i], PIGGYBACK_TAIL_MAX_LINE_CH - 3i64)
+            mut_lines[i] = "${prefix}..."
+            truncated = true
+        }
+    }
+    let body0 = std.text.join(mut_lines, "\n")
+    let body_units = piggy_utf16(body0)
+    let body = ""
+    if body_units.len() > PIGGYBACK_TAIL_MAX_CHARS.to_u64() {
+        let start_index = body_units.len() - PIGGYBACK_TAIL_MAX_CHARS.to_u64()
+        let cut_at_line_start = start_index == 0u64 || body_units[start_index - 1u64] == 10u16
+        let tail_start = start_index
+        if !cut_at_line_start {
+            let found: Option<u64> = .None
+            for j in start_index..body_units.len() {
+                if body_units[j] == 10u16 {
+                    found = .Some(j)
+                    break
+                }
+            }
+            if found is .Some(idx) {
+                tail_start = idx + 1u64
+            }
+        }
+        let tail_units = Vec.new<u16>()
+        for j in tail_start..body_units.len() {
+            tail_units.push(body_units[j])
+        }
+        body = piggy_from_utf16(tail_units.view_of())
+        truncated = true
+    } else {
+        body = body0
+    }
+    if body == "" {
+        return ""
+    }
+    if truncated {
+        body = "${body}\n... (truncated; call cave__bash_status { \"jobId\": \"${job.job_id}\" } for full output)"
+    }
+    body
+}
+
+// Live environment host detection for apply_job_piggyback (Go's
+// detectCallHostWithClientName(params.Meta, os.LookupEnv, ...)). Only the
+// host-marker variables are probed, like os.LookupEnv.
+pub fn detect_call_host_live(meta: std.json.Value, client_name: str) -> str needs { std.sys.Env } {
+    let env = Map.new<str, str>()
+    let keys = [
+        "OPENCODE", "OPENCODE_CONFIG_DIR", "OPENCODE_DB", "OPENCODE_DB_PATH",
+        "CODEX_HOME", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI",
+        "CURSOR_TASK_ID", "CURSOR_AGENT", "CURSOR_SESSION_ID", "CURSOR_TRACE_ID",
+        "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SUBAGENT",
+    ]
+    for key in keys {
+        match std.os.env_bytes(key) {
+            .Some(b) => env.insert(key.clone(), std.text.from_utf8_lossy(b.view_of())),
+            .None => (),
+        }
+    }
+    detect_call_host_with_client_name(meta, env, client_name)
+}
+
+priv fn piggyback_js_string(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Str { value: s } => s.clone(),
+        .Bool { value: b } => if b { "true" } else { "false" },
+        .Number { value: number } => cave.runtime.js_number_string(cave.mcp.parse_json_number_f64(number.text)),
+        .List { items } => {
+            let parts = Vec.new<str>()
+            for i in 0..items.len() {
+                if items[i] is .Null {
+                    parts.push("")
+                } else {
+                    parts.push(piggyback_js_string(items[i].clone()))
+                }
+            }
+            std.text.join(parts, ",")
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+// decode_call_arguments_for_piggyback extracts params.arguments and parses it
+// exactly like Go decodeCallArgumentsDetailed for the object case. Returns
+// Option<std.json.Value> (the object) or None when arguments are absent/non-object/invalid.
+pub fn decode_call_arguments_for_piggyback(params_raw: str) -> Option<std.json.Value> {
+    if params_raw == "" {
+        return .None
+    }
+    let pb = cave.mcp.str_bytes_pub(params_raw)
+    let topt = cave.mcp.parse_jtree(pb, 1000u64)
+    if topt.is_none() {
+        return .None
+    }
+    let t = topt ?? cave.mcp.unreachable_tree(pb)
+    let proot = cave.mcp.jtree_root(t)
+    let aidx = cave.mcp.j_find_key(t, proot, "arguments")
+    if aidx == cave.mcp.J_NONE {
+        return .None
+    }
+    let raw = cave.mcp.j_raw_str(t, aidx)
+    let trimmed = go_trim_space(raw)
+    if trimmed == "" {
+        return .None
+    }
+    if trimmed.byte(0) != 0x7bu8 {
+        return .None
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(cave.jsjson.parse(trimmed.clone())?)
+    } catch {
+        cave.jsjson.Error { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => {
+            match v {
+                .Object { .. } => .Some(v),
+                _ => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+// apply_job_piggyback updates the per-session pending job set and appends a
+// single completion block to normal cave__* tool results. Task handles are
+// left untouched: only completed calls carry content blocks to extend.
+//
+// Go's mcp.Result type assertion to *mcpToolCallResult is represented by
+// Option<ToolResult>: .Some is a direct tool-call result; .None is a task handle
+// (createTaskResult) or any other non-tool result and passes through unchanged.
+pub fn apply_job_piggyback(result: Option<cave.types.ToolResult>, params_raw: str, client_name: str) -> Option<cave.types.ToolResult>
+    needs {
+        JobPiggybackTracker,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.ProcSys,
+        std.sys.FsSys,
+        cave.compression.State,
+    } {
+    if params_raw == "" {
+        return result.clone()
+    }
+    let tool_name = cave.mcp.tool_name_of_params(params_raw)
+    let session_id = cave.mcp.session_id_from_params(params_raw)
+    let meta = cave.mcp.params_meta_value(params_raw)
+    // Go only decodes params.Arguments inside the bash_status/bash_stop branch.
+    let canonical = canonical_call_tool_name(tool_name.clone())
+    let args: Option<std.json.Value> = if canonical == "cave__bash_status" || canonical == "cave__bash_stop" {
+        decode_call_arguments_for_piggyback(params_raw)
+    } else {
+        .None
+    }
+    apply_job_piggyback_parts(result, tool_name, session_id, meta, args, client_name)
+}
+
+// apply_job_piggyback_parts is apply_job_piggyback for callers (like the stdio
+// server handler) that already hold the parsed tool name, session id, _meta and
+// arguments instead of a raw params JSON string.
+pub fn apply_job_piggyback_parts(
+    result: Option<cave.types.ToolResult>,
+    tool_name_raw: str,
+    session_id: str,
+    meta: std.json.Value,
+    args: Option<std.json.Value>,
+    client_name: str,
+) -> Option<cave.types.ToolResult>
+    needs {
+        JobPiggybackTracker,
+        cave.storage.StorageState,
+        cave.runtime.JobPids,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.ProcSys,
+        std.sys.FsSys,
+        cave.compression.State,
+    } {
+    let tool_name = canonical_call_tool_name(tool_name_raw)
+    if tool_name == "" {
+        return result.clone()
+    }
+    let host = detect_call_host_live(meta, client_name)
+    if !job_piggyback_enabled(host) {
+        return result.clone()
+    }
+    let call = match result {
+        .Some(r) => r.clone(),
+        .None => return .None,
+    }
+
+    if tool_name == "cave__bash_status" || tool_name == "cave__bash_stop" {
+        match args {
+            .Some(arg_obj) => match arg_obj.get_view("jobId") {
+                .Some(v) => {
+                    let raw_job_id = piggyback_js_string(v.to_owned())
+                    piggyback_remove(session_id, raw_job_id)
+                    return .Some(call)
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+
+    let summaries = piggyback_drain(session_id)
+    if tool_name == "cave__bash_start" && !call.is_error {
+        let job_id = cave.mcp.job_id_from_tool_result(call.clone())
+        if job_id != "" {
+            piggyback_register(session_id, job_id)
+        }
+    }
+    if summaries.len() == 0u64 {
+        return .Some(call)
+    }
+    // Preserve the existing content blocks; the completion summary is an
+    // additional block, never a replacement for content[0].
+    let joined = std.text.join(summaries, "\n\n")
+    let block = "[cave-job completed]\n${joined}"
+    call.content.push(cave.types.Content.Text(cave.types.text(block)))
+    .Some(call)
+}

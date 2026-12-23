@@ -1,0 +1,48 @@
+namespace delivery_probe
+
+pub fn main() -> u8
+needs {
+    cave.server.JobPiggybackTracker,
+    cave.server.DeliveryEnv,
+    cave.storage.StorageState,
+    cave.runtime.JobPids,
+    cave.compression.State,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.mcp.JobTaskHost,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    provide {
+        cave.server.JobPiggybackTracker.Live,
+        cave.storage.StorageState.Live,
+        cave.runtime.JobPids.Live,
+        cave.compression.State.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        std.sys.SystemProcess,
+        std.sys.ProcSys,
+        std.sys.Clock.Live,
+        std.sys.SystemFs,
+        std.sys.FsSys,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+    } {
+        let env_snapshot = std.sys.Env.snapshot()
+        return provide {
+            cave.server.DeliveryEnv.Fixed(env_snapshot),
+            cave.mcp.JobTaskHost.Live,
+        } {
+            cave.server.delivery_probe_main()
+        }
+    }
+}

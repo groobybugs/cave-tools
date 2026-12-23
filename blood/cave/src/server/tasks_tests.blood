@@ -1,0 +1,366 @@
+namespace cave.server
+
+priv fn tt_join(a: str, b: str) -> str {
+    cave.storage.filepath_join(a, b)
+}
+
+priv fn tt_mkdir(p: str) -> () needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(p)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn tt_chmod(p: str, mode: u32) -> bool needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(p, .Read)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match fd_opt {
+        .Some(fd) => {
+            let ok = try { std.sys.set_file_mode(fd, mode)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Fs.close_quiet(move fd)
+            ok
+        },
+        .None => false,
+    }
+}
+
+priv fn tt_write_mode(p: str, text: str, mode: u32) needs { std.sys.Fs } {
+    tt_mkdir(std.path.parent(p) ?? ".")
+    let _ = try { std.sys.Fs.write(p, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(p, .Read)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match fd_opt {
+        .Some(fd) => {
+            let _ = try { std.sys.set_file_mode(fd, mode)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Fs.close_quiet(move fd)
+        },
+        .None => (),
+    }
+}
+
+priv fn tt_text_result(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+        is_error: false,
+        meta: .Null,
+    }
+}
+
+priv fn tt_set_env(base: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", tt_join(base, "home"))
+    std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", tt_join(base, "data"))
+    std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", tt_join(base, "claude"))
+    std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+    std.sys.Env.Test.unset("CAVE_TOOLS_TASKS")
+    std.sys.Env.Test.unset("CAVE_TOOLS_TASK_AFTER_MS")
+}
+
+priv fn tt_new_core(now_ns: i64, deterministic: bool) -> std.sync.Shared<std.sync.Mutex<cave.mcp.ServerCore>> {
+    let opts = cave.mcp.ServerOptions {
+        fixed_wall_ns: now_ns,
+        has_fixed_wall: true,
+        deterministic_ids: deterministic,
+    }
+    let core = cave.mcp.new_server_core(opts, "1.2.3", "/tmp/delivery-jobs", "[]", Map.new<str, bool>())
+    std.sync.Shared.new_mutex<cave.mcp.ServerCore>(core)
+}
+
+test "tasks env switches meta and ids" {
+    provide { std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.unset("CAVE_TOOLS_TASKS")
+        std.sys.Env.Test.unset("CAVE_TOOLS_TASK_AFTER_MS")
+        assert tasks_enabled()
+        assert task_after_ms() == 10000i64
+        assert task_after() == 10000000000i64
+
+        std.sys.Env.Test.set("CAVE_TOOLS_TASKS", "0")
+        assert !tasks_enabled()
+        std.sys.Env.Test.set("CAVE_TOOLS_TASKS", " 0 ")
+        assert tasks_enabled()
+        std.sys.Env.Test.set("CAVE_TOOLS_TASKS", "1")
+        assert tasks_enabled()
+
+        std.sys.Env.Test.set("CAVE_TOOLS_TASK_AFTER_MS", "100")
+        assert task_after_ms() == 100i64
+        assert task_after() == 100000000i64
+        std.sys.Env.Test.set("CAVE_TOOLS_TASK_AFTER_MS", "0")
+        assert task_after_ms() == 0i64
+        assert task_after() == 0i64
+        std.sys.Env.Test.set("CAVE_TOOLS_TASK_AFTER_MS", "+5")
+        assert task_after_ms() == 5i64
+        std.sys.Env.Test.set("CAVE_TOOLS_TASK_AFTER_MS", "-1")
+        assert task_after_ms() == 10000i64
+        std.sys.Env.Test.set("CAVE_TOOLS_TASK_AFTER_MS", " 5")
+        assert task_after_ms() == 10000i64
+        std.sys.Env.Test.set("CAVE_TOOLS_TASK_AFTER_MS", "abc")
+        assert task_after_ms() == 10000i64
+        std.sys.Env.Test.set("CAVE_TOOLS_TASK_AFTER_MS", "9223372036854775808")
+        assert task_after_ms() == 10000i64
+        std.sys.Env.Test.set("CAVE_TOOLS_TASK_AFTER_MS", "9223372036854775807")
+        assert task_after_ms() == 9223372036854775807i64
+        assert task_after() == -1000000i64 // Go wrapping int64 multiplication
+
+        assert !request_declares_tasks(std.json.Value.Null)
+        assert !request_declares_tasks(std.json.Value.parse("{}") ?? std.json.Value.Null)
+        let meta_ok = std.json.Value.parse("{\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":null}}}") ?? std.json.Value.Null
+        assert request_declares_tasks(meta_ok)
+        let meta_other = std.json.Value.parse("{\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"other\":{}}}}") ?? std.json.Value.Null
+        assert !request_declares_tasks(meta_other)
+        assert !request_declares_tasks(std.json.Value.parse("{\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":\"str\"}}") ?? std.json.Value.Null)
+        assert request_declares_tasks_params("{\"_meta\":{\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}}}")
+        assert !request_declares_tasks_params("{\"_meta\":{\"io.modelcontextprotocol/clientCapabilities\":{}}}")
+
+        assert is_task_eligible_tool("cave__bash")
+        assert !is_task_eligible_tool("cave__bash_start")
+        assert !is_task_eligible_tool("cave__read")
+
+        let id1 = new_task_id()
+        let id2 = new_task_id()
+        assert id1.starts_with("cave-")
+        assert id1.len() == 37u64
+        assert id1 != id2
+        assert unknown_task_message("cave-missing") == "Unknown task: cave-missing"
+
+        let w = cave.mcp.TaskWire {
+            task_id: "cave-1", status: TASK_WORKING, created_at: "x", last_updated_at: "x",
+            job_id: "", has_ttl: false, ttl_ms: 0i64, poll_interval_ms: 0i64,
+            result_json: "", has_error: false, err_code: -32603i64, err_message: "",
+        }
+        assert is_pending_in_memory_task_result(.Some(w.clone()))
+        assert !is_pending_in_memory_task_result(.None)
+        let wj = cave.mcp.TaskWire { task_id: "j.abc", job_id: "j", status: TASK_WORKING, created_at: "x", last_updated_at: "x", has_ttl: false }
+        assert !is_pending_in_memory_task_result(.Some(wj))
+    }
+}
+
+test "mem task store lifecycle expiry prune cancel unknown" {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+    provide { std.sys.Env.Test } {
+    std.sys.Env.Test.set("HOME", "/tmp/opencode/delivery-mem-home")
+    std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", "/tmp/opencode/delivery-mem-data")
+    let base = 1700000000000000000i64
+    let lock = tt_new_core(base, true)
+    // create working task
+    let (id1, w0) = create_task(lock, "sess-a", "cancel-key-1", base, "")
+    assert id1 == "cave-00000000000000000000000000000001"
+    assert w0.task_id == id1
+    assert w0.job_id == ""
+    assert w0.status == TASK_WORKING
+    assert !w0.has_ttl
+    assert w0.poll_interval_ms == 2000i64
+
+    // past a minute while working -> slow poll
+    let (found1, w_after_min) = match cave.mcp.snapshot_mem_task_for(lock, id1.clone(), "sess-a", base + 60000000001i64) {
+        .Some(w) => (true, w),
+        .None => (false, cave.mcp.empty_task_wire()),
+    }
+    assert found1
+    assert w_after_min.poll_interval_ms == 10000i64
+    assert cave.mcp.snapshot_mem_task_for(lock, id1.clone(), "sess-b", base).is_none()
+
+    // finish success: TTL = run + retention
+    finish_task(lock, id1.clone(), base + 5000000i64, false, 0i64, "", tt_text_result("done"))
+    let w_done = match cave.mcp.snapshot_mem_task_for(lock, id1.clone(), "sess-a", base + 6000000i64) {
+        .Some(w) => w,
+        .None => cave.mcp.empty_task_wire(),
+    }
+    assert w_done.status == TASK_COMPLETED
+    assert w_done.has_ttl
+    assert w_done.ttl_ms == 3600005i64
+    assert w_done.result_json.contains("done")
+
+    // finish again does not change a completed task; cancel of completed stays completed
+    finish_task(lock, id1.clone(), base + 7000000i64, true, -32603i64, "late", tt_text_result("late"))
+    let (cancelled_completed, _) = cancel_task_for(lock, id1.clone(), "sess-a", "/tmp/no-jobs")
+    assert cancelled_completed
+    let w_done2 = match cave.mcp.snapshot_mem_task_for(lock, id1.clone(), "sess-a", base + 7000000i64) {
+        .Some(w) => w,
+        .None => cave.mcp.empty_task_wire(),
+    }
+    assert w_done2.status == TASK_COMPLETED
+
+    // cancel running task marks cancelled and signals the cancel_key flag
+    let (id2, _) = create_task(lock, "sess-a", "cancel-key-2", base, "")
+    let (cancel_found, _) = cancel_task_for(lock, id2.clone(), "sess-a", "/tmp/no-jobs")
+    assert cancel_found
+    let w_cancel = match cave.mcp.snapshot_mem_task_for(lock, id2.clone(), "sess-a", base + 9000000i64) {
+        .Some(w) => w,
+        .None => cave.mcp.empty_task_wire(),
+    }
+    assert w_cancel.status == TASK_CANCELLED
+    assert w_cancel.has_ttl
+    assert w_cancel.ttl_ms == 3600000i64
+
+    // unknown task ids
+    assert cave.mcp.snapshot_mem_task_for(lock, "cave-missing", "sess-a", base).is_none()
+    let (cancel_unknown, _) = cancel_task_for(lock, "cave-missing", "sess-a", "/tmp/no-jobs")
+    assert !cancel_unknown
+
+    // retention boundary: prune uses now - updated > retention
+    let (id3, _) = create_task(lock, "sess-a", "k3", base + 10000000i64, "")
+    finish_task(lock, id3.clone(), base + 11000000i64, false, 0i64, "", tt_text_result("r"))
+    // exactly 1h after finish: still present
+    assert cave.mcp.snapshot_mem_task_for(lock, id3.clone(), "sess-a", base + 11000000i64 + 3600000000000i64) is .Some(_)
+    // one ns past: pruned on lookup
+    assert cave.mcp.snapshot_mem_task_for(lock, id3.clone(), "sess-a", base + 11000000i64 + 3600000000001i64) is .None
+    // removed from core map
+    prune_tasks(lock, base + 5000000000000i64)
+    assert cave.mcp.snapshot_mem_task_for(lock, id1, "sess-a", base + 5000000000000i64) is .None
+
+    cave.mcp.release_core_handle(move lock)
+    }
+    }
+}
+
+test "job task capability host snapshot status cancel and call start" {
+    provide {
+        std.sys.Host,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        cave.storage.StorageState.Live,
+        cave.runtime.JobPids.Live,
+        cave.compression.State.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.server.JobPiggybackTracker.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("job-tasks-test")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        provide { std.sys.Env.Test } {
+            tt_set_env(base)
+            let env_snapshot = std.sys.Env.snapshot()
+            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.mcp.JobTaskHost.Live } {
+                let data = tt_join(base, "data")
+                let jobsDir = tt_join(data, "jobs")
+                tt_mkdir(jobsDir.clone())
+                let keyPath = tt_join(jobsDir.clone(), "tasks.key")
+                let keyText = "0123456789abcdef0123456789abcdef"
+                tt_write_mode(keyPath.clone(), keyText.clone(), 0o600u32)
+                let key = std.bytes.of_str(keyText)
+                let mac = job_task_mac(key.view_of(), "job-1", "sess-a")
+                assert mac.len() == 32u64
+
+                let logPath = tt_join(base, "job-1.log")
+                tt_write_mode(logPath.clone(), "# cave-job job-1\n# command: echo hi\n# started: now\n\nhello tail\nAuthorization: Bearer supersecret123456789\n", 0o600u32)
+
+                let seeded = cave.storage.with_shared_db { mut db =>
+                    try {
+                        cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord {
+                            job_id: "job-1", pid: 10i64, session_id: "sess-a", command: "echo hi",
+                            started_at: 1000i64, ended_at: .Some(2500i64), exit_code: .Some(0i64),
+                            state: cave.storage.JobExited, log_path: logPath.clone(),
+                        })?
+                        std.Result<(), bsqlite.Error>.Ok(())
+                    } catch {
+                        e => std.Result<(), bsqlite.Error>.Err(e),
+                    }
+                }
+                assert seeded is .Ok(_)
+
+                let id_opt = new_job_task_id(jobsDir.clone(), "job-1", "sess-a")
+                assert id_opt is .Some(_)
+                let task_id = id_opt ?? ""
+                assert task_id.starts_with("job-1.")
+                assert task_id.len() == 6u64 + 64u64
+                assert job_task_mac(key.view_of(), "job-1", "sess-a") == mac
+
+                let lock = tt_new_core(1700000000000000000i64, false)
+                let snap = job_task_snapshot(lock, task_id.clone(), "sess-a", jobsDir.clone())
+                assert snap.2 == ""
+                assert snap.0
+                let w = snap.1
+                assert w.status == TASK_COMPLETED
+                assert w.job_id == "job-1"
+                assert w.has_ttl
+                assert w.ttl_ms == 3601500i64
+                assert w.result_json.contains("exited (code 0) after 2s")
+                assert w.result_json.contains("hello tail")
+                assert w.result_json.contains("REDACTED")
+                assert !w.result_json.contains("supersecret123456789")
+
+                // wrong session / forged / raw job id
+                let wrong = job_task_snapshot(lock, task_id.clone(), "sess-b", jobsDir.clone())
+                assert !wrong.0 && wrong.2 == ""
+                let zeros = std.text.repeat("0", 64u64)
+                let forged = job_task_snapshot(lock, "job-1.${zeros}", "sess-a", jobsDir.clone())
+                assert !forged.0 && forged.2 == ""
+                let raw = job_task_snapshot(lock, "job-1", "sess-a", jobsDir.clone())
+                assert !raw.0 && raw.2 == ""
+
+                // cancel finished job succeeds without changing it
+                let cancel_same = cancel_job_task(jobsDir.clone(), task_id.clone(), "sess-a")
+                assert cancel_same.0 && cancel_same.1 == ""
+                let cancel_other = cancel_job_task(jobsDir.clone(), task_id.clone(), "sess-b")
+                assert !cancel_other.0 && cancel_other.1 == ""
+                let cancel_raw = cancel_job_task(jobsDir.clone(), "job-1", "sess-a")
+                assert !cancel_raw.0 && cancel_raw.1 == ""
+
+                // call_bash_start_as_task: old job -> slow poll, forced working, ttl/result/error cleared
+                let start_outcome = cave.mcp.CallOutcomeData {
+                    is_err: false, code: 0i64, message: "", data_json: "",
+                    result: tt_text_result("Background job started\njobId: job-1\n"),
+                }
+                let started = call_bash_start_as_task(lock, start_outcome.clone(), "sess-a", jobsDir.clone())
+                assert started.is_task
+                assert started.wire.status == TASK_WORKING
+                assert started.wire.job_id == "job-1"
+                assert started.wire.task_id == task_id
+                assert started.wire.has_ttl == false
+                assert started.wire.ttl_ms == 0i64
+                assert started.wire.result_json == ""
+                assert started.wire.has_error == false
+                assert started.wire.poll_interval_ms == 10000i64 // started_at 1000 is far older than 1 minute
+
+                // failure keeps direct outcome
+                let fail_outcome = cave.mcp.CallOutcomeData { is_err: true, code: -32603i64, message: "boom", data_json: "", result: cave.types.ToolResult { content: [] } }
+                let failed = call_bash_start_as_task(lock, fail_outcome, "sess-a", jobsDir.clone())
+                assert !failed.is_task
+                assert failed.direct is .Some(_)
+
+                // fresh job -> fast poll; test with new job row started 1s ago
+                let now_ms = 1700000000000i64
+                let seeded2 = cave.storage.with_shared_db { mut db =>
+                    try {
+                        cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord {
+                            job_id: "job-2", pid: 11i64, session_id: "sess-a", command: "echo hi",
+                            started_at: now_ms - 1000i64, ended_at: .Some(now_ms - 500i64), exit_code: .Some(0i64),
+                            state: cave.storage.JobExited, log_path: logPath.clone(),
+                        })?
+                        std.Result<(), bsqlite.Error>.Ok(())
+                    } catch {
+                        e => std.Result<(), bsqlite.Error>.Err(e),
+                    }
+                }
+                assert seeded2 is .Ok(_)
+                let id2 = new_job_task_id(jobsDir.clone(), "job-2", "sess-a") ?? ""
+                let fresh_outcome = cave.mcp.CallOutcomeData {
+                    is_err: false, code: 0i64, message: "", data_json: "",
+                    result: tt_text_result("Background job started\njobId: job-2\n"),
+                }
+                let fresh = call_bash_start_as_task(lock, fresh_outcome, "sess-a", jobsDir.clone())
+                assert fresh.is_task
+                assert fresh.wire.poll_interval_ms == 2000i64
+                assert fresh.wire.task_id == id2
+
+                // unknown job snapshot
+                let missing_id = new_job_task_id(jobsDir.clone(), "job-missing", "sess-a") ?? ""
+                let missing = job_task_snapshot(lock, missing_id, "sess-a", jobsDir.clone())
+                assert !missing.0 && missing.2 == ""
+                cave.mcp.release_core_handle(move lock)
+
+                // insecure key permissions fail closed
+                let _ = tt_chmod(keyPath.clone(), 0o644u32)
+                let bad = new_job_task_id(jobsDir.clone(), "job-3", "sess-a")
+                assert bad is .None
+                let bad_lock = tt_new_core(1700000000000000000i64, false)
+                let bad_snap = job_task_snapshot(bad_lock, task_id.clone(), "sess-a", jobsDir.clone())
+                cave.mcp.release_core_handle(move bad_lock)
+                assert !bad_snap.0 && bad_snap.2.contains("insecure permissions")
+            }
+        }
+    }
+}
