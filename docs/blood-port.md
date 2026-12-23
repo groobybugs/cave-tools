@@ -32,6 +32,28 @@ One package, `cave`. Namespaces and folders mirror `go/internal`:
   set `HOME`, `CAVE_TOOLS_DATA_DIR`, `CLAUDE_CONFIG_DIR` to temp dirs and
   `CAVE_TOOLS_DAEMON=0`.
 
+## Shared state
+
+Blood has no mutable globals. State that Go keeps in package variables lives in a
+`pub shareable service` in the same package, whose `Live` layer owns one
+`Shared<Mutex<T>>`. `main` provides every layer once; functions that touch the state
+declare it in `needs`. The service must be `shareable` or it cannot be used from
+`fork` and `par_for`. This compiles on 0.0.19 and counts correctly from 8 parallel tasks:
+
+    pub shareable service State { fn bump(key: str) -> i64 }
+
+    pub layer State.Live(): State {
+        let cell: std.sync.Shared<std.sync.Mutex<Counters>> = std.sync.Shared.new_mutex<Counters>(Counters {});
+        fn bump(key: str) -> i64 {
+            std.sync.Shared.with_mutex<Counters, i64>(cell, |mut c: Counters| { c.total += 1; c.total })
+        }
+    }
+
+A `fork` result is linear: consume it with `std.tasks.Task.join` or `join_ok`.
+
+A probe file may hold only `main`; put the probe's other code in
+`src/<pkg>/<name>_probe.blood`.
+
 ## Proving parity
 
 Each lane has a probe, `blood/cave/probes/<lane>.blood`: a small program that reads
