@@ -1,0 +1,7 @@
+namespace redact_probe
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    provide { std.sys.SystemStdio, std.sys.Clock.Live, cave.compression.State.Live } {
+        cave.compression.probe_main()
+    }
+}

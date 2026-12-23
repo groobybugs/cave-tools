@@ -1,0 +1,244 @@
+namespace cave.compression
+
+// CodebookEntry is one learned boilerplate line.
+// port of go/internal/compression/codebook.go:codebookEntry
+priv struct CodebookEntry {
+    id: str = ""
+    pattern: str = ""
+    frequency: i64 = 0
+}
+
+// port of go/internal/compression/codebook.go:MIN_PATTERN_LENGTH
+priv const CODEBOOK_MIN_PATTERN_LENGTH: i64 = 10
+
+// port of go/internal/compression/codebook.go:MIN_DOCUMENT_FREQUENCY
+priv const CODEBOOK_MIN_DOCUMENT_FREQUENCY: i64 = 3
+
+// port of go/internal/compression/codebook.go:MAX_ENTRIES
+priv const CODEBOOK_MAX_ENTRIES: i64 = 50
+
+// port of go/internal/compression/codebook.go:MAX_TOTAL_LINES
+priv const CODEBOOK_MAX_TOTAL_LINES: i64 = 50000
+
+priv struct CodebookCandidate {
+    pattern: str = ""
+    freq: i64 = 0
+    df: i64 = 0
+    ord: i64 = 0
+}
+
+// Codebook learns lines shared by at least three files and replaces them with
+// short references.
+// port of go/internal/compression/codebook.go:Codebook
+pub struct Codebook {
+    entries: Vec<CodebookEntry> = []
+    pattern_to_id: Map<str, str> = Map.new<str, str>()
+    next_id: i64 = 0
+    total_lines: i64 = 0
+    doc_count: i64 = 0
+    sealed: bool = false
+    term_freq: Map<str, i64> = Map.new<str, i64>()
+    doc_freq: Map<str, i64> = Map.new<str, i64>()
+    order: Vec<str> = []
+}
+
+// normalizeLine collapses whitespace runs and trims: the TS implementation is
+// line.split(/\s+/).filter(Boolean).join(" "), so it uses JS whitespace
+// (NBSP and U+FEFF included) rather than strings.Fields.
+// port of go/internal/compression/codebook.go:normalizeLine
+priv fn normalize_line(line: str) -> str {
+    let fields: Vec<str> = Vec.with_capacity<str>(8u64)
+    for part in cave.jsre.split_ws(line) {
+        if part != "" {
+            fields.push(part.clone())
+        }
+    }
+    std.text.join(fields, " ")
+}
+
+// containsString mirrors Array.prototype.includes for the short ref lists.
+priv fn contains_string(items: [str], want: str) -> bool {
+    for item in items {
+        if item == want {
+            return true
+        }
+    }
+    false
+}
+
+// rebuildFromIndex recomputes the top entries from the incremental frequency
+// index without retaining or rescanning prior file contents.
+// port of go/internal/compression/codebook.go:rebuildFromIndex
+priv fn rebuild_from_index(mut c: Codebook) {
+    let candidates: Vec<CodebookCandidate> = Vec.with_capacity<CodebookCandidate>(c.order.len())
+    let i: u64 = 0
+    while i < c.order.len() {
+        let pattern = c.order[i].clone()
+        let df = c.doc_freq.get_cloned_str(pattern) ?? 0i64
+        if df >= CODEBOOK_MIN_DOCUMENT_FREQUENCY {
+            let freq = c.term_freq.get_cloned_str(pattern) ?? 0i64
+            candidates.push(CodebookCandidate {
+                pattern: pattern,
+                freq: freq,
+                df: df,
+                ord: i.to_i64(),
+            })
+        }
+        i += 1u64
+    }
+
+    // Array.prototype.sort is stable; ties keep first-seen order.
+    candidates.sort_by({ (a: CodebookCandidate, b: CodebookCandidate) -> Ordering =>
+        if a.freq > b.freq {
+            .Less
+        } else if a.freq < b.freq {
+            .Greater
+        } else if a.ord < b.ord {
+            .Less
+        } else if a.ord > b.ord {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+
+    c.entries = Vec.new<CodebookEntry>()
+    c.pattern_to_id = Map.new<str, str>()
+    c.next_id = 0
+
+    let limit = candidates.len().to_i64()
+    if limit > CODEBOOK_MAX_ENTRIES {
+        limit = CODEBOOK_MAX_ENTRIES
+    }
+    let k: i64 = 0
+    while k < limit {
+        let candidate = candidates[k.to_u64()].clone()
+        let id = "§${c.next_id}"
+        c.next_id += 1
+        c.pattern_to_id.insert(candidate.pattern.clone(), id.clone())
+        c.entries.push(CodebookEntry {
+            id: id,
+            pattern: candidate.pattern.clone(),
+            frequency: candidate.freq,
+        })
+        k += 1
+    }
+}
+
+// AddFile feeds one file into the codebook; the third file triggers a rebuild.
+// port of go/internal/compression/codebook.go:addFile
+pub fn Codebook.add_file(mut c: Codebook, path: str, content: str) {
+    if c.sealed {
+        return
+    }
+    let lines = content.split("\n")
+    let line_count = lines.len().to_i64()
+    if c.total_lines + line_count > CODEBOOK_MAX_TOTAL_LINES {
+        c.sealed = true
+        c.term_freq = Map.new<str, i64>()
+        c.doc_freq = Map.new<str, i64>()
+        c.order = Vec.new<str>()
+        return
+    }
+    c.total_lines += line_count
+
+    let seen_in_doc = Set.new<str>()
+    for line in lines {
+        let normalized = normalize_line(line)
+        if cave.runtime.utf16_length(normalized) < CODEBOOK_MIN_PATTERN_LENGTH {
+            continue
+        }
+        let tf = c.term_freq.get_cloned_str(normalized) ?? 0i64
+        c.term_freq.insert(normalized.clone(), tf + 1i64)
+        if seen_in_doc.insert(normalized.clone()) {
+            match c.doc_freq.lookup_str(normalized) {
+                .Some(df) => c.doc_freq.insert(normalized.clone(), df + 1i64),
+                .None => {
+                    c.doc_freq.insert(normalized.clone(), 1i64)
+                    c.order.push(normalized.clone())
+                },
+            }
+        }
+    }
+    c.doc_count += 1i64
+    if c.doc_count >= CODEBOOK_MIN_DOCUMENT_FREQUENCY {
+        rebuild_from_index(mut c)
+    }
+}
+
+// Compress replaces known lines with their codebook references.
+// port of go/internal/compression/codebook.go:compress
+pub fn Codebook.compress(c: Codebook, content: str) -> (str, Vec<str>) {
+    if c.entries.len() == 0 {
+        return (content.clone(), Vec.new<str>())
+    }
+
+    let result: Vec<str> = Vec.new<str>()
+    let refs_used: Vec<str> = Vec.new<str>()
+    for line in content.split("\n") {
+        let normalized = normalize_line(line)
+        match c.pattern_to_id.get_cloned_str(normalized) {
+            .Some(id) => {
+                if !contains_string(refs_used.view_of(), id) {
+                    refs_used.push(id.clone())
+                }
+                result.push("[${id}]")
+            },
+            .None => result.push(line.clone()),
+        }
+    }
+
+    (std.text.join(result, "\n"), refs_used)
+}
+
+// FormatLegend renders the legend for the referenced entries.
+// port of go/internal/compression/codebook.go:formatLegend
+pub fn Codebook.format_legend(c: Codebook, refs_used: [str]) -> str {
+    if refs_used.len() == 0 {
+        return ""
+    }
+
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("§CODEBOOK:")
+    for entry in c.entries {
+        if contains_string(refs_used, entry.id) {
+            let short = entry.pattern.clone()
+            if cave.runtime.utf16_length(short) > 60 {
+                let clipped = cave.runtime.truncate_utf16(short, 57)
+                short = "${clipped}..."
+            }
+            lines.push("  ${entry.id}=${short}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// Size reports how many entries the codebook holds.
+// port of go/internal/compression/codebook.go:size
+pub fn Codebook.size(c: Codebook) -> i64 {
+    c.entries.len().to_i64()
+}
+
+// AddCodebookFile feeds a file into the global codebook.
+// port of go/internal/compression/codebook.go:addCodebookFile
+pub fn add_codebook_file(path: str, content: str) needs { State } {
+    State.add_codebook_file(path, content)
+}
+
+// CompressWithCodebook compresses content with the global codebook and returns
+// the legend for the references it used.
+// port of go/internal/compression/codebook.go:compressWithCodebook
+pub fn compress_with_codebook(content: str) -> (str, str, Vec<str>) needs { State } {
+    State.compress_with_codebook(content)
+}
+
+// GetCodebookSize reports the global codebook's entry count.
+// port of go/internal/compression/codebook.go:getCodebookSize
+pub fn get_codebook_size() -> i64 needs { State } {
+    State.get_codebook_size()
+}
+
+// ResetCodebook clears the process-wide codebook (test helper).
+pub fn reset_codebook() -> () needs { State } {
+    State.reset_codebook()
+}
