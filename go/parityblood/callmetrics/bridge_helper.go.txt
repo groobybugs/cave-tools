@@ -1,0 +1,1324 @@
+//go:build parityblood
+
+package server
+
+// Test-only bridge generated into a temp copy of go/internal/server.
+// Calls the REAL unexported functions in call_metrics.go and profile.go.
+
+import (
+	"bufio"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/groobybugs/cave-tools/go/internal/types"
+)
+
+type pbReqMsg struct {
+	Fn   string          `json:"fn"`
+	Args json.RawMessage `json:"args"`
+}
+
+type pbRespMsg struct {
+	OK     bool        `json:"ok"`
+	Result interface{} `json:"result"`
+	Error  string      `json:"error,omitempty"`
+}
+
+type pbSessionWithInit struct {
+	mcp.Session
+	init *mcp.InitializeParams
+}
+
+func (s *pbSessionWithInit) InitializeParams() *mcp.InitializeParams { return s.init }
+
+type pbSessionNoInit struct {
+	mcp.Session
+}
+
+type pbReqWithCI struct {
+	mcp.Request
+	sess mcp.Session
+	ci   *mcp.Implementation
+}
+
+func (r *pbReqWithCI) GetSession() mcp.Session         { return r.sess }
+func (r *pbReqWithCI) ClientInfo() *mcp.Implementation { return r.ci }
+
+type pbReqNoCI struct {
+	mcp.Request
+	sess mcp.Session
+}
+
+func (r *pbReqNoCI) GetSession() mcp.Session { return r.sess }
+
+func pbWithEnv(env map[string]string, fn func()) {
+	saved := os.Environ()
+	os.Clearenv()
+	for k, v := range env {
+		_ = os.Setenv(k, v)
+	}
+	defer func() {
+		os.Clearenv()
+		for _, kv := range saved {
+			if i := strings.IndexByte(kv, '='); i >= 0 {
+				_ = os.Setenv(kv[:i], kv[i+1:])
+			}
+		}
+	}()
+	fn()
+}
+
+func pbEnvLookup(env map[string]string, nilLookup bool) envLookup {
+	if nilLookup {
+		return nil
+	}
+	return lookupFromMap(env)
+}
+
+func pbMetaFromJSON(raw json.RawMessage) mcp.Meta {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	return mcp.Meta(m)
+}
+
+func pbArgString(m map[string]any, key string) string {
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func pbArgBool(m map[string]any, key string, def bool) bool {
+	if v, ok := m[key].(bool); ok {
+		return v
+	}
+	return def
+}
+
+func pbArgInt(m map[string]any, key string, def int64) int64 {
+	switch v := m[key].(type) {
+	case json.Number:
+		n, err := strconv.ParseInt(v.String(), 10, 64)
+		if err == nil {
+			return n
+		}
+	case float64:
+		return int64(v)
+	case string:
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func pbArgU64Bits(m map[string]any, key string) (uint64, bool) {
+	switch v := m[key].(type) {
+	case json.Number:
+		n, err := strconv.ParseUint(v.String(), 10, 64)
+		if err == nil {
+			return n, true
+		}
+	case float64:
+		return uint64(v), true
+	case string:
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func pbF64Arg(m map[string]any, key, bitsKey string) float64 {
+	if b, ok := pbArgU64Bits(m, bitsKey); ok {
+		return math.Float64frombits(b)
+	}
+	switch v := m[key].(type) {
+	case json.Number:
+		f, _ := strconv.ParseFloat(v.String(), 64)
+		return f
+	case float64:
+		return v
+	}
+	return 0
+}
+
+func pbF64OptArg(m map[string]any, key, bitsKey string) *float64 {
+	if b, ok := pbArgU64Bits(m, bitsKey); ok {
+		f := math.Float64frombits(b)
+		return &f
+	}
+	v, present := m[key]
+	if !present || v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case json.Number:
+		f, _ := strconv.ParseFloat(x.String(), 64)
+		return &f
+	case float64:
+		return &x
+	}
+	f := 0.0
+	return &f
+}
+
+func pbNowArg(m map[string]any) time.Time {
+	if v, present := m["now_unix_ms"]; present && v != nil {
+		var ms int64
+		switch x := v.(type) {
+		case json.Number:
+			ms, _ = strconv.ParseInt(x.String(), 10, 64)
+		case float64:
+			ms = int64(x)
+		case string:
+			ms, _ = strconv.ParseInt(x, 10, 64)
+		}
+		tzOff := int(pbArgInt(m, "tz_offset_sec", 0))
+		loc := time.FixedZone("pb-zone", tzOff)
+		return time.UnixMilli(ms).In(loc)
+	}
+	return time.Time{}
+}
+
+func pbCallMetricInput(m map[string]any) callMetricInput {
+	return callMetricInput{
+		Version: pbArgString(m, "version"),
+		Host:    pbArgString(m, "host"),
+		Runtime: pbArgString(m, "runtime"),
+		Event:   pbArgString(m, "event"),
+		OK:      pbArgBool(m, "ok", false),
+		Ms:      pbF64Arg(m, "ms", "ms_bits"),
+		Tool:    pbArgString(m, "tool"),
+		LagMs:   pbF64OptArg(m, "lag_ms", "lag_ms_bits"),
+		Now:     pbNowArg(m),
+	}
+}
+
+func pbEnvMapArg(m map[string]any, key string) map[string]string {
+	out := map[string]string{}
+	raw, ok := m[key].(map[string]any)
+	if !ok {
+		return out
+	}
+	for k, v := range raw {
+		if s, ok := v.(string); ok {
+			out[k] = s
+		}
+	}
+	return out
+}
+
+func pbStrSliceArg(m map[string]any, key string) []string {
+	raw, ok := m[key].([]any)
+	if !ok {
+		return []string{}
+	}
+	out := make([]string, 0, len(raw))
+	for _, v := range raw {
+		if s, ok := v.(string); ok {
+			out = append(out, s)
+		} else {
+			out = append(out, "")
+		}
+	}
+	return out
+}
+
+func pbResultOK(result interface{}) pbRespMsg {
+	return pbRespMsg{OK: true, Result: result}
+}
+
+func pbDecodeHexArg(m map[string]any, hexKey, strKey string) []byte {
+	if _, ok := m[hexKey]; ok {
+		b, err := hex.DecodeString(pbArgString(m, hexKey))
+		if err != nil {
+			return []byte{}
+		}
+		return b
+	}
+	return []byte(pbArgString(m, strKey))
+}
+
+func pbClosePipe(p *mcpPipe) {
+	_ = p.in.Close()
+	p.cancel()
+	select {
+	case <-p.done:
+	case <-time.After(3 * time.Second):
+	}
+	_ = p.outPipe.Close()
+}
+
+// pbReadMetricDir reads all *.jsonl files sorted by name from dir (like todaysCallMetricRecords,
+// but across all files regardless of date, sorted deterministically).
+func pbReadMetricDir(dir string) ([]map[string]any, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var records []map[string]any
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		for _, line := range strings.Split(strings.TrimRight(string(raw), "\n"), "\n") {
+			if line == "" {
+				continue
+			}
+			var m map[string]any
+			if err := json.Unmarshal([]byte(line), &m); err != nil {
+				return nil, fmt.Errorf("bad line %q: %w", line, err)
+			}
+			records = append(records, m)
+		}
+	}
+	return records, nil
+}
+
+func pbDispatch(t *testing.T, fn string, args json.RawMessage) (interface{}, error) {
+	var m map[string]any
+	if len(args) > 0 {
+		dec := json.NewDecoder(strings.NewReader(string(args)))
+		dec.UseNumber()
+		if err := dec.Decode(&m); err != nil {
+			return nil, err
+		}
+	}
+	if m == nil {
+		m = map[string]any{}
+	}
+	switch fn {
+	case "canonical_call_tool_name":
+		return pbResultOK(canonicalCallToolName(pbArgString(m, "tool"))), nil
+	case "sanitize_call_metric_version":
+		return pbResultOK(sanitizeCallMetricVersion(pbArgString(m, "version"))), nil
+	case "env_has_any":
+		env := pbEnvMapArg(m, "env")
+		keys := pbStrSliceArg(m, "keys")
+		return pbResultOK(envHasAny(pbEnvLookup(env, pbArgBool(m, "nil_lookup", false)), keys...)), nil
+	case "call_host_from_client_name":
+		return pbResultOK(callHostFromClientName(pbArgString(m, "name"))), nil
+	case "call_host_client_name":
+		per := pbArgString(m, "per_request")
+		initName := pbArgString(m, "init")
+		if pbArgBool(m, "nil_req", false) {
+			var r mcp.Request
+			return pbResultOK(callHostClientName(r)), nil
+		}
+		var ci *mcp.Implementation
+		if !pbArgBool(m, "per_ptr_nil", false) {
+			ci = &mcp.Implementation{Name: per}
+		}
+		var sess mcp.Session
+		smode := int(pbArgInt(m, "session_mode", 1)) // 0=nil, 1=with init method, 2=no init method
+		if smode != 0 {
+			if smode == 1 {
+				var initParams *mcp.InitializeParams
+				if !pbArgBool(m, "init_params_nil", false) {
+					if pbArgBool(m, "init_ci_nil", false) {
+						initParams = &mcp.InitializeParams{ClientInfo: nil}
+					} else {
+						initParams = &mcp.InitializeParams{ClientInfo: &mcp.Implementation{Name: initName}}
+					}
+				}
+				sess = &pbSessionWithInit{init: initParams}
+			} else {
+				sess = &pbSessionNoInit{}
+			}
+		}
+		var req mcp.Request
+		if pbArgBool(m, "ci_method", true) {
+			req = &pbReqWithCI{sess: sess, ci: ci}
+		} else {
+			req = &pbReqNoCI{sess: sess}
+		}
+		return pbResultOK(callHostClientName(req)), nil
+	case "detect_call_host", "detect_call_host_with_client_name":
+		meta := pbMetaFromJSON(json.RawMessage(mustJSON(m["meta"])))
+		implKey := pbArgString(m, "impl_key")
+		implMode := int(pbArgInt(m, "impl_mode", 0))
+		if implKey != "" {
+			if meta == nil {
+				meta = mcp.Meta{}
+			}
+			switch implMode {
+			case 1:
+				meta[implKey] = &mcp.Implementation{Name: pbArgString(m, "impl_name")}
+			case 2:
+				var nilImpl *mcp.Implementation
+				meta[implKey] = nilImpl
+			}
+		}
+		lookup := pbEnvLookup(pbEnvMapArg(m, "env"), pbArgBool(m, "nil_lookup", false))
+		if fn == "detect_call_host" {
+			return pbResultOK(detectCallHost(meta, lookup)), nil
+		}
+		return pbResultOK(detectCallHostWithClientName(meta, lookup, pbArgString(m, "client_name"))), nil
+	case "call_metrics_disabled":
+		var out bool
+		pbWithEnv(pbEnvMapArg(m, "env"), func() { out = callMetricsDisabled() })
+		return pbResultOK(out), nil
+	case "raw_env_metrics_dir":
+		rawDir, _ := hex.DecodeString(pbArgString(m, "metrics_dir_hex"))
+		var out string
+		pbWithEnv(map[string]string{}, func() {
+			_ = os.Setenv("CAVE_TOOLS_METRICS_DIR", string(rawDir))
+			_ = os.Unsetenv("CAVE_TOOLS_DATA_DIR")
+			_ = os.Unsetenv("HOME")
+			out = callMetricsDir()
+		})
+		return pbResultOK(hex.EncodeToString([]byte(out))), nil
+	case "call_metrics_dir":
+		var out string
+		pbWithEnv(pbEnvMapArg(m, "env"), func() { out = callMetricsDir() })
+		return pbResultOK(out), nil
+	case "marshal_call_metric_record":
+		rec := callMetricRecord{
+			Ts:      pbArgInt(m, "ts", 0),
+			Version: pbArgString(m, "version"),
+			Host:    pbArgString(m, "host"),
+			Runtime: pbArgString(m, "runtime"),
+			Event:   pbArgString(m, "event"),
+			OK:      pbArgBool(m, "ok", false),
+			Ms:      pbF64Arg(m, "ms", "ms_bits"),
+			Tool:    pbArgString(m, "tool"),
+			LagMs:   pbF64OptArg(m, "lag_ms", "lag_ms_bits"),
+		}
+		b, err := json.Marshal(rec)
+		if err != nil {
+			return map[string]any{"err": err.Error()}, nil
+		}
+		return map[string]any{"json": string(b), "line": string(append(b, '\n')), "err": ""}, nil
+	case "is_valid_call_metric_line":
+		b := pbDecodeHexArg(m, "line_hex", "line")
+		return pbResultOK(isValidCallMetricLine(b, pbArgString(m, "date_str"))), nil
+	case "write_call_metric":
+		in := pbCallMetricInput(m)
+		var out bool
+		pbWithEnv(pbEnvMapArg(m, "env"), func() { out = writeCallMetric(in) })
+		return pbResultOK(out), nil
+	case "write_call_metric_at_dir":
+		// Test seam for Go's writeCallMetric at explicit dir using env var (matches Blood write_call_metric_at semantics).
+		in := pbCallMetricInput(m)
+		env := pbEnvMapArg(m, "env")
+		env["CAVE_TOOLS_METRICS_DIR"] = pbArgString(m, "dir")
+		env["CAVE_TOOLS_METRICS"] = ""
+		var out bool
+		pbWithEnv(env, func() { out = writeCallMetric(in) })
+		return pbResultOK(out), nil
+	case "prune_old_call_metric_logs":
+		dir := pbArgString(m, "dir")
+		now := time.UnixMilli(pbArgInt(m, "now_unix_ms", 0)).UTC()
+		root, err := os.OpenRoot(dir)
+		if err == nil {
+			pruneOldCallMetricLogs(root, now)
+			_ = root.Close()
+		}
+		return pbResultOK(true), nil
+	case "root_first_line_is_valid_metric":
+		dir := pbArgString(m, "dir")
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return pbResultOK(false), nil
+		}
+		defer root.Close()
+		return pbResultOK(rootFirstLineIsValidMetric(root, pbArgString(m, "name"), pbArgString(m, "date_str"))), nil
+	case "meta_from_call_params":
+		hasParams := pbArgBool(m, "has_params", false)
+		var params *mcp.CallToolParamsRaw
+		if hasParams {
+			params = &mcp.CallToolParamsRaw{
+				Meta: pbMetaFromJSON(json.RawMessage(mustJSON(m["meta"]))),
+				Name: pbArgString(m, "tool"),
+			}
+		}
+		metaOut := metaFromCallParams(params)
+		raw, err := json.Marshal(metaOut)
+		if err != nil {
+			return nil, err
+		}
+		var decoded interface{}
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			return nil, err
+		}
+		return pbResultOK(decoded), nil
+	case "tool_name_from_call_params":
+		var params *mcp.CallToolParamsRaw
+		if pbArgBool(m, "has_params", false) {
+			params = &mcp.CallToolParamsRaw{Name: pbArgString(m, "tool")}
+		}
+		return pbResultOK(toolNameFromCallParams(params)), nil
+	case "context_state":
+		env := pbEnvMapArg(m, "env")
+		var res interface{}
+		pbWithEnv(env, func() {
+			ctx := context.WithValue(context.Background(), pbCtxKey{}, "base")
+			if pbArgBool(m, "attach", false) {
+				st, mctx := newCallMetricState(ctx, pbArgString(m, "version"), pbMetaFromJSON(json.RawMessage(mustJSON(m["meta"]))), pbArgString(m, "tool"), pbArgString(m, "client_name"))
+				fromM := callMetricStateFromContext(mctx)
+				fromBase := callMetricStateFromContext(ctx)
+				if fromM != st || fromBase != nil {
+					res = map[string]any{"error_mismatch": true}
+					return
+				}
+				res = map[string]any{"has_state": true, "version": st.version, "host": st.host, "tool": st.tool}
+			} else {
+				st := callMetricStateFromContext(ctx)
+				stNil := callMetricStateFromContext(nil)
+				res = map[string]any{"has_state": st != nil || stNil != nil}
+			}
+		})
+		return pbResultOK(res), nil
+	case "call_outcome_ok":
+		var result mcp.Result
+		if pbArgBool(m, "has_result", false) {
+			if pbArgBool(m, "typed_nil_result", false) {
+				result = (*mcpToolCallResult)(nil)
+			} else if pbArgBool(m, "other_result", false) {
+				result = &mcpToolListResult{}
+			} else {
+				result = &mcpToolCallResult{IsError: pbArgBool(m, "is_error", false)}
+			}
+		}
+		var err error
+		if pbArgBool(m, "has_error", false) {
+			err = errors.New("transport failure")
+		}
+		return pbResultOK(callOutcomeOK(result, err)), nil
+	case "record_ok_seq":
+		env := pbEnvMapArg(m, "env")
+		callsRaw, _ := m["calls"].([]any)
+		pbWithEnv(env, func() {
+			st, _ := newCallMetricState(context.Background(), pbArgString(m, "version"), pbMetaFromJSON(json.RawMessage(mustJSON(m["meta"]))), pbArgString(m, "tool"), pbArgString(m, "client_name"))
+			for _, cr := range callsRaw {
+				cm, _ := cr.(map[string]any)
+				ns := pbArgInt(cm, "elapsed_ns", 0)
+				st.recordOK(pbArgBool(cm, "ok", false), time.Duration(ns))
+			}
+		})
+		return pbResultOK(true), nil
+	case "record_state_seq":
+		env := pbEnvMapArg(m, "env")
+		callsRaw, _ := m["calls"].([]any)
+		pbWithEnv(env, func() {
+			st, _ := newCallMetricState(context.Background(), pbArgString(m, "version"), pbMetaFromJSON(json.RawMessage(mustJSON(m["meta"]))), pbArgString(m, "tool"), pbArgString(m, "client_name"))
+			for _, cr := range callsRaw {
+				cm, _ := cr.(map[string]any)
+				var result mcp.Result
+				if pbArgBool(cm, "has_result", false) {
+					result = &mcpToolCallResult{IsError: pbArgBool(cm, "is_error", false)}
+				}
+				var err error
+				if pbArgBool(cm, "has_error", false) {
+					err = errors.New("transport failure")
+				}
+				st.record(result, err)
+			}
+		})
+		return pbResultOK(true), nil
+	case "record_ok_race":
+		env := pbEnvMapArg(m, "env")
+		n := int(pbArgInt(m, "n", 16))
+		okVal := pbArgBool(m, "ok", true)
+		ns := pbArgInt(m, "elapsed_ns", 1000000)
+		pbWithEnv(env, func() {
+			st, _ := newCallMetricState(context.Background(), pbArgString(m, "version"), pbMetaFromJSON(json.RawMessage(mustJSON(m["meta"]))), pbArgString(m, "tool"), pbArgString(m, "client_name"))
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := 0; i < n; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-startCh
+					st.recordOK(okVal, time.Duration(ns))
+				}()
+			}
+			close(startCh)
+			wg.Wait()
+		})
+		return pbResultOK(true), nil
+	case "record_state_race":
+		env := pbEnvMapArg(m, "env")
+		n := int(pbArgInt(m, "n", 16))
+		hasErr := pbArgBool(m, "has_error", false)
+		isErr := pbArgBool(m, "is_error", false)
+		pbWithEnv(env, func() {
+			st, _ := newCallMetricState(context.Background(), pbArgString(m, "version"), pbMetaFromJSON(json.RawMessage(mustJSON(m["meta"]))), pbArgString(m, "tool"), pbArgString(m, "client_name"))
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := 0; i < n; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-startCh
+					st.record(&mcpToolCallResult{IsError: isErr}, errOrNil(hasErr))
+				}()
+			}
+			close(startCh)
+			wg.Wait()
+		})
+		return pbResultOK(true), nil
+	case "write_race_batch":
+		env := pbEnvMapArg(m, "env")
+		env["CAVE_TOOLS_METRICS_DIR"] = pbArgString(m, "dir")
+		env["CAVE_TOOLS_METRICS"] = ""
+		g := int(pbArgInt(m, "g", 8))
+		n := int(pbArgInt(m, "n", 50))
+		baseMs := pbArgInt(m, "base_ms", 0)
+		pbWithEnv(env, func() {
+			now := time.UnixMilli(pbArgInt(m, "now_unix_ms", 0)).UTC()
+			var wg sync.WaitGroup
+			startCh := make(chan struct{})
+			for gi := 0; gi < g; gi++ {
+				wg.Add(1)
+				go func(gid int) {
+					defer wg.Done()
+					<-startCh
+					for j := 0; j < n; j++ {
+						ms := float64(baseMs) + float64(gid*n+j)
+						_ = writeCallMetric(callMetricInput{
+							Version: "1.2.3", Host: "cursor", Runtime: "go", Event: "call",
+							OK: true, Ms: ms, Tool: "cave__bash", Now: now,
+						})
+					}
+				}(gi)
+			}
+			close(startCh)
+			wg.Wait()
+		})
+		return pbResultOK(true), nil
+	case "write_concurrent_batch":
+		// g goroutines each writing n items to env's metrics dir; returns count of true returns.
+		env := pbEnvMapArg(m, "env")
+		g := int(pbArgInt(m, "g", 8))
+		n := int(pbArgInt(m, "n", 50))
+		prefix := pbArgString(m, "marker_prefix")
+		baseMs := pbArgInt(m, "base_ms", 0)
+		count := int64(0)
+		var mu sync.Mutex
+		pbWithEnv(env, func() {
+			now := time.UnixMilli(pbArgInt(m, "now_unix_ms", 0)).UTC()
+			var wg sync.WaitGroup
+			startCh := make(chan struct{})
+			for gi := 0; gi < g; gi++ {
+				wg.Add(1)
+				go func(gid int) {
+					defer wg.Done()
+					<-startCh
+					for j := 0; j < n; j++ {
+						idx := gid*n + j
+						ms := float64(baseMs) + float64(idx)
+						tool := "cave__bash"
+						if idx%3 == 1 {
+							tool = "bash_start"
+						} else if idx%3 == 2 {
+							tool = "unknown-secret-" + prefix
+						}
+						ok := writeCallMetric(callMetricInput{
+							Version: "1.2.3", Host: "cursor", Runtime: "go", Event: "call",
+							OK: idx%2 == 0, Ms: ms, Tool: tool, Now: now,
+						})
+						mu.Lock()
+						if ok {
+							count++
+						}
+						mu.Unlock()
+					}
+				}(gi)
+			}
+			close(startCh)
+			wg.Wait()
+		})
+		return pbResultOK(count), nil
+	case "filter_by_profile":
+		toolNames := pbStrSliceArg(m, "tools")
+		tools := make([]namedTool, len(toolNames))
+		for i, n := range toolNames {
+			tools[i] = namedTool{Name: n}
+		}
+		profiles := pbStrSliceArg(m, "profiles")
+		env := pbEnvMapArg(m, "env")
+		var got []namedTool
+		pbWithEnv(env, func() { got = FilterByProfile(tools, nameOf, profiles...) })
+		out := make([]string, len(got))
+		for i, t := range got {
+			out[i] = t.Name
+		}
+		return pbResultOK(out), nil
+	case "filter_tools_by_profile":
+		toolNames := pbStrSliceArg(m, "tools")
+		tools := make([]types.ToolDefinition, len(toolNames))
+		for i, n := range toolNames {
+			tools[i] = types.ToolDefinition{Name: n}
+		}
+		profiles := pbStrSliceArg(m, "profiles")
+		env := pbEnvMapArg(m, "env")
+		var got []types.ToolDefinition
+		pbWithEnv(env, func() {
+			got = FilterByProfile(tools, func(t types.ToolDefinition) string { return t.Name }, profiles...)
+		})
+		out := make([]string, len(got))
+		for i, t := range got {
+			out[i] = t.Name
+		}
+		return pbResultOK(out), nil
+	case "mcp_scenario":
+		return pbRunMCPScenario(t, m)
+	case "bench":
+		return pbBench(t, m)
+	}
+	return nil, fmt.Errorf("unknown bridge fn %q", fn)
+}
+
+type pbCtxKey struct{}
+
+func errOrNil(b bool) error {
+	if b {
+		return errors.New("transport failure")
+	}
+	return nil
+}
+
+func mustJSON(v interface{}) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+func pbRunMCPScenario(t *testing.T, m map[string]any) (interface{}, error) {
+	metricsDir := pbArgString(m, "metrics_dir")
+	if metricsDir == "" {
+		return nil, errors.New("metrics_dir required")
+	}
+	afterMs := pbArgString(m, "task_after_ms")
+	if afterMs == "" {
+		afterMs = "100"
+	}
+	env := pbEnvMapArg(m, "env")
+	// t.Setenv cleanup restores bridge base env after scenario; env vars scoped to this scenario.
+	saved := map[string]string{}
+	had := map[string]bool{}
+	keys := []string{"CAVE_TOOLS_DATA_DIR", "CAVE_TOOLS_DAEMON", "CAVE_TOOLS_PROFILE", "CAVE_TOOLS_TASK_AFTER_MS",
+		"CAVE_TOOLS_METRICS_DIR", "CAVE_TOOLS_METRICS", "XDG_RUNTIME_DIR", "HOME", "TMPDIR", "PATH",
+		"OPENCODE", "OPENCODE_CONFIG_DIR", "OPENCODE_DB", "OPENCODE_DB_PATH",
+		"CODEX_HOME", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI",
+		"CURSOR_TASK_ID", "CURSOR_AGENT", "CURSOR_SESSION_ID", "CURSOR_TRACE_ID",
+		"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SUBAGENT"}
+	for _, k := range keys {
+		if v, ok := os.LookupEnv(k); ok {
+			saved[k], had[k] = v, true
+		}
+	}
+	setKV := func(k, v string) { _ = os.Setenv(k, v) }
+	for k, v := range env {
+		setKV(k, v)
+	}
+	for _, hk := range []string{"OPENCODE", "OPENCODE_CONFIG_DIR", "OPENCODE_DB", "OPENCODE_DB_PATH",
+		"CODEX_HOME", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI",
+		"CURSOR_TASK_ID", "CURSOR_AGENT", "CURSOR_SESSION_ID", "CURSOR_TRACE_ID",
+		"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SUBAGENT"} {
+		if _, present := env[hk]; !present {
+			_ = os.Unsetenv(hk)
+		}
+	}
+	setKV("CAVE_TOOLS_DATA_DIR", pbArgString(m, "data_dir"))
+	setKV("CAVE_TOOLS_DAEMON", "0")
+	setKV("CAVE_TOOLS_PROFILE", "full")
+	setKV("CAVE_TOOLS_TASK_AFTER_MS", afterMs)
+	setKV("CAVE_TOOLS_METRICS_DIR", metricsDir)
+	setKV("CAVE_TOOLS_METRICS", "")
+	defer func() {
+		for _, k := range keys {
+			if had[k] {
+				_ = os.Setenv(k, saved[k])
+			} else {
+				_ = os.Unsetenv(k)
+			}
+		}
+	}()
+
+	pipe := startMCPPipe(t)
+	defer pbClosePipe(pipe)
+	initClient := pbArgString(m, "init_client_name")
+	if initClient == "" {
+		initClient = "w4i"
+	}
+	pipe.write(t, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-06-18",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": initClient, "version": "0"},
+		},
+	})
+	initResp := pipe.read(t)
+	if initResp["result"] == nil {
+		return nil, fmt.Errorf("initialize failed: %#v", initResp)
+	}
+	pipe.write(t, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+	callsRaw, _ := m["calls"].([]any)
+	facts := make([]map[string]any, 0, len(callsRaw))
+	id := 2
+	for _, cr := range callsRaw {
+		cm, _ := cr.(map[string]any)
+		params := map[string]any{
+			"name":      pbArgString(cm, "name"),
+			"arguments": cm["arguments"],
+		}
+		if params["arguments"] == nil {
+			params["arguments"] = map[string]any{}
+		}
+		metaRaw, hasMeta := cm["_meta"]
+		if hasMeta {
+			params["_meta"] = metaRaw
+		}
+		if pbArgBool(cm, "declare_tasks", false) {
+			baseMeta, _ := params["_meta"].(map[string]any)
+			merged := map[string]any{}
+			for k, v := range baseMeta {
+				merged[k] = v
+			}
+			if merged["io.modelcontextprotocol/protocolVersion"] == nil {
+				for k, v := range requestMeta(true) {
+					merged[k] = v
+				}
+			}
+			params["_meta"] = merged
+		}
+		resp := pipe.call(t, id, "tools/call", params)
+		id++
+		var toolMeta interface{}
+		if params["_meta"] != nil {
+			toolMeta = params["_meta"]
+		}
+		hasErr := resp["error"] != nil
+		isErr := false
+		if r, ok := resp["result"].(map[string]any); ok {
+			if b, ok := r["isError"].(bool); ok {
+				isErr = b
+			}
+		}
+		pendingHandle := false
+		if r, ok := resp["result"].(map[string]any); ok {
+			if rt, ok := r["resultType"].(string); ok && rt == "task" {
+				pendingHandle = r["taskId"] != nil
+			}
+		}
+		facts = append(facts, map[string]any{
+			"has_params":     true,
+			"meta":           toolMeta,
+			"tool":           pbArgString(cm, "name"),
+			"client_name":    initClient,
+			"has_error":      hasErr,
+			"is_error":       isErr,
+			"has_result":     !hasErr,
+			"pending_handle": pendingHandle,
+		})
+	}
+
+	// Wait for task finisher records to land and file line count to settle.
+	countLines := func() int {
+		entries, _ := os.ReadDir(metricsDir)
+		count := 0
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".jsonl") {
+				raw, _ := os.ReadFile(filepath.Join(metricsDir, e.Name()))
+				count += strings.Count(string(raw), "\n")
+			}
+		}
+		return count
+	}
+	wantRecords := int(pbArgInt(m, "expect_records", -1))
+	deadline := time.Now().Add(12 * time.Second)
+	lastCount := countLines()
+	stableTicks := 0
+	for time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		c := countLines()
+		if wantRecords >= 0 {
+			if c == wantRecords {
+				break
+			}
+		} else if c == lastCount {
+			stableTicks++
+			if stableTicks >= 8 {
+				break
+			}
+		} else {
+			stableTicks = 0
+		}
+		lastCount = c
+	}
+	records, err := pbReadMetricDir(metricsDir)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"records": records, "facts": facts, "version": packageVersion(t)}, nil
+}
+
+type pbBenchResult struct {
+	Ns   uint64 `json:"ns"`
+	Sink uint64 `json:"sink"`
+}
+
+func pbBenchPadOldLine(ts int64) []byte {
+	prefix := fmt.Sprintf(`{"ts":%d,"version":"0.7.0","host":"unknown","runtime":"go","event":"call","ok":true,"ms":1.5,"tool":"cave__bash"}`, ts)
+	for len(prefix) < 1024 {
+		prefix += " "
+	}
+	return []byte(prefix + "\n")
+}
+
+func pbBench(t *testing.T, m map[string]any) (interface{}, error) {
+	op := pbArgString(m, "op")
+	iters := int(pbArgInt(m, "iters", 10))
+	if iters <= 0 {
+		return nil, errors.New("iters must be > 0")
+	}
+	_ = t
+
+	if op == "prune_old_call_metric_logs" {
+		sizeBytes := pbArgU64(m, "size_bytes", 1024)
+		nowMs := pbArgInt(m, "now_unix_ms", 1767315845000)
+		baseDir := pbArgString(m, "dir")
+		now := time.UnixMilli(nowMs).UTC()
+		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		var totalNs uint64
+		var sink uint64
+		for k := 0; k < iters; k++ {
+			dpath := filepath.Join(baseDir, strconv.Itoa(k))
+			_ = os.RemoveAll(dpath)
+			_ = os.MkdirAll(dpath, 0o700)
+			fc := int((sizeBytes + 1023) / 1024)
+			if fc == 0 {
+				fc = 1
+			}
+			for f := 0; f < fc; f++ {
+				dayT := today.AddDate(0, 0, -(40 + f))
+				fname := filepath.Join(dpath, dayT.Format("2006-01-02")+".jsonl")
+				_ = os.WriteFile(fname, pbBenchPadOldLine(dayT.UnixMilli()), 0o600)
+			}
+			t0 := time.Now()
+			root, rerr := os.OpenRoot(dpath)
+			if rerr == nil {
+				pruneOldCallMetricLogs(root, now)
+				_ = root.Close()
+			}
+			t1 := time.Now()
+			totalNs += uint64(t1.Sub(t0).Nanoseconds())
+			sink++
+		}
+		return pbResultOK(pbBenchResult{Ns: totalNs, Sink: sink}), nil
+	}
+
+	if op == "root_first_line_is_valid_metric" {
+		dir := pbArgString(m, "dir")
+		name := pbArgString(m, "name")
+		dateStr := pbArgString(m, "date_str")
+		lineBytes := pbDecodeHexArg(m, "line_hex", "line")
+		_ = os.MkdirAll(dir, 0o700)
+		_ = os.WriteFile(filepath.Join(dir, name), lineBytes, 0o600)
+		var sink uint64
+		t0 := time.Now()
+		for i := 0; i < iters; i++ {
+			root, rerr := os.OpenRoot(dir)
+			ok := false
+			if rerr == nil {
+				ok = rootFirstLineIsValidMetric(root, name, dateStr)
+				_ = root.Close()
+			}
+			if ok {
+				sink++
+			}
+		}
+		t1 := time.Now()
+		var ns uint64
+		if t1.After(t0) {
+			ns = uint64(t1.Sub(t0).Nanoseconds())
+		}
+		return pbResultOK(pbBenchResult{Ns: ns, Sink: sink}), nil
+	}
+
+	s1 := pbArgString(m, "tool")
+	s2 := pbArgString(m, "version")
+	s3 := pbArgString(m, "name")
+	s4 := pbArgString(m, "per_request")
+	s5 := pbArgString(m, "init")
+	s6 := pbArgString(m, "client_name")
+	mdir := pbArgString(m, "metrics_dir")
+	ddir := pbArgString(m, "data_dir")
+	home := pbArgString(m, "home")
+	dateStr := pbArgString(m, "date_str")
+	nowMs := pbArgInt(m, "now_unix_ms", 0)
+	dirStr := pbArgString(m, "dir")
+	_ = dirStr
+
+	envMap := pbEnvMapArg(m, "env")
+	keysList := pbStrSliceArg(m, "keys")
+	metaVal := pbMetaFromJSON(mustJSON(m["meta"]))
+	toolList := pbStrSliceArg(m, "tools")
+	profiles := pbStrSliceArg(m, "profiles")
+	namedList := make([]namedTool, len(toolList))
+	for i, n := range toolList {
+		namedList[i] = namedTool{Name: n}
+	}
+	defList := make([]types.ToolDefinition, len(toolList))
+	for i, n := range toolList {
+		defList[i] = types.ToolDefinition{Name: n}
+	}
+	lineBytes := pbDecodeHexArg(m, "line_hex", "line")
+	nowInput := time.UnixMilli(nowMs)
+	if m["now_unix_ms"] == nil {
+		nowInput = time.Now()
+	}
+	inp := pbCallMetricInput(m)
+	inp.Now = nowInput
+
+	var paramsMeta mcp.Meta
+	if pbArgBool(m, "has_params", false) {
+		paramsMeta = pbMetaFromJSON(mustJSON(m["meta"]))
+	}
+	paramsPtr := (*mcp.CallToolParamsRaw)(nil)
+	if pbArgBool(m, "has_params", false) {
+		paramsPtr = &mcp.CallToolParamsRaw{Meta: paramsMeta, Name: s1}
+	}
+
+	type outcomeItem struct {
+		res   mcp.Result
+		hasEr bool
+	}
+	var outcomes []outcomeItem
+	if arr, ok := m["calls"].([]any); ok {
+		for _, raw := range arr {
+			cm, _ := raw.(map[string]any)
+			var r mcp.Result
+			if pbArgBool(cm, "has_result", false) {
+				r = &mcpToolCallResult{IsError: pbArgBool(cm, "is_error", false)}
+			}
+			outcomes = append(outcomes, outcomeItem{res: r, hasEr: pbArgBool(cm, "has_error", false)})
+		}
+	}
+
+	baseCtx := context.WithValue(context.Background(), pbCtxKey{}, "base")
+	rec := callMetricRecord{
+		Ts: nowMs, Version: s2, Host: pbArgString(m, "host"), Runtime: pbArgString(m, "runtime"),
+		Event: pbArgString(m, "event"), OK: pbArgBool(m, "ok", false), Ms: pbF64Arg(m, "ms", "ms_bits"),
+		Tool: pbArgString(m, "tool"), LagMs: pbF64OptArg(m, "lag_ms", "lag_ms_bits"),
+	}
+	if rec.Version == "" {
+		rec.Version = "0.7.0"
+	}
+
+	var sink uint64
+	t0 := time.Now()
+	switch op {
+	case "canonical_call_tool_name":
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(canonicalCallToolName(s1)))
+		}
+	case "sanitize_call_metric_version":
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(sanitizeCallMetricVersion(s2)))
+		}
+	case "env_has_any":
+		for i := 0; i < iters; i++ {
+			if envHasAny(lookupFromMap(envMap), keysList...) {
+				sink ^= 1
+			}
+		}
+	case "call_host_from_client_name":
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(callHostFromClientName(s3)))
+		}
+	case "call_host_client_name":
+		// Benchmark request-middleware clientName step via candidate loop on strings:
+		// Go callHostClientName takes mcp.Request; measure with fixed pbReqWithCI over long names.
+		ci := &mcp.Implementation{Name: s4}
+		initP := &mcp.InitializeParams{ClientInfo: &mcp.Implementation{Name: s5}}
+		req := &pbReqWithCI{sess: &pbSessionWithInit{init: initP}, ci: ci}
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(callHostClientName(req)))
+		}
+	case "detect_call_host":
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(detectCallHost(metaVal, lookupFromMap(envMap))))
+		}
+	case "detect_call_host_with_client_name":
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(detectCallHostWithClientName(metaVal, lookupFromMap(envMap), s6)))
+		}
+	case "call_metrics_disabled":
+		pbWithEnv(envMap, func() {
+			for i := 0; i < iters; i++ {
+				if callMetricsDisabled() {
+					sink ^= 1
+				}
+			}
+		})
+	case "call_metrics_dir":
+		pbWithEnv(envMap, func() {
+			for i := 0; i < iters; i++ {
+				sink ^= uint64(len(callMetricsDir()))
+			}
+		})
+	case "call_metrics_dir_of":
+		// Go inline equivalent of callMetricsDir given explicit values:
+		for i := 0; i < iters; i++ {
+			var out string
+			if mdir != "" {
+				out = mdir
+			} else if ddir != "" {
+				out = filepath.Join(ddir, "metrics")
+			} else if home != "" {
+				out = filepath.Join(home, ".cache", "cave-tools", "metrics")
+			}
+			sink ^= uint64(len(out))
+		}
+	case "build_call_metric_record":
+		// Go inlines record construction inside writeCallMetric: benchmark its pure Go building blocks.
+		for i := 0; i < iters; i++ {
+			h := inp.Host
+			if !callMetricHosts[h] {
+				h = "unknown"
+			}
+			rn := inp.Runtime
+			if !callMetricRuntimes[rn] {
+				rn = "go"
+			}
+			ev := inp.Event
+			if !callMetricEvents[ev] {
+				ev = "call"
+			}
+			ms := inp.Ms
+			if ms < 0 || math.IsNaN(ms) || math.IsInf(ms, 0) {
+				ms = 0
+			}
+			v := sanitizeCallMetricVersion(inp.Version)
+			tl := canonicalCallToolName(inp.Tool)
+			sink ^= uint64(len(v)) ^ uint64(len(tl))
+		}
+	case "call_metric_record_json":
+		for i := 0; i < iters; i++ {
+			b, _ := json.Marshal(rec)
+			sink ^= uint64(len(b))
+		}
+	case "call_metric_record_line":
+		for i := 0; i < iters; i++ {
+			b, _ := json.Marshal(rec)
+			b = append(b, '\n')
+			sink ^= uint64(len(b))
+		}
+	case "is_valid_call_metric_line":
+		for i := 0; i < iters; i++ {
+			if isValidCallMetricLine(lineBytes, dateStr) {
+				sink++
+			}
+		}
+	case "meta_from_call_params":
+		for i := 0; i < iters; i++ {
+			meta := metaFromCallParams(paramsPtr)
+			sink ^= uint64(len(meta))
+		}
+	case "tool_name_from_call_params":
+		for i := 0; i < iters; i++ {
+			sink ^= uint64(len(toolNameFromCallParams(paramsPtr)))
+		}
+	case "filter_by_profile":
+		for i := 0; i < iters; i++ {
+			r := FilterByProfile(namedList, nameOf, profiles...)
+			sink ^= uint64(len(r))
+		}
+	case "filter_tools_by_profile":
+		for i := 0; i < iters; i++ {
+			r := FilterByProfile(defList, func(t types.ToolDefinition) string { return t.Name }, profiles...)
+			sink ^= uint64(len(r))
+		}
+	case "background_metric_context":
+		// Go counterpart: context.WithValue on base ctx.
+		for i := 0; i < iters; i++ {
+			c := context.WithValue(baseCtx, pbCtxKey{}, "v")
+			_ = c
+			sink ^= 1
+		}
+	case "call_metric_state_from_context":
+		_, mctx := newCallMetricState(context.Background(), "1.2.3", metaVal, "cave__bash", "")
+		for i := 0; i < iters; i++ {
+			st := callMetricStateFromContext(mctx)
+			if st != nil {
+				sink++
+			}
+		}
+	case "call_outcome_ok":
+		sentinelErr := errors.New("transport failure")
+		for i := 0; i < iters; i++ {
+			for j := 0; j < len(outcomes); j++ {
+				var er error
+				if outcomes[j].hasEr {
+					er = sentinelErr
+				}
+				if callOutcomeOK(outcomes[j].res, er) {
+					sink ^= 1
+				}
+			}
+		}
+	case "new_call_metric_state":
+		pbWithEnv(envMap, func() {
+			ctx := context.Background()
+			for i := 0; i < iters; i++ {
+				_, mc := newCallMetricState(ctx, s2, metaVal, s1, s6)
+				if callMetricStateFromContext(mc) != nil {
+					sink++
+				}
+			}
+		})
+	case "call_metric_state_record_ok", "call_metric_state_record":
+		stSlice := make([]*callMetricState, 0, iters)
+		pbWithEnv(envMap, func() {
+			for i := 0; i < iters; i++ {
+				st, _ := newCallMetricState(context.Background(), s2, metaVal, s1, s6)
+				stSlice = append(stSlice, st)
+			}
+		})
+		okRes := &mcpToolCallResult{IsError: false}
+		var t1r, t2r time.Time
+		pbWithEnv(envMap, func() {
+			t1r = time.Now()
+			if op == "call_metric_state_record_ok" {
+				for i := 0; i < len(stSlice); i++ {
+					stSlice[i].recordOK(true, 1000000)
+					sink++
+				}
+			} else {
+				for i := 0; i < len(stSlice); i++ {
+					stSlice[i].record(okRes, nil)
+					sink++
+				}
+			}
+			t2r = time.Now()
+		})
+		return pbResultOK(pbBenchResult{Ns: uint64(t2r.Sub(t1r).Nanoseconds()), Sink: sink}), nil
+	case "write_call_metric":
+		pbWithEnv(envMap, func() {
+			for i := 0; i < iters; i++ {
+				if writeCallMetric(inp) {
+					sink++
+				}
+			}
+		})
+	case "write_call_metric_at":
+		env2 := map[string]string{}
+		for k, v := range envMap {
+			env2[k] = v
+		}
+		env2["CAVE_TOOLS_METRICS_DIR"] = pbArgString(m, "dir")
+		env2["CAVE_TOOLS_METRICS"] = ""
+		pbWithEnv(env2, func() {
+			for i := 0; i < iters; i++ {
+				if writeCallMetric(inp) {
+					sink++
+				}
+			}
+		})
+	default:
+		return nil, fmt.Errorf("unknown Go bench op %q", op)
+	}
+	t1 := time.Now()
+	var ns uint64
+	if t1.After(t0) {
+		ns = uint64(t1.Sub(t0).Nanoseconds())
+	}
+	return pbResultOK(pbBenchResult{Ns: ns, Sink: sink}), nil
+}
+
+func pbArgU64(m map[string]any, key string, def uint64) uint64 {
+	switch v := m[key].(type) {
+	case json.Number:
+		n, err := strconv.ParseUint(v.String(), 10, 64)
+		if err == nil {
+			return n
+		}
+	case float64:
+		return uint64(v)
+	case string:
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func TestParityBloodBridge(t *testing.T) {
+	r := bufio.NewReaderSize(os.Stdin, 256*1024)
+	out := bufio.NewWriterSize(os.Stdout, 256*1024)
+	enc := json.NewEncoder(out)
+	for {
+		lineBytes, rerr := r.ReadBytes('\n')
+		if len(lineBytes) > 0 {
+			line := strings.TrimSpace(string(lineBytes))
+			if line != "" {
+				var req pbReqMsg
+				var res pbRespMsg
+				if jerr := json.Unmarshal([]byte(line), &req); jerr != nil {
+					res = pbRespMsg{OK: false, Error: "bad bridge request: " + jerr.Error()}
+				} else {
+					res = func() (outRes pbRespMsg) {
+						defer func() {
+							if rec := recover(); rec != nil {
+								outRes = pbRespMsg{OK: false, Error: fmt.Sprintf("panic: %v", rec)}
+							}
+						}()
+						val, err := pbDispatch(t, req.Fn, req.Args)
+						if err != nil {
+							return pbRespMsg{OK: false, Error: err.Error()}
+						}
+						if pm, ok := val.(pbRespMsg); ok {
+							return pm
+						}
+						return pbResultOK(val)
+					}()
+				}
+				_ = out.WriteByte('@')
+				_ = out.WriteByte('@')
+				if e := enc.Encode(res); e != nil {
+					return
+				}
+				_ = out.Flush()
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				return
+			}
+			return
+		}
+	}
+}

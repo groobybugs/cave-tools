@@ -1,0 +1,281 @@
+namespace cave.server
+
+priv fn cm_test_env_setup(base: str, mdir: str) -> () needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", cave.storage.filepath_join(base, "home"))
+    std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", cave.storage.filepath_join(base, "data"))
+    std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", cave.storage.filepath_join(base, "claude"))
+    std.sys.Env.Test.set("XDG_CACHE_HOME", cave.storage.filepath_join(base, "cache"))
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", cave.storage.filepath_join(base, "config"))
+    std.sys.Env.Test.set("XDG_RUNTIME_DIR", cave.storage.filepath_join(base, "run"))
+    std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+    std.sys.Env.Test.set("CAVE_TOOLS_METRICS", "")
+    std.sys.Env.Test.set("CAVE_TOOLS_PROFILE", "")
+    std.sys.Env.Test.set("CAVE_TOOLS_METRICS_DIR", mdir)
+}
+
+priv fn str_map_of(pairs: [(str, str)]) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    for p in pairs {
+        m.insert(p.0.clone(), p.1.clone())
+    }
+    m
+}
+
+test "canonical call tool names collapse prefixes and bare suffixes" {
+    assert canonical_call_tool_name("cave__bash") == "cave__bash"
+    assert canonical_call_tool_name("cave-tools_cave__bash_start") == "cave__bash_start"
+    assert canonical_call_tool_name("mcp__cave-tools__cave__bash_status") == "cave__bash_status"
+    assert canonical_call_tool_name("bash_start") == "cave__bash_start"
+    assert canonical_call_tool_name("  cave__read  ") == "cave__read"
+    assert canonical_call_tool_name("cave__nope_secret") == ""
+    assert canonical_call_tool_name("CAVE__BASH") == ""
+    assert canonical_call_tool_name("") == ""
+    assert canonical_call_tool_name("cave__nope_cave__bash") == "cave__bash"
+    assert canonical_call_tool_name("cave__bash_cave__nope") == ""
+    // Go strings.TrimSpace strips U+0085 but not U+FEFF.
+    assert canonical_call_tool_name("\u{0085}cave__ls\u{0085}") == "cave__ls"
+    assert canonical_call_tool_name("\u{FEFF}cave__ls\u{FEFF}") == ""
+}
+
+test "sanitize call metric version exact allowlist and fields" {
+    assert sanitize_call_metric_version("1.2.3") == "1.2.3"
+    assert sanitize_call_metric_version(" 1.2.3-rc.1+build ") == "1.2.3-rc.1+build"
+    assert sanitize_call_metric_version("1..2.3") == "1..2.3"
+    assert sanitize_call_metric_version(".1.2.3.") == ".1.2.3."
+    assert sanitize_call_metric_version("1.2.3.abc") == "1.2.3.abc"
+    assert sanitize_call_metric_version("1-2+3abc") == "0.7.0"
+    assert sanitize_call_metric_version("v1.2.3") == "0.7.0"
+    assert sanitize_call_metric_version("1.2") == "0.7.0"
+    assert sanitize_call_metric_version("") == "0.7.0"
+    assert sanitize_call_metric_version("\u{FEFF}1.2.3") == "0.7.0"
+    assert sanitize_call_metric_version("\u{0085}1.2.3\u{0085}") == "1.2.3"
+    assert sanitize_call_metric_version("1.٢.3") == "0.7.0"
+}
+
+test "host detection meta client name and env precedence" {
+    let empty = Map.new<str, str>()
+    assert detect_call_host(std.json.Value.Null, empty) == "unknown"
+    assert detect_call_host(std.json.Value.parse("{\"ai.opencode/sessionID\":\"s\"}") ?? std.json.Value.Null, empty) == "opencode"
+    assert detect_call_host(std.json.Value.parse("{\"ai.opencode/sessionID\":null}") ?? std.json.Value.Null, empty) == "unknown"
+    assert detect_call_host(std.json.Value.parse("{\"ai.opencode/sessionID\":false}") ?? std.json.Value.Null, empty) == "opencode"
+    assert detect_call_host(std.json.Value.parse("{\"clientInfo\":{\"name\":\"cursor\"}}") ?? std.json.Value.Null, empty) == "cursor"
+    assert detect_call_host(std.json.Value.parse("{\"clientInfo\":\"codex\"}") ?? std.json.Value.Null, empty) == "codex"
+    // Non-empty but uninformative first clientInfo string stops scanning keys and falls to client_name/env.
+    let tricky = std.json.Value.parse("{\"io.modelcontextprotocol/clientInfo\":\"xyz\",\"clientInfo\":{\"name\":\"cursor\"}}") ?? std.json.Value.Null
+    assert detect_call_host_with_client_name(tricky, empty, "codex") == "codex"
+    assert detect_call_host(tricky, empty) == "unknown"
+    // client_name beats env.
+    assert detect_call_host_with_client_name(std.json.Value.Null, str_map_of([("CURSOR_TASK_ID", "1")]), "codex") == "codex"
+    // Env priority and TrimSpace semantics.
+    assert detect_call_host(std.json.Value.Null, str_map_of([("CLAUDECODE", "1"), ("CODEX_HOME", "x"), ("OPENCODE", " ")])) == "codex"
+    assert detect_call_host(std.json.Value.Null, str_map_of([("OPENCODE", "\u{00a0}"), ("CODEX_HOME", "x")])) == "codex"
+    assert detect_call_host(std.json.Value.Null, str_map_of([("OPENCODE", "\u{0085}"), ("CODEX_HOME", "x")])) == "codex"
+    assert detect_call_host(std.json.Value.Null, str_map_of([("OPENCODE", "\u{FEFF}"), ("CODEX_HOME", "x")])) == "opencode"
+    // client names
+    assert call_host_from_client_name("Claude-Code") == "claude"
+    assert call_host_from_client_name("claude opencode") == "opencode"
+    assert call_host_from_client_name("codex cursor") == "codex"
+    assert call_host_client_name("unknown-client", "Cursor") == "Cursor"
+    assert call_host_client_name("claude", "cursor") == "claude"
+    assert call_host_client_name("foo", "bar") == ""
+}
+
+test "call metrics disabled and dir precedence under test env" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CAVE_TOOLS_METRICS", " OFF\n")
+            assert call_metrics_disabled()
+            std.sys.Env.Test.set("CAVE_TOOLS_METRICS", "\u{FEFF}off")
+            assert !call_metrics_disabled()
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", "/data")
+            std.sys.Env.Test.unset("CAVE_TOOLS_METRICS_DIR")
+            assert call_metrics_dir() == "/data/metrics"
+            std.sys.Env.Test.set("CAVE_TOOLS_METRICS_DIR", "/raw//metrics/")
+            assert call_metrics_dir() == "/raw//metrics/"
+            std.sys.Env.Test.unset("CAVE_TOOLS_METRICS_DIR")
+            std.sys.Env.Test.unset("CAVE_TOOLS_DATA_DIR")
+            std.sys.Env.Test.set("HOME", "/h")
+            assert call_metrics_dir() == "/h/.cache/cave-tools/metrics"
+            std.sys.Env.Test.unset("HOME")
+            assert call_metrics_dir() == ""
+        }
+    }
+}
+
+test "record build json line order omitempty and special floats" {
+    let nowMs = 1767315845000i64 // 2026-01-02T03:04:05Z
+    let inp = CallMetricInput {
+        version: "1.2.3", host: "codex", runtime: "go", event: "notify",
+        ok: true, ms: 1.2345, tool: "mcp__cave-tools__cave__bash_status", lag_ms: .Some(12.5), now_unix_ms: .Some(nowMs),
+    }
+    let r = build_call_metric_record(inp, nowMs)
+    assert call_metric_record_json(r) == "{\"ts\":1767315845000,\"version\":\"1.2.3\",\"host\":\"codex\",\"runtime\":\"go\",\"event\":\"notify\",\"ok\":true,\"ms\":1.2345,\"tool\":\"cave__bash_status\",\"lagMs\":12.5}"
+    assert call_metric_record_line(r).ends_with("\n")
+
+    let bad = build_call_metric_record(CallMetricInput {
+        version: "not-a-version", host: "evil", runtime: "evil", event: "call",
+        ok: false, ms: std.f64.from_bits(0x7ff8000000000000u64), tool: "cave__nope_secret", lag_ms: .Some(std.f64.from_bits(0x7ff0000000000000u64)),
+    }, nowMs)
+    assert call_metric_record_json(bad) == "{\"ts\":1767315845000,\"version\":\"0.7.0\",\"host\":\"unknown\",\"runtime\":\"go\",\"event\":\"call\",\"ok\":false,\"ms\":0,\"lagMs\":0}"
+
+    // -0 preserved in output, lag 0.0 present when Some(0).
+    let negZero = build_call_metric_record(CallMetricInput {
+        version: "0.7.0", host: "unknown", runtime: "go", event: "call", ok: true,
+        ms: std.f64.from_bits(0x8000000000000000u64), tool: "", lag_ms: .Some(0.0),
+    }, nowMs)
+    assert call_metric_record_json(negZero) == "{\"ts\":1767315845000,\"version\":\"0.7.0\",\"host\":\"unknown\",\"runtime\":\"go\",\"event\":\"call\",\"ok\":true,\"ms\":-0,\"lagMs\":0}"
+}
+
+test "is_valid_call_metric_line schema and date matching" {
+    let line = "{\"ts\":1767315845000,\"version\":\"0.7.0\",\"host\":\"unknown\",\"runtime\":\"go\",\"event\":\"call\",\"ok\":true,\"ms\":1.5,\"tool\":\"cave__bash\"}"
+    assert is_valid_call_metric_line(line, "2026-01-02")
+    assert !is_valid_call_metric_line(line, "2026-01-01")
+    assert !is_valid_call_metric_line("null", "2026-01-02")
+    assert !is_valid_call_metric_line("{}", "2026-01-02")
+    assert !is_valid_call_metric_line("{\"ts\":1767315845000,\"version\":\"0.7.0\",\"host\":\"unknown\",\"runtime\":\"go\",\"event\":\"call\",\"ok\":true,\"ms\":1,\"extra\":1}", "2026-01-02")
+    assert !is_valid_call_metric_line("{\"ts\":1767315845000,\"version\":\"0.7.0\",\"host\":\"unknown\",\"runtime\":\"go\",\"event\":\"call\",\"ok\":true,\"ms\":1,\"lagMs\":null}", "2026-01-02")
+    assert !is_valid_call_metric_line("{\"ts\":1767315845000,\"version\":\"0.7.0\",\"host\":\"unknown\",\"runtime\":\"go\",\"event\":\"call\",\"ok\":true,\"ms\":1,\"tool\":\"bash\"}", "2026-01-02")
+    assert is_valid_call_metric_line("{\"ts\":\"bad\",\"ts\":1767315845000,\"version\":\"0.7.0\",\"host\":\"unknown\",\"runtime\":\"go\",\"event\":\"call\",\"ok\":true,\"ms\":1}", "2026-01-02")
+    assert !is_valid_call_metric_line("{\"ts\":1767315845000,\"ts\":\"bad\",\"version\":\"0.7.0\",\"host\":\"unknown\",\"runtime\":\"go\",\"event\":\"call\",\"ok\":true,\"ms\":1}", "2026-01-02")
+}
+
+test "write call metric permissions retention symlink refusal and zero now" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-blood-write")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let mdir = cave.storage.filepath_join(base, "metrics")
+        let nowMs = 1767315845000i64
+
+        provide { std.sys.Env.Test } {
+            cm_test_env_setup(base, mdir)
+            let ok1 = write_call_metric(CallMetricInput {
+                version: "1.2.3", host: "codex", runtime: "go", event: "notify",
+                ok: true, ms: 1.2345, tool: "cave-tools_cave__bash_start", lag_ms: .Some(12.5), now_unix_ms: .Some(nowMs),
+            })
+            assert ok1
+            let filePath = cave.storage.filepath_join(mdir, "2026-01-02.jsonl")
+            let dirSt = std.sys.Fs.lstat(mdir)?
+            assert (dirSt.mode & 0x1ffu16) == 0o700u16
+            let fileSt = std.sys.Fs.lstat(filePath)?
+            assert (fileSt.mode & 0x1ffu16) == 0o600u16
+
+            // Retention on create (fresh subdir where today's file is not yet created).
+            let pdir = cave.storage.filepath_join(base, "metrics-prune")
+            let oldMs = nowMs - (31i64 * 86400000i64)
+            let oldLine = call_metric_record_line(build_call_metric_record(CallMetricInput {
+                version: "0.7.0", host: "unknown", runtime: "go", event: "call", ok: true, ms: 1.0, tool: "cave__bash",
+            }, oldMs))
+            let oldDate = cm_format_date_ms(oldMs)
+            let nameB = std.bytes.Bytes.new()
+            nameB.push_str(oldDate)
+            nameB.push_str(".jsonl")
+            let oldName = std.bytes.to_str(nameB.view_of()) ?? ""
+            std.sys.Fs.make_dir_all(pdir)?
+            let oldFile = cave.storage.filepath_join(pdir, oldName)
+            std.sys.write_text(oldFile, oldLine)?
+            assert std.sys.Fs.exists(oldFile)?
+            assert write_call_metric_at(CallMetricInput { version: "0.7.0", tool: "cave__bash", now_unix_ms: .Some(nowMs) }, pdir, nowMs)
+            assert !std.sys.Fs.exists(oldFile)?
+
+            // No prune on append when today's file already exists.
+            std.sys.write_text(oldFile, oldLine)?
+            assert write_call_metric_at(CallMetricInput { version: "0.7.0", tool: "cave__bash", now_unix_ms: .Some(nowMs) }, pdir, nowMs)
+            assert std.sys.Fs.exists(oldFile)?
+
+            // Pre-planted symlink at a different date never followed by write (write today's link refuses).
+            let victim = cave.storage.filepath_join(base, "victim.txt")
+            std.sys.write_text(victim, "victim\n")?
+            let linkNameB = std.bytes.Bytes.new()
+            linkNameB.push_str(cm_format_date_ms(nowMs + 86400000i64))
+            linkNameB.push_str(".jsonl")
+            let tomorrow = cave.storage.filepath_join(mdir, std.bytes.to_str(linkNameB.view_of()) ?? "")
+            std.sys.Fs.symlink(victim, tomorrow)?
+            assert !write_call_metric(CallMetricInput { version: "0.7.0", now_unix_ms: .Some(nowMs + 86400000i64) })
+            assert std.sys.Fs.read_text(victim)? == "victim\n"
+
+            // Disabled metrics creates nothing and returns false.
+            let disabledDir = cave.storage.filepath_join(base, "metrics-off")
+            std.sys.Env.Test.set("CAVE_TOOLS_METRICS_DIR", disabledDir)
+            std.sys.Env.Test.set("CAVE_TOOLS_METRICS", "off")
+            assert !write_call_metric(CallMetricInput { version: "0.7.0", now_unix_ms: .Some(nowMs) })
+            assert !std.sys.Fs.exists(disabledDir)?
+        }
+    }
+}
+
+test "symlinked metrics folder refused" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-blood-symdir")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let realDir = cave.storage.filepath_join(base, "real-m")
+        std.sys.Fs.make_dir_all(realDir)?
+        let linkDir = cave.storage.filepath_join(base, "link-m")
+        std.sys.Fs.symlink(realDir, linkDir)?
+        let ok = write_call_metric_at(CallMetricInput { version: "0.7.0", now_unix_ms: .Some(1767315845000i64) }, linkDir, 1767315845000i64)
+        assert !ok
+        assert std.sys.Fs.list(realDir)?.len() == 0u64
+    }
+}
+
+test "middleware context state and once-only record under fork race" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cave.server.CallMetrics.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-blood-state")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let mdir = cave.storage.filepath_join(base, "m")
+        provide { std.sys.Env.Test } {
+            cm_test_env_setup(base, mdir)
+            let bg = background_metric_context(cave.runtime.CallContext { has_call: false })
+            assert call_metric_state_from_context(bg).is_none()
+
+            let meta = std.json.Value.parse("{\"clientInfo\":{\"name\":\"cursor\"}}") ?? std.json.Value.Null
+            let mctx = new_call_metric_state(cave.runtime.CallContext {}, "1.2.3", meta, "cave__bash", "")
+            assert call_metric_state_from_context(mctx).is_some()
+            assert call_metric_state_from_context(CallMetricContext { ctx: mctx.ctx.clone(), state: .None }).is_none()
+
+            // 32 concurrent fork racers on same state: exactly one writes.
+            let st = call_metric_state_from_context(mctx)
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for i in 0u64..32u64 {
+                    let t = fork {
+                        call_metric_state_record_ok(st, true, 2500000i64)
+                    }
+                    tasks.push_linear(move t)
+                }
+                std.Vec.drain_with(move tasks, { move task => {
+                    std.tasks.Task.join_ok(move task)
+                } })
+            }
+            let files = std.sys.Fs.list(mdir)?
+            assert files.len() == 1u64
+            let fname = files[0].name
+            let content = std.sys.Fs.read_text(cave.storage.filepath_join(mdir, fname))?
+            let lines = content.lines()
+            // lines() on trailing newline does not add trailing empty entry in Blood or Go split check below:
+            let nonEmptyCount = 0u64
+            for ln in lines {
+                if ln.len() > 0u64 { nonEmptyCount = nonEmptyCount + 1u64 }
+            }
+            assert nonEmptyCount == 1u64
+            assert content.contains("\"ms\":2.5") && content.contains("\"host\":\"cursor\"") && content.contains("\"tool\":\"cave__bash\"")
+        }
+    }
+}
+
+test "call outcome ok classifications and param helpers" {
+    assert call_outcome_ok(.None, false)
+    assert !call_outcome_ok(.None, true)
+    let okRes = cave.types.ToolResult { content: Vec.new<cave.types.Content>(), is_error: false }
+    let errRes = cave.types.ToolResult { content: Vec.new<cave.types.Content>(), is_error: true }
+    assert call_outcome_ok(.Some(okRes.clone()), false)
+    assert !call_outcome_ok(.Some(errRes.clone()), false)
+    assert !call_outcome_ok(.Some(okRes), true)
+
+    assert meta_from_call_params(.None).is_null()
+    assert tool_name_from_call_params(.None) == ""
+    assert tool_name_from_call_params(.Some("cave__bash")) == "cave__bash"
+    assert meta_from_call_params(.Some(std.json.Value.parse("{\"a\":1}") ?? std.json.Value.Null)).is_object()
+}

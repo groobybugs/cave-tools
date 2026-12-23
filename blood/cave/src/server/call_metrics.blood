@@ -1,0 +1,849 @@
+namespace cave.server
+
+// Port of go/internal/server/call_metrics.go.
+// Pure sanitization, host detection, metric record/JSON line and schema validation live here;
+// rooted daily file append, pruning and racing record writers live in call_metrics_fs.blood.
+
+pub const FALLBACK_CALL_METRIC_VERSION: str = "0.7.0"
+
+pub const CALL_METRIC_RUNTIME_TS: str = "ts"
+pub const CALL_METRIC_RUNTIME_GO: str = "go"
+pub const CALL_METRIC_RUNTIME_HOOK: str = "hook"
+
+pub const CALL_METRIC_EVENT_CALL: str = "call"
+pub const CALL_METRIC_EVENT_REGISTER: str = "register"
+pub const CALL_METRIC_EVENT_DRAIN: str = "drain"
+pub const CALL_METRIC_EVENT_NOTIFY: str = "notify"
+
+pub const CALL_METRIC_RETENTION_DAYS: i64 = 30
+
+// CallMetricInput is the sanitized-at-write shape for one record.
+// now_unix_ms replaces Go's Now time.Time: .None is Go's zero time.Time (use wall now UTC),
+// and .Some(ms) is the instant at exact unix-epoch milliseconds (all Go uses of Now are
+// UnixMilli() and UTC calendar day after now.UTC(), both exact functions of this value).
+pub struct CallMetricInput {
+    pub version: str = "",
+    pub host: str = "",
+    pub runtime: str = "",
+    pub event: str = "",
+    pub ok: bool = false,
+    pub ms: f64 = 0.0,
+    pub tool: str = "",
+    pub lag_ms: Option<f64> = .None,
+    pub now_unix_ms: Option<i64> = .None,
+}
+
+// CallMetricRecord is the immutable on-disk schema, in field order.
+pub struct CallMetricRecord {
+    pub ts: i64,
+    pub version: str,
+    pub host: str,
+    pub runtime: str,
+    pub event: str,
+    pub ok: bool,
+    pub ms: f64,
+    pub tool: str = "",
+    pub lag_ms: Option<f64> = .None,
+}
+
+// CallMetricStateSpec is the stored per-call state in the CallMetrics service.
+pub struct CallMetricStateSpec {
+    pub version: str = "",
+    pub host: str = "",
+    pub tool: str = "",
+    pub dir: str = "",
+    pub disabled: bool = false,
+    pub started_ns: u64 = 0u64,
+}
+
+// CallMetricState is a shareable handle to one tools/call's timing state.
+// version/host/tool mirror the Go struct's immutable fields; the once-only flag and start
+// time live in the CallMetrics service (Blood has no mutable globals).
+pub struct CallMetricState {
+    pub id: u64,
+    pub version: str,
+    pub host: str,
+    pub tool: str,
+}
+
+// CallMetricContext models context.WithValue(ctx, callMetricContextKey{}, state) /
+// callMetricStateFromContext without mutating cave.runtime.CallContext.
+pub struct CallMetricContext {
+    pub ctx: cave.runtime.CallContext,
+    pub state: Option<CallMetricState>,
+}
+
+priv struct CallMetricRegistryData {
+    next_id: u64 = 1u64,
+    states: Map<u64, CallMetricStateSpec> = Map.new<u64, CallMetricStateSpec>(),
+}
+
+pub shareable service CallMetrics {
+    fn create_state(spec: CallMetricStateSpec) -> u64
+    // claim_state atomically removes and returns a still-unrecorded state, so exactly one
+    // concurrent caller can ever claim it (Go's recorded.CompareAndSwap(false, true)) and
+    // recorded states never accumulate in memory.
+    fn claim_state(id: u64) -> Option<CallMetricStateSpec>
+    fn elapsed_ns(id: u64, now_ns: u64) -> Option<i64>
+}
+
+pub layer CallMetrics.Live(): CallMetrics {
+    let cell: std.sync.Shared<std.sync.Mutex<CallMetricRegistryData>> = std.sync.Shared.new_mutex<CallMetricRegistryData>(CallMetricRegistryData {})
+
+    fn create_state(spec: CallMetricStateSpec) -> u64 {
+        std.sync.Shared.with_mutex<CallMetricRegistryData, u64>(cell, |mut r: CallMetricRegistryData| -> u64 {
+            // Bounded unrecorded-state table: if callers abandon states without recording,
+            // evict the oldest unrecorded entry rather than growing without bound.
+            if r.states.len() >= 65536u64 {
+                let keys = r.states.keys_view()
+                if keys.len() > 0u64 {
+                    r.states.shift_remove(keys[0])
+                }
+            }
+            let id = r.next_id
+            r.next_id = r.next_id + 1u64
+            r.states.insert(id, spec.clone())
+            id
+        })
+    }
+
+    fn claim_state(id: u64) -> Option<CallMetricStateSpec> {
+        std.sync.Shared.with_mutex<CallMetricRegistryData, Option<CallMetricStateSpec>>(cell, |mut r: CallMetricRegistryData| -> Option<CallMetricStateSpec> {
+            r.states.shift_remove(id)
+        })
+    }
+
+    fn elapsed_ns(id: u64, now_ns: u64) -> Option<i64> {
+        std.sync.Shared.with_mutex<CallMetricRegistryData, Option<i64>>(cell, |mut r: CallMetricRegistryData| -> Option<i64> {
+            match r.states.get_view(id) {
+                .Some(s) => {
+                    if now_ns <= s.started_ns {
+                        .Some(0i64)
+                    } else {
+                        .Some((now_ns - s.started_ns).to_i64())
+                    }
+                },
+                .None => .None,
+            }
+        })
+    }
+}
+
+// --- Allowlists (fixed at Go package init from ToolNames) ---
+
+priv fn cm_is_call_metric_host(s: str) -> bool {
+    s == "codex" || s == "opencode" || s == "cursor" || s == "claude" || s == "unknown"
+}
+
+priv fn cm_is_call_metric_runtime(s: str) -> bool {
+    s == "ts" || s == "go" || s == "hook"
+}
+
+priv fn cm_is_call_metric_event(s: str) -> bool {
+    s == "call" || s == "register" || s == "drain" || s == "notify"
+}
+
+priv fn cm_is_call_metric_tool(s: str) -> bool {
+    s == "cave__read" || s == "cave__bash" || s == "cave__bash_start" ||
+        s == "cave__bash_status" || s == "cave__bash_stop" || s == "cave__grep" ||
+        s == "cave__find" || s == "cave__ls" || s == "cave__write" ||
+        s == "cave__invalidate" || s == "cave__edit" || s == "cave__apply_patch" ||
+        s == "cave__websearch" || s == "cave__webfetch" || s == "cave__compress" ||
+        s == "cave__status" || s == "cave__configure"
+}
+
+// "cave__" + name is in callMetricTools iff name is one of the bare suffixes.
+priv fn cm_tool_from_bare_suffix(name: str) -> str {
+    if name == "read" { return "cave__read" }
+    if name == "bash" { return "cave__bash" }
+    if name == "bash_start" { return "cave__bash_start" }
+    if name == "bash_status" { return "cave__bash_status" }
+    if name == "bash_stop" { return "cave__bash_stop" }
+    if name == "grep" { return "cave__grep" }
+    if name == "find" { return "cave__find" }
+    if name == "ls" { return "cave__ls" }
+    if name == "write" { return "cave__write" }
+    if name == "invalidate" { return "cave__invalidate" }
+    if name == "edit" { return "cave__edit" }
+    if name == "apply_patch" { return "cave__apply_patch" }
+    if name == "websearch" { return "cave__websearch" }
+    if name == "webfetch" { return "cave__webfetch" }
+    if name == "compress" { return "cave__compress" }
+    if name == "status" { return "cave__status" }
+    if name == "configure" { return "cave__configure" }
+    ""
+}
+
+priv fn cm_is_record_key(k: str) -> bool {
+    k == "ts" || k == "version" || k == "host" || k == "runtime" ||
+        k == "event" || k == "ok" || k == "ms" || k == "tool" || k == "lagMs"
+}
+
+// --- Go strings.TrimSpace (unicode.IsSpace) and UTF-8 helpers ---
+
+priv fn cm_decode_utf8_at(b: [u8], at: u64) -> (u32, u64) {
+    let b0 = b[at]
+    if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
+    if (b0 & 0xe0u8) == 0xc0u8 && at + 1u64 < b.len() {
+        let cp = ((b0 & 0x1fu8).to_u32() << 6u32) | (b[at + 1u64] & 0x3fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if (b0 & 0xf0u8) == 0xe0u8 && at + 2u64 < b.len() {
+        let cp = ((b0 & 0x0fu8).to_u32() << 12u32) |
+            ((b[at + 1u64] & 0x3fu8).to_u32() << 6u32) |
+            (b[at + 2u64] & 0x3fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if (b0 & 0xf8u8) == 0xf0u8 && at + 3u64 < b.len() {
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32) |
+            ((b[at + 1u64] & 0x3fu8).to_u32() << 12u32) |
+            ((b[at + 2u64] & 0x3fu8).to_u32() << 6u32) |
+            (b[at + 3u64] & 0x3fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (b0.to_u32(), 1u64)
+}
+
+// Go unicode.IsSpace: like ECMAScript space but adds U+0085 (NEL) and omits U+FEFF.
+priv fn cm_go_is_space(r: u32) -> bool {
+    match r {
+        0x9 | 0xA | 0xB | 0xC | 0xD | 0x20 | 0x85 | 0xA0 | 0x1680 | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 => true,
+        _ => r >= 0x2000u32 && r <= 0x200Au32,
+    }
+}
+
+priv fn cm_trim_space_bounds(s: str) -> (u64, u64) {
+    let b: [u8] = s
+    let n = b.len()
+    let start: u64 = 0u64
+    while start < n {
+        let d = cm_decode_utf8_at(b, start)
+        if !cm_go_is_space(d.0) { break }
+        start = start + d.1
+    }
+    let i = start
+    let last_end = start
+    while i < n {
+        let d = cm_decode_utf8_at(b, i)
+        if !cm_go_is_space(d.0) { last_end = i + d.1 }
+        i = i + d.1
+    }
+    if last_end < start { return (start, start) }
+    (start, last_end)
+}
+
+priv fn cm_go_trim_space(s: str) -> str {
+    let (lo, hi) = cm_trim_space_bounds(s)
+    s[lo..hi].clone()
+}
+
+priv fn cm_env_str(name: str) -> str needs { std.sys.Env } {
+    match std.os.env_bytes(name) {
+        .Some(b) => std.text.from_utf8_lossy(b.view_of()),
+        .None => "",
+    }
+}
+
+// --- Tool name and version sanitizers ---
+
+pub fn canonical_call_tool_name(tool: str) -> str {
+    let (lo, hi) = cm_trim_space_bounds(tool)
+    let name: view str = tool[lo..hi]
+    if name.len() == 0u64 { return "" }
+    if cm_is_call_metric_tool(name) { return name.to_owned() }
+
+    let b: [u8] = name
+    let n = b.len()
+    if n >= 6u64 {
+        let i: u64 = n - 6u64
+        loop {
+            if b[i] == 99u8 && b[i + 1u64] == 97u8 && b[i + 2u64] == 118u8 &&
+                b[i + 3u64] == 101u8 && b[i + 4u64] == 95u8 && b[i + 5u64] == 95u8 {
+                let candidate: view str = name[i..]
+                if cm_is_call_metric_tool(candidate) { return candidate.to_owned() }
+                break
+            }
+            if i == 0u64 { break }
+            i = i - 1u64
+        }
+    }
+    cm_tool_from_bare_suffix(name)
+}
+
+priv fn cm_is_ver_sep(c: u8) -> bool {
+    c == 46u8 || c == 45u8 || c == 43u8
+}
+
+priv fn cm_is_ver_char(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) ||
+        c == 46u8 || c == 45u8 || c == 43u8
+}
+
+pub fn sanitize_call_metric_version(version: str) -> str {
+    let (lo, hi) = cm_trim_space_bounds(version)
+    let v: view str = version[lo..hi]
+    if v.len() == 0u64 { return FALLBACK_CALL_METRIC_VERSION }
+
+    // strings.FieldsFunc(version, '.' | '-' | '+'): non-empty runs between separator runs.
+    // First three fields must be non-empty ASCII digits, and at least three fields required.
+    let b: [u8] = v
+    let n = b.len()
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    let first3_ok: bool = true
+    while i < n {
+        if cm_is_ver_sep(b[i]) {
+            i = i + 1u64
+        } else {
+            let start = i
+            while i < n && !cm_is_ver_sep(b[i]) {
+                i = i + 1u64
+            }
+            count = count + 1u64
+            if count <= 3u64 {
+                if start == i {
+                    first3_ok = false
+                }
+                for k in start..i {
+                    if b[k] < 48u8 || b[k] > 57u8 { first3_ok = false }
+                }
+            }
+        }
+    }
+    if count < 3u64 || !first3_ok { return FALLBACK_CALL_METRIC_VERSION }
+
+    for j in 0u64..n {
+        if !cm_is_ver_char(b[j]) { return FALLBACK_CALL_METRIC_VERSION }
+    }
+    v.clone()
+}
+
+// --- Host detection ---
+
+pub fn env_has_any(env: Map<str, str>, keys: [str]) -> bool {
+    for k in keys {
+        match env.get_view(k) {
+            .Some(v) => {
+                let (lo, hi) = cm_trim_space_bounds(v)
+                if hi > lo { return true }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+pub fn call_host_from_client_name(name: str) -> str {
+    // Go strings.ToLower maps non-ASCII to ASCII only for U+0130->i and U+212A->k; neither
+    // 'i' nor 'k' occurs in opencode/codex/cursor/claude, so ASCII lowering is exact here.
+    let lower = std.text.ascii_lower_str(name)
+    if lower.contains("opencode") { return "opencode" }
+    if lower.contains("codex") { return "codex" }
+    if lower.contains("cursor") { return "cursor" }
+    if lower.contains("claude") { return "claude" }
+    ""
+}
+
+// callHostClientName: candidates are non-empty per-request ClientInfo().Name (when available)
+// and initialize ClientInfo.Name (when session/params available), first known host wins.
+pub fn call_host_client_name(per_request_client_name: str, init_client_name: str) -> str {
+    if per_request_client_name != "" {
+        if call_host_from_client_name(per_request_client_name) != "" {
+            return per_request_client_name.clone()
+        }
+    }
+    if init_client_name != "" {
+        if call_host_from_client_name(init_client_name) != "" {
+            return init_client_name.clone()
+        }
+    }
+    ""
+}
+
+pub fn detect_call_host(meta: std.json.Value, env: Map<str, str>) -> str {
+    detect_call_host_with_client_name(meta, env, "")
+}
+
+pub fn detect_call_host_with_client_name(meta: std.json.Value, env: Map<str, str>, client_name: str) -> str {
+    match meta.get_view("ai.opencode/sessionID") {
+        .Some(sid) => {
+            if !(sid.kind() is std.json.Kind.Null) { return "opencode" }
+        },
+        .None => (),
+    }
+
+    let name = ""
+    let keys = ["io.modelcontextprotocol/clientInfo", "clientInfo"]
+    for key in keys {
+        match meta.get_view(key) {
+            .Some(info) => {
+                match info {
+                    .Str { value } => {
+                        name = value.clone()
+                    },
+                    .Object { .. } => {
+                        match info.get_view("name") {
+                            .Some(nv) => {
+                                match nv.as_str_view() {
+                                    .Some(ns) => { name = ns.to_owned() },
+                                    .None => (),
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .None => (),
+        }
+        if name != "" { break }
+    }
+
+    let host1 = call_host_from_client_name(name)
+    if host1 != "" { return host1 }
+    let host2 = call_host_from_client_name(client_name)
+    if host2 != "" { return host2 }
+
+    if env_has_any(env, ["OPENCODE", "OPENCODE_CONFIG_DIR", "OPENCODE_DB", "OPENCODE_DB_PATH"]) {
+        return "opencode"
+    }
+    if env_has_any(env, ["CODEX_HOME", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI"]) {
+        return "codex"
+    }
+    if env_has_any(env, ["CURSOR_TASK_ID", "CURSOR_AGENT", "CURSOR_SESSION_ID", "CURSOR_TRACE_ID"]) {
+        return "cursor"
+    }
+    if env_has_any(env, ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SUBAGENT"]) {
+        return "claude"
+    }
+    "unknown"
+}
+
+priv fn cm_live_env_has_any(keys: [str]) -> bool needs { std.sys.Env } {
+    for k in keys {
+        match std.os.env_bytes(k) {
+            .Some(b) => {
+                let s = std.text.from_utf8_lossy(b.view_of())
+                let (lo, hi) = cm_trim_space_bounds(s)
+                if hi > lo { return true }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+// Live-env variant used by new_call_metric_state: probes only specific keys via lookup,
+// never scans the whole environment (matching Go's os.LookupEnv).
+priv fn cm_detect_call_host_live(meta: std.json.Value, client_name: str) -> str needs { std.sys.Env } {
+    match meta.get_view("ai.opencode/sessionID") {
+        .Some(sid) => {
+            if !(sid.kind() is std.json.Kind.Null) { return "opencode" }
+        },
+        .None => (),
+    }
+    let name = ""
+    let keys = ["io.modelcontextprotocol/clientInfo", "clientInfo"]
+    for key in keys {
+        match meta.get_view(key) {
+            .Some(info) => {
+                match info {
+                    .Str { value } => { name = value.clone() },
+                    .Object { .. } => {
+                        match info.get_view("name") {
+                            .Some(nv) => {
+                                match nv.as_str_view() {
+                                    .Some(ns) => { name = ns.to_owned() },
+                                    .None => (),
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .None => (),
+        }
+        if name != "" { break }
+    }
+    let h1 = call_host_from_client_name(name)
+    if h1 != "" { return h1 }
+    let h2 = call_host_from_client_name(client_name)
+    if h2 != "" { return h2 }
+    if cm_live_env_has_any(["OPENCODE", "OPENCODE_CONFIG_DIR", "OPENCODE_DB", "OPENCODE_DB_PATH"]) { return "opencode" }
+    if cm_live_env_has_any(["CODEX_HOME", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI"]) { return "codex" }
+    if cm_live_env_has_any(["CURSOR_TASK_ID", "CURSOR_AGENT", "CURSOR_SESSION_ID", "CURSOR_TRACE_ID"]) { return "cursor" }
+    if cm_live_env_has_any(["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SUBAGENT"]) { return "claude" }
+    "unknown"
+}
+
+// --- Metrics env config ---
+
+priv fn cm_metrics_disabled_str(raw: str) -> bool {
+    // EqualFold has no non-ASCII fold for 'o' or 'f', so ASCII case-insensitive compare is exact.
+    let t = cm_go_trim_space(raw)
+    std.text.ascii_lower_str(t) == "off"
+}
+
+pub fn call_metrics_disabled() -> bool needs { std.sys.Env } {
+    cm_metrics_disabled_str(cm_env_str("CAVE_TOOLS_METRICS"))
+}
+
+pub fn call_metrics_dir_of(metrics_dir: str, data_dir: str, home: str) -> str {
+    if metrics_dir != "" { return metrics_dir.clone() }
+    if data_dir != "" { return cave.storage.filepath_join(data_dir, "metrics") }
+    if home == "" { return "" }
+    cave.storage.filepath_join(
+        cave.storage.filepath_join(cave.storage.filepath_join(home, ".cache"), "cave-tools"),
+        "metrics",
+    )
+}
+
+pub fn call_metrics_dir() -> str needs { std.sys.Env } {
+    call_metrics_dir_of(cm_env_str("CAVE_TOOLS_METRICS_DIR"), cm_env_str("CAVE_TOOLS_DATA_DIR"), cm_env_str("HOME"))
+}
+
+// --- Civil date helpers (exact proleptic Gregorian, Go time.Format/Parse semantics) ---
+
+priv fn cm_floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && r < 0i64 { return q - 1i64 }
+    q
+}
+
+priv fn cm_civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468i64
+    let era = cm_floor_div_i64(z, 146097i64)
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let yy = if m <= 2i64 { y + 1i64 } else { y }
+    (yy, m, d)
+}
+
+priv fn cm_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - (if month <= 2i64 { 1i64 } else { 0i64 })
+    let era = cm_floor_div_i64(y, 400i64)
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn cm_is_leap_year(year: i64) -> bool {
+    year % 4i64 == 0i64 && (year % 100i64 != 0i64 || year % 400i64 == 0i64)
+}
+
+priv fn cm_days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31i64,
+        4 | 6 | 9 | 11 => 30i64,
+        2 => if cm_is_leap_year(year) { 29i64 } else { 28i64 },
+        _ => 0i64,
+    }
+}
+
+priv fn cm_push_zero_int(mut out: std.bytes.Bytes, x: i64, width: u64) {
+    let neg = x < 0i64
+    let mag: u64 = if neg { (-(x + 1i64)).to_u64() + 1u64 } else { x.to_u64() }
+    let u = ""
+    std.text.push_u64(mut u, mag)
+    let digits = u.len()
+    if neg { out.push_byte(45u8) }
+    let zeros: u64 = if digits >= width { 0u64 } else { width - digits }
+    for _z in 0u64..zeros {
+        out.push_byte(48u8)
+    }
+    out.push_str(u)
+}
+
+priv fn cm_format_date_ms(ms: i64) -> str {
+    let days = cm_floor_div_i64(ms, 86400000i64)
+    let (y, m, d) = cm_civil_from_days(days)
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    cm_push_zero_int(mut out, y, 4u64)
+    out.push_byte(45u8)
+    cm_push_zero_int(mut out, m, 2u64)
+    out.push_byte(45u8)
+    cm_push_zero_int(mut out, d, 2u64)
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn cm_parse_2dig(b: [u8], at: u64) -> i64 {
+    (b[at].to_i64() - 48i64) * 10i64 + (b[at + 1u64].to_i64() - 48i64)
+}
+
+// Strict Go time.Parse("2006-01-02", s): 4 ASCII year digits, '-' etc., valid calendar day, no extra text.
+// Returns days since 1970-01-01 UTC.
+priv fn cm_parse_date_days(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len() != 10u64 { return .None }
+    if b[4u64] != 45u8 || b[7u64] != 45u8 { return .None }
+    for i in [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 8u64, 9u64] {
+        if b[i] < 48u8 || b[i] > 57u8 { return .None }
+    }
+    let year = cm_parse_2dig(b, 0u64) * 100i64 + cm_parse_2dig(b, 2u64)
+    let month = cm_parse_2dig(b, 5u64)
+    let day = cm_parse_2dig(b, 8u64)
+    if month < 1i64 || month > 12i64 { return .None }
+    if day < 1i64 || day > cm_days_in_month(year, month) { return .None }
+    .Some(cm_days_from_civil(year, month, day))
+}
+
+// --- Record construction, JSON encoding and validation ---
+
+pub fn build_call_metric_record(input: CallMetricInput, now_unix_ms: i64) -> CallMetricRecord {
+    let host = if cm_is_call_metric_host(input.host) { input.host.clone() } else { "unknown" }
+    let runtime_name = if cm_is_call_metric_runtime(input.runtime) { input.runtime.clone() } else { "go" }
+    let event = if cm_is_call_metric_event(input.event) { input.event.clone() } else { "call" }
+    let ms = if input.ms < 0.0 || !std.f64.is_finite(input.ms) { 0.0 } else { input.ms }
+    let tool = canonical_call_tool_name(input.tool)
+    let lag_ms: Option<f64> = match input.lag_ms {
+        .Some(l) => {
+            if l < 0.0 || !std.f64.is_finite(l) { .Some(0.0) } else { .Some(l) }
+        },
+        .None => .None,
+    }
+    CallMetricRecord {
+        ts: now_unix_ms,
+        version: sanitize_call_metric_version(input.version),
+        host: host,
+        runtime: runtime_name,
+        event: event,
+        ok: input.ok,
+        ms: ms,
+        tool: tool,
+        lag_ms: lag_ms,
+    }
+}
+
+// call_metric_record_json is Go json.Marshal(callMetricRecord) without trailing newline.
+pub fn call_metric_record_json(r: CallMetricRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"ts\":")
+    out.push_i64(r.ts)
+    out.push_str(",\"version\":")
+    cave.types.push_json_str_opts(mut out, r.version, true)
+    out.push_str(",\"host\":")
+    cave.types.push_json_str_opts(mut out, r.host, true)
+    out.push_str(",\"runtime\":")
+    cave.types.push_json_str_opts(mut out, r.runtime, true)
+    out.push_str(",\"event\":")
+    cave.types.push_json_str_opts(mut out, r.event, true)
+    out.push_str(",\"ok\":")
+    if r.ok { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"ms\":")
+    out.push_str(cave.types.format_go_float(r.ms))
+    if r.tool != "" {
+        out.push_str(",\"tool\":")
+        cave.types.push_json_str_opts(mut out, r.tool, true)
+    }
+    match r.lag_ms {
+        .Some(lag) => {
+            out.push_str(",\"lagMs\":")
+            out.push_str(cave.types.format_go_float(lag))
+        },
+        .None => (),
+    }
+    out.push_byte(125u8)
+    std.bytes.to_str(out.view_of()) ?? "{}"
+}
+
+// call_metric_record_line is json.Marshal(record) + '\n' (exact appended bytes).
+pub fn call_metric_record_line(r: CallMetricRecord) -> str {
+    let s = call_metric_record_json(r)
+    s.push("\n")
+    s
+}
+
+priv fn cm_json_number_f64(node: std.json.Value) -> Option<f64> {
+    match node {
+        .Number { value } => {
+            return try {
+                let f = std.num.parse_f64(value.text)?
+                if std.f64.is_finite(f) { .Some(f) } else { .None }
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+// isValidCallMetricLine: exact allowlisted schema + values and ts UTC date == dateStr.
+// Go json.Unmarshal into map[string]any: last duplicate key wins, JSON numbers become float64
+// (overflow to +-Inf fails unmarshal; underflow to 0 is accepted), null for optional keys fails.
+pub fn is_valid_call_metric_line(line: [u8], date_str: str) -> bool {
+    let parsed: std.json.Value = std.json.Value.parse_bytes(line) ?? std.json.Value.Null
+    match parsed {
+        .Object { keys, .. } => {
+            for ki in 0u64..keys.len() {
+                if !cm_is_record_key(keys[ki]) { return false }
+            }
+        },
+        _ => return false,
+    }
+
+    let req = ["ts", "version", "host", "runtime", "event", "ok", "ms"]
+    for k in req {
+        if parsed.get_view(k) is .None { return false }
+    }
+
+    let ts = match cm_json_number_f64_opt(parsed.get_view("ts")) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if ts != std.f64.trunc(ts) || !std.f64.is_finite(ts) { return false }
+
+    match parsed.get_view("version") {
+        .Some(vn) => {
+            match vn.as_str_view() {
+                .Some(vs) => {
+                    if sanitize_call_metric_version(vs) != vs { return false }
+                },
+                .None => return false,
+            }
+        },
+        .None => return false,
+    }
+
+    let host_ok = match parsed.get_view("host") {
+        .Some(hn) => match hn.as_str_view() {
+            .Some(hs) => cm_is_call_metric_host(hs),
+            .None => false,
+        },
+        .None => false,
+    }
+    if !host_ok { return false }
+
+    let rt_ok = match parsed.get_view("runtime") {
+        .Some(rn) => match rn.as_str_view() {
+            .Some(rs) => cm_is_call_metric_runtime(rs),
+            .None => false,
+        },
+        .None => false,
+    }
+    if !rt_ok { return false }
+
+    let ev_ok = match parsed.get_view("event") {
+        .Some(en) => match en.as_str_view() {
+            .Some(es) => cm_is_call_metric_event(es),
+            .None => false,
+        },
+        .None => false,
+    }
+    if !ev_ok { return false }
+
+    if !cm_opt_bool_present(parsed.get_view("ok")) { return false }
+
+    let ms = match cm_json_number_f64_opt(parsed.get_view("ms")) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if ms < 0.0 || !std.f64.is_finite(ms) { return false }
+
+    match parsed.get_view("tool") {
+        .Some(tn) => {
+            match tn.as_str_view() {
+                .Some(ts_v) => { if !cm_is_call_metric_tool(ts_v) { return false } },
+                .None => return false,
+            }
+        },
+        .None => (),
+    }
+
+    match parsed.get_view("lagMs") {
+        .Some(ln) => {
+            let lag = match cm_json_number_f64(ln) {
+                .Some(v) => v,
+                .None => return false,
+            }
+            if lag < 0.0 || !std.f64.is_finite(lag) { return false }
+        },
+        .None => (),
+    }
+
+    let ts_ms = cave.storage.go_f64_to_i64(ts)
+    cm_format_date_ms(ts_ms) == date_str
+}
+
+priv fn cm_json_number_f64_opt(node: Option<view std.json.Value>) -> Option<f64> {
+    match node {
+        .Some(n) => cm_json_number_f64(n),
+        .None => .None,
+    }
+}
+
+priv fn cm_opt_bool_present(node: Option<view std.json.Value>) -> bool {
+    match node {
+        .Some(n) => n.as_bool().is_some(),
+        .None => false,
+    }
+}
+
+// --- Middleware state and outcome helpers ---
+
+pub fn meta_from_call_params(params_meta: Option<std.json.Value>) -> std.json.Value {
+    match params_meta {
+        .Some(m) => m.clone(),
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn tool_name_from_call_params(params_tool: Option<str>) -> str {
+    match params_tool {
+        .Some(t) => t.clone(),
+        .None => "",
+    }
+}
+
+// background_metric_context mirrors a context.Context without callMetricContextKey{} attached
+// (callMetricStateFromContext returns .None).
+pub fn background_metric_context(move ctx: cave.runtime.CallContext) -> CallMetricContext {
+    CallMetricContext { ctx: ctx, state: .None }
+}
+
+pub fn new_call_metric_state(move ctx: cave.runtime.CallContext, version: str, meta: std.json.Value, tool: str, client_name: str) -> CallMetricContext needs { CallMetrics, std.sys.Env } {
+    let ver = sanitize_call_metric_version(version)
+    let host = cm_detect_call_host_live(meta, client_name)
+    let dir = call_metrics_dir()
+    let disabled = call_metrics_disabled()
+    let started = std.perf.now_ns()
+    let spec = CallMetricStateSpec {
+        version: ver.clone(),
+        host: host.clone(),
+        tool: tool.clone(),
+        dir: dir,
+        disabled: disabled,
+        started_ns: started,
+    }
+    let id = CallMetrics.create_state(spec)
+    let st = CallMetricState { id: id, version: ver, host: host, tool: tool.clone() }
+    CallMetricContext { ctx: ctx, state: .Some(st) }
+}
+
+pub fn call_metric_state_from_context(ctx: CallMetricContext) -> Option<CallMetricState> {
+    match ctx.state {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+// callOutcomeOK: transport error (has_error) -> false; non-nil tool-call result -> !is_error; else true.
+// result is .Some(tool_result) when Go's result is a non-nil *mcpToolCallResult (or tool result),
+// and .None for nil or any other mcp.Result type.
+pub fn call_outcome_ok(result: Option<cave.types.ToolResult>, has_error: bool) -> bool {
+    if has_error { return false }
+    match result {
+        .Some(r) => !r.is_error,
+        .None => true,
+    }
+}

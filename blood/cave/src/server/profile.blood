@@ -1,0 +1,43 @@
+namespace cave.server
+
+// Port of go/internal/server/profile.go (STANDARD_HIDDEN and FilterByProfile).
+// jsre.Trim is cave.jsre.trim (ECMAScript whitespace: strips U+FEFF, keeps U+0085).
+
+priv fn cm_is_standard_hidden(name: str) -> bool {
+    name == "cave__configure" || name == "cave__compress" || name == "cave__status"
+}
+
+// FilterByProfile hides the standard-profile tools unless the resolved profile is "full".
+// profile is Go's variadic `profile ...string` slice: profile[0] wins when non-empty,
+// otherwise CAVE_TOOLS_PROFILE from the environment is used.
+// Go returns a non-nil empty slice when filtering an empty list; Vec<T> is likewise never nil.
+pub fn filter_by_profile<T: std.Clone>(tools: [T], name_of: (T) -> str from { name_of }, profile: [str]) -> Vec<T> needs { std.sys.Env } {
+    let resolved: str = if profile.len() > 0u64 {
+        profile[0].clone()
+    } else {
+        cm_env_str("CAVE_TOOLS_PROFILE")
+    }
+    // strings.ToLower(jsre.Trim(resolved)) == "full": no non-ASCII rune lowercases to f/u/l,
+    // so ASCII lowercasing after JS trim matches strings.ToLower exactly here.
+    let trimmed = cave.jsre.trim(resolved)
+    if std.text.ascii_lower_str(trimmed) == "full" {
+        let all = Vec.with_capacity<T>(tools.len())
+        for t in tools {
+            all.push(t.clone())
+        }
+        return all
+    }
+    let out = Vec.with_capacity<T>(tools.len())
+    for t in tools {
+        if !cm_is_standard_hidden(name_of(t)) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+// filter_tools_by_profile is the ToolDefinition instantiation used by ListedTools and
+// listToolsForRequest (Go: FilterByProfile(tools, func(t types.ToolDefinition) string { return t.Name }, profile...)).
+pub fn filter_tools_by_profile(tools: [cave.types.ToolDefinition], profile: [str]) -> Vec<cave.types.ToolDefinition> needs { std.sys.Env } {
+    filter_by_profile(tools, { t => t.name.clone() }, profile)
+}
