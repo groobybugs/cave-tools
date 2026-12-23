@@ -1,0 +1,891 @@
+namespace cave.runtime
+
+// JSON-lines probe dispatcher for go/parityblood/process. Not part of library API.
+// Input line: {"fn": "...", "args": {...}} -> one output line {"ok":true,"result":...} or {"ok":false,"error":"..."}.
+
+priv fn rt_pp_hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        return b.to_i32() - 48
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return b.to_i32() - 87
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return b.to_i32() - 55
+    }
+    -1
+}
+
+priv fn rt_pp_from_hex(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let hi = rt_pp_hex_val(b[i])
+        let lo = rt_pp_hex_val(b[i + 1])
+        if hi >= 0 && lo >= 0 {
+            out.push(((hi << 4) | lo).to_u8())
+        }
+        i += 2
+    }
+    out
+}
+
+priv fn rt_pp_hex_of(bytes: [u8]) -> str {
+    rt_hex_encode(bytes)
+}
+
+priv fn rt_pp_arg_str(root: std.json.DocNode, key: str) -> str {
+    match root.get(key) {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn rt_pp_arg_i64_def(root: std.json.DocNode, key: str, def: i64) -> i64 {
+    match root.get(key) {
+        .Some(n) => {
+            if n.is_null() {
+                return def
+            }
+            if n.as_i64() is .Some(v) {
+                return v
+            }
+            if n.as_f64() is .Some(f) {
+                return f.to_i64()
+            }
+            if n.as_str() is .Some(s) {
+                return std.num.parse_i64(s) ?? def
+            }
+            def
+        },
+        .None => def,
+    }
+}
+
+priv fn rt_pp_arg_f64(root: std.json.DocNode, key: str) -> f64 {
+    match root.get(key) {
+        .Some(n) => {
+            if n.as_f64() is .Some(v) {
+                return v
+            }
+            if n.as_str() is .Some(s) {
+                if s == "NaN" {
+                    return std.f64.from_bits(0x7ff8000000000000u64)
+                }
+                if s == "Infinity" {
+                    return std.f64.from_bits(0x7ff0000000000000u64)
+                }
+                if s == "-Infinity" {
+                    return std.f64.from_bits(0xfff0000000000000u64)
+                }
+                return std.num.parse_f64(s) ?? 0.0
+            }
+            0.0
+        },
+        .None => 0.0,
+    }
+}
+
+priv fn rt_pp_arg_bool(root: std.json.DocNode, key: str, def: bool) -> bool {
+    match root.get(key) {
+        .Some(n) => n.as_bool() ?? def,
+        .None => def,
+    }
+}
+
+priv fn rt_pp_arg_strings(root: std.json.DocNode, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match root.get(key) {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                loop {
+                    let nxt = it.next(arr)
+                    match nxt {
+                        .None => break,
+                        .Some(el) => out.push(el.as_str() ?? ""),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn rt_pp_arg_map(root: std.json.DocNode, key: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    match root.get(key) {
+        .Some(obj) => {
+            if obj.is_object() {
+                let it = obj.fields()
+                loop {
+                    let nxt = it.next(obj)
+                    match nxt {
+                        .None => break,
+                        .Some(f) => out.insert(f.key_str(), f.value.as_str() ?? ""),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn rt_pp_arg_ctx(root: std.json.DocNode, key: str) -> CallContext {
+    let mut_ctx = CallContext {}
+    match root.get(key) {
+        .Some(n) => {
+            if !n.is_object() {
+                return mut_ctx
+            }
+            mut_ctx.session_id = match n.get("session_id") { .Some(x) => x.as_str() ?? "", .None => "" }
+            mut_ctx.cwd = match n.get("cwd") { .Some(x) => x.as_str() ?? "", .None => "" }
+            if n.get("env") is .Some(_) {
+                mut_ctx.env = rt_pp_arg_map(n, "env")
+            }
+            mut_ctx.client_id = match n.get("client_id") { .Some(x) => x.as_str() ?? "", .None => "" }
+            mut_ctx.client_pid = match n.get("client_pid") {
+                .Some(p) => if p.is_null() { std.Option<i64>.None } else { .Some(p.as_i64() ?? 0) },
+                .None => std.Option<i64>.None,
+            }
+            mut_ctx.session_namespace = match n.get("session_namespace") { .Some(x) => x.as_str() ?? "", .None => "" }
+            mut_ctx.has_call = match n.get("has_call") { .Some(x) => x.as_bool() ?? true, .None => true }
+            mut_ctx.kill_on_cancel = match n.get("kill_on_cancel") { .Some(x) => x.as_bool() ?? false, .None => false }
+            mut_ctx.cancelled = match n.get("cancelled") { .Some(x) => x.as_bool() ?? false, .None => false }
+            mut_ctx.cancel_after_ms = match n.get("cancel_after_ms") { .Some(x) => x.as_i64() ?? -1, .None => -1 }
+            mut_ctx.progress_enabled = match n.get("progress_enabled") { .Some(x) => x.as_bool() ?? false, .None => false }
+            mut_ctx.disable_bin_download = match n.get("disable_bin_download") { .Some(x) => x.as_bool() ?? false, .None => false }
+        },
+        .None => (),
+    }
+    mut_ctx
+}
+
+priv fn rt_pp_bstr(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn rt_pp_push_map_json(mut b: std.bytes.Bytes, m: Map<str, str>) {
+    let keys = m.keys()
+    keys.sort()
+    b.push_byte(123u8)
+    for i in 0..keys.len() {
+        if i > 0 {
+            b.push_byte(44u8)
+        }
+        std.json.push_str(mut b, keys[i])
+        b.push_byte(58u8)
+        let v = m.get_cloned_str(keys[i]) ?? ""
+        std.json.push_str(mut b, v)
+    }
+    b.push_byte(125u8)
+}
+
+priv fn rt_pp_map_json(m: Map<str, str>) -> str {
+    let b = std.bytes.Bytes.new()
+    rt_pp_push_map_json(mut b, m)
+    rt_pp_bstr(b)
+}
+
+priv fn rt_pp_str_arr_json(items: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91u8)
+    for i in 0..items.len() {
+        if i > 0 {
+            b.push_byte(44u8)
+        }
+        std.json.push_str(mut b, items[i])
+    }
+    b.push_byte(93u8)
+    rt_pp_bstr(b)
+}
+
+priv fn rt_pp_opt_i64_json(v: Option<i64>) -> str {
+    let b = std.bytes.Bytes.new()
+    match v {
+        .Some(x) => b.push_i64(x),
+        .None => b.push_str("null"),
+    }
+    rt_pp_bstr(b)
+}
+
+priv fn rt_pp_opt_str_raw_json(v: Option<str>) -> str {
+    match v {
+        .Some(s) => {
+            let b = std.bytes.Bytes.new()
+            std.json.push_str(mut b, s)
+            rt_pp_bstr(b)
+        },
+        .None => "null",
+    }
+}
+
+priv fn rt_pp_bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn rt_pp_i64_str(v: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_i64(v)
+    rt_pp_bstr(b)
+}
+
+priv fn rt_pp_f64_json(v: f64) -> str {
+    std.json.encode(v)
+}
+
+priv fn rt_pp_run_result_json(r: RunCommandResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"stdout\":")
+    std.json.push_str(mut b, r.stdout)
+    b.push_str(",\"stderr\":")
+    std.json.push_str(mut b, r.stderr)
+    b.push_str(",\"output\":")
+    std.json.push_str(mut b, r.output)
+    b.push_str(",\"exitCode\":")
+    match r.exit_code {
+        .Some(c) => b.push_i64(c),
+        .None => b.push_str("null"),
+    }
+    b.push_str(",\"signal\":")
+    match r.signal {
+        .Some(s) => std.json.push_str(mut b, s),
+        .None => b.push_str("null"),
+    }
+    b.push_str(",\"timedOut\":")
+    b.push_str(rt_pp_bool_str(r.timed_out))
+    b.push_str(",\"stdoutTruncated\":")
+    b.push_str(rt_pp_bool_str(r.stdout_truncated))
+    b.push_str(",\"stderrTruncated\":")
+    b.push_str(rt_pp_bool_str(r.stderr_truncated))
+    b.push_str("}")
+    rt_pp_bstr(b)
+}
+
+priv fn rt_pp_line_windows_json(items: Vec<LineWindow>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91u8)
+    for i in 0..items.len() {
+        if i > 0 {
+            b.push_byte(44u8)
+        }
+        b.push_str("{\"line\":")
+        b.push_str(rt_pp_f64_json(items[i].line))
+        b.push_str(",\"text\":")
+        std.json.push_str(mut b, items[i].text)
+        b.push_str(",\"match\":")
+        b.push_str(rt_pp_bool_str(items[i].r#match))
+        b.push_str("}")
+    }
+    b.push_byte(93u8)
+    rt_pp_bstr(b)
+}
+
+priv fn rt_pp_rg_result_json(r: RgGrepResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"matches\":[")
+    for i in 0..r.matches.len() {
+        if i > 0 {
+            b.push_byte(44u8)
+        }
+        b.push_str("{\"path\":")
+        std.json.push_str(mut b, r.matches[i].path)
+        b.push_str(",\"line\":")
+        b.push_i64(r.matches[i].line)
+        b.push_str(",\"text\":")
+        std.json.push_str(mut b, r.matches[i].text)
+        b.push_str("}")
+    }
+    b.push_str("],\"truncated\":")
+    b.push_str(rt_pp_bool_str(r.truncated))
+    b.push_str("}")
+    rt_pp_bstr(b)
+}
+
+priv fn rt_pp_run_options(root: std.json.DocNode) -> RunCommandOptions {
+    let o = RunCommandOptions {}
+    match root.get("options") {
+        .Some(n) => {
+            o.cwd = match n.get("cwd") { .Some(x) => x.as_str() ?? "", .None => "" }
+            o.shell = match n.get("shell") { .Some(x) => x.as_str() ?? "", .None => "" }
+            o.timeout = match n.get("timeout") { .Some(x) => x.as_i64() ?? 0, .None => 0 }
+            o.max_bytes = match n.get("maxBytes") { .Some(x) => x.as_i64() ?? 0, .None => 0 }
+            o.max_lines = match n.get("maxLines") { .Some(x) => x.as_i64() ?? 0, .None => 0 }
+            o.force_kill_after_ms = match n.get("forceKillAfterMs") { .Some(x) => x.as_i64() ?? 0, .None => 0 }
+        },
+        .None => (),
+    }
+    o
+}
+
+priv fn rt_pp_rg_input(root: std.json.DocNode) -> RgGrepInput {
+    let input = RgGrepInput {}
+    match root.get("input") {
+        .Some(n) => {
+            input.cwd = match n.get("cwd") { .Some(x) => x.as_str() ?? "", .None => "" }
+            input.pattern = match n.get("pattern") { .Some(x) => x.as_str() ?? "", .None => "" }
+            input.file = match n.get("file") { .Some(x) => x.as_str() ?? "", .None => "" }
+            input.include = match n.get("include") { .Some(x) => x.as_str() ?? "", .None => "" }
+            input.limit = rt_pp_arg_f64(n, "limit")
+            input.ignore_case = match n.get("ignoreCase") { .Some(x) => x.as_bool() ?? false, .None => false }
+            input.literal = match n.get("literal") { .Some(x) => x.as_bool() ?? false, .None => false }
+        },
+        .None => (),
+    }
+    input
+}
+
+// Handlers return full result JSON value, or fail RuntimeError (caught in dispatch).
+
+priv fn rt_pp_handle_background(root: std.json.DocNode) -> str needs { std.sys.ProcSys, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+    let ctx = rt_pp_arg_ctx(root, "ctx")
+    let command = rt_pp_arg_str(root, "command")
+    let cwd = rt_pp_arg_str(root, "cwd")
+    let shell = rt_pp_arg_str(root, "shell")
+    let log_path = rt_pp_arg_str(root, "log_path")
+    let kill_sig = rt_pp_arg_str(root, "kill_signal")
+    let fd = try {
+        std.sys.Fs.open(log_path, std.sys.OpenHow.Append)?
+    } catch {
+        e => fail RuntimeError { message: rt_bins_io_text(e) },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw_fd = fd.borrow().raw_fd()
+    let opts = StartBackgroundOptions { cwd, shell, log_fd: raw_fd.to_i64() }
+    let h = rt_start_background_impl(ctx, command, opts)
+    let kill_ret = true
+    let kill_called = false
+    if rt_pp_arg_bool(root, "kill_signal_set", false) && h.pid > 0 {
+        kill_ret = rt_kill_process_group_impl(h.pid, kill_sig)
+        kill_called = true
+    }
+    // on_close twice (second replays late listeners).
+    let c1: Option<i64> = std.Option<i64>.None
+    let s1: Option<str> = std.Option<str>.None
+    let f1 = false
+    let h1 = h
+    rt_bg_on_close_impl(mut h1, { code, sig => {
+        c1 = code
+        s1 = sig.clone()
+        f1 = true
+    } })
+    let c2: Option<i64> = std.Option<i64>.None
+    let s2: Option<str> = std.Option<str>.None
+    let f2 = false
+    rt_bg_on_close_impl(mut h1, { code, sig => {
+        c2 = code
+        s2 = sig.clone()
+        f2 = true
+    } })
+    let log_bytes = try {
+        std.sys.Fs.read(log_path)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<u8>(),
+    }
+    let log_text = rt_decode_utf8_replace_impl(log_bytes.view_of())
+    let alive_after = h1.pid > 0 && rt_is_process_alive_impl(h1.pid)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"pid_positive\":")
+    b.push_str(rt_pp_bool_str(h1.pid > 0))
+    b.push_str(",\"code\":")
+    b.push_str(rt_pp_opt_i64_json(c1))
+    b.push_str(",\"signal\":")
+    b.push_str(rt_pp_opt_str_raw_json(s1))
+    b.push_str(",\"code2\":")
+    b.push_str(rt_pp_opt_i64_json(c2))
+    b.push_str(",\"signal2\":")
+    b.push_str(rt_pp_opt_str_raw_json(s2))
+    b.push_str(",\"fired1\":")
+    b.push_str(rt_pp_bool_str(f1))
+    b.push_str(",\"fired2\":")
+    b.push_str(rt_pp_bool_str(f2))
+    b.push_str(",\"kill_called\":")
+    b.push_str(rt_pp_bool_str(kill_called))
+    b.push_str(",\"kill_ret\":")
+    b.push_str(rt_pp_bool_str(kill_ret))
+    b.push_str(",\"log\":")
+    std.json.push_str(mut b, log_text)
+    b.push_str(",\"alive_after\":")
+    b.push_str(rt_pp_bool_str(alive_after))
+    b.push_str("}")
+    rt_pp_bstr(b)
+}
+
+priv fn rt_pp_handle_durable(root: std.json.DocNode) -> str needs { std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Env } {
+    let ctx = rt_pp_arg_ctx(root, "ctx")
+    let command = rt_pp_arg_str(root, "command")
+    let opts = StartDurableBackgroundOptions {
+        cwd: rt_pp_arg_str(root, "cwd"),
+        shell: rt_pp_arg_str(root, "shell"),
+        worker_path: rt_pp_arg_str(root, "worker_path"),
+        job_id: rt_pp_arg_str(root, "job_id"),
+        log_path: rt_pp_arg_str(root, "log_path"),
+        result_path: rt_pp_arg_str(root, "result_path"),
+        executable: rt_pp_arg_str(root, "executable"),
+    }
+    let h = rt_start_durable_impl(ctx, command, opts)
+    let c1: Option<i64> = std.Option<i64>.None
+    let s1: Option<str> = std.Option<str>.None
+    rt_bg_on_close_impl(mut h, { code, sig => {
+        c1 = code
+        s1 = sig.clone()
+    } })
+    let result_path = rt_pp_arg_str(root, "result_path")
+    let res_bytes = try {
+        std.sys.Fs.read(result_path)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<u8>(),
+    }
+    let res_text = rt_decode_utf8_replace_impl(res_bytes.view_of())
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"pid_positive\":")
+    b.push_str(rt_pp_bool_str(h.pid > 0))
+    b.push_str(",\"code\":")
+    b.push_str(rt_pp_opt_i64_json(c1))
+    b.push_str(",\"signal\":")
+    b.push_str(rt_pp_opt_str_raw_json(s1))
+    b.push_str(",\"result_file\":")
+    std.json.push_str(mut b, res_text)
+    b.push_str("}")
+    rt_pp_bstr(b)
+}
+
+priv fn rt_pp_dispatch(fn_name: str, root: std.json.DocNode) -> str needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { RuntimeError } {
+    if fn_name == "compact_output" {
+        return rt_pp_str_json_of(rt_compact_output_impl(rt_pp_arg_str(root, "stdout"), rt_pp_arg_str(root, "stderr")))
+    }
+    if fn_name == "capture_notice" {
+        return rt_pp_opt_str_raw_json(rt_capture_notice_impl(rt_pp_arg_bool(root, "stdout_truncated", false), rt_pp_arg_bool(root, "stderr_truncated", false)))
+    }
+    if fn_name == "decode_utf8_replace" {
+        let raw = rt_pp_from_hex(rt_pp_arg_str(root, "bytes_hex"))
+        return rt_pp_str_json_of(rt_decode_utf8_replace_impl(raw.view_of()))
+    }
+    if fn_name == "tail_utf8_safe" {
+        return rt_pp_str_json_of(rt_tail_utf8_safe_impl(rt_pp_arg_str(root, "raw"), rt_pp_arg_i64_def(root, "max_lines", 0), rt_pp_arg_i64_def(root, "max_bytes", 0)))
+    }
+    if fn_name == "bounded_capture" {
+        let hexes = rt_pp_arg_strings(root, "chunks_hex")
+        let chunks = Vec.new<Vec<u8>>()
+        for i in 0..hexes.len() {
+            chunks.push(rt_pp_from_hex(hexes[i]))
+        }
+        let (text, cut) = rt_bounded_capture_test(rt_pp_arg_i64_def(root, "max_bytes", 0), rt_pp_arg_i64_def(root, "max_lines", 0), chunks)
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"text\":")
+        std.json.push_str(mut b, text)
+        b.push_str(",\"cut\":")
+        b.push_str(rt_pp_bool_str(cut))
+        b.push_str("}")
+        return rt_pp_bstr(b)
+    }
+    if fn_name == "utf16_length" {
+        return rt_pp_i64_str(rt_utf16_length_impl(rt_pp_arg_str(root, "s")))
+    }
+    if fn_name == "truncate_utf16" {
+        return rt_pp_str_json_of(rt_truncate_utf16_impl(rt_pp_arg_str(root, "s"), rt_pp_arg_i64_def(root, "n", 0)))
+    }
+    if fn_name == "cmd_exe_command_line" {
+        return rt_pp_str_json_of(rt_cmd_exe_command_line_impl(rt_pp_arg_str(root, "shell"), rt_pp_arg_str(root, "command")))
+    }
+    if fn_name == "to_posix_path" {
+        return rt_pp_str_json_of(rt_to_posix_path_impl(rt_pp_arg_str(root, "value")))
+    }
+    if fn_name == "contains_path" {
+        return rt_pp_bool_str(rt_contains_path_impl(rt_pp_arg_str(root, "parent"), rt_pp_arg_str(root, "child")))
+    }
+    if fn_name == "resolve_path" {
+        return rt_pp_str_json_of(rt_resolve_path_impl(rt_pp_arg_str(root, "cwd"), rt_pp_arg_str(root, "value")))
+    }
+    if fn_name == "env_from_environ" {
+        let entries = rt_pp_arg_strings(root, "environ")
+        return rt_pp_map_json(rt_env_from_environ_impl(entries))
+    }
+    if fn_name == "get_cwd" {
+        let ctx = rt_pp_arg_ctx(root, "ctx")
+        return rt_pp_str_json_of(rt_get_cwd_impl(ctx))
+    }
+    if fn_name == "get_env" {
+        let ctx = rt_pp_arg_ctx(root, "ctx")
+        return rt_pp_map_json(rt_get_env_impl(ctx))
+    }
+    if fn_name == "get_client_id" {
+        let ctx = rt_pp_arg_ctx(root, "ctx")
+        return rt_pp_str_json_of(rt_get_client_id_impl(ctx))
+    }
+    if fn_name == "get_context" {
+        let ctx = rt_pp_arg_ctx(root, "ctx")
+        match rt_get_context_impl(ctx) {
+            .Some(c) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"session_id\":")
+                std.json.push_str(mut b, c.session_id)
+                b.push_str(",\"cwd\":")
+                std.json.push_str(mut b, c.cwd)
+                b.push_str(",\"client_id\":")
+                std.json.push_str(mut b, c.client_id)
+                b.push_str("}")
+                return rt_pp_bstr(b)
+            },
+            .None => return "null",
+        }
+    }
+    if fn_name == "local_context" {
+        let c = rt_local_context_impl(rt_pp_arg_str(root, "session_id"))
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"session_id\":")
+        std.json.push_str(mut b, c.session_id)
+        b.push_str(",\"cwd\":")
+        std.json.push_str(mut b, c.cwd)
+        b.push_str(",\"client_id\":")
+        std.json.push_str(mut b, c.client_id)
+        b.push_str(",\"session_namespace\":")
+        std.json.push_str(mut b, c.session_namespace)
+        b.push_str(",\"client_pid\":")
+        b.push_str(rt_pp_opt_i64_json(c.client_pid))
+        b.push_str(",\"env\":")
+        rt_pp_push_map_json(mut b, c.env)
+        b.push_str("}")
+        return rt_pp_bstr(b)
+    }
+    if fn_name == "run_with_context" {
+        let base = rt_pp_arg_ctx(root, "ctx")
+        let call = rt_pp_arg_ctx(root, "call")
+        let got = rt_run_with_context_impl(base, call, { derived => {
+            rt_get_cwd_impl(derived)
+        } })
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"cwd\":")
+        std.json.push_str(mut b, got)
+        b.push_str("}")
+        return rt_pp_bstr(b)
+    }
+    if fn_name == "with_kill_on_cancel" {
+        let ctx = rt_pp_arg_ctx(root, "ctx")
+        let out = rt_with_kill_on_cancel_impl(ctx)
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"kill_on_cancel\":")
+        b.push_str(rt_pp_bool_str(out.kill_on_cancel))
+        b.push_str("}")
+        return rt_pp_bstr(b)
+    }
+    if fn_name == "with_progress_reporter" {
+        let ctx = rt_pp_arg_ctx(root, "ctx")
+        let out = rt_with_progress_reporter_impl(ctx, rt_pp_arg_bool(root, "enabled", true))
+        return rt_pp_bool_str(rt_progress_reporter_from_impl(out))
+    }
+    if fn_name == "real_path_safe" {
+        let v = rt_real_path_safe_impl(rt_pp_arg_ctx(root, "ctx"), rt_pp_arg_str(root, "value"))?
+        return rt_pp_str_json_of(v)
+    }
+    if fn_name == "resolve_existing_directory" {
+        let v = rt_resolve_existing_dir_impl(rt_pp_arg_ctx(root, "ctx"), rt_pp_arg_str(root, "value"))?
+        return rt_pp_str_json_of(v)
+    }
+    if fn_name == "ensure_parent_directory" {
+        rt_ensure_parent_dir_impl(rt_pp_arg_str(root, "file_path"))?
+        return "true"
+    }
+    if fn_name == "resolve_mutation_target" {
+        let m = rt_resolve_mutation_target_impl(rt_pp_arg_ctx(root, "ctx"), rt_pp_arg_str(root, "file_path"))?
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"canonical\":")
+        std.json.push_str(mut b, m.canonical)
+        b.push_str(",\"existed\":")
+        b.push_str(rt_pp_bool_str(m.existed))
+        b.push_str("}")
+        return rt_pp_bstr(b)
+    }
+    if fn_name == "default_shell" {
+        return rt_pp_str_json_of(rt_default_shell_impl(rt_pp_arg_ctx(root, "ctx")))
+    }
+    if fn_name == "run_command" {
+        let r = rt_run_command_impl(rt_pp_arg_ctx(root, "ctx"), rt_pp_arg_str(root, "command"), rt_pp_run_options(root))?
+        return rt_pp_run_result_json(r)
+    }
+    if fn_name == "signal_from_name" {
+        match rt_signal_from_name_impl(rt_pp_arg_str(root, "name")) {
+            .Some(n) => return "{\"sig\":${n}}",
+            .None => return "{\"sig\":null}",
+        }
+    }
+    if fn_name == "signal_name" {
+        return rt_pp_str_json_of(rt_signal_name_impl(rt_pp_arg_i64_def(root, "number", 0).to_i32()))
+    }
+    if fn_name == "is_process_alive" {
+        return rt_pp_bool_str(rt_is_process_alive_impl(rt_pp_arg_i64_def(root, "pid", 0)))
+    }
+    if fn_name == "kill_process_group" {
+        return rt_pp_bool_str(rt_kill_process_group_impl(rt_pp_arg_i64_def(root, "pid", 0), rt_pp_arg_str(root, "signal")))
+    }
+    if fn_name == "start_background" {
+        return rt_pp_handle_background(root)?
+    }
+    if fn_name == "start_durable" {
+        return rt_pp_handle_durable(root)
+    }
+    if fn_name == "platform_key" {
+        return rt_pp_str_json_of(rt_platform_key_impl())
+    }
+    if fn_name == "exe_name" {
+        return rt_pp_str_json_of(rt_exe_name_impl(rt_pp_arg_str(root, "tool")))
+    }
+    if fn_name == "bin_dir" {
+        return rt_pp_str_json_of(rt_bin_dir_impl(rt_pp_arg_ctx(root, "ctx")))
+    }
+    if fn_name == "cached_bin_path" {
+        return rt_pp_str_json_of(rt_cached_bin_path_impl(rt_pp_arg_ctx(root, "ctx"), rt_pp_arg_str(root, "tool")))
+    }
+    if fn_name == "which_on_path" {
+        let names = rt_pp_arg_strings(root, "names")
+        return rt_pp_str_json_of(rt_which_on_path_impl(rt_pp_arg_ctx(root, "ctx"), names))
+    }
+    if fn_name == "which_user_rg" {
+        return rt_pp_str_json_of(rt_which_on_path_impl(rt_pp_arg_ctx(root, "ctx"), ["rg"]))
+    }
+    if fn_name == "which_user_fd" {
+        return rt_pp_str_json_of(rt_which_on_path_impl(rt_pp_arg_ctx(root, "ctx"), ["fd", "fdfind"]))
+    }
+    if fn_name == "is_executable" {
+        return rt_pp_bool_str(rt_is_executable_impl(rt_pp_arg_str(root, "path")))
+    }
+    if fn_name == "sha256_hex" {
+        let raw = rt_pp_from_hex(rt_pp_arg_str(root, "bytes_hex"))
+        return rt_pp_str_json_of(rt_sha256_hex_impl(raw.view_of()))
+    }
+    if fn_name == "ensure_bins" {
+        let res = rt_ensure_bins_impl(rt_pp_arg_ctx(root, "ctx"), { m => { let _ = m } })
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"rg\":")
+        std.json.push_str(mut b, res.rg)
+        b.push_str(",\"fd\":")
+        std.json.push_str(mut b, res.fd)
+        b.push_str("}")
+        return rt_pp_bstr(b)
+    }
+    if fn_name == "resolve_rg" {
+        return rt_pp_str_json_of(rt_ensure_bins_impl(rt_pp_arg_ctx(root, "ctx"), { m => { let _ = m } }).rg)
+    }
+    if fn_name == "resolve_fd" {
+        return rt_pp_str_json_of(rt_ensure_bins_impl(rt_pp_arg_ctx(root, "ctx"), { m => { let _ = m } }).fd)
+    }
+    if fn_name == "reset_bins_cache" {
+        reset_bins_cache()
+        return "true"
+    }
+    if fn_name == "download" {
+        let data = rt_download_impl(rt_pp_arg_str(root, "url"))?
+        return rt_pp_str_json_of(rt_pp_hex_of(data.view_of()))
+    }
+    if fn_name == "extract_archive" {
+        rt_extract_archive_impl(rt_pp_arg_str(root, "archive_path"), rt_pp_arg_str(root, "dest_dir"), rt_pp_arg_str(root, "extension"))?
+        return "true"
+    }
+    if fn_name == "find_extracted_binary" {
+        let p = rt_find_extracted_binary_impl(rt_pp_arg_str(root, "root"), rt_pp_arg_str(root, "tool"))?
+        return rt_pp_str_json_of(p)
+    }
+    if fn_name == "archive_spec" {
+        match rt_archive_spec_for(rt_pp_arg_str(root, "tool"), rt_pp_arg_str(root, "key")) {
+            .Some(s) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"found\":true,\"triple\":")
+                std.json.push_str(mut b, s.triple)
+                b.push_str(",\"extension\":")
+                std.json.push_str(mut b, s.extension)
+                b.push_str(",\"sha256\":")
+                std.json.push_str(mut b, s.sha256)
+                b.push_str("}")
+                return rt_pp_bstr(b)
+            },
+            .None => return "{\"found\":false,\"triple\":\"\",\"extension\":\"\",\"sha256\":\"\"}",
+        }
+    }
+    if fn_name == "parse_path_lines" {
+        let items = rt_parse_path_lines_impl(rt_pp_arg_str(root, "stdout"), rt_pp_arg_f64(root, "limit"))
+        return rt_pp_str_arr_json(items)
+    }
+    if fn_name == "js_number_string" {
+        return rt_pp_str_json_of(rt_js_number_string_impl(rt_pp_arg_f64(root, "value")))
+    }
+    if fn_name == "js_slice_end" {
+        return rt_pp_i64_str(rt_js_slice_end_impl(rt_pp_arg_f64(root, "limit"), rt_pp_arg_i64_def(root, "length", 0).to_u64()).to_i64())
+    }
+    if fn_name == "glob_match" {
+        match rt_glob_matcher(rt_pp_arg_str(root, "pattern")) {
+            .Some(m) => return rt_pp_bool_str(m.matches(rt_pp_arg_str(root, "candidate"))),
+            .None => return "false",
+        }
+    }
+    if fn_name == "find_with_node" {
+        let items = rt_find_with_node_impl(rt_pp_arg_str(root, "cwd"), rt_pp_arg_str(root, "pattern"), rt_pp_arg_f64(root, "limit"), rt_pp_arg_bool(root, "hidden", false))
+        return rt_pp_str_arr_json(items)
+    }
+    if fn_name == "rg_files" {
+        let items = rt_rg_files_impl(rt_pp_arg_ctx(root, "ctx"), rt_pp_arg_str(root, "cwd"), rt_pp_arg_str(root, "pattern"), rt_pp_arg_f64(root, "limit"), rt_pp_arg_bool(root, "hidden", false))?
+        return rt_pp_str_arr_json(items)
+    }
+    if fn_name == "rg_grep" {
+        let r = rt_rg_grep_impl(rt_pp_arg_ctx(root, "ctx"), rt_pp_rg_input(root))?
+        return rt_pp_rg_result_json(r)
+    }
+    if fn_name == "line_window_from_lines" {
+        let lines = rt_pp_arg_strings(root, "lines")
+        let items = rt_line_window_from_lines_impl(lines, rt_pp_arg_f64(root, "line"), rt_pp_arg_f64(root, "line_context"))
+        return rt_pp_line_windows_json(items)
+    }
+    if fn_name == "read_window_lines" {
+        let items = rt_read_window_lines_impl(rt_pp_arg_str(root, "file_path"))?
+        return rt_pp_str_arr_json(items)
+    }
+    if fn_name == "read_line_window" {
+        let items = rt_read_line_window_impl(rt_pp_arg_str(root, "file_path"), rt_pp_arg_f64(root, "line"), rt_pp_arg_f64(root, "line_context"))?
+        return rt_pp_line_windows_json(items)
+    }
+    if fn_name == "ensure_bins_with_log" {
+        let logs = Vec.new<str>()
+        let res = rt_ensure_bins_impl(rt_pp_arg_ctx(root, "ctx"), { msg => logs.push(msg.clone()) })
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"bins\":{\"rg\":")
+        std.json.push_str(mut b, res.rg)
+        b.push_str(",\"fd\":")
+        std.json.push_str(mut b, res.fd)
+        b.push_str("},\"logs\":")
+        b.push_str(rt_pp_str_arr_json(logs))
+        b.push_str("}")
+        return rt_pp_bstr(b)
+    }
+    if fn_name == "run_with_context_nested" {
+        let base = rt_pp_arg_ctx(root, "ctx")
+        let first = rt_pp_arg_ctx(root, "first")
+        let second = rt_pp_arg_ctx(root, "second")
+        let pair = rt_run_with_context_impl(base, first, { outer_ctx => {
+            let inner_cwd = rt_run_with_context_impl(outer_ctx, second, { inner_ctx => {
+                rt_get_cwd_impl(inner_ctx)
+            } })
+            let outer_cwd = rt_get_cwd_impl(outer_ctx)
+            "${inner_cwd}\n${outer_cwd}"
+        } })
+        let base_ctx_none = rt_get_context_impl(base) is .None
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"pair\":")
+        std.json.push_str(mut b, pair)
+        b.push_str(",\"base_none\":")
+        b.push_str(rt_pp_bool_str(base_ctx_none))
+        b.push_str("}")
+        return rt_pp_bstr(b)
+    }
+    fail RuntimeError { message: "unknown fn: $fn_name" }
+}
+
+priv fn rt_pp_str_json_of(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    rt_pp_bstr(b)
+}
+
+priv fn rt_pp_handle_line(line: [u8]) -> str needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let doc = try {
+        std.json.Doc.parse_bytes(line)?
+    } catch {
+        std.json.Bad { .. } => {
+            return "{\"ok\":false,\"error\":\"invalid request json\"}"
+        },
+    }
+    let root = doc.root()
+    let fn_name = rt_pp_arg_str(root, "fn")
+    let args_node = match root.get("args") {
+        .Some(a) => a,
+        .None => root,
+    }
+    let r = try {
+        std.Result<str, RuntimeError>.Ok(rt_pp_dispatch(fn_name, args_node)?)
+    } catch {
+        e => std.Result<str, RuntimeError>.Err(e),
+    }
+    match r {
+        .Ok(res) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"ok\":true,\"result\":")
+            b.push_bytes(res)
+            b.push_str("}")
+            rt_pp_bstr(b)
+        },
+        .Err(e) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"ok\":false,\"error\":")
+            std.json.push_str(mut b, e.message)
+            b.push_str("}")
+            rt_pp_bstr(b)
+        },
+    }
+}
+
+priv fn rt_pp_run_loop() -> () needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let read_more = true
+    while read_more {
+        chunk.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if line.len() > 0 {
+                let out = rt_pp_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+            }
+            read_more = false
+            break
+        }
+        let cb: [u8] = chunk.view_of()
+        let at: u64 = 0
+        while at < cb.len() {
+            let nl = std.bytes.find_byte(cb, at, cb.len(), 10u8)
+            line.push_bytes(cb[at..nl])
+            if nl < cb.len() {
+                let out = rt_pp_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+                line.clear()
+            }
+            at = if nl < cb.len() { nl + 1 } else { cb.len() }
+        }
+    }
+}
+
+// Worker branch for StartDurableBackgroundCommand parity: when invoked as the
+// durable executable with PARITY_DURABLE_WORKER=1, writes argv-derived result file.
+priv fn rt_pp_durable_worker(args: Vec<str>) -> u8 needs { std.sys.Fs } {
+    if args.len() < 6 {
+        return 2u8
+    }
+    let content = "job=${args[1]} log=${args[2]} shell=${args[4]} command=${args[5]}"
+    let r = try {
+        std.sys.write_text(args[3], content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if r { 0u8 } else { 1u8 }
+}
+
+pub fn probe_main() -> u8 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var("PARITY_DURABLE_WORKER") is .Some(v) {
+        if v == "1" {
+            return rt_pp_durable_worker(std.os.args())
+        }
+    }
+    rt_pp_run_loop()
+    0
+}

@@ -1,0 +1,9 @@
+namespace cave.runtime
+
+test "cmd_exe_command_line verbatim" {
+    let shell = r#"C:\Windows\system32\cmd.exe"#
+    let command = r#"echo "a b" & dir "C:\x y""#
+    let want = r#"C:\Windows\system32\cmd.exe /d /s /c "echo "a b" & dir "C:\x y"""#
+    assert rt_cmd_exe_command_line_impl(shell, command) == want
+    assert rt_cmd_exe_command_line_impl("cmd.exe", "") == r#"cmd.exe /d /s /c """#
+}

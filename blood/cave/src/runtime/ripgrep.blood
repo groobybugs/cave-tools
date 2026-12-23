@@ -1,0 +1,857 @@
+namespace cave.runtime
+
+// Port of go/internal/runtime/ripgrep.go and its helpers.
+
+pub const MAX_RECORD_BYTES: u64 = 65536
+pub const MAX_LINE_LENGTH: i64 = 2000
+
+pub struct GrepMatch {
+    pub path: str = "",
+    pub line: i64 = 0,
+    pub text: str = "",
+}
+
+pub struct LineWindow {
+    pub line: f64 = 0.0,
+    pub text: str = "",
+    pub r#match: bool = false,
+}
+
+pub struct RgGrepResult {
+    pub matches: Vec<GrepMatch> = Vec.new<GrepMatch>(),
+    pub truncated: bool = false,
+}
+
+pub struct RgGrepInput {
+    pub cwd: str = "",
+    pub pattern: str = "",
+    pub file: str = "",
+    pub include: str = "",
+    pub limit: f64 = 0.0,
+    pub ignore_case: bool = false,
+    pub literal: bool = false,
+}
+
+pub struct SpawnBinResult {
+    pub stdout: str = "",
+    pub stderr: str = "",
+    pub code: i64 = -1,
+    pub err: Option<str> = .None,
+}
+
+priv fn rt_is_invalid_pattern(stderr: str) -> bool {
+    std.text.contains(stderr, "regex parse error") || std.text.contains(stderr, "error parsing regex")
+}
+
+priv fn rt_glob_is_escapable(c: u8) -> bool {
+    match c {
+        46u8 | 43u8 | 94u8 | 36u8 | 123u8 | 125u8 | 40u8 | 41u8 | 124u8 | 91u8 | 93u8 | 92u8 => true,
+        _ => false,
+    }
+}
+
+// Regex class equivalent of jsre's translated JS `.` (excludes \n, \r, U+2028, U+2029).
+priv fn rt_js_dot_class() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[^")
+    out.push_byte(10u8)
+    out.push_byte(13u8)
+    let s1 = std.text.from_scalar(0x2028)
+    let s2 = std.text.from_scalar(0x2029)
+    out.push_bytes(s1)
+    out.push_bytes(s2)
+    out.push_str("]")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rt_glob_source(pattern: str) -> str {
+    let dot_cls = rt_js_dot_class()
+    let out = std.bytes.Bytes.with_capacity(pattern.len() * 4 + 8)
+    let pb: [u8] = pattern
+    let n = pb.len()
+    let i: u64 = 0
+    while i < n {
+        let c = pb[i]
+        if c == 42u8 {
+            if i + 1 < n && pb[i + 1] == 42u8 {
+                out.push_bytes(dot_cls)
+                out.push_byte(42u8)
+                i += 2
+                continue
+            }
+            out.push_str("[^/]*")
+        } else if c == 63u8 {
+            out.push_str("[^/]")
+        } else if rt_glob_is_escapable(c) {
+            out.push_byte(92u8)
+            out.push_byte(c)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rt_glob_matcher(pattern: str) -> Option<regex.Matcher> {
+    let src = rt_glob_source(pattern)
+    try {
+        .Some(regex.Matcher.compile(src, regex.CompileOptions{})?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+}
+
+priv fn rt_parse_path_lines_impl(stdout: str, limit: f64) -> Vec<str> {
+    let lines = stdout.split("\n")
+    let result = Vec.new<str>()
+    for i in 0..lines.len() {
+        let trimmed = rt_js_trim(lines[i])
+        let cleaned = rt_strip_rg_prefixes(trimmed)
+        if cleaned != "" {
+            result.push(cleaned)
+        }
+    }
+    result.truncate(rt_js_slice_end_impl(limit, result.len()))
+    result
+}
+
+priv fn rt_strip_rg_prefixes(s: str) -> str {
+    let sb: [u8] = s
+    let n = sb.len()
+    let start: u64 = 0
+    loop {
+        if start + 2 <= n && sb[start] == 46u8 && (sb[start + 1] == 47u8 || sb[start + 1] == 92u8) {
+            start += 2
+            continue()
+        }
+        break
+    }
+    while start < n && (sb[start] == 47u8 || sb[start] == 92u8) {
+        start += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        let b = sb[i]
+        out.push_byte(if b == 92u8 { 47u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rt_js_slice_end_impl(limit: f64, length: u64) -> u64 {
+    if std.f64.is_nan(limit) {
+        return 0
+    }
+    let mut_tr = limit.trunc()
+    let lf = length.to_f64()
+    if mut_tr >= lf {
+        return length
+    }
+    if mut_tr < 0.0 {
+        mut_tr += lf
+        if mut_tr < 0.0 {
+            return 0
+        }
+    }
+    if mut_tr <= 0.0 {
+        return 0
+    }
+    mut_tr.to_u64()
+}
+
+// jsNumberString: formats float64 like ECMAScript Number::toString(10), using
+// std.json's shortest-round-trip decimal significand.
+priv fn rt_js_number_string_impl(value: f64) -> str {
+    if std.f64.is_nan(value) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(value) {
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }
+    }
+    if value == 0.0 {
+        return "0"
+    }
+    let enc = std.json.encode(value)
+    let sb: [u8] = enc
+    let n = sb.len()
+    let epos = std.bytes.find_byte(sb, 0, n, 101u8)
+    let neg = sb[0] == 45u8
+    let mstart: u64 = if neg { 1 } else { 0 }
+    let mend = epos
+    let exp: i64 = if epos < n {
+        let estart: u64 = if sb[epos + 1] == 43u8 || sb[epos + 1] == 45u8 { epos + 2 } else { epos + 1 }
+        let esign: i64 = if sb[epos + 1] == 45u8 { -1i64 } else { 1i64 }
+        let acc: i64 = 0
+        for j in estart..n {
+            acc = acc * 10 + (sb[j] - 48u8).to_i64()
+        }
+        acc * esign
+    } else {
+        0
+    }
+    let digits = std.bytes.Bytes.with_capacity(mend - mstart + 1)
+    let digits_before: i64 = 0
+    let seen_dot = false
+    for j in mstart..mend {
+        if sb[j] == 46u8 {
+            seen_dot = true
+        } else {
+            digits.push_byte(sb[j])
+            if !seen_dot {
+                digits_before += 1
+            }
+        }
+    }
+    let dv: [u8] = digits.view_of()
+    let dn = dv.len()
+    let point = digits_before + exp
+    let dstart: u64 = 0
+    while dstart + 1 < dn && dv[dstart] == 48u8 {
+        dstart += 1
+        point -= 1
+    }
+    let dend = dn
+    while dend > dstart && dv[dend - 1] == 48u8 {
+        dend -= 1
+    }
+    let sci_exp = point - 1
+    let out = std.bytes.Bytes.with_capacity(dn + 32)
+    if neg {
+        out.push_byte(45u8)
+    }
+    if sci_exp >= -6 && sci_exp < 21 {
+        if point <= 0 {
+            out.push_str("0.")
+            let zeros = -point
+            let z: u64 = 0
+            while z < zeros.to_u64() {
+                out.push_byte(48u8)
+                z += 1
+            }
+            out.push_bytes(dv[dstart..dend])
+        } else if point >= (dend - dstart).to_i64() {
+            out.push_bytes(dv[dstart..dend])
+            let zeros = (point - (dend - dstart).to_i64()).to_u64()
+            let z: u64 = 0
+            while z < zeros {
+                out.push_byte(48u8)
+                z += 1
+            }
+        } else {
+            let p_u = point.to_u64()
+            out.push_bytes(dv[dstart..dstart + p_u])
+            out.push_byte(46u8)
+            out.push_bytes(dv[dstart + p_u..dend])
+        }
+    } else {
+        out.push_byte(dv[dstart])
+        if dend - dstart > 1 {
+            out.push_byte(46u8)
+            out.push_bytes(dv[dstart + 1..dend])
+        }
+        out.push_byte(101u8)
+        if sci_exp >= 0 {
+            out.push_byte(43u8)
+            out.push_i64(sci_exp)
+        } else {
+            out.push_byte(45u8)
+            out.push_i64(-sci_exp)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn js_number_string(value: f64) -> str {
+    rt_js_number_string_impl(value)
+}
+
+pub fn parse_path_lines(stdout: str, limit: f64) -> Vec<str> {
+    rt_parse_path_lines_impl(stdout, limit)
+}
+
+priv fn rt_ascii_weight(c: u8) -> i32 {
+    match c {
+        32u8 => 0i32, //  
+        33u8 => 6i32, // !
+        34u8 => 10i32, // "
+        35u8 => 22i32, // #
+        36u8 => 32i32, // $
+        37u8 => 23i32, // %
+        38u8 => 21i32, // &
+        39u8 => 9i32, // '
+        40u8 => 11i32, // (
+        41u8 => 12i32, // )
+        42u8 => 18i32, // *
+        43u8 => 26i32, // +
+        44u8 => 3i32, // ,
+        45u8 => 2i32, // -
+        46u8 => 8i32, // .
+        47u8 => 19i32, // /
+        48u8 => 33i32, // 0
+        49u8 => 34i32, // 1
+        50u8 => 35i32, // 2
+        51u8 => 36i32, // 3
+        52u8 => 37i32, // 4
+        53u8 => 38i32, // 5
+        54u8 => 39i32, // 6
+        55u8 => 40i32, // 7
+        56u8 => 41i32, // 8
+        57u8 => 42i32, // 9
+        58u8 => 5i32, // :
+        59u8 => 4i32, // ;
+        60u8 => 27i32, // <
+        61u8 => 28i32, // =
+        62u8 => 29i32, // >
+        63u8 => 7i32, // ?
+        64u8 => 17i32, // @
+        65u8 => 43i32, // A
+        66u8 => 44i32, // B
+        67u8 => 45i32, // C
+        68u8 => 46i32, // D
+        69u8 => 47i32, // E
+        70u8 => 48i32, // F
+        71u8 => 49i32, // G
+        72u8 => 50i32, // H
+        73u8 => 51i32, // I
+        74u8 => 52i32, // J
+        75u8 => 53i32, // K
+        76u8 => 54i32, // L
+        77u8 => 55i32, // M
+        78u8 => 56i32, // N
+        79u8 => 57i32, // O
+        80u8 => 58i32, // P
+        81u8 => 59i32, // Q
+        82u8 => 60i32, // R
+        83u8 => 61i32, // S
+        84u8 => 62i32, // T
+        85u8 => 63i32, // U
+        86u8 => 64i32, // V
+        87u8 => 65i32, // W
+        88u8 => 66i32, // X
+        89u8 => 67i32, // Y
+        90u8 => 68i32, // Z
+        91u8 => 13i32, // [
+        92u8 => 20i32, // \
+        93u8 => 14i32, // ]
+        94u8 => 25i32, // ^
+        95u8 => 1i32, // _
+        96u8 => 24i32, // `
+        97u8 => 43i32, // a
+        98u8 => 44i32, // b
+        99u8 => 45i32, // c
+        100u8 => 46i32, // d
+        101u8 => 47i32, // e
+        102u8 => 48i32, // f
+        103u8 => 49i32, // g
+        104u8 => 50i32, // h
+        105u8 => 51i32, // i
+        106u8 => 52i32, // j
+        107u8 => 53i32, // k
+        108u8 => 54i32, // l
+        109u8 => 55i32, // m
+        110u8 => 56i32, // n
+        111u8 => 57i32, // o
+        112u8 => 58i32, // p
+        113u8 => 59i32, // q
+        114u8 => 60i32, // r
+        115u8 => 61i32, // s
+        116u8 => 62i32, // t
+        117u8 => 63i32, // u
+        118u8 => 64i32, // v
+        119u8 => 65i32, // w
+        120u8 => 66i32, // x
+        121u8 => 67i32, // y
+        122u8 => 68i32, // z
+        123u8 => 15i32, // {
+        124u8 => 30i32, // |
+        125u8 => 16i32, // }
+        126u8 => 31i32, // ~
+        _ => 1000i32 + c.to_i32(),
+    }
+}
+
+priv fn rt_locale_weight(b: u8) -> i32 {
+    if b < 128u8 {
+        return rt_ascii_weight(b)
+    }
+    2000i32 + b.to_i32()
+}
+
+// Root/en-style collation comparator: exact Go asciiCompare for printable ASCII
+// strings (ICU primary weights, then length, then lowercase-before-uppercase),
+// deterministic byte-weighted order for non-ASCII bytes.
+priv fn rt_locale_compare(a: str, b: str) -> i32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let shared = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0
+    while i < shared {
+        let lw = rt_locale_weight(ab[i])
+        let rw = rt_locale_weight(bb[i])
+        if lw != rw {
+            return if lw < rw { -1 } else { 1 }
+        }
+        i += 1
+    }
+    if ab.len() != bb.len() {
+        return if ab.len() < bb.len() { -1 } else { 1 }
+    }
+    let j: u64 = 0
+    while j < ab.len() {
+        if ab[j] != bb[j] {
+            let la: i32 = if ab[j] >= 65u8 && ab[j] <= 90u8 { 1 } else { 0 }
+            let lb: i32 = if bb[j] >= 65u8 && bb[j] <= 90u8 { 1 } else { 0 }
+            if la != lb {
+                return if la < lb { -1 } else { 1 }
+            }
+        }
+        j += 1
+    }
+    0
+}
+
+priv fn rt_sort_strings_locale(mut s: Vec<str>) {
+    if s.len() < 2 {
+        return
+    }
+    s.sort_by({ a, b => {
+        let c = rt_locale_compare(a, b)
+        if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+    } })
+}
+
+priv fn rt_find_with_node_impl(cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Fs } {
+    let has_slash = std.text.contains(pattern, "/")
+    let matcher_pattern = if has_slash { pattern.clone() } else { "**/${pattern}" }
+    let matcher_opt = rt_glob_matcher(matcher_pattern)
+    let matcher = match matcher_opt {
+        .Some(m) => m,
+        .None => return Vec.new<str>(),
+    }
+    let basename_opt: Option<regex.Matcher> = if has_slash { std.Option<regex.Matcher>.None } else { rt_glob_matcher(pattern) }
+    let results = Vec.new<str>()
+    let stack = Vec.new<str>()
+    stack.push(cwd.clone())
+    while stack.len() > 0 && results.len().to_f64() < limit {
+        let dir = stack[stack.len() - 1].clone()
+        stack.truncate(stack.len() - 1)
+        let entries = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+        }
+        entries.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+        for i in 0..entries.len() {
+            let name = entries[i].name.clone()
+            if name == ".git" {
+                continue
+            }
+            if !hidden && std.text.starts_with(name, ".") {
+                continue
+            }
+            let kind = entries[i].kind
+            let full = rt_path_join2(dir, name)
+            let (rel, ok) = rt_path_rel(cwd, full)
+            if !ok {
+                continue
+            }
+            let relative = to_posix_path(rel)
+            if kind == std.sys.FileKind.Dir {
+                stack.push(full)
+            }
+            if kind != std.sys.FileKind.File {
+                continue
+            }
+            let matched = matcher.matches(relative)
+            let hit = matched
+            if !hit {
+                if basename_opt is .Some(bm) {
+                    let base = rt_path_base(relative)
+                    hit = bm.matches(base)
+                }
+            }
+            if hit {
+                results.push(relative)
+            }
+            if results.len().to_f64() >= limit {
+                break
+            }
+        }
+    }
+    rt_sort_strings_locale(mut results)
+    results
+}
+
+pub fn find_with_node(cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Fs } {
+    rt_find_with_node_impl(cwd, pattern, limit, hidden)
+}
+
+priv fn rt_rg_spawn_err_text(command: str, cwd: str, err: std.sys.IoError) -> str needs { std.sys.Fs } {
+    let kind = match err {
+        std.sys.IoError { kind: k, path: _ } => k,
+    }
+    if cwd != "" {
+        let st_res = try {
+            std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cwd))?)
+        } catch {
+            se => std.Result<std.sys.Stat, std.sys.IoError>.Err(se),
+        }
+        match st_res {
+            .Ok(st) => {
+                if st.kind != std.sys.FileKind.Dir {
+                    return "chdir $cwd: not a directory"
+                }
+            },
+            .Err(se) => {
+                let sk = match se {
+                    std.sys.IoError { kind: k2, path: _ } => k2,
+                }
+                return "chdir $cwd: ${rt_path_kind_errno_text(sk)}"
+            },
+        }
+    }
+    match kind {
+        std.sys.IoKind.NotFound => "fork/exec $command: no such file or directory",
+        std.sys.IoKind.Denied => "fork/exec $command: permission denied",
+        std.sys.IoKind.NotDir => "fork/exec $command: not a directory",
+        std.sys.IoKind.Other { code } => "fork/exec $command: ${rt_linux_errno_text(code)}",
+        _ => "fork/exec $command: ${rt_lowercase_first(kind.message())}",
+    }
+}
+
+priv fn rt_spawn_bin_impl(ctx: CallContext, command: str, args: [str], cwd: str) -> SpawnBinResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let cmd = std.sys.command(command)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    if cwd != "" {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    cmd.env = .Some(env_slice(get_env(ctx)))
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawned = try {
+        std.Result<std.sys.IoChild, std.sys.IoError>.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => std.Result<std.sys.IoChild, std.sys.IoError>.Err(e),
+    }
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(e) => {
+            let msg = rt_rg_spawn_err_text(command, cwd, e)
+            return SpawnBinResult { code: -1, err: .Some(msg) }
+        },
+    }
+    let closed = try {
+        std.Result<std.sys.Output, std.sys.IoError>.Ok(child.close()?)
+    } catch {
+        e => std.Result<std.sys.Output, std.sys.IoError>.Err(e),
+    }
+    match closed {
+        .Ok(out) => {
+            let code: i64 = match out.status {
+                std.sys.Exit.Code { code } => code.to_i64(),
+                _ => -1i64,
+            }
+            SpawnBinResult { stdout: out.stdout, stderr: out.stderr, code, err: .None }
+        },
+        .Err(e) => {
+            let msg = match e {
+                std.sys.IoError { kind, path: _ } => kind.message(),
+            }
+            SpawnBinResult { code: -1, err: .Some(msg) }
+        },
+    }
+}
+
+priv fn rt_rg_files_impl(ctx: CallContext, cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+    let bins = rt_ensure_bins_impl(ctx, { msg => { let _ = msg } })
+    let fd = bins.fd
+    if fd != "" {
+        let args = Vec.new<str>()
+        args.push("--glob")
+        args.push(pattern.clone())
+        if hidden {
+            args.push("--hidden")
+        }
+        args.push("--exclude")
+        args.push(".git")
+        args.push("--max-results")
+        args.push(rt_js_number_string_impl(limit))
+        args.push(".")
+        let fd_res = rt_spawn_bin_impl(ctx, fd, args, cwd)
+        if fd_res.err is .None && (fd_res.code == 0 || fd_res.code == 1) {
+            return rt_parse_path_lines_impl(fd_res.stdout, limit)
+        }
+    }
+
+    let rg = bins.rg
+    if rg == "" {
+        return rt_find_with_node_impl(cwd, pattern, limit, hidden)
+    }
+    let args = Vec.new<str>()
+    args.push("--no-config")
+    args.push("--files")
+    if hidden {
+        args.push("--hidden")
+    }
+    args.push("--glob=$pattern")
+    if !hidden {
+        args.push("--glob=!**/.*")
+    }
+    args.push("--glob=!**/.git/**")
+    args.push(".")
+    let result = rt_spawn_bin_impl(ctx, rg, args, cwd)
+    if result.err is .Some(_) {
+        return rt_find_with_node_impl(cwd, pattern, limit, hidden)
+    }
+    if result.code != 0 && result.code != 1 {
+        let t = rt_js_trim(result.stderr)
+        fail RuntimeError { message: if t != "" { t } else { "ripgrep exited with code ${result.code}" } }
+    }
+    rt_parse_path_lines_impl(result.stdout, limit)
+}
+
+pub fn rg_files(ctx: CallContext, cwd: str, pattern: str, limit: f64, hidden: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+    rt_rg_files_impl(ctx, cwd, pattern, limit, hidden)?
+}
+
+priv fn rt_rg_json_line_matches(line_b: [u8]) -> (bool, GrepMatch) fails { RuntimeError } {
+    // Checks Go json.Unmarshal into rgEvent semantics, then extracts a match.
+    let doc = try {
+        std.json.Doc.parse_bytes(line_b)?
+    } catch {
+        std.json.Bad { .. } => fail RuntimeError { message: "Invalid ripgrep JSON output" },
+    }
+    let root = doc.root()
+    if root.is_null() {
+        return (false, GrepMatch {})
+    }
+    if !root.is_object() {
+        fail RuntimeError { message: "Invalid ripgrep JSON output" }
+    }
+    if root.get("type") is .Some(tn) {
+        if !tn.is_str() && !tn.is_null() {
+            fail RuntimeError { message: "Invalid ripgrep JSON output" }
+        }
+    }
+    let ev_type = match root.get("type") {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+    if root.get("data") is .Some(dn) {
+        if !dn.is_object() && !dn.is_null() {
+            fail RuntimeError { message: "Invalid ripgrep JSON output" }
+        }
+    }
+    let data_opt = root.get("data")
+    if data_opt is .Some(dnode) {
+        if dnode.is_object() {
+            if dnode.get("path") is .Some(pn) {
+                if !pn.is_object() && !pn.is_null() {
+                    fail RuntimeError { message: "Invalid ripgrep JSON output" }
+                }
+                if pn.is_object() {
+                    if pn.get("text") is .Some(pt) {
+                        if !pt.is_str() && !pt.is_null() {
+                            fail RuntimeError { message: "Invalid ripgrep JSON output" }
+                        }
+                    }
+                }
+            }
+            if dnode.get("lines") is .Some(ln) {
+                if !ln.is_object() && !ln.is_null() {
+                    fail RuntimeError { message: "Invalid ripgrep JSON output" }
+                }
+                if ln.is_object() {
+                    if ln.get("text") is .Some(lt) {
+                        if !lt.is_str() && !lt.is_null() {
+                            fail RuntimeError { message: "Invalid ripgrep JSON output" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ev_type != "match" {
+        return (false, GrepMatch {})
+    }
+    let mut_relative = ""
+    let mut_text = ""
+    let mut_ln: i64 = 0
+    if data_opt is .Some(dnode) {
+        if dnode.is_object() {
+            if dnode.get("path") is .Some(pn) {
+                if pn.is_object() {
+                    if pn.get("text") is .Some(pt) {
+                        mut_relative = pt.as_str() ?? ""
+                    }
+                }
+            }
+            if dnode.get("lines") is .Some(ln) {
+                if ln.is_object() {
+                    if ln.get("text") is .Some(lt) {
+                        mut_text = lt.as_str() ?? ""
+                    }
+                }
+            }
+            if dnode.get("line_number") is .Some(lnn) {
+                if lnn.is_number() {
+                    let pv = lnn.as_f64() ?? 0.0
+                    if std.f64.is_finite(pv) {
+                        if pv >= 9223372036854775808.0 || pv < -9223372036854775808.0 {
+                            mut_ln = -9223372036854775808i64
+                        } else {
+                            mut_ln = pv.to_i64()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let relative = rt_strip_rg_prefixes(mut_relative)
+    let text_body = if std.text.ends_with(mut_text, "\r\n") {
+        mut_text[0..mut_text.len() - 2].clone()
+    } else if std.text.ends_with(mut_text, "\n") {
+        mut_text[0..mut_text.len() - 1].clone()
+    } else {
+        mut_text
+    }
+    let final_text = if rt_utf16_length_impl(text_body) > MAX_LINE_LENGTH {
+        "${rt_truncate_utf16_impl(text_body, MAX_LINE_LENGTH)}..."
+    } else {
+        text_body
+    }
+    (true, GrepMatch { path: relative, line: mut_ln, text: final_text })
+}
+
+priv fn rt_rg_grep_impl(ctx: CallContext, input: RgGrepInput) -> RgGrepResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+    let args = Vec.new<str>()
+    args.push("--no-config")
+    args.push("--json")
+    args.push("--hidden")
+    args.push("--no-messages")
+    if input.ignore_case {
+        args.push("--ignore-case")
+    }
+    if input.literal {
+        args.push("--fixed-strings")
+    }
+    if input.include != "" {
+        args.push("--glob=${input.include}")
+    }
+    args.push("--glob=!**/.git/**")
+    args.push("--")
+    args.push(input.pattern.clone())
+    let target = if input.file == "" { "." } else { input.file.clone() }
+    args.push(target)
+
+    let bins = rt_ensure_bins_impl(ctx, { msg => { let _ = msg } })
+    let rg = bins.rg
+    if rg == "" {
+        fail RuntimeError { message: "ripgrep not available (not on PATH and download failed)" }
+    }
+    let result = rt_spawn_bin_impl(ctx, rg, args, input.cwd)
+    if result.err is .Some(e) {
+        fail RuntimeError { message: "Failed to run ripgrep: $e" }
+    }
+    if result.code == 2 && rt_is_invalid_pattern(result.stderr) {
+        fail RuntimeError { message: rt_js_trim(result.stderr) }
+    }
+    if result.code != 0 && result.code != 1 && result.code != 2 {
+        let t = rt_js_trim(result.stderr)
+        fail RuntimeError { message: if t != "" { t } else { "ripgrep exited with code ${result.code}" } }
+    }
+
+    let matches = Vec.new<GrepMatch>()
+    let sb: [u8] = result.stdout
+    let n = sb.len()
+    let pos: u64 = 0
+    while pos <= n {
+        let le = std.bytes.find_byte(sb, pos, n, 10u8)
+        let line_b = sb[pos..le]
+        if rt_js_trim(result.stdout[pos..le]) != "" {
+            if line_b.len() > MAX_RECORD_BYTES {
+                fail RuntimeError { message: "Ripgrep JSON record exceeded 65536 bytes" }
+            }
+            let (is_match, gm) = rt_rg_json_line_matches(line_b)?
+            if is_match {
+                matches.push(gm)
+                if matches.len().to_f64() > input.limit {
+                    break
+                }
+            }
+        }
+        if le >= n {
+            break
+        }
+        pos = le + 1
+    }
+
+    let orig_len = matches.len().to_f64()
+    let end = rt_js_slice_end_impl(input.limit, matches.len())
+    matches.truncate(end)
+    RgGrepResult {
+        matches,
+        truncated: orig_len > input.limit || result.code == 2,
+    }
+}
+
+pub fn rg_grep(ctx: CallContext, input: RgGrepInput) -> RgGrepResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+    rt_rg_grep_impl(ctx, input)?
+}
+
+priv fn rt_read_window_lines_impl(file_path: str) -> Vec<str> needs { std.sys.Fs } fails { RuntimeError } {
+    let content = rt_bins_fs_read(file_path)?
+    let text1 = rt_decode_utf8_replace_impl(content.view_of())
+    let text2 = std.text.replace(text1, "\r\n", "\n")
+    let text3 = std.text.replace(text2, "\r", "\n")
+    text3.split("\n")
+}
+
+pub fn read_window_lines(file_path: str) -> Vec<str> needs { std.sys.Fs } fails { RuntimeError } {
+    rt_read_window_lines_impl(file_path)?
+}
+
+priv fn rt_line_window_from_lines_impl(lines: [str], line: f64, line_context: f64) -> Vec<LineWindow> {
+    let diff = line - line_context
+    let start = if std.f64.is_nan(diff) { diff } else if diff > 1.0 { diff } else { 1.0 }
+    let sum = line + line_context
+    let lf = lines.len().to_f64()
+    let end = if std.f64.is_nan(sum) { sum } else if sum < lf { sum } else { lf }
+    let result = Vec.new<LineWindow>()
+    let current = start
+    while current <= end {
+        let raw = ""
+        if current == current.trunc() && current >= 1.0 && current <= lf {
+            raw = lines[(current - 1.0).to_u64()].clone()
+        }
+        let out_text = if rt_utf16_length_impl(raw) > 500 {
+            "${rt_truncate_utf16_impl(raw, 500)}... (truncated)"
+        } else {
+            raw
+        }
+        result.push(LineWindow { line: current, text: out_text, r#match: current == line })
+        current += 1.0
+    }
+    result
+}
+
+pub fn line_window_from_lines(lines: [str], line: f64, line_context: f64) -> Vec<LineWindow> {
+    rt_line_window_from_lines_impl(lines, line, line_context)
+}
+
+priv fn rt_read_line_window_impl(file_path: str, line: f64, line_context: f64) -> Vec<LineWindow> needs { std.sys.Fs } fails { RuntimeError } {
+    let lines = rt_read_window_lines_impl(file_path)?
+    rt_line_window_from_lines_impl(lines, line, line_context)
+}
+
+pub fn read_line_window(file_path: str, line: f64, line_context: f64) -> Vec<LineWindow> needs { std.sys.Fs } fails { RuntimeError } {
+    rt_read_line_window_impl(file_path, line, line_context)?
+}
