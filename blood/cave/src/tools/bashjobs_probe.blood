@@ -1,0 +1,561 @@
+namespace cave.tools
+
+// JSON-lines probe for go/parityblood/bashjobs and the Blood tool tests.
+// Line in: {"fn": ..., "args": ..., "ctx": ...}
+// Line out: {"ok": true, "result": ...} or {"ok": false, "error": "..."}.
+//
+// The durable job worker re-executes the current binary with
+// argv[1] == "__job-worker"; main dispatches that to run_job_worker.
+
+priv fn probe_ok(raw_result: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"result\":")
+    out.push_str(raw_result)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn probe_err(msg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ps_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn as_str_or(v: view std.json.Value, key: str, fallback: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn as_i64_or(v: view std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(x) => {
+            if x.is_number() { cave.storage.go_f64_to_i64(x.as_f64() ?? 0.0) } else { fallback }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn as_bool_or(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn as_opt_i64(v: view std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(x) => {
+            if x.is_null() {
+                .None
+            } else if x.is_number() {
+                .Some(cave.storage.go_f64_to_i64(x.as_f64() ?? 0.0))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn as_opt_str(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => {
+            if x.is_null() {
+                .None
+            } else {
+                match x.as_str() {
+                    .Some(s) => .Some(s.clone()),
+                    .None => .None,
+                }
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_job(v: view std.json.Value) -> cave.storage.JobRecord {
+    cave.storage.JobRecord {
+        job_id: as_str_or(v, "jobId", ""),
+        pid: as_i64_or(v, "pid", 0),
+        session_id: as_str_or(v, "sessionId", ""),
+        command: as_str_or(v, "command", ""),
+        workdir: as_opt_str(v, "workdir"),
+        started_at: as_i64_or(v, "startedAt", 0),
+        ended_at: as_opt_i64(v, "endedAt"),
+        exit_code: as_opt_i64(v, "exitCode"),
+        signal: as_opt_str(v, "signal"),
+        state: as_str_or(v, "state", "exited"),
+        log_path: as_str_or(v, "logPath", ""),
+    }
+}
+
+priv fn fixture_insert_jobs(args: view std.json.Value) -> std.Result<str, str>
+    needs { cave.storage.StorageState, std.sys.Fs, std.sys.Env, std.sys.Clock }
+{
+    let jobs: Vec<cave.storage.JobRecord> = []
+    match args.get_view("jobs") {
+        .Some(v) => {
+            match v {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        jobs.push(parse_job(items[i]))
+                    }
+                },
+                _ => jobs.push(parse_job(args)),
+            }
+        },
+        .None => jobs.push(parse_job(args)),
+    }
+    let outcome = cave.storage.with_shared_db { mut db =>
+        for i in 0..jobs.len() {
+            let inserted = try {
+                std.Result<(), bsqlite.Error>.Ok(cave.storage.insert_job_with_db(mut db, jobs[i].clone())?)
+            } catch {
+                e => std.Result<(), bsqlite.Error>.Err(e),
+            }
+            match inserted {
+                .Ok(_) => (),
+                .Err(e) => return std.Result<(), bsqlite.Error>.Err(e),
+            }
+        }
+        std.Result<(), bsqlite.Error>.Ok(())
+    }
+    match outcome {
+        .Ok(_) => .Ok("{\"inserted\":${jobs.len()}}"),
+        .Err(e) => .Err(bsqlite.error_text(e)),
+    }
+}
+
+priv fn build_ctx(req: view std.json.Value) -> cave.runtime.CallContext needs { std.sys.FsSys, std.sys.Env } {
+    let ctx = cave.runtime.local_context("probe")
+    let want_cancel = false
+    let want_progress = false
+    match req.get_view("ctx") {
+        .Some(c) => {
+            let cwd = as_str_or(c, "cwd", "")
+            if cwd != "" {
+                ctx.cwd = cwd
+            }
+            let session_id = as_str_or(c, "sessionId", "")
+            if session_id != "" {
+                ctx.session_id = session_id
+            }
+            want_cancel = as_bool_or(c, "cancelled", false)
+            want_progress = as_bool_or(c, "progress", false)
+            ctx.kill_on_cancel = as_bool_or(c, "killOnCancel", false)
+            ctx.cancel_after_ms = as_i64_or(c, "cancelAfterMs", -1)
+        },
+        .None => (),
+    }
+    let progressed = if want_progress {
+        cave.runtime.with_progress_reporter(ctx, true)
+    } else {
+        ctx
+    }
+    if want_cancel {
+        cave.runtime.cancel_context(progressed)
+    } else {
+        progressed
+    }
+}
+
+priv fn tool_result_json(r: cave.types.ToolResult) -> str {
+    cave.types.encode_tool_result_opts(r, true)
+}
+
+priv fn run_handle(
+    tool: str,
+    req: view std.json.Value,
+    args: std.json.Value,
+) -> std.Result<str, str>
+    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
+{
+    let ctx = build_ctx(req)
+    if tool == "start" {
+        let outcome = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.bashstart.handle(ctx, args)?)
+        } catch {
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+        return match outcome {
+            .Ok(r) => .Ok(tool_result_json(r)),
+            .Err(e) => .Err(e.message.clone()),
+        }
+    }
+    if tool == "status" {
+        let outcome = try {
+            std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.bashstatus.handle(ctx, args)?)
+        } catch {
+            e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+        }
+        return match outcome {
+            .Ok(r) => .Ok(tool_result_json(r)),
+            .Err(e) => .Err(e.message.clone()),
+        }
+    }
+    let outcome = try {
+        std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.bashstop.handle(ctx, args)?)
+    } catch {
+        e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+    }
+    match outcome {
+        .Ok(r) => .Ok(tool_result_json(r)),
+        .Err(e) => .Err(e.message.clone()),
+    }
+}
+
+priv fn definition_json(which: str) -> str {
+    let def = if which == "start" {
+        cave.tools.bashstart.definition()
+    } else if which == "status" {
+        cave.tools.bashstatus.definition()
+    } else {
+        cave.tools.bashstop.definition()
+    }
+    let out = std.bytes.Bytes.new()
+    let _ = cave.types.push_tool_definition(mut out, def)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn result_text_len(r: cave.types.ToolResult) -> u64 {
+    let total: u64 = 0
+    for i in 0..r.content.len() {
+        match r.content[i] {
+            .Text(t) => total += t.text.len(),
+            _ => (),
+        }
+    }
+    total
+}
+
+priv fn run_bench(args: view std.json.Value) -> std.Result<str, str>
+    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
+{
+    let target = as_str_or(args, "target", "handle_status")
+    let iters = as_i64_or(args, "iters", 1)
+    let inner = match args.get_view("args") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.object().finish(),
+    }
+    let req = std.json.object().finish()
+    let ctx = build_ctx(req)
+    let timer = std.time.Timer.start()
+    let sink: u64 = 0
+    for _ in 0..iters.to_u64() {
+        if target == "definition_start" {
+            let d = cave.tools.bashstart.definition()
+            sink += d.name.len() + d.description.len() + d.input_schema.len()
+        } else if target == "definition_status" {
+            let d = cave.tools.bashstatus.definition()
+            sink += d.name.len() + d.description.len() + d.input_schema.len()
+        } else if target == "definition_stop" {
+            let d = cave.tools.bashstop.definition()
+            sink += d.name.len() + d.description.len() + d.input_schema.len()
+        } else if target == "handle_start" {
+            let outcome = try {
+                std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.bashstart.handle(ctx, inner)?)
+            } catch {
+                e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+            }
+            match outcome {
+                .Ok(r) => sink += result_text_len(r),
+                .Err(e) => sink += e.message.len(),
+            }
+        } else if target == "handle_status" {
+            let outcome = try {
+                std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.bashstatus.handle(ctx, inner)?)
+            } catch {
+                e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+            }
+            match outcome {
+                .Ok(r) => sink += result_text_len(r),
+                .Err(e) => sink += e.message.len(),
+            }
+        } else {
+            let outcome = try {
+                std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Ok(cave.tools.bashstop.handle(ctx, inner)?)
+            } catch {
+                e => std.Result<cave.types.ToolResult, cave.runtime.RuntimeError>.Err(e),
+            }
+            match outcome {
+                .Ok(r) => sink += result_text_len(r),
+                .Err(e) => sink += e.message.len(),
+            }
+        }
+    }
+    let ns = timer.elapsed_ns()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ns\":${ns},\"sink\":${sink}}")
+    .Ok(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn fixture_set_budget(args: view std.json.Value) -> std.Result<str, str>
+    needs { cave.compression.StatsState }
+{
+    let tool = as_str_or(args, "tool", "bash")
+    let max_lines = spin_f64(args, "maxLines", 100.0)
+    let head_lines = spin_f64(args, "headLines", 50.0)
+    let tail_lines = spin_f64(args, "tailLines", 50.0)
+    let max_chars: Option<f64> = match args.get_view("maxChars") {
+        .Some(v) => {
+            if v.is_null() { .None } else { .Some(spin_f64(args, "maxChars", 0.0)) }
+        },
+        .None => .None,
+    }
+    cave.compression.set_budget(cave.runtime.background_context(), tool, max_lines, head_lines, tail_lines, max_chars)
+    .Ok("{}")
+}
+
+priv fn spin_f64(args: view std.json.Value, key: str, fallback: f64) -> f64 {
+    match args.get_view(key) {
+        .Some(v) => {
+            if v.is_number() {
+                v.as_f64() ?? fallback
+            } else {
+                fallback
+            }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn fixture_start_sigterm_job(args: view std.json.Value) -> std.Result<str, str>
+    needs { cave.storage.StorageState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process }
+{
+    let job_id = as_str_or(args, "jobId", "j-sigterm")
+    let session_id = as_str_or(args, "sessionId", "stubborn")
+    let command = as_str_or(args, "command", "trap '' TERM; sleep 30")
+    let log_path = as_str_or(args, "logPath", "")
+    let null_fd = try {
+        std.Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open("/dev/null", .WriteOnly)?)
+    } catch {
+        std.sys.IoError { .. } => return .Err("open /dev/null failed"),
+    }
+    let fd = match null_fd {
+        .Ok(x) => x,
+        .Err(_) => return .Err("open /dev/null failed"),
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    let handle = cave.runtime.start_background_command(
+        cave.runtime.background_context(),
+        command.clone(),
+        cave.runtime.StartBackgroundOptions { shell: "/bin/sh", log_fd: raw_fd.to_i64() },
+    )
+    let parent_copy = std.os.from_raw(raw_fd)
+    std.sys.Fs.close_quiet(move parent_copy)
+    cave.runtime.JobPids.register(handle.pid.to_i32())
+    let made = try {
+        std.sys.Fs.make_dir_all(cave.storage.jobs_dir())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made { return .Err("mkdir jobs failed") }
+    cave.runtime.persist_job_identity(job_id, handle.pid)
+    let started_at = cave.runtime.now_ms()
+    let inserted = cave.storage.with_shared_db { mut db =>
+        try {
+            cave.storage.insert_job_with_db(mut db, cave.storage.JobRecord {
+                job_id: job_id.clone(),
+                pid: handle.pid,
+                session_id: session_id.clone(),
+                command: command.clone(),
+                started_at: started_at,
+                state: cave.storage.JobRunning,
+                log_path: log_path.clone(),
+            })?
+            std.Result<(), bsqlite.Error>.Ok(())
+        } catch {
+            e => std.Result<(), bsqlite.Error>.Err(e),
+        }
+    }
+    match inserted {
+        .Ok(_) => .Ok("{\"pid\":${handle.pid}}"),
+        .Err(e) => .Err(bsqlite.error_text(e)),
+    }
+}
+
+priv fn dispatch(fn_name: str, args: std.json.Value, req: view std.json.Value) -> std.Result<str, str>
+    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
+{
+    if fn_name == "definition_start" { return .Ok(definition_json("start")) }
+    if fn_name == "definition_status" { return .Ok(definition_json("status")) }
+    if fn_name == "definition_stop" { return .Ok(definition_json("stop")) }
+    if fn_name == "handle_start" { return run_handle("start", req, args) }
+    if fn_name == "handle_status" { return run_handle("status", req, args) }
+    if fn_name == "handle_stop" { return run_handle("stop", req, args) }
+    if fn_name == "fixture_insert_jobs" { return fixture_insert_jobs(args) }
+    if fn_name == "fixture_set_budget" { return fixture_set_budget(args) }
+    if fn_name == "fixture_start_sigterm_job" { return fixture_start_sigterm_job(args) }
+    if fn_name == "fixture_write_identity" {
+        let job_id = as_str_or(args, "jobId", "")
+        let pid = as_i64_or(args, "pid", 0)
+        cave.runtime.persist_job_identity(job_id, pid)
+        return .Ok("{}")
+    }
+    if fn_name == "fixture_write_file" {
+        let path = as_str_or(args, "path", "")
+        let text = as_str_or(args, "text", "")
+        let outcome = try {
+            std.sys.write_text(path, text)?
+            std.Result<(), std.sys.IoError>.Ok(())
+        } catch {
+            e => std.Result<(), std.sys.IoError>.Err(e),
+        }
+        return match outcome {
+            .Ok(_) => .Ok("{}"),
+            .Err(e) => .Err("write failed"),
+        }
+    }
+    if fn_name == "fixture_write_result" {
+        let job_id = as_str_or(args, "jobId", "")
+        let result = cave.runtime.DurableJobResult {
+            version: 1,
+            job_id: job_id.clone(),
+            ended_at: as_i64_or(args, "endedAt", 0),
+            exit_code: as_opt_i64(args, "exitCode"),
+            signal: as_opt_str(args, "signal"),
+        }
+        let path = cave.runtime.result_path_for(job_id)
+        let text = cave.runtime.durable_result_json(result)
+        let outcome = try {
+            std.sys.write_text(path, text)?
+            std.Result<(), std.sys.IoError>.Ok(())
+        } catch {
+            e => std.Result<(), std.sys.IoError>.Err(e),
+        }
+        return match outcome {
+            .Ok(_) => .Ok("{}"),
+            .Err(e) => .Err("write failed"),
+        }
+    }
+    if fn_name == "fixture_write_log" {
+        let log_path = as_str_or(args, "logPath", "")
+        let text = as_str_or(args, "text", "")
+        let outcome = try {
+            std.sys.write_text(log_path, text)?
+            std.Result<(), std.sys.IoError>.Ok(())
+        } catch {
+            e => std.Result<(), std.sys.IoError>.Err(e),
+        }
+        return match outcome {
+            .Ok(_) => .Ok("{}"),
+            .Err(e) => .Err("write failed"),
+        }
+    }
+    if fn_name == "fixture_remove_file" {
+        let path = as_str_or(args, "path", "")
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        return .Ok("{}")
+    }
+    if fn_name == "bench" { return run_bench(args) }
+    .Err("unknown fn")
+}
+
+priv fn handle_request(line: str) -> str
+    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
+{
+    let req = std.json.Value.parse_bytes(std.bytes.of_str(line)) ?? std.json.Value.Null
+    if !req.is_object() { return probe_err("invalid JSON request") }
+    let fn_name = arg_str(req, "fn", "")
+    let args = match req.get_view("args") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.object().finish(),
+    }
+    match dispatch(fn_name, args, req) {
+        .Ok(raw) => probe_ok(raw),
+        .Err(msg) => probe_err(msg),
+    }
+}
+
+priv fn arg_str(v: view std.json.Value, key: str, fallback: str) -> str {
+    as_str_or(v, key, fallback)
+}
+
+priv fn find_newline(bytes: [u8], start: u64) -> (bool, u64) {
+    let i = start
+    while i < bytes.len() {
+        if bytes[i] == 10u8 { return (true, i) }
+        i += 1u64
+    }
+    (false, bytes.len())
+}
+
+priv fn stdio_read(mut b: std.bytes.Bytes) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.read_in(mut b)?
+}
+
+priv fn write_all_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out(bytes)?
+}
+
+priv fn run_json_loop()
+    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let inbuf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let scanned: u64 = 0
+    loop {
+        let meta = find_newline(inbuf.view_of(), scanned)
+        if meta.0 {
+            let line = std.text.from_utf8_lossy(inbuf.view_of()[pos..meta.1])
+            pos = meta.1 + 1u64
+            scanned = pos
+            if line.trim().len() > 0u64 {
+                let out_line = handle_request(line)
+                write_all_bytes(std.bytes.of_str("${out_line}\n"))?
+            }
+            continue
+        }
+        let n = inbuf.len()
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(inbuf.view_of()[pos..n])
+        let rem = n - pos
+        pos = 0
+        scanned = rem
+        let got = stdio_read(mut next)?
+        if got == 0u64 {
+            if next.len() > 0u64 {
+                let line = std.text.from_utf8_lossy(next.view_of())
+                if line.trim().len() > 0u64 {
+                    let out_line = handle_request(line)
+                    write_all_bytes(std.bytes.of_str("${out_line}\n"))?
+                }
+            }
+            break
+        }
+        inbuf = next
+    }
+}
+
+pub fn bashjobs_probe_main() -> u8
+    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio }
+{
+    let argv = std.os.args()
+    if argv.len() > 0u64 && argv[0] == cave.runtime.JOB_WORKER_COMMAND {
+        let rest: Vec<str> = []
+        for i in 1u64..argv.len() {
+            rest.push(argv[i].clone())
+        }
+        let code = cave.runtime.run_job_worker(rest)
+        return code.to_u8()
+    }
+    let ran = try {
+        run_json_loop()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ran { 0u8 } else { 1u8 }
+}

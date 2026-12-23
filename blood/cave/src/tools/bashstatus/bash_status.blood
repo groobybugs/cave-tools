@@ -1,0 +1,356 @@
+namespace cave.tools.bashstatus
+
+// Port of go/internal/tools/bashstatus/bash_status.go.
+
+const default_tail_lines: f64 = 50.0
+const max_wait_seconds: f64 = 300.0
+const tail_read_bytes: i64 = 65536
+
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__bash_status",
+        description: "Check a cave__bash_start job: state, exit code, duration, log output. Omit jobId to list session jobs; pass the jobId returned by cave__bash_start to inspect one. Use wait (max 300; returns on exit) only if blocked or notifications are unavailable; tail_lines=0 is status only; reuse cursor for new output; never sleep-poll.",
+        input_schema: r#"{"type":"object","properties":{"jobId":{"type":"string","description":"Job id from cave__bash_start; omit to list session jobs"},"tail_lines":{"type":"number","minimum":0,"description":"Log lines; 0 = status only","default":50},"cursor":{"type":"number","minimum":0,"description":"Prior next_cursor for incremental output; omit for tail"},"wait":{"type":"number","description":"Seconds to block until exit (clamped to 0-300)"},"redact_secrets":{"type":"boolean","default":true}}}"#,
+        annotations: r#"{"readOnlyHint":true}"#,
+    }
+}
+
+priv fn duration_ms(job: cave.storage.JobRecord) -> i64 needs { std.sys.Clock } {
+    let end = cave.runtime.now_ms()
+    match job.ended_at {
+        .Some(at) => end = at,
+        .None => (),
+    }
+    end - job.started_at
+}
+
+priv fn format_state(job: cave.storage.JobRecord) -> str needs { std.sys.Clock } {
+    let secs = std.f64.floor(duration_ms(job).to_f64() / 1000.0 + 0.5).to_i64()
+    if job.state == cave.storage.JobRunning {
+        return "running (${secs}s elapsed, pid ${job.pid})"
+    }
+    if job.state == cave.storage.JobExited {
+        let code = "?"
+        match job.exit_code {
+            .Some(c) => code = "${c}",
+            .None => (),
+        }
+        let signal = ""
+        match job.signal {
+            .Some(sig) => {
+                if sig != "" {
+                    signal = ", signal ${sig}"
+                }
+            },
+            .None => (),
+        }
+        return "exited (code ${code}${signal}) after ${secs}s"
+    }
+    if job.state == cave.storage.JobKilled {
+        let signal = "SIGTERM"
+        match job.signal {
+            .Some(sig) => signal = sig.clone(),
+            .None => (),
+        }
+        return "killed (${signal}) after ${secs}s"
+    }
+    if job.state == cave.storage.JobLost {
+        return "lost (server restarted; exit code unrecoverable \u{2014} log tail below)"
+    }
+    "undefined"
+}
+
+priv fn truncate_command(command: str) -> str needs { Regexes } {
+    let collapsed = Regexes.collapse_whitespace(command)
+    let one_line = cave.jsre.trim(collapsed)
+    if cave.runtime.utf16_length(one_line) > 120i64 {
+        return "${cave.runtime.truncate_utf16(one_line, 117i64)}..."
+    }
+    one_line
+}
+
+// The consumed count is in raw log bytes, as in Go, where the text keeps them.
+priv fn limit_incremental_lines(bytes: [u8], max_lines: f64) -> (str, i64, bool) {
+    let end: u64 = 0
+    let line: i64 = 0
+    while line.to_f64() < max_lines {
+        let index = std.bytes.find_byte(bytes, end, bytes.len(), 10u8)
+        if index == bytes.len() {
+            return (std.text.from_utf8_lossy(bytes), bytes.len().to_i64(), false)
+        }
+        end = index + 1u64
+        line += 1
+    }
+    if end >= bytes.len() {
+        return (std.text.from_utf8_lossy(bytes), bytes.len().to_i64(), false)
+    }
+    (std.text.from_utf8_lossy(bytes[0..end]), end.to_i64(), true)
+}
+
+priv fn cursor_for_read(cursor: f64) -> i64 {
+    if cursor >= 9223372036854775808.0 {
+        return 9223372036854775807i64
+    }
+    cursor.to_i64()
+}
+
+priv fn slice_start_from_end(lines_len: i64, count: f64) -> i64 {
+    let relative_start = std.f64.trunc(0.0 - count)
+    let length = lines_len.to_f64()
+    let start_f = if relative_start < 0.0 {
+        std.f64.max(length + relative_start, 0.0)
+    } else {
+        std.f64.min(relative_start, length)
+    }
+    let start = if std.f64.is_nan(start_f) || start_f < 0.0 { 0.0 } else { start_f }
+    cave.storage.go_f64_to_i64(start)
+}
+
+priv fn join_lines_from(lines: Vec<str>, start: i64) -> str {
+    let picked: Vec<str> = Vec.with_capacity<str>((lines.len().to_i64() - start).to_u64())
+    let from = start.to_u64()
+    for i in from..lines.len() {
+        picked.push(lines[i].clone())
+    }
+    std.text.join(picked, "\n")
+}
+
+priv fn header_lines(job: cave.storage.JobRecord) -> Vec<str> needs { Regexes, std.sys.Clock } {
+    let lines: Vec<str> = Vec.with_capacity<str>(3u64)
+    lines.push("${job.job_id}  ${format_state(job)}")
+    lines.push("command: ${truncate_command(job.command)}")
+    lines.push("log: ${job.log_path}")
+    lines
+}
+
+priv fn wait_cancel_reached(ctx: cave.runtime.CallContext, timer: std.time.Timer) -> bool needs { std.sys.Clock } {
+    if ctx.cancel_after_ms < 0i64 {
+        return false
+    }
+    timer.elapsed_ms().to_i64() >= ctx.cancel_after_ms
+}
+
+priv fn list_jobs_or_fail(session_id: str) -> Vec<cave.storage.JobRecord>
+    needs { cave.storage.StorageState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
+    fails { cave.runtime.RuntimeError }
+{
+    try {
+        cave.runtime.list_session_jobs(session_id)?
+    } catch {
+        e => fail cave.runtime.RuntimeError { message: bsqlite.error_text(e) },
+    }
+}
+
+priv fn get_job_or_fail(job_id: str) -> Option<cave.storage.JobRecord>
+    needs { cave.storage.StorageState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
+    fails { cave.runtime.RuntimeError }
+{
+    try {
+        cave.runtime.get_job_info(job_id)?
+    } catch {
+        e => fail cave.runtime.RuntimeError { message: bsqlite.error_text(e) },
+    }
+}
+
+priv fn wait_job_or_fail(job_id: str, wait_ms: i64) -> Option<cave.storage.JobRecord>
+    needs { cave.storage.StorageState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
+    fails { cave.runtime.RuntimeError }
+{
+    try {
+        cave.runtime.wait_for_job(job_id, wait_ms)?
+    } catch {
+        e => fail cave.runtime.RuntimeError { message: bsqlite.error_text(e) },
+    }
+}
+
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
+    fails { cave.runtime.RuntimeError }
+{
+    let session_id = "default"
+    match json_get(args, "__sessionId") {
+        .Some(raw) => {
+            if !(raw is .Null) {
+                session_id = js_string_value(raw)
+            }
+        },
+        .None => (),
+    }
+    let should_redact = !is_false_value(json_get(args, "redact_secrets"))
+
+    let job_id_raw = json_get(args, "jobId")
+    if job_id_raw is .None {
+        let jobs = list_jobs_or_fail(session_id)?
+        if jobs.len() == 0u64 {
+            return text_result("No background jobs for this session.")
+        }
+        let lines: Vec<str> = Vec.with_capacity<str>(jobs.len())
+        for i in 0..jobs.len() {
+            let job = jobs[i]
+            lines.push("${job.job_id}  ${format_state(job)}  ${truncate_command(job.command)}")
+        }
+        let listing = std.text.join(lines, "\n")
+        if should_redact {
+            listing = cave.compression.redact_secrets(listing)
+        }
+        return text_result(cave.compression.apply_budget(ctx, listing, "bash"))
+    }
+
+    let job_id = match job_id_raw {
+        .Some(raw) => js_string_value(raw),
+        .None => "undefined",
+    }
+    let found = get_job_or_fail(job_id)?
+    let job = match found {
+        .Some(j) => j,
+        .None => return error_result("Unknown job: ${job_id}. Check the jobId from cave__bash_start, or omit jobId to list session jobs."),
+    }
+
+    if job.state == cave.storage.JobRunning {
+        match json_get(args, "wait") {
+            .Some(wait_raw) => {
+                let wait_seconds = js_number(wait_raw)
+                let wait_value = if std.f64.is_nan(wait_seconds) || wait_seconds == 0.0 { 0.0 } else { wait_seconds }
+                let clamped = std.f64.max(0.0, std.f64.min(max_wait_seconds, wait_value))
+                let wait_seconds_final = clamped
+                if cave.runtime.progress_reporter_from(ctx) && wait_seconds_final > 0.0 {
+                    let mut_remaining = cave.storage.go_f64_to_i64(wait_seconds_final * 1000.0)
+                    let wait_timer = std.time.Timer.start()
+                    while job.state == cave.storage.JobRunning && mut_remaining > 0i64 && !cave.runtime.is_cancelled(ctx) && !wait_cancel_reached(ctx, wait_timer) {
+                        let interval_ms = if cave.runtime.PROGRESS_INTERVAL_MS < 1i64 { 1i64 } else { cave.runtime.PROGRESS_INTERVAL_MS }
+                        let mut_slice = if interval_ms < mut_remaining { interval_ms } else { mut_remaining }
+                        if ctx.cancel_after_ms >= 0i64 {
+                            let left = ctx.cancel_after_ms - wait_timer.elapsed_ms().to_i64()
+                            if left <= 0i64 {
+                                break
+                            }
+                            if left < mut_slice {
+                                mut_slice = left
+                            }
+                        }
+                        mut_remaining -= mut_slice
+                        let waited = wait_job_or_fail(job_id, mut_slice)?
+                        match waited {
+                            .Some(w) => job = w,
+                            .None => (),
+                        }
+                        if job.state != cave.storage.JobRunning || mut_remaining <= 0i64 || cave.runtime.is_cancelled(ctx) || wait_cancel_reached(ctx, wait_timer) {
+                            break
+                        }
+                    }
+                } else {
+                    let waited = wait_job_or_fail(job_id, cave.storage.go_f64_to_i64(wait_seconds_final * 1000.0))?
+                    match waited {
+                        .Some(w) => job = w,
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+
+    let tail_lines_raw = json_get(args, "tail_lines")
+    let tail_lines = nonnegative_integer(tail_lines_raw, default_tail_lines)
+    let cursor_raw = json_get(args, "cursor")
+    let has_cursor = match cursor_raw {
+        .Some(_) => true,
+        .None => false,
+    }
+    let cursor_value = nonnegative_integer(cursor_raw, 0.0)
+    let tail_lines_ok = tail_lines.1
+    let cursor_ok = cursor_value.1
+    let tail_lines_final = tail_lines.0
+    let cursor = cursor_value.0
+    if !tail_lines_ok || !cursor_ok {
+        return error_result("tail_lines and cursor must be non-negative numbers")
+    }
+
+    let raw_text = ""
+    if tail_lines_final == 0.0 {
+        let log_size = cave.runtime.file_byte_size(job.log_path)
+        let lines = header_lines(job)
+        lines.push("log_size: ${log_size} bytes")
+        lines.push("next_cursor: ${log_size}")
+        lines.push("")
+        lines.push("(log output omitted; tail_lines=0 read no log bytes; use cursor=0 to read existing output)")
+        raw_text = std.text.join(lines, "\n")
+    } else if has_cursor {
+        let chunk = cave.runtime.read_file_chunk(job.log_path, cursor_for_read(cursor), tail_read_bytes)
+        let budget_lines = std.f64.max(1.0, cave.compression.get_budget("bash").max_lines - 8.0)
+        let (limited_text, consumed_bytes, limited) = limit_incremental_lines(chunk.raw, std.f64.min(tail_lines_final, budget_lines))
+        let next_cursor = chunk.start_cursor + consumed_bytes
+        let has_more = next_cursor < chunk.file_size
+        let notes: Vec<str> = Vec.with_capacity<str>(2u64)
+        if chunk.cursor_reset {
+            notes.push("cursor_reset: ${cave.types.js_number_string(cursor)} exceeded log size; resumed at 0")
+        }
+        if has_more {
+            let reason = if limited { "line limit" } else { "${tail_read_bytes}-byte read limit" }
+            notes.push("output_truncated: more log bytes remain (${reason}); continue with cursor=${next_cursor}")
+        }
+        let trimmed = cave.jsre.trim_end(limited_text)
+        let body = if trimmed == "" { "(no new log output)" } else { trimmed }
+        let lines = header_lines(job)
+        lines.push("cursor: ${chunk.start_cursor}-${next_cursor} of ${chunk.file_size} bytes")
+        lines.push("next_cursor: ${next_cursor}")
+        for i in 0..notes.len() {
+            lines.push(notes[i].clone())
+        }
+        lines.push("")
+        lines.push(body)
+        raw_text = std.text.join(lines, "\n")
+    } else {
+        let log_size = cave.runtime.file_byte_size(job.log_path)
+        let start = if log_size - tail_read_bytes < 0i64 { 0i64 } else { log_size - tail_read_bytes }
+        let chunk = cave.runtime.read_file_chunk(job.log_path, start, tail_read_bytes)
+        let tail = chunk.text.clone()
+        let lines = tail.split("\n")
+        let line_truncated = lines.len().to_f64() > tail_lines_final
+        let tail_final = if line_truncated {
+            join_lines_from(lines, slice_start_from_end(lines.len().to_i64(), tail_lines_final))
+        } else {
+            tail.clone()
+        }
+        let tail_truncated = chunk.start_cursor > 0i64 || line_truncated
+        let trimmed = cave.jsre.trim_end(tail_final)
+        let body = if trimmed == "" { "(log empty)" } else { trimmed }
+        let out = header_lines(job)
+        out.push("next_cursor: ${chunk.file_size}")
+        if tail_truncated {
+            out.push("tail_truncated: earlier log output omitted; use cursor=0 for incremental output")
+        }
+        out.push("")
+        out.push(body)
+        raw_text = std.text.join(out, "\n")
+    }
+
+    let protected_text = raw_text.clone()
+    if should_redact {
+        protected_text = cave.compression.redact_secrets(raw_text)
+    }
+    let shown = cave.compression.apply_budget(ctx, protected_text, "bash")
+    let handle_suffix = cave.compression.archive_handle(protected_text, shown, "bash_status:${job.job_id}")
+    let is_error = job.state == cave.storage.JobExited && match job.exit_code {
+        .None => true,
+        .Some(code) => code != 0i64,
+    }
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text("${shown}${handle_suffix}"))],
+        is_error: is_error,
+    }
+}
+
+priv fn text_result(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+        is_error: false,
+    }
+}
+
+priv fn error_result(text: str) -> cave.types.ToolResult {
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text(text))],
+        is_error: true,
+    }
+}

@@ -1,0 +1,81 @@
+namespace cave.tools.bashstop
+
+// JS value coercions for MCP tool arguments, port of
+// go/internal/tools/bashstop/args.go.
+
+priv fn bs_stop_js_string(value: view std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { value: b } => if b { "true" } else { "false" },
+        .Number { value: n } => {
+            let parsed = try {
+                std.Option<f64>.Some(std.num.parse_f64(n.text)?)
+            } catch {
+                std.Malformed { .. } => std.Option<f64>.None,
+            }
+            match parsed {
+                .Some(x) => cave.types.js_number_string(x),
+                .None => n.text.clone(),
+            }
+        },
+        .Str { value: s } => s.clone(),
+        .List { items } => {
+            let parts: Vec<str> = Vec.with_capacity<str>(items.len())
+            for i in 0..items.len() {
+                if items[i] is .Null {
+                    parts.push("")
+                } else {
+                    parts.push(bs_stop_js_string(items[i]))
+                }
+            }
+            std.text.join(parts, ",")
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+priv fn bs_stop_object_has(args: view std.json.Value, key: str) -> bool {
+    match args {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn bs_stop_js_arg_string(args: view std.json.Value, key: str) -> str {
+    match args {
+        .Object { keys, values } => {
+            let seen = false
+            let out = "undefined"
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    seen = true
+                    out = bs_stop_js_string(values[i])
+                }
+            }
+            if seen { out } else { "undefined" }
+        },
+        _ => "undefined",
+    }
+}
+
+priv fn bs_stop_get(args: view std.json.Value, key: str) -> Option<std.json.Value> {
+    match args {
+        .Object { keys, values } => {
+            let found: Option<std.json.Value> = .None
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    found = .Some(values[i].clone())
+                }
+            }
+            found
+        },
+        _ => .None,
+    }
+}
