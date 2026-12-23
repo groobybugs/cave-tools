@@ -266,11 +266,11 @@ pub fn find_line_occurrences(content: str, search: str) -> Vec<EditSpan> {
 
     let line_keys = Vec.new<str>()
     for lw in lines {
-        line_keys.push(normalize_for_match(ws_trim_end(content[lw.start..lw.text_end])))
+        line_keys.push(normalize_for_match(cave.jsre.trim_end(content[lw.start..lw.text_end])))
     }
     let expected_keys = Vec.new<str>()
     for e in expected {
-        expected_keys.push(normalize_for_match(ws_trim_end(e)))
+        expected_keys.push(normalize_for_match(cave.jsre.trim_end(e)))
     }
 
     let candidates = Vec.new<EditSpan>()
@@ -412,17 +412,17 @@ pub fn with_region_endings(region_text: str, replacement: str, fallback: str) ->
             break
         }
         let sep_start = if p > last_end && region_text.byte(p - 1) == '\r' { p - 1 } else { p }
-        before_keys.push(normalize_for_match(ws_trim_end(region_text[last_end..sep_start])))
+        before_keys.push(normalize_for_match(cave.jsre.trim_end(region_text[last_end..sep_start])))
         endings.push(region_text[sep_start..p + 1].clone())
         last_end = p + 1
         pos = p + 1
     }
-    before_keys.push(normalize_for_match(ws_trim_end(region_text[last_end..n])))
+    before_keys.push(normalize_for_match(cave.jsre.trim_end(region_text[last_end..n])))
 
     let after = replacement.split("\n")
     let after_keys = Vec.new<str>()
     for line in after {
-        after_keys.push(normalize_for_match(ws_trim_end(line)))
+        after_keys.push(normalize_for_match(cave.jsre.trim_end(line)))
     }
     let source = align_lines(before_keys, after_keys)
     let out = std.text.with_capacity(replacement.len() + 16)

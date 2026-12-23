@@ -78,7 +78,7 @@ priv fn rp_simple_replacer(find: str) -> Vec<str> {
 priv fn rp_trimmed_all(lines: [str]) -> Vec<str> {
     let out = Vec.new<str>()
     for l in lines {
-        out.push(ws_trim(l))
+        out.push(cave.jsre.trim(l))
     }
     out
 }
@@ -293,7 +293,7 @@ priv fn rp_normalize_ws(s: str) -> str {
     let in_ws = false
     while i < n {
         let d = std.text.decode_char(s, i)
-        if ws_is_space(d.c) {
+        if cave.jsre.is_space(d.c) {
             if !in_ws {
                 out.push(" ")
                 in_ws = true
@@ -304,7 +304,7 @@ priv fn rp_normalize_ws(s: str) -> str {
         }
         i += d.len
     }
-    ws_trim(out)
+    cave.jsre.trim(out)
 }
 
 priv fn rp_match_words_end(line: str, words: [str], start: u64) -> Option<u64> {
@@ -320,7 +320,7 @@ priv fn rp_match_words_end(line: str, words: [str], start: u64) -> Option<u64> {
         let q = pos
         while q < n {
             let d = std.text.decode_char(line, q)
-            if !ws_is_space(d.c) {
+            if !cave.jsre.is_space(d.c) {
                 break
             }
             q += d.len
@@ -373,7 +373,7 @@ priv fn rp_whitespace_normalized_replacer(content: str, find: str) -> Vec<str> {
         return out
     }
     let lines = content.split("\n")
-    let words = ws_split_ws(ws_trim(find))
+    let words = cave.jsre.split_ws(cave.jsre.trim(find))
     for line in lines {
         let norm_line = rp_normalize_ws(line)
         if norm_line == norm_find {
@@ -411,7 +411,7 @@ priv fn rp_remove_indent(text: str) -> str {
     let any_non_empty = false
     for i in 0..n {
         let l = lines[i]
-        let trimmed = ws_trim(l)
+        let trimmed = cave.jsre.trim(l)
         if trimmed.len() == 0 {
             continue
         }
@@ -421,7 +421,7 @@ priv fn rp_remove_indent(text: str) -> str {
         let indent: u64 = 0
         while p < ln {
             let d = std.text.decode_char(l, p)
-            if !ws_is_space(d.c) {
+            if !cave.jsre.is_space(d.c) {
                 break
             }
             indent += 1
@@ -510,7 +510,7 @@ priv fn rp_escape_normalized_replacer(content: str, find: str) -> Vec<str> {
 
 priv fn rp_trimmed_boundary_replacer(content: str, find: str) -> Vec<str> {
     let out = Vec.new<str>()
-    let trimmed_find = ws_trim(find)
+    let trimmed_find = cave.jsre.trim(find)
     if trimmed_find == find {
         return out
     }
@@ -523,7 +523,7 @@ priv fn rp_trimmed_boundary_replacer(content: str, find: str) -> Vec<str> {
     if flen <= lines.len() {
         for i in 0..=(lines.len() - flen) {
             let block = rp_join_lines(lines, i, i + flen)
-            if ws_trim(block) == trimmed_find {
+            if cave.jsre.trim(block) == trimmed_find {
                 out.push(block)
             }
         }
@@ -542,11 +542,11 @@ priv fn rp_context_aware_replacer(content: str, find: str) -> Vec<str> {
     }
     let content_lines = content.split("\n")
     let trimmed_content = rp_trimmed_all(content_lines)
-    let first = ws_trim(find_lines[0])
-    let last = ws_trim(find_lines[find_lines.len() - 1])
+    let first = cave.jsre.trim(find_lines[0])
+    let last = cave.jsre.trim(find_lines[find_lines.len() - 1])
     let middle_trimmed = Vec.new<str>()
     for idx in 1..(find_lines.len() - 1) {
-        let t = ws_trim(find_lines[idx])
+        let t = cave.jsre.trim(find_lines[idx])
         if t.len() > 0 {
             middle_trimmed.push(t)
         }
@@ -644,9 +644,9 @@ priv fn rp_is_disproportionate_match(search: str, old_string: str) -> bool {
     if old_lines == 1 {
         return false
     }
-    let old_trim = utf16_len(ws_trim(old_string))
+    let old_trim = utf16_len(cave.jsre.trim(old_string))
     let lim_trim = if old_trim + 500 > old_trim * 4 { old_trim + 500 } else { old_trim * 4 }
-    utf16_len(ws_trim(search)) > lim_trim
+    utf16_len(cave.jsre.trim(search)) > lim_trim
 }
 
 priv fn rp_match_found(search: str, index: i64) -> MatchResult {

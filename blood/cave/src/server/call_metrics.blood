@@ -239,7 +239,7 @@ priv fn cm_go_trim_space(s: str) -> str {
 
 priv fn cm_env_str(name: str) -> str needs { std.sys.Env } {
     match std.os.env_bytes(name) {
-        .Some(b) => std.text.from_utf8_lossy(b.view_of()),
+        .Some(b) => cave.runtime.decode_utf8_go(b.view_of()),
         .None => "",
     }
 }
@@ -424,7 +424,7 @@ priv fn cm_live_env_has_any(keys: [str]) -> bool needs { std.sys.Env } {
     for k in keys {
         match std.os.env_bytes(k) {
             .Some(b) => {
-                let s = std.text.from_utf8_lossy(b.view_of())
+                let s = cave.runtime.decode_utf8_go(b.view_of())
                 let (lo, hi) = cm_trim_space_bounds(s)
                 if hi > lo { return true }
             },

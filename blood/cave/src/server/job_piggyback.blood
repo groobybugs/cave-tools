@@ -431,24 +431,7 @@ pub fn piggy_from_utf16(units: [u16]) -> str {
 // invalid byte. Blood strings must be valid UTF-8, so log bytes are decoded
 // through this before they enter string processing.
 pub fn go_decode_utf8_bytes(bytes: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(bytes.len())
-    let n = bytes.len()
-    let i: u64 = 0u64
-    while i < n {
-        let step: u64 = try {
-            std.bytes.utf8_step(bytes, i)?
-        } catch {
-            std.Malformed { .. } => 0u64,
-        }
-        if step == 0u64 {
-            out.push_bytes([0xefu8, 0xbfu8, 0xbdu8])
-            i += 1u64
-        } else {
-            out.push_bytes(bytes[i..i + step])
-            i += step
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    cave.runtime.decode_utf8_go(bytes)
 }
 
 // bounded_job_tail reads at most the final 16 KiB of a regular, non-symlink
@@ -614,32 +597,11 @@ pub fn detect_call_host_live(meta: std.json.Value, client_name: str) -> str need
     ]
     for key in keys {
         match std.os.env_bytes(key) {
-            .Some(b) => env.insert(key.clone(), std.text.from_utf8_lossy(b.view_of())),
+            .Some(b) => env.insert(key.clone(), cave.runtime.decode_utf8_go(b.view_of())),
             .None => (),
         }
     }
     detect_call_host_with_client_name(meta, env, client_name)
-}
-
-priv fn piggyback_js_string(value: std.json.Value) -> str {
-    match value {
-        .Null => "null",
-        .Str { value: s } => s.clone(),
-        .Bool { value: b } => if b { "true" } else { "false" },
-        .Number { value: number } => cave.runtime.js_number_string(cave.mcp.parse_json_number_f64(number.text)),
-        .List { items } => {
-            let parts = Vec.new<str>()
-            for i in 0..items.len() {
-                if items[i] is .Null {
-                    parts.push("")
-                } else {
-                    parts.push(piggyback_js_string(items[i].clone()))
-                }
-            }
-            std.text.join(parts, ",")
-        },
-        .Object { .. } => "[object Object]",
-    }
 }
 
 // decode_call_arguments_for_piggyback extracts params.arguments and parses it
@@ -758,7 +720,7 @@ pub fn apply_job_piggyback_parts(
         match args {
             .Some(arg_obj) => match arg_obj.get_view("jobId") {
                 .Some(v) => {
-                    let raw_job_id = piggyback_js_string(v.to_owned())
+                    let raw_job_id = cave.jsval.js_string(v)
                     piggyback_remove(session_id, raw_job_id)
                     return .Some(call)
                 },
