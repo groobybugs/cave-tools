@@ -1,0 +1,416 @@
+namespace cave.http
+
+// Proxy selection from the environment, ported from Go's
+// golang.org/x/net/http/httpproxy (the rules net/http.ProxyFromEnvironment
+// uses): HTTP_PROXY/http_proxy, HTTPS_PROXY/https_proxy, NO_PROXY/no_proxy and
+// the REQUEST_METHOD CGI refusal. The decision is made here and handed to curl
+// explicitly, so curl's own proxy rules never apply.
+
+pub struct NoProxyIpMatch {
+    pub ip: std.sys.IpAddr,
+    pub port: str = "",
+}
+
+pub struct NoProxyCidrMatch {
+    pub network: std.sys.IpAddr,
+    pub bits: u8 = 0u8,
+}
+
+pub struct NoProxyDomainMatch {
+    pub host: str = "",
+    pub port: str = "",
+    pub match_host: bool = false,
+}
+
+pub struct ProxyConfig {
+    pub http_proxy: str = "",
+    pub https_proxy: str = "",
+    pub no_proxy: str = "",
+    pub request_method: str = "",
+    pub ip_matchers: Vec<NoProxyIpMatch> = [],
+    pub cidr_matchers: Vec<NoProxyCidrMatch> = [],
+    pub domain_matchers: Vec<NoProxyDomainMatch> = [],
+    pub all_match: bool = false,
+}
+
+pub enum ProxyDecision {
+    None,
+    Proxy { url: str },
+    CgiRefused,
+}
+
+pub fn ProxyDecision.text(d: ProxyDecision) -> str {
+    match d {
+        ProxyDecision.None => "none",
+        ProxyDecision.Proxy { url } => "proxy:${url}",
+        ProxyDecision.CgiRefused => "error:cgi",
+    }
+}
+
+fn proxy_env(env: Map<str, str>, name: str) -> str {
+    match env.get_cloned_str(name) {
+        .Some(value) => value,
+        .None => "",
+    }
+}
+
+fn proxy_env_any(env: Map<str, str>, first: str, second: str) -> str {
+    let value = proxy_env(env, first)
+    if value.is_empty() {
+        value = proxy_env(env, second)
+    }
+    value
+}
+
+fn proxy_last_index(s: str, needle: u8) -> i64 {
+    let found: i64 = -1
+    for i in 0..s.len() {
+        if s.byte(i) == needle {
+            found = i.to_i64()
+        }
+    }
+    found
+}
+
+fn proxy_index_from(s: str, start: u64, needle: u8) -> i64 {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1
+}
+
+/// Splits "host:port", "[v6]:port"; None when no port is present (Go's
+/// net.SplitHostPort).
+pub fn split_host_port(value: str) -> Option<(str, str)> {
+    if value.starts_with("[") {
+        let close = proxy_index_from(value, 0u64, 93u8)
+        if close < 0 {
+            return .None
+        }
+        let after = close.to_u64() + 1u64
+        if after >= value.len() || value.byte(after) != 58u8 {
+            return .None
+        }
+        return .Some((value[1..close.to_u64()].clone(), value[after + 1u64..value.len()].clone()))
+    }
+    let colon = proxy_last_index(value, 58u8)
+    if colon < 0 {
+        return .None
+    }
+    let host: str = value[0..colon.to_u64()]
+    if host.contains(":") {
+        // A bare IPv6 literal is not host:port.
+        return .None
+    }
+    .Some((host.clone(), value[colon.to_u64() + 1u64..value.len()].clone()))
+}
+
+pub fn parse_ip(text: str) -> Option<std.sys.IpAddr> {
+    try {
+        .Some(std.sys.IpAddr.parse(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn ip_is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => std.sys.Ipv4Addr.octets(v4)[0] == 127u8,
+        .V6(v6) => {
+            let bytes = std.sys.Ipv6Addr.octets(v6)
+            let mut_zero = true
+            for i in 0..15u64 {
+                if bytes[i] != 0u8 {
+                    mut_zero = false
+                }
+            }
+            mut_zero && bytes[15] == 1u8
+        },
+    }
+}
+
+fn parse_cidr(entry: str) -> Option<NoProxyCidrMatch> {
+    let slash = proxy_index_from(entry, 0u64, 47u8)
+    if slash < 0 {
+        return .None
+    }
+    let address: str = entry[0..slash.to_u64()]
+    let bits_text: str = entry[slash.to_u64() + 1u64..entry.len()]
+    let ip = match parse_ip(address) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let bits: u64 = try {
+        std.num.parse_u64(bits_text)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    let max_bits: u64 = match ip {
+        .V4(_) => 32u64,
+        .V6(_) => 128u64,
+    }
+    if bits > max_bits {
+        return .None
+    }
+    .Some(NoProxyCidrMatch { network: ip, bits: bits.to_u8() })
+}
+
+fn ipv4_in_cidr(ip: std.sys.Ipv4Addr, network: std.sys.Ipv4Addr, bits: u8) -> bool {
+    let mask: u32 = if bits == 0u8 {
+        0u32
+    } else if bits >= 32u8 {
+        0xFFFFFFFFu32
+    } else {
+        let shift: u32 = 32u32 - bits.to_u32()
+        0xFFFFFFFFu32 << shift
+    }
+    (std.sys.Ipv4Addr.bits(ip) & mask) == (std.sys.Ipv4Addr.bits(network) & mask)
+}
+
+fn ipv6_in_cidr(ip: std.sys.Ipv6Addr, network: std.sys.Ipv6Addr, bits: u8) -> bool {
+    let a = std.sys.Ipv6Addr.octets(ip)
+    let b = std.sys.Ipv6Addr.octets(network)
+    let full: u64 = bits.to_u64() / 8u64
+    let rem: u8 = bits % 8u8
+    for i in 0..full {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    if rem > 0u8 {
+        let mask: u8 = 0xFFu8 << (8u8 - rem)
+        if (a[full] & mask) != (b[full] & mask) {
+            return false
+        }
+    }
+    true
+}
+
+fn cidr_match(m: NoProxyCidrMatch, ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => match m.network {
+            .V4(net) => ipv4_in_cidr(v4, net, m.bits),
+            .V6(_) => false,
+        },
+        .V6(v6) => match m.network {
+            .V6(net) => ipv6_in_cidr(v6, net, m.bits),
+            .V4(_) => false,
+        },
+    }
+}
+
+/// Parses proxy settings; the matcher lists are built once here.
+pub fn proxy_config(env: Map<str, str>) -> ProxyConfig {
+    let cfg = ProxyConfig {
+        http_proxy: proxy_env_any(env, "HTTP_PROXY", "http_proxy"),
+        https_proxy: proxy_env_any(env, "HTTPS_PROXY", "https_proxy"),
+        no_proxy: proxy_env_any(env, "NO_PROXY", "no_proxy"),
+        request_method: proxy_env(env, "REQUEST_METHOD"),
+    }
+    cfg.http_proxy = normalize_proxy(cfg.http_proxy) ?? ""
+    cfg.https_proxy = normalize_proxy(cfg.https_proxy) ?? ""
+
+    let entries = cfg.no_proxy.split(",")
+    for i in 0..entries.len() {
+        let p = std.text.lower(cave.jsre.trim(entries[i]))
+        if p.is_empty() {
+            continue
+        }
+        if p == "*" {
+            cfg.all_match = true
+            return cfg
+        }
+        match parse_cidr(p) {
+            .Some(m) => {
+                cfg.cidr_matchers.push(m)
+                continue
+            },
+            .None => (),
+        }
+        let mut_phost: str = p.clone()
+        let pport = ""
+        match split_host_port(p) {
+            .Some(pair) => {
+                if pair.0.is_empty() {
+                    continue
+                }
+                mut_phost = pair.0.clone()
+                pport = pair.1.clone()
+            },
+            .None => (),
+        }
+        match parse_ip(mut_phost) {
+            .Some(ip) => {
+                cfg.ip_matchers.push(NoProxyIpMatch { ip, port: pport })
+                continue
+            },
+            .None => (),
+        }
+        if mut_phost.is_empty() {
+            continue
+        }
+        if mut_phost.starts_with("*.") {
+            mut_phost = mut_phost[1..mut_phost.len()].clone()
+        }
+        let match_host = mut_phost.byte(0) != 46u8
+        if match_host {
+            mut_phost = ".${mut_phost}"
+        }
+        cfg.domain_matchers.push(NoProxyDomainMatch { host: mut_phost, port: pport, match_host })
+    }
+    cfg
+}
+
+fn normalize_proxy(raw: str) -> Option<str> {
+    if raw.is_empty() {
+        return .None
+    }
+    match parse_url(raw) {
+        .Some(u) => {
+            if !u.scheme.is_empty() && !u.host.is_empty() {
+                return .Some(Url.render(u))
+            }
+        },
+        .None => (),
+    }
+    match parse_url("http://${raw}") {
+        .Some(u) => if !u.host.is_empty() { .Some(Url.render(u)) } else { .None },
+        .None => .None,
+    }
+}
+
+fn host_default_port(scheme: str) -> str {
+    if scheme == "http" {
+        return "80"
+    }
+    if scheme == "https" {
+        return "443"
+    }
+    if scheme == "socks5" {
+        return "1080"
+    }
+    ""
+}
+
+/// url.Host but always with a :port suffix, like Go's canonicalAddr.
+fn url_hostname(host_field: str) -> str {
+    match split_host_port(host_field) {
+        .Some(pair) => pair.0.clone(),
+        .None => {
+            if host_field.starts_with("[") && host_field.ends_with("]") {
+                host_field[1..host_field.len() - 1u64].clone()
+            } else {
+                host_field.clone()
+            }
+        },
+    }
+}
+
+pub fn canonical_addr(scheme: str, host_field: str) -> str {
+    let hostname: str = url_hostname(host_field)
+    let port: str = match split_host_port(host_field) {
+        .Some(pair) => pair.1.clone(),
+        .None => host_default_port(scheme),
+    }
+    if hostname.contains(":") {
+        return "[${hostname}]:${port}"
+    }
+    "${hostname}:${port}"
+}
+
+fn domain_match(m: NoProxyDomainMatch, host: str, port: str, has_ip: bool) -> bool {
+    if has_ip {
+        return false
+    }
+    if host.ends_with(m.host) || (m.match_host && host == m.host[1..m.host.len()]) {
+        return m.port.is_empty() || m.port == port
+    }
+    false
+}
+
+fn use_proxy(cfg: ProxyConfig, addr: str) -> bool {
+    if addr.is_empty() {
+        return true
+    }
+    let pair = match split_host_port(addr) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let host = pair.0
+    let port = pair.1
+    if host == "localhost" {
+        return false
+    }
+    let ip = parse_ip(host)
+    match ip {
+        .Some(value) => if ip_is_loopback(value) { return false },
+        .None => (),
+    }
+    if cfg.all_match {
+        return false
+    }
+    let lower_host = std.text.lower(cave.jsre.trim(host))
+    match ip {
+        .Some(value) => {
+            for i in 0..cfg.cidr_matchers.len() {
+                if cidr_match(cfg.cidr_matchers[i], value) {
+                    return false
+                }
+            }
+            for i in 0..cfg.ip_matchers.len() {
+                let m = cfg.ip_matchers[i]
+                if m.ip == value && (m.port.is_empty() || m.port == port) {
+                    return false
+                }
+            }
+        },
+        .None => (),
+    }
+    let has_ip = ip.is_some()
+    for i in 0..cfg.domain_matchers.len() {
+        if domain_match(cfg.domain_matchers[i], lower_host, port, has_ip) {
+            return false
+        }
+    }
+    true
+}
+
+/// The proxy Go's ProxyFromEnvironment would choose for this URL.
+pub fn proxy_for(cfg: ProxyConfig, scheme: str, host_field: str) -> ProxyDecision {
+    let proxy = ""
+    if scheme == "https" {
+        proxy = cfg.https_proxy.clone()
+    } else if scheme == "http" {
+        if !cfg.http_proxy.is_empty() && !cfg.request_method.is_empty() {
+            return .CgiRefused
+        }
+        proxy = cfg.http_proxy.clone()
+    } else {
+        return .None
+    }
+    if proxy.is_empty() {
+        return .None
+    }
+    if !use_proxy(cfg, canonical_addr(scheme, host_field)) {
+        return .None
+    }
+    .Proxy { url: proxy }
+}
+
+/// Reads the process environment (not the call's), like Go.
+pub fn proxy_config_from_process_env() -> ProxyConfig needs { std.sys.Env } {
+    let env = Map.new<str, str>()
+    let vars = std.sys.Env.vars()
+    for i in 0..vars.len() {
+        env.insert(vars[i].0.clone(), vars[i].1.clone())
+    }
+    proxy_config(env)
+}
+
+pub fn proxy_for_process(scheme: str, host_field: str) -> ProxyDecision needs { std.sys.Env } {
+    proxy_for(proxy_config_from_process_env(), scheme, host_field)
+}

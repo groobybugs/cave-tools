@@ -1,0 +1,52 @@
+namespace cave.http
+
+fn bomb_zeros(n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(0u8)
+    }
+    out
+}
+
+fn bomb_hex(text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(text) ?? Vec.new<u8>()
+}
+
+test "bomb guard bounds gzip" {
+    // gzip("hello br")
+    let gz = bomb_hex("1f8b0800000000000003cb48cdc9c957482a0200c8ea9e2e08000000")
+    assert bomb_guard(gz.view_of(), ["gzip"], 5u64)
+    assert !bomb_guard(gz.view_of(), ["gzip"], 100u64)
+}
+
+test "bomb guard bounds deflate" {
+    let bomb = std.compress.deflate.deflate_zlib(bomb_zeros(65536).view_of())
+    assert bomb_guard(bomb.view_of(), ["deflate"], 1024u64)
+    assert !bomb_guard(bomb.view_of(), ["deflate"], 100000u64)
+}
+
+test "bomb guard bounds brotli" {
+    let br = bomb_hex("8b038068656c6c6f20627203")
+    assert bomb_guard(br.view_of(), ["br"], 5u64)
+    assert !bomb_guard(br.view_of(), ["br"], 100u64)
+}
+
+test "bomb guard bounds zstd" {
+    let zstd = bomb_hex("28b52ffd200841000068656c6c6f206272")
+    assert bomb_guard(zstd.view_of(), ["zstd"], 5u64)
+    assert !bomb_guard(zstd.view_of(), ["zstd"], 100u64)
+}
+
+test "bomb guard bounds stacked codings" {
+    let inner = bomb_hex("28b52ffd200841000068656c6c6f206272")
+    let stacked = std.compress.deflate.deflate_zlib(inner.view_of())
+    assert bomb_guard(stacked.view_of(), ["zstd", "deflate"], 5u64)
+    assert !bomb_guard(stacked.view_of(), ["zstd", "deflate"], 100u64)
+}
+
+test "bomb guard lets corrupt streams through to httpdecode" {
+    let corrupt = bomb_hex("6e6f74206120636f64656320617420616c6c")
+    assert !bomb_guard(corrupt.view_of(), ["gzip"], 5u64)
+    assert !bomb_guard(corrupt.view_of(), ["br"], 5u64)
+    assert !bomb_guard(corrupt.view_of(), ["zstd"], 5u64)
+}

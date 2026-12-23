@@ -1,0 +1,82 @@
+namespace cave.web
+
+fn test_hex(text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(text) ?? Vec.new<u8>()
+}
+
+test "js number coercion from strings" {
+    provide { WebRx.Live } {
+        assert number_from_string("") == 0.0
+        assert number_from_string(" 5 ") == 5.0
+        assert number_from_string("0x10") == 16.0
+        assert number_from_string("0o10") == 8.0
+        assert number_from_string("0b10") == 2.0
+        assert number_from_string("Infinity") == std.f64.INFINITY
+        assert number_from_string("1e400") == std.f64.INFINITY
+        assert std.f64.is_nan(number_from_string("12abc"))
+        assert std.f64.is_nan(number_from_string("0x"))
+    }
+}
+
+test "js number to string matches ECMAScript" {
+    assert js_number_to_string(0.0) == "0"
+    assert js_number_to_string(-0.0) == "0"
+    assert js_number_to_string(1.5) == "1.5"
+    assert js_number_to_string(100.0) == "100"
+    assert js_number_to_string(0.1) == "0.1"
+    assert js_number_to_string(1e21) == "1e+21"
+    assert js_number_to_string(1e20) == "100000000000000000000"
+    assert js_number_to_string(1.234e20) == "123400000000000000000"
+    assert js_number_to_string(1e-6) == "0.000001"
+    assert js_number_to_string(1e-7) == "1e-7"
+    assert js_number_to_string(123456789.123) == "123456789.123"
+    assert js_number_to_string(1.7976931348623157e308) == "1.7976931348623157e+308"
+    assert js_number_to_string(5e-324) == "5e-324"
+    assert js_number_to_string(std.f64.NAN) == "NaN"
+    assert js_number_to_string(std.f64.INFINITY) == "Infinity"
+    assert js_number_to_string(std.f64.NEG_INFINITY) == "-Infinity"
+}
+
+test "js string and truthiness over json values" {
+    provide { WebRx.Live } {
+        assert js_string(std.json.Value.Null) == "undefined"
+        assert js_string(std.json.Value.Bool { value: true }) == "true"
+        assert js_string(std.json.Value.Str { value: "x" }) == "x"
+        assert js_string(std.json.Value.Number { value: std.json.Number { text: "1e400" } }) == "Infinity"
+        let list = std.json.Value.parse("[1,null,\"a\"]") ?? std.json.Value.Null
+        assert js_string(list) == "1,,a"
+        assert js_string(std.json.Value.parse("{}") ?? std.json.Value.Null) == "[object Object]"
+
+        assert !js_truthy(std.json.Value.Null)
+        assert js_truthy(std.json.Value.Str { value: "0" })
+        assert !js_truthy(std.json.Value.Str { value: "" })
+        assert js_truthy(std.json.Value.Number { value: std.json.Number { text: "1" } })
+        assert !js_truthy(std.json.Value.Number { value: std.json.Number { text: "0" } })
+        assert js_is_false(std.json.Value.Bool { value: false })
+        assert !js_is_false(std.json.Value.Bool { value: true })
+        assert !js_is_false(std.json.Value.Null)
+    }
+}
+
+test "utf8 decoders match Node" {
+    assert decode_text_decoder(test_hex("616263").view_of()) == "abc"
+    assert decode_text_decoder(test_hex("efbbbf41").view_of()) == "A"
+    assert decode_node_utf8(test_hex("efbbbf41").view_of()) == "\u{FEFF}A"
+    assert decode_text_decoder(test_hex("80").view_of()) == "\u{FFFD}"
+    assert decode_text_decoder(test_hex("ff").view_of()) == "\u{FFFD}"
+    assert decode_text_decoder(test_hex("c0af").view_of()) == "\u{FFFD}\u{FFFD}"
+    assert decode_text_decoder(test_hex("e080").view_of()) == "\u{FFFD}\u{FFFD}"
+    assert decode_text_decoder(test_hex("f09f").view_of()) == "\u{FFFD}"
+    assert decode_text_decoder(test_hex("eda080").view_of()) == "\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert decode_text_decoder(test_hex("618062").view_of()) == "a\u{FFFD}b"
+    assert decode_text_decoder(test_hex("68c3a96c6c6ff09f92a9").view_of()) == "héllo💩"
+}
+
+test "parse decimal prefix" {
+    assert parse_decimal_prefix("123") == (123.0, true)
+    assert parse_decimal_prefix("  42x") == (42.0, true)
+    assert parse_decimal_prefix("+7") == (7.0, true)
+    assert parse_decimal_prefix("-7") == (-7.0, true)
+    assert parse_decimal_prefix("abc") == (0.0, false)
+    assert parse_decimal_prefix("") == (0.0, false)
+}
