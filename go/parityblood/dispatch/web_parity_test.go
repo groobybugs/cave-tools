@@ -5,7 +5,6 @@ package dispatchparity
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 )
@@ -145,7 +144,7 @@ func compareNonWebStats(goSt, bloodSt string) error {
 	return nil
 }
 
-func TestWebToolsLocalHTTPSuccessWireAndBudgetStubEvidence(t *testing.T) {
+func TestWebToolsLocalHTTPWireAndBudgetParity(t *testing.T) {
 	cwd := t.TempDir()
 	pe := standardProcessEnv(map[string]string{"CAVE_TOOLS_PROFILE": "full"})
 	penv := map[string]any{"PATH": "<PATH>"}
@@ -175,7 +174,6 @@ func TestWebToolsLocalHTTPSuccessWireAndBudgetStubEvidence(t *testing.T) {
 	beforeReqs = len(hLocalReqs.paths)
 	hLocalReqs.mu.Unlock()
 
-	webStatsDeltaSum := 0.0
 	for _, tc := range cases {
 		// Use fresh pair per case for clean stats attribution.
 		pp := newPair(t, cwd, nil)
@@ -193,7 +191,6 @@ func TestWebToolsLocalHTTPSuccessWireAndBudgetStubEvidence(t *testing.T) {
 		if gThrew != bThrew || gErr != bErr || gw != bw {
 			t.Fatalf("web case %s wire/tool result mismatch:\ninput=%s\ngo wire  =%s\nblood wire=%s\ngo err=%s blood err=%s", tc.label, mustJSON(m), gw, bw, gErr, bErr)
 		}
-		// Stats comparison: dispatch stats identical except web savings from apply_budget.
 		stG, err := pp.goP.call("stats", map[string]any{"pids": []any{}, "include_local": true, "include_db_rows": false})
 		if err != nil {
 			t.Fatal(err)
@@ -204,13 +201,9 @@ func TestWebToolsLocalHTTPSuccessWireAndBudgetStubEvidence(t *testing.T) {
 		}
 		goWebCalls := statsWebCalls(stG)
 		bloodWebCalls := statsWebCalls(stB)
-		// Blood's ws_apply_budget/wf_apply_budget identity stub skips apply_budget entirely,
-		// so successful web handlers add N web savings calls on Go and 0 on Blood.
-		if bloodWebCalls != 0 {
-			t.Fatalf("case %s: expected Blood web budget stub to record 0 web savings calls, got %v", tc.label, bloodWebCalls)
+		if goWebCalls != bloodWebCalls {
+			t.Fatalf("case %s: web savings calls go=%v blood=%v", tc.label, goWebCalls, bloodWebCalls)
 		}
-		webStatsDeltaSum += goWebCalls
-		t.Logf("case %s wire result EXACT match; Go recorded web budget calls=%v Blood=%v (known stub websearch.blood:507 / webfetch.blood:245)", tc.label, goWebCalls, bloodWebCalls)
 	}
 
 	hLocalReqs.mu.Lock()
@@ -221,19 +214,7 @@ func TestWebToolsLocalHTTPSuccessWireAndBudgetStubEvidence(t *testing.T) {
 		t.Fatal("expected local HTTP server to receive web requests")
 	}
 
-	// Budget-overflow reproducers with compact outputs quoted verbatim in report.
-	type evItem struct {
-		Label      string `json:"label"`
-		FileLine   string `json:"file_line"`
-		Input      string `json:"input"`
-		GoWire     string `json:"go_wire"`
-		BloodWire  string `json:"blood_wire"`
-		GoText     string `json:"go_text"`
-		BloodText  string `json:"blood_text"`
-		GoStats    string `json:"go_web_stats"`
-		BloodStats string `json:"blood_web_stats"`
-	}
-	var evidence []evItem
+	// Results over the budget are cut and archived the same way.
 	overCases := []webCase{
 		{"webfetch lines130", "cave__webfetch", map[string]any{"url": hLocalBase + "/lines130", "format": "text", "redact_secrets": false}},
 		{"websearch lines130 exa", "cave__websearch", map[string]any{"query": "lines130", "provider": "exa", "redact_secrets": false}},
@@ -251,36 +232,12 @@ func TestWebToolsLocalHTTPSuccessWireAndBudgetStubEvidence(t *testing.T) {
 		}
 		gw, _, _, _ := callWireParts(gLine)
 		bw, _, _, _ := callWireParts(bLine)
-		gt := wireFirstText(gw)
-		bt := wireFirstText(bw)
-		stG, _ := pp.goP.call("stats", map[string]any{"pids": []any{}, "include_local": true, "include_db_rows": false})
-		stB, _ := pp.bloodP.call("stats", map[string]any{"pids": []any{}, "include_local": true, "include_db_rows": false})
-		if gt == bt {
-			t.Fatalf("expected budget truncation difference for %s (both equal)", oc.label)
+		if strings.Contains(wireFirstText(bw), "result line 070 short") {
+			t.Fatalf("%s: output over the budget was not cut", oc.label)
 		}
-		if !strings.Contains(bt, "result line 130 short") {
-			t.Fatalf("expected Blood unbudgeted output to contain line 130 for %s; blood len=%d", oc.label, len(bt))
+		if gw != bw {
+			t.Fatalf("%s differs:\ngo   =%s\nblood=%s", oc.label, gw, bw)
 		}
-		fl := "blood/cave/src/tools/webfetch/webfetch.blood:245 (wf_apply_budget; Go webfetch.go:725 ApplyBudget)"
-		if oc.name == "cave__websearch" {
-			fl = "blood/cave/src/tools/websearch/websearch.blood:507 (ws_apply_budget; Go websearch.go:537 ApplyBudget)"
-		}
-		item := evItem{
-			Label:      oc.label,
-			FileLine:   fl,
-			Input:      mustJSON(m),
-			GoWire:     gw,
-			BloodWire:  bw,
-			GoText:     gt,
-			BloodText:  bt,
-			GoStats:    stG,
-			BloodStats: stB,
-		}
-		evidence = append(evidence, item)
-		t.Logf("KNOWN BUDGET STUB DIFF %s:\ninput=%s\ngoText(len=%d)=%q\nbloodText(len=%d)=%q", oc.label, item.Input, len(gt), gt, len(bt), bt)
-	}
-	if err := os.MkdirAll("/tmp/opencode", 0o755); err == nil {
-		_ = os.WriteFile("/tmp/opencode/web_budget_evidence.json", []byte(mustJSON(evidence)), 0o644)
 	}
 }
 
