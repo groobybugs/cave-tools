@@ -1,0 +1,88 @@
+namespace cave.compression
+
+priv fn repeat_list(s: str, n: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(s.clone())
+        i += 1u64
+    }
+    out
+}
+
+test "collapse repetition basic" {
+    provide { State.Live } {
+        let line = "the same log line repeats a lot and must shrink"
+        let raw = std.text.join(repeat_list(line, 10u64), "\n")
+
+        let once = collapse_repetition(raw)
+        let twice = collapse_repetition(once)
+        assert once == twice
+        assert once == "${line}\n… 9 identical lines elided …"
+        assert std.text.count(once, "identical lines elided") == 1u64
+        assert std.text.count(twice, "identical lines elided") == 1u64
+
+        let nested_lines: Vec<str> = [repetition_marker(2), repetition_marker(2), repetition_marker(2)]
+        let nested = std.text.join(nested_lines, "\n")
+        assert collapse_repetition(nested) == nested
+
+        let ids: Vec<str> = Vec.new<str>()
+        for i in 0..10u64 {
+            ids.push("GET /x req=${i} ok payload=hello")
+        }
+        let id_text = std.text.join(ids, "\n")
+        assert collapse_repetition(id_text) == id_text
+        let plain = CollapseRepetitionOptions {}
+        assert collapse_repetition(id_text, plain) == id_text
+        let masked = collapse_repetition(id_text, CollapseRepetitionOptions { mask_digits: true })
+        assert std.text.contains(masked, "identical lines elided")
+        assert masked == "GET /x req=0 ok payload=hello\n… 9 identical lines elided …"
+        assert collapse_repetition(masked, CollapseRepetitionOptions { mask_digits: true }) == masked
+
+        assert collapse_repetition("a\na\nb", CollapseRepetitionOptions { min_run: .Some(2i64) }) == "a\na\nb"
+        assert repetition_marker(9) == "… 9 identical lines elided …"
+        assert is_repetition_marker(repetition_marker(9))
+        assert !is_repetition_marker("plain")
+    }
+}
+
+test "collapse repetition JS whitespace" {
+    provide { State.Live } {
+        let feff_lines = repeat_list("\u{feff}", 20u64)
+        feff_lines.push("tail")
+        let feff_text = std.text.join(feff_lines, "\n")
+        assert collapse_repetition(feff_text) == feff_text
+
+        let space_lines = repeat_list(" ", 20u64)
+        space_lines.push("tail")
+        let space_text = std.text.join(space_lines, "\n")
+        assert collapse_repetition(space_text) == space_text
+
+        let nel_lines = repeat_list("\u{0085}", 20u64)
+        nel_lines.push("tail")
+        let nel_text = std.text.join(nel_lines, "\n")
+        assert collapse_repetition(nel_text) == "\u{0085}\n… 19 identical lines elided …\ntail"
+    }
+}
+
+test "collapse repetition edges" {
+    provide { State.Live } {
+        let long = "0123456789abcdef"
+        assert collapse_repetition("") == ""
+        assert collapse_repetition("a") == "a"
+        // The length guard keeps short runs unchanged (Go returns the original).
+        assert collapse_repetition("a\na\na") == "a\na\na"
+        let triple = "${long}\n${long}\n${long}"
+        assert collapse_repetition(triple) == "${long}\n… 2 identical lines elided …"
+        // Trailing empty line counts as a line, as in Go strings.Split.
+        assert collapse_repetition("${triple}\n") == "${long}\n… 2 identical lines elided …\n"
+        // minRun=0 and negative minRun are accepted through Option<i64>.
+        let pair = "${long}\n${long}"
+        assert collapse_repetition(pair, CollapseRepetitionOptions { min_run: .Some(0i64) }) == pair
+        assert collapse_repetition(long, CollapseRepetitionOptions { min_run: .Some(-1i64) }) == long
+        // Non-collapsed marker-like text.
+        assert !is_repetition_marker("…x identical lines elided …")
+        assert !is_repetition_marker("plain")
+        assert is_repetition_marker("… 12 identical lines elided …")
+    }
+}

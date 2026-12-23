@@ -1,0 +1,224 @@
+namespace cave.compression
+
+// CommentConfig describes how one language marks comments.
+// port of go/internal/compression/aggressive.go:CommentConfig
+pub struct CommentConfig {
+    pub line: Vec<str> = []
+    pub block_start: str = ""
+    pub block_end: str = ""
+    pub preserve_doc: bool = false
+}
+
+priv fn aggressive_config(ext: str) -> Option<CommentConfig> {
+    let lower = std.text.lower(ext)
+    if lower == ".ts" || lower == ".tsx" || lower == ".js" || lower == ".jsx" ||
+        lower == ".rs" || lower == ".go" || lower == ".c" || lower == ".cpp" ||
+        lower == ".cc" || lower == ".h" || lower == ".hpp" {
+        return .Some(CommentConfig {
+            line: ["//"],
+            block_start: "/*",
+            block_end: "*/",
+            preserve_doc: true,
+        })
+    }
+    if lower == ".py" || lower == ".sh" || lower == ".bash" || lower == ".zsh" ||
+        lower == ".yml" || lower == ".yaml" || lower == ".toml" || lower == ".rb" {
+        return .Some(CommentConfig {
+            line: ["#"],
+            block_start: "",
+            block_end: "",
+            preserve_doc: false,
+        })
+    }
+    if lower == ".html" || lower == ".htm" || lower == ".xml" ||
+        lower == ".svg" || lower == ".vue" {
+        return .Some(CommentConfig {
+            line: Vec.new<str>(),
+            block_start: "<!--",
+            block_end: "-->",
+            preserve_doc: false,
+        })
+    }
+    if lower == ".sql" {
+        return .Some(CommentConfig {
+            line: ["--"],
+            block_start: "/*",
+            block_end: "*/",
+            preserve_doc: false,
+        })
+    }
+    .None
+}
+
+priv fn str_index_of(s: str, needle: str) -> i64 {
+    try {
+        s.find(needle)?.to_i64()
+    } catch {
+        std.NotFound { .. } => -1i64,
+    }
+}
+
+// isInsideString reports whether position sits inside a single-, double- or
+// backtick-quoted string on the line.
+// port of go/internal/compression/aggressive.go:isInsideString
+priv fn is_inside_string(line: str, position: u64) -> bool {
+    let in_string: u8 = 0
+    let escaped: bool = false
+    let n = line.len()
+    let i: u64 = 0
+    while i < position && i < n {
+        let c = line.byte(i)
+
+        if in_string != 0 {
+            if escaped {
+                escaped = false
+            } else if c == 92u8 {
+                escaped = true
+            } else if c == in_string {
+                in_string = 0
+            }
+        } else if c == 34u8 || c == 39u8 || c == 96u8 {
+            in_string = c
+        }
+        i += 1u64
+    }
+    in_string != 0
+}
+
+// isDocComment reports whether line is a doc comment the language preserves.
+// port of go/internal/compression/aggressive.go:isDocComment
+priv fn is_doc_comment(line: str, config: CommentConfig) -> bool {
+    if !config.preserve_doc {
+        return false
+    }
+    let trimmed = cave.jsre.trim(line)
+    trimmed.starts_with("///") ||
+        trimmed.starts_with("/**") ||
+        trimmed.starts_with("//!")
+}
+
+// aggressiveCompress strips comments and blank lines for ext. It returns the
+// original content when compression does not make it shorter.
+// port of go/internal/compression/aggressive.go:aggressiveCompress
+pub fn aggressive_compress(content: str, ext: str) -> str {
+    let .Some(config) = aggressive_config(ext) else {
+        return content.clone()
+    }
+
+    let lines = content.split("\n")
+    let result: Vec<str> = Vec.with_capacity<str>(lines.len())
+    let in_block_comment: bool = false
+    let block_nesting: i64 = 0
+
+    let i: u64 = 0
+    let n: u64 = lines.len()
+    while i < n {
+        let line = lines[i].clone()
+        if line == "" {
+            if result.len() > 0 && result[result.len() - 1u64] != "" {
+                result.push("")
+            }
+            i += 1u64
+            continue
+        }
+
+        // Preserve shebang
+        if i == 0u64 && cave.jsre.trim_start(line).starts_with("#!") {
+            result.push(line)
+            i += 1u64
+            continue
+        }
+
+        // Block comments
+        if in_block_comment {
+            if config.block_end != "" && line.contains(config.block_end) {
+                block_nesting -= 1
+                if block_nesting <= 0 {
+                    in_block_comment = false
+                    block_nesting = 0
+                }
+            } else if config.block_start != "" && line.contains(config.block_start) {
+                block_nesting += 1
+            }
+            i += 1u64
+            continue
+        }
+
+        if config.block_start != "" && line.contains(config.block_start) {
+            let trimmed = cave.jsre.trim(line)
+            if !is_doc_comment(trimmed, config) {
+                let start_idx = line.find(config.block_start) ?? 0u64
+                let end_idx = str_index_of(line[start_idx + config.block_start.len()..], config.block_end)
+                if end_idx == -1i64 {
+                    in_block_comment = true
+                    block_nesting = 1
+                }
+                // Keep code before block comment
+                let before = cave.jsre.trim_end(line[0..start_idx])
+                if before != "" {
+                    result.push(before)
+                }
+                i += 1u64
+                continue
+            }
+        }
+
+        // Line comments
+        let code_line = line.clone()
+        for marker in config.line {
+            let idx: i64 = str_index_of(code_line, marker)
+            let mut_idx: i64 = idx
+            while mut_idx != -1i64 {
+                let at = mut_idx.to_u64()
+                let at_doc = code_line[at..].clone()
+                if !is_inside_string(code_line, at) && !is_doc_comment(at_doc, config) {
+                    code_line = cave.jsre.trim_end(code_line[0..at])
+                    break
+                }
+                let next = str_index_of(code_line[at + 1u64..], marker)
+                if next == -1i64 {
+                    mut_idx = -1i64
+                } else {
+                    mut_idx = mut_idx + 1i64 + next
+                }
+            }
+        }
+
+        let trimmed = cave.jsre.trim(code_line)
+        if trimmed == "" {
+            if result.len() > 0 && result[result.len() - 1u64] != "" {
+                result.push("")
+            }
+            i += 1u64
+            continue
+        }
+
+        result.push(code_line)
+        i += 1u64
+    }
+
+    // Collapse multiple blank lines to single
+    let collapsed: Vec<str> = Vec.with_capacity<str>(result.len())
+    for line in move result {
+        if line == "" {
+            if collapsed.len() > 0 && collapsed[collapsed.len() - 1u64] != "" {
+                collapsed.push(line)
+            }
+        } else {
+            collapsed.push(line)
+        }
+    }
+
+    // Trim trailing blank
+    let keep = collapsed.len()
+    while keep > 0 && collapsed[keep - 1u64] == "" {
+        keep -= 1u64
+    }
+    collapsed.truncate(keep)
+
+    let output = std.text.join(collapsed, "\n")
+    if output.len() < content.len() {
+        return output
+    }
+    content.clone()
+}
