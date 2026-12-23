@@ -28,6 +28,7 @@ pub fn main() -> u8
     }
 {
     provide {
+        cave.runtime.Posix,
         std.sys.SystemFs,
         std.sys.FsSys,
         std.sys.Clock.Live,
@@ -45,6 +46,7 @@ pub fn main() -> u8
         cave.compression.StructuredState.Live,
         cave.compression.Snapshots.Live,
         cave.runtime.CancelState.Live,
+        cave.runtime.ProgressState.Live,
         cave.runtime.FileMutation.Live,
         cave.runtime.ReadRegistry.Live,
         cave.runtime.JobPids.Live,
