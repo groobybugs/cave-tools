@@ -56,7 +56,7 @@ pub fn contains_arg(argv: Vec<str>, token: str) -> bool {
 }
 
 // run executes one CLI invocation and returns its process exit code.
-pub fn run(ctx: cave.runtime.CallContext, args: Vec<str>, version: str) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, cave.runtime.ToolErrorsState, cave.compression.StatsState, cave.compression.State, cave.runtime.JobPids, cave.storage.StorageState, CliHost, CliRx } {
+pub fn run(ctx: cave.runtime.CallContext, args: Vec<str>, version: str) -> i64 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, cave.runtime.ToolErrorsState, cave.compression.StatsState, cave.compression.State, cave.runtime.JobPids, cave.storage.StorageState, CliHost, CliRx } {
     if args.len() == 1u64 && args[0] == "--version" {
         write_stdout("cave-tools-go ${version}\n")
         return 0i64
@@ -428,7 +428,7 @@ pub fn pad_end_js(value: str, width: i64) -> str {
 }
 
 // run_bins_command implements `bins`.
-pub fn run_bins_command(ctx: cave.runtime.CallContext) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys } {
+pub fn run_bins_command(ctx: cave.runtime.CallContext) -> i64 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys } {
     let resolution = cave.runtime.ensure_bins_with_log(ctx, cave.runtime.EnsureBinsOptions {}, { message =>
         write_stdout("${message}\n")
     })
