@@ -50,6 +50,12 @@ pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys
         // Go's internal/server registers these in an init function.
         cave.runtime.set_known_tool_names(cave.server.tool_names())
         let argv = std.os.args()
+        if argv.len() > 0u64 && argv[0] == "__bgrep" {
+            return bgrep.hidden_main()
+        }
+        if argv.len() > 0u64 && argv[0] == "__bfd" {
+            return bfd.hidden_main()
+        }
         // Like go/cmd/cave-tools-go/main.go: the durable job worker selector
         // runs before any CLI parsing.
         if argv.len() > 0u64 && argv[0] == cave.runtime.JOB_WORKER_COMMAND {

@@ -81,6 +81,7 @@ test "handle invalid pattern hint" {
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
         let env = Map.new<str, str>()
+        env.insert("CAVE_TOOLS_SEARCH", "external")
         env.insert("PATH", std.sys.Env.var("PATH") ?? "")
         env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
         env.insert("HOME", std.path.join(base, "home"))
@@ -100,6 +101,7 @@ test "handle finds matches in a directory" {
         std.sys.write_text(std.path.join(base, "a.ts"), "export const ALPHA = 1;\n")?
         std.sys.write_text(std.path.join(base, "b.md"), "ALPHA reference\n")?
         let env = Map.new<str, str>()
+        env.insert("CAVE_TOOLS_SEARCH", "external")
         env.insert("PATH", std.sys.Env.var("PATH") ?? "")
         env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
         env.insert("HOME", std.path.join(base, "home"))
@@ -120,6 +122,7 @@ test "handle single file search" {
         let base = dir.path()
         std.sys.write_text(std.path.join(base, "a.ts"), "ALPHA\nbeta\n")?
         let env = Map.new<str, str>()
+        env.insert("CAVE_TOOLS_SEARCH", "external")
         env.insert("PATH", std.sys.Env.var("PATH") ?? "")
         env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
         env.insert("HOME", std.path.join(base, "home"))
@@ -151,6 +154,7 @@ test "handle respects gitignore, searches hidden files, skips symlinks" {
         std.sys.Fs.make_dir_all(std.path.join(base, ".git"))?
         std.sys.Fs.symlink(std.path.join(base, "visible.ts"), std.path.join(base, "linked.ts"))?
         let env = Map.new<str, str>()
+        env.insert("CAVE_TOOLS_SEARCH", "external")
         env.insert("PATH", std.sys.Env.var("PATH") ?? "")
         env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
         env.insert("HOME", std.path.join(base, "home"))

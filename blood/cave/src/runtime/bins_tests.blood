@@ -67,6 +67,7 @@ test "bins bin_dir, cached path, which_on_path, is_executable on disk" {
         let env2 = Map.new<str, str>()
         env2.insert("HOME", home.clone())
         env2.insert("PATH", "")
+        env2.insert("CAVE_TOOLS_SEARCH", "external")
         let ctx_cached = CallContext { cwd: home.clone(), env: env2, has_call: true, disable_bin_download: true }
         let bres = rt_ensure_bins_impl(ctx_cached, { m => { let _ = m } })
         assert bres.rg == "" // rg not at cached path yet

@@ -25,6 +25,7 @@ pub fn main() -> u8
         std.sys.ProcSys,
         std.sys.Stdio,
         std.sys.Random,
+        std.os.Libc,
     }
 {
     provide {
@@ -33,6 +34,7 @@ pub fn main() -> u8
         std.sys.FsSys,
         std.sys.Clock.Live,
         std.sys.Env.Snapshot,
+        std.os.Libc,
         std.sys.SystemStdio,
         std.sys.SystemProcess,
         std.sys.ProcSys,
@@ -54,6 +56,9 @@ pub fn main() -> u8
         cave.storage.StorageState.Live,
         cave.web.WebRx.Live,
     } {
+        let argv = std.os.args()
+        if argv.len() > 0u64 && argv[0] == "__bgrep" { return bgrep.hidden_main() }
+        if argv.len() > 0u64 && argv[0] == "__bfd" { return bfd.hidden_main() }
         return cave.server.dispatch_probe_main()
     }
 }

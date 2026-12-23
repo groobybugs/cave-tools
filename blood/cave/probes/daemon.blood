@@ -29,6 +29,7 @@ pub fn main() -> u8 needs { cave.web.WebRx, cave.runtime.ProgressState, cave.run
 } {
     provide {
         std.sys.Env.Snapshot,
+        std.os.Libc,
         std.sys.SystemProcess,
         std.sys.ProcSys,
         std.sys.Clock.Live,
@@ -60,6 +61,9 @@ pub fn main() -> u8 needs { cave.web.WebRx, cave.runtime.ProgressState, cave.run
         cave.runtime.FileMutation.Live,
         cave.web.WebRx.Live,
     } {
+        let argv = std.os.args()
+        if argv.len() > 0u64 && argv[0] == "__bgrep" { return bgrep.hidden_main() }
+        if argv.len() > 0u64 && argv[0] == "__bfd" { return bfd.hidden_main() }
         return cave.daemon.probe_main()
     }
 }

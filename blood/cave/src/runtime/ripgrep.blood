@@ -273,7 +273,29 @@ priv fn rt_rg_spawn_err_text(command: str, cwd: str, err: std.sys.IoError) -> st
 }
 
 priv fn rt_spawn_bin_impl(ctx: CallContext, command: str, args: [str], cwd: str) -> SpawnBinResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let cmd = std.sys.command(command)
+    let program = command.clone()
+    let hidden_command: Option<str> = if command == BUILTIN_RG {
+        .Some("__bgrep")
+    } else if command == BUILTIN_FD {
+        .Some("__bfd")
+    } else {
+        .None
+    }
+    if hidden_command is .Some(_) {
+        let self_res = try {
+            std.Result<str, std.sys.IoError>.Ok(std.sys.Process.self_path()?)
+        } catch {
+            e => std.Result<str, std.sys.IoError>.Err(e),
+        }
+        match self_res {
+            .Ok(path) => program = path,
+            .Err(e) => return SpawnBinResult { code: -1, err: .Some(rt_rg_spawn_err_text(command, cwd, e)) },
+        }
+    }
+    let cmd = std.sys.command(program)
+    if hidden_command is .Some(sub) {
+        std.sys.arg(mut cmd, sub)
+    }
     for i in 0..args.len() {
         std.sys.arg(mut cmd, args[i])
     }
@@ -328,7 +350,13 @@ priv fn rt_rg_files_impl(ctx: CallContext, cwd: str, pattern: str, limit: f64, h
         args.push(".")
         let fd_res = rt_spawn_bin_impl(ctx, fd, args, cwd)
         if fd_res.err is .None && (fd_res.code == 0 || fd_res.code == 1) {
-            return rt_parse_path_lines_impl(fd_res.stdout, limit)
+            let lines = rt_parse_path_lines_impl(fd_res.stdout, limit)
+            if fd == BUILTIN_FD {
+                // fd emits results sorted by path; bfd walks in parallel and streams
+                // traversal order, so the built-in path sorts to match fd.
+                lines.sort_by({ (a: str, b: str) -> std.Ordering => std.text.cmp(a, b) })
+            }
+            return lines
         }
     }
 

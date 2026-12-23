@@ -40,6 +40,7 @@ pub fn main() -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll,
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.Env.Snapshot,
+        std.os.Libc,
         std.tasks.PoolTasks,
         cave.runtime.CancelState.Live,
         cave.runtime.ProgressState.Live,
@@ -58,6 +59,9 @@ pub fn main() -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Poll,
         cave.tools.bashstatus.Regexes.Live,
         cave.daemon.DaemonClients.Live,
     } {
+        let argv = std.os.args()
+        if argv.len() > 0u64 && argv[0] == "__bgrep" { return bgrep.hidden_main() }
+        if argv.len() > 0u64 && argv[0] == "__bfd" { return bfd.hidden_main() }
         let env_snapshot = std.sys.Env.snapshot()
         return provide {
             cave.server.DeliveryEnv.Fixed(env_snapshot.clone()),

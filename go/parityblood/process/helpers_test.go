@@ -214,6 +214,9 @@ func processEnvForTest(t *testing.T, extra map[string]string) map[string]string 
 	m["CAVE_TOOLS_DATA_DIR"] = data
 	m["CLAUDE_CONFIG_DIR"] = claude
 	m["CAVE_TOOLS_DAEMON"] = "0"
+	// These comparison tests pin Go's search resolution order (PATH, cached
+	// download, fallback); the Blood default is the built-in searcher.
+	m["CAVE_TOOLS_SEARCH"] = "external"
 	for k, v := range extra {
 		if v == "\x00unset" {
 			delete(m, k)

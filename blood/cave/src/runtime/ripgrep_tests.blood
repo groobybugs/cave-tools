@@ -95,6 +95,7 @@ test "ripgrep rg_grep and rg_files with mock scripts" {
         env.insert("RGMOCK", mock_out)
         env.insert("RGMOCK_EXIT", "0")
         env.insert("RGMOCK_ERR", "")
+        env.insert("CAVE_TOOLS_SEARCH", "external")
         let ctx = CallContext { cwd: bin.clone(), env, has_call: true, disable_bin_download: true }
 
         let input = RgGrepInput { cwd: bin.clone(), pattern: "hello", limit: 10.0 }
@@ -107,6 +108,7 @@ test "ripgrep rg_grep and rg_files with mock scripts" {
         let env_none = Map.new<str, str>()
         env_none.insert("PATH", "")
         env_none.insert("HOME", bin.clone())
+        env_none.insert("CAVE_TOOLS_SEARCH", "external")
         let ctx_none = CallContext { cwd: bin.clone(), env: env_none, has_call: true, disable_bin_download: true }
         let gerr = try {
             rt_rg_grep_impl(ctx_none, input)?

@@ -35,6 +35,7 @@ test "handle lists files and honors hidden" {
         std.sys.Fs.make_dir_all(std.path.join(base, "sub"))?
         std.sys.write_text(std.path.join(base, "sub/c.ts"), "c\n")?
         let env = Map.new<str, str>()
+        env.insert("CAVE_TOOLS_SEARCH", "external")
         env.insert("PATH", std.sys.Env.var("PATH") ?? "")
         env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
         env.insert("HOME", std.path.join(base, "home"))
@@ -59,6 +60,7 @@ test "handle limit notice" {
         let base = dir.path()
         std.sys.write_text(std.path.join(base, "only.txt"), "x\n")?
         let env = Map.new<str, str>()
+        env.insert("CAVE_TOOLS_SEARCH", "external")
         env.insert("PATH", std.sys.Env.var("PATH") ?? "")
         env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
         env.insert("HOME", std.path.join(base, "home"))
@@ -76,6 +78,7 @@ test "handle no files" {
         let base = dir.path()
         std.sys.write_text(std.path.join(base, "a.txt"), "a\n")?
         let env = Map.new<str, str>()
+        env.insert("CAVE_TOOLS_SEARCH", "external")
         env.insert("PATH", std.sys.Env.var("PATH") ?? "")
         env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
         env.insert("HOME", std.path.join(base, "home"))
