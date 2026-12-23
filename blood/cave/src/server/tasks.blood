@@ -228,7 +228,7 @@ pub fn cancel_task_for(
     session_id: str,
     jobs_dir: str,
 ) -> (bool, str)
-    needs {
+    needs { cave.runtime.CancelState,
         std.sys.Fs,
         std.sys.Clock,
         std.sys.Random,

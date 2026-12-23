@@ -36,12 +36,12 @@ priv fn jb_core_lock_with_tools(jobs_dir: str, now_ns: i64) -> std.sync.Shared<s
     names.insert("cave__bash_stop", true)
     names.insert("cave__read", true)
     let opts = cave.mcp.ServerOptions { fixed_wall_ns: now_ns, has_fixed_wall: true }
-    let core = cave.mcp.new_server_core(opts, "0.1.0", jobs_dir, "[]", move names)
+    let core = cave.mcp.new_server_core(opts, "0.1.0", jobs_dir, "[]", move names, false)
     std.sync.Shared.new_mutex<cave.mcp.ServerCore>(core)
 }
 
 pub fn delivery_bench(a: std.json.Value) -> str
-    needs {
+    needs { cave.web.WebRx, cave.runtime.Posix, cave.runtime.ProgressState, cave.runtime.FileMutation,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         DeliveryEnv,
@@ -554,10 +554,10 @@ pub fn delivery_bench(a: std.json.Value) -> str
         let sink = 0u64
         for _i in 0..iters {
             let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
-            let ch = std.sync.Channel.unbounded<cave.mcp.WireOut>()
+            let ch = std.sync.Channel.unbounded<cave.runtime.OutputItem>()
             let out_snk = ch.sink()
             let t0 = std.perf.now_ns()
-            let outcome = dispatch_call_tool_for_request(lock, params, flag, out_snk, delivery_tool_handler)
+            let outcome = dispatch_call_tool_for_request(lock, params, "bench", flag, out_snk, false, delivery_tool_handler)
             total = total + jb_elapsed(t0, std.perf.now_ns())
             std.sync.Channel.release(move ch)
             if outcome.is_err { sink = sink ^ 99u64 } else { sink = sink ^ outcome.result.content.len() }
@@ -573,10 +573,10 @@ pub fn delivery_bench(a: std.json.Value) -> str
         let sink = 0u64
         for _i in 0..iters {
             let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
-            let ch = std.sync.Channel.unbounded<cave.mcp.WireOut>()
+            let ch = std.sync.Channel.unbounded<cave.runtime.OutputItem>()
             let out_snk = ch.sink()
             let t0 = std.perf.now_ns()
-            let outcome = dispatch_call_tool_for_request(lock, params, flag, out_snk, delivery_tool_handler)
+            let outcome = dispatch_call_tool_for_request(lock, params, "bench", flag, out_snk, false, delivery_tool_handler)
             let wrapped = call_bash_start_as_task(lock, outcome, "bench-sess", jobs_dir)
             total = total + jb_elapsed(t0, std.perf.now_ns())
             std.sync.Channel.release(move ch)

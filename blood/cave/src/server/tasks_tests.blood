@@ -64,7 +64,7 @@ priv fn tt_new_core(now_ns: i64, deterministic: bool) -> std.sync.Shared<std.syn
         has_fixed_wall: true,
         deterministic_ids: deterministic,
     }
-    let core = cave.mcp.new_server_core(opts, "1.2.3", "/tmp/delivery-jobs", "[]", Map.new<str, bool>())
+    let core = cave.mcp.new_server_core(opts, "1.2.3", "/tmp/delivery-jobs", "[]", Map.new<str, bool>(), false)
     std.sync.Shared.new_mutex<cave.mcp.ServerCore>(core)
 }
 
@@ -137,7 +137,7 @@ test "tasks env switches meta and ids" {
 }
 
 test "mem task store lifecycle expiry prune cancel unknown" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+    provide { cave.runtime.CancelState.Live, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
     provide { std.sys.Env.Test } {
     std.sys.Env.Test.set("HOME", "/tmp/opencode/delivery-mem-home")
     std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", "/tmp/opencode/delivery-mem-data")
@@ -233,7 +233,7 @@ test "job task capability host snapshot status cancel and call start" {
         provide { std.sys.Env.Test } {
             tt_set_env(base)
             let env_snapshot = std.sys.Env.snapshot()
-            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.runtime.CancelState.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.tools.bashstatus.Regexes.Live, cave.mcp.JobTaskHost.Live } {
+            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.runtime.CancelState.Live, cave.runtime.ProgressState.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.tools.bashstatus.Regexes.Live, cave.mcp.JobTaskHost.Live } {
                 let data = tt_join(base, "data")
                 let jobsDir = tt_join(data, "jobs")
                 tt_mkdir(jobsDir.clone())

@@ -325,12 +325,24 @@ pub fn outcome_err(code: i64, message: str, data_json: str) -> CallOutcomeData {
 pub fn execute_tool_call_for_request(
     lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
     params_raw: str,
+    req_key: str,
     move flag_ref: std.sync.Shared<std.sync.WaitFlag>,
-    move out_ref: std.sync.Sink<WireOut>,
+    move out_ref: std.sync.Sink<cave.runtime.OutputItem>,
+    kill_on_cancel: bool,
     handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>,
-) -> CallOutcomeData needs { std.sys.Clock } {
+) -> CallOutcomeData needs { cave.runtime.Posix, std.sys.Clock, std.sys.FsSys, std.sys.Env, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, std.sys.Fs, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
     let pt_pair = progress_token_from_params(params_raw)
+    let has_pt = pt_pair.0
+    if has_pt {
+        let prog_sink = std.sync.Sink.share(out_ref)
+        let _ = cave.runtime.open_progress(req_key.clone(), pt_pair.1.clone(), move prog_sink)
+    }
+    let progress_key = if has_pt { req_key.clone() } else { "" }
+    let rctx = cave.runtime.with_progress_key(cave.runtime.local_context(session_id_from_params(params_raw)), progress_key)
+    rctx.cancel_key = req_key.clone()
+    rctx.kill_on_cancel = kill_on_cancel
     let ctx = CallContext {
+        runtime: rctx,
         tool_name: tool_name_of_params(params_raw),
         session_id: session_id_from_params(params_raw),
         meta: params_meta_value(params_raw),
@@ -343,7 +355,11 @@ pub fn execute_tool_call_for_request(
         out: out_ref,
     }
     defer close_call_ctx(move ctx)
-    run_tool_core_with_ctx(lock, params_raw, ctx, handler)
+    let outcome = run_tool_core_with_ctx(lock, params_raw, ctx, handler)
+    if has_pt {
+        let _ = cave.runtime.close_progress(req_key)
+    }
+    outcome
 }
 
 pub fn run_tool_core_with_ctx(
@@ -351,7 +367,7 @@ pub fn run_tool_core_with_ctx(
     params_raw: str,
     ctx: CallContext,
     handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>,
-) -> CallOutcomeData needs { std.sys.Clock } {
+) -> CallOutcomeData needs { cave.runtime.Posix, std.sys.Clock, cave.runtime.CancelState, cave.runtime.ProgressState, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.FsSys, std.sys.Env, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
     let (shape_ok, has_args, received) = decode_arguments_shape(params_raw)
     if !shape_ok {
         return outcome_err(-32603i64, zod_arguments_message(received), "")
@@ -362,7 +378,12 @@ pub fn run_tool_core_with_ctx(
         return outcome_err(-32603i64, "Unknown tool: $name", "")
     }
     let args_val = if has_args { arguments_value(params_raw) } else { std.json.Value.Null }
-    let res = handler(ctx, args_val)
+    let real_dispatch = Shared.with_mutex(lock) { s => s.real_dispatch }
+    let res: std.Result<cave.types.ToolResult, ToolError> = if real_dispatch {
+        cave.serverpool_probe.handler(ctx, args_val)
+    } else {
+        handler(ctx, args_val)
+    }
     match res {
         .Ok(r) => CallOutcomeData { is_err: false, code: 0i64, message: "", data_json: "", result: r },
         .Err(e) => CallOutcomeData { is_err: true, code: e.code, message: e.message, data_json: e.data_json, result: cave.types.ToolResult { content: [] } },
@@ -434,7 +455,7 @@ pub fn snapshot_task_for(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, task
     job_task_snapshot_only(lock, task_id, session_id, jobs_dir)
 }
 
-pub fn tasks_method_response(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, method: str, params_raw: str, id_kind: u8, id_num: i64, id_str: str, uses_new: bool, jobs_dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, JobTaskHost } {
+pub fn tasks_method_response(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, method: str, params_raw: str, id_kind: u8, id_num: i64, id_str: str, uses_new: bool, jobs_dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, JobTaskHost, cave.runtime.CancelState } {
     let server_name = Shared.with_mutex(lock) { s => s.server_name.clone() }
     let version = Shared.with_mutex(lock) { s => s.version.clone() }
     let task_id = task_id_of_params(params_raw)

@@ -1,0 +1,28 @@
+namespace cave.runtime
+
+test "progress service emits keyed notifications and releases entries" {
+    provide { CancelState.Live, ProgressState.Live } {
+        let ch = std.sync.Channel.unbounded<OutputItem>()
+        let snk = ch.sink()
+        assert ProgressState.open("call-1", "\"tok-1\"", move snk)
+        assert ProgressState.count() == 1u64
+        let ctx = with_progress_key(CallContext { has_call: false }, "call-1")
+        ctx = cancel_handle("").attach(ctx)
+        report_progress(ctx, 1.0, 3.0, "step 1")
+        match std.sync.Channel.try_recv(ch) {
+            .Ok(item) => {
+                assert item.kind == 0u8
+                assert item.text == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"tok-1\",\"message\":\"step 1\",\"progress\":1,\"total\":3}}"
+            },
+            .Err(_) => assert false,
+        }
+        assert ProgressState.close("call-1")
+        assert ProgressState.count() == 0u64
+        report_progress(ctx, 2.0, 3.0, "after close")
+        match std.sync.Channel.try_recv(ch) {
+            .Ok(_) => assert false,
+            .Err(_) => assert true,
+        }
+        std.sync.Channel.release(move ch)
+    }
+}

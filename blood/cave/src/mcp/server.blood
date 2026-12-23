@@ -65,7 +65,7 @@ pub fn go_fmt_v_id(kind: u8, num: i64, s: str) -> str {
 }
 
 // prepare_frame_batch implements ioConn.Read's batch/version/duplicate/addBatch checks.
-pub fn prepare_frame_batch(br: ReadBatchResult, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<WireOut>) -> (bool, str, Vec<BatchRoute>) {
+pub fn prepare_frame_batch(br: ReadBatchResult, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>) -> (bool, str, Vec<BatchRoute>) {
     if !br.ok {
         return (false, br.err.clone(), Vec.new<BatchRoute>())
     }
@@ -121,7 +121,7 @@ pub fn prepare_frame_batch(br: ReadBatchResult, lock: std.sync.Shared<std.sync.M
         s.next_batch_id = id + 1u64
         id
     }
-    send_out_item(out_snk, WireOut { kind: WO_BATCH_START, batch_id: bid, slot: u_keys.len(), text: "" })
+    send_out_item(out_snk, cave.runtime.OutputItem { kind: WO_BATCH_START, batch_id: bid, slot: u_keys.len(), text: "" })
 
     let routes = Vec.new<BatchRoute>()
     let slot_ctr = 0u64
@@ -136,7 +136,7 @@ pub fn prepare_frame_batch(br: ReadBatchResult, lock: std.sync.Shared<std.sync.M
     (true, "", routes)
 }
 
-pub fn signal_all_inflight_flags(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>) {
+pub fn signal_all_inflight_flags(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>) needs { cave.runtime.CancelState } {
     let keys = Shared.with_mutex(lock) { s =>
         let out = Vec.new<str>()
         let ks = s.inflight_id_to_flag.keys_view()
@@ -153,19 +153,23 @@ pub fn signal_all_inflight_flags(lock: std.sync.Shared<std.sync.Mutex<ServerCore
     }
 }
 
-pub fn drop_inflight_only(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, id_key: str) {
-    let rf = Shared.with_mutex(lock) { mut s => remove_inflight_locked(mut s, id_key) }
+pub fn drop_inflight_only(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, id_key: str) needs { cave.runtime.CancelState } {
+    let (rf, fk) = Shared.with_mutex(lock) { mut s => remove_inflight_locked(mut s, id_key) }
     match rf {
         .Some(f) => close_flag_handle(move f),
         .None => (),
     }
+    if fk != "" {
+        let _ = cave.runtime.release_cancel_key(fk)
+    }
 }
 
-pub fn register_inflight_request(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, id_key: str, flag_key: str) {
+pub fn register_inflight_request(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, id_key: str, flag_key: str) needs { cave.runtime.CancelState } {
     Shared.with_mutex(lock) { mut s =>
         core_put_flag(mut s, flag_key, 1u64)
         s.inflight_id_to_flag.insert(id_key.clone(), flag_key.clone())
     }
+    let _ = cave.runtime.register_cancel_key(flag_key)
 }
 
 pub fn request_flag_key_of(id_key: str) -> str {
@@ -213,9 +217,9 @@ pub fn handle_one_message(
     msg: WireMsg,
     route: BatchRoute,
     lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
-    out_snk: std.sync.Sink<WireOut>,
+    out_snk: std.sync.Sink<cave.runtime.OutputItem>,
     base_uid: u64,
-) -> HandleOut {
+) -> HandleOut needs { cave.runtime.CancelState } {
     let h = new_handle_out(base_uid)
     if msg.kind == WM_RESPONSE {
         return h
@@ -307,6 +311,8 @@ pub fn handle_one_message(
                 let df_key = done_flag_key_of(call_uid)
                 let session_id = session_id_from_params(msg.params_raw)
                 let rfk = request_flag_key_of(ik)
+                let _ = cave.runtime.register_cancel_key(tf_key)
+                let _ = cave.runtime.register_cancel_key(df_key)
                 Shared.with_mutex(lock) { mut s =>
                     core_put_flag(mut s, tf_key, 1u64)
                     core_put_flag(mut s, df_key, 1u64)
@@ -363,7 +369,7 @@ pub struct FrameAccept {
     pub routes: Vec<BatchRoute>,
 }
 
-pub fn accept_raw_frame(raw: [u8], lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<WireOut>) -> FrameAccept {
+pub fn accept_raw_frame(raw: [u8], lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<cave.runtime.OutputItem>) -> FrameAccept {
     let br = read_batch_wire(raw)
     let prep = prepare_frame_batch(br, lock, out_snk)
     FrameAccept { ok: prep.0, err: prep.1, msgs: br.msgs, routes: prep.2 }
@@ -380,8 +386,9 @@ pub fn serve_impl(
     version: str,
     opts: ServerOptions,
     exit_process: bool,
+    real_dispatch: bool,
     handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>,
-) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.tasks.Tasks, JobTaskHost } {
+) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, JobTaskHost, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
     std.sys.Stdio.eprintln(BOOT_LINE_DEFAULT)
     let tools_arr_opt = build_tools_array_json(tools)
     if tools_arr_opt.is_none() {
@@ -395,9 +402,9 @@ pub fn serve_impl(
         names.insert(tools[i].name.clone(), true)
     }
     let jobs_dir = jobs_dir_from_env()
-    let lock = std.sync.Shared.new_mutex(new_server_core(opts, version, jobs_dir, tools_arr, move names))
+    let lock = std.sync.Shared.new_mutex(new_server_core(opts, version, jobs_dir, tools_arr, move names, real_dispatch))
     let work_ch = std.sync.Channel.unbounded<WorkItem>()
-    let out_ch = std.sync.Channel.unbounded<WireOut>()
+    let out_ch = std.sync.Channel.unbounded<cave.runtime.OutputItem>()
     let done_ch = std.sync.Channel.unbounded<u64>()
     let ready_ch = std.sync.Channel.unbounded<u64>()
     let work_snk = work_ch.sink()
@@ -608,8 +615,8 @@ pub fn run_stdio(
     version: str,
     opts: ServerOptions,
     handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>,
-) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.tasks.Tasks, JobTaskHost } {
-    serve_impl(tools, version, opts, true, handler)
+) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, JobTaskHost, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
+    serve_impl(tools, version, opts, true, false, handler)
 }
 
 // serve runs one stdio session without exiting the process and returns its exit code.
@@ -619,6 +626,20 @@ pub fn serve(
     version: str,
     opts: ServerOptions,
     handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>,
-) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.tasks.Tasks, JobTaskHost } {
-    serve_impl(tools, version, opts, false, handler)
+) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, JobTaskHost, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
+    serve_impl(tools, version, opts, false, false, handler)
+}
+
+fn real_dispatch_unused_handler(ctx: CallContext, args: std.json.Value) -> std.Result<cave.types.ToolResult, ToolError> {
+    .Err(ToolError { message: "unused handler", code: -32603i64, data_json: "" })
+}
+
+// serve_real runs one stdio session whose workers dispatch the real merged
+// tools by name through cave.serverpool_probe.serverpool_handler.
+pub fn serve_real(
+    tools: Vec<cave.types.ToolDefinition>,
+    version: str,
+    opts: ServerOptions,
+) -> u8 needs { cave.runtime.Posix, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, JobTaskHost, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.FileMutation, cave.web.WebRx, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex } {
+    serve_impl(tools, version, opts, false, true, real_dispatch_unused_handler)
 }

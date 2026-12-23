@@ -185,7 +185,7 @@ priv fn dp_new_core_lock(jobs_dir: str, now_ns: i64) -> std.sync.Shared<std.sync
         fixed_wall_ns: now_ns,
         has_fixed_wall: true,
     }
-    let core = cave.mcp.new_server_core(opts, "0.1.0", jobs_dir.clone(), "[]", Map.new<str, bool>())
+    let core = cave.mcp.new_server_core(opts, "0.1.0", jobs_dir.clone(), "[]", Map.new<str, bool>(), false)
     std.sync.Shared.new_mutex<cave.mcp.ServerCore>(core)
 }
 
@@ -232,7 +232,7 @@ priv fn dp_unit_arg(a: std.json.Value, key: str) -> Option<u16> {
 
 // Dispatches one request inside an Env.Test scope seeded from args.env.
 priv fn dp_dispatch(fn_name: str, a: std.json.Value) -> str
-    needs {
+    needs { cave.web.WebRx, cave.runtime.Posix, cave.runtime.ProgressState, cave.runtime.FileMutation,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         DeliveryEnv,
@@ -693,7 +693,7 @@ priv fn dp_dispatch(fn_name: str, a: std.json.Value) -> str
 }
 
 pub fn delivery_probe_dispatch(line: str) -> str
-    needs {
+    needs { cave.web.WebRx, cave.runtime.Posix, cave.runtime.ProgressState, cave.runtime.FileMutation,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         DeliveryEnv,
@@ -829,7 +829,7 @@ priv fn dp_finish_tool_result(ctx: cave.mcp.CallContext, args: std.json.Value, r
 
 pub fn delivery_tool_handler(ctx: cave.mcp.CallContext, args: std.json.Value)
     -> std.Result<cave.types.ToolResult, cave.mcp.ToolError>
-    needs {
+    needs { cave.runtime.ProgressState,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         DeliveryEnv,
@@ -854,7 +854,7 @@ pub fn delivery_tool_handler(ctx: cave.mcp.CallContext, args: std.json.Value)
 
 priv fn delivery_tool_handler_inner(ctx: cave.mcp.CallContext, args: std.json.Value)
     -> std.Result<cave.types.ToolResult, cave.mcp.ToolError>
-    needs {
+    needs { cave.runtime.ProgressState,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         cave.storage.StorageState,
@@ -966,7 +966,7 @@ priv fn delivery_tool_handler_inner(ctx: cave.mcp.CallContext, args: std.json.Va
 }
 
 pub fn delivery_mcp_main() -> u8
-    needs {
+    needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         DeliveryEnv,
@@ -992,7 +992,7 @@ pub fn delivery_mcp_main() -> u8
 }
 
 pub fn delivery_probe_main() -> u8
-    needs {
+    needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.Posix, cave.runtime.FileMutation,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         DeliveryEnv,

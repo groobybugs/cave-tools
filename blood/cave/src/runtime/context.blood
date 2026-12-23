@@ -18,7 +18,10 @@ pub struct CallContext {
     pub cancel_after_ms: i64 = -1,
     // Token for the live cancellation state in CancelState ("" = none).
     pub cancel_key: str = "",
+    // Token for the keyed progress service in ProgressState ("" = none).
+    pub progress_key: str = "",
     pub progress_enabled: bool = false,
+    pub progress_interval_ms: i64 = 15000,
     // Replaces Go's package-level installTool test seam (Blood has no mutable globals).
     pub disable_bin_download: bool = false,
 }
@@ -43,7 +46,9 @@ priv fn rt_run_with_context_impl<T>(ctx: CallContext, call: CallContext, body: (
         cancelled: ctx.cancelled,
         cancel_after_ms: ctx.cancel_after_ms,
         cancel_key: if ctx.cancel_key != "" { ctx.cancel_key.clone() } else { call.cancel_key.clone() },
+        progress_key: if ctx.progress_key != "" { ctx.progress_key.clone() } else { call.progress_key.clone() },
         progress_enabled: ctx.progress_enabled,
+        progress_interval_ms: if ctx.progress_interval_ms != 15000 { ctx.progress_interval_ms } else { call.progress_interval_ms },
         disable_bin_download: ctx.disable_bin_download,
     }
     body(derived)
@@ -209,6 +214,12 @@ priv fn rt_is_cancelled_impl(ctx: CallContext) -> bool needs { CancelState } {
         return true
     }
     if ctx.cancel_key != "" {
+        // Go keeps a cancelled context cancelled after the call ends; a key
+        // still present on the context but missing from the live table was
+        // released, so report cancelled rather than forgetting it.
+        if !CancelState.exists(ctx.cancel_key) {
+            return true
+        }
         return CancelState.is_cancelled(ctx.cancel_key)
     }
     false

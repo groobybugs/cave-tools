@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -97,27 +96,20 @@ func TestMain(m *testing.M) {
 		cleanup()
 		os.Exit(1)
 	}
-	manifestText := strings.Replace(string(pkgManifest), `entry: "cave.main"`, `entry: "webprobe.main"`, 1)
-	if err := os.WriteFile(filepath.Join(pkgDir, "package.blood"), []byte(manifestText), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.blood"), pkgManifest, 0o644); err != nil {
 		fmt.Fprintln(os.Stderr, "write package.blood:", err)
 		cleanup()
 		os.Exit(1)
 	}
-	probeSrc, err := os.ReadFile(filepath.Join(caveDir, "probes", "web.blood"))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "read probes/web.blood:", err)
-		cleanup()
-		os.Exit(1)
-	}
-	if err := os.WriteFile(filepath.Join(pkgDir, "src", "zz_web_probe.blood"), probeSrc, 0o644); err != nil {
-		fmt.Fprintln(os.Stderr, "write probe source:", err)
+	if err := copyDir(filepath.Join(pkgDir, "probes"), filepath.Join(caveDir, "probes")); err != nil {
+		fmt.Fprintln(os.Stderr, "copy probes:", err)
 		cleanup()
 		os.Exit(1)
 	}
 
 	probeBin = filepath.Join(buildRoot, "probe-bin")
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
-	cmd := exec.CommandContext(ctx, bloodTool, "build", "webprobe.main", "-o", probeBin)
+	cmd := exec.CommandContext(ctx, bloodTool, "build", "probes/web.blood", "-o", probeBin)
 	cmd.Dir = pkgDir
 	out, buildErr := cmd.CombinedOutput()
 	cancel()

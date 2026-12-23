@@ -268,7 +268,7 @@ test "apply piggyback sessions explicit suppression and registration" {
         provide { std.sys.Env.Test } {
             pt_set_default_env(base)
             let env_snapshot = std.sys.Env.snapshot()
-            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.runtime.CancelState.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.tools.bashstatus.Regexes.Live, cave.mcp.JobTaskHost.Live } {
+            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.runtime.CancelState.Live, cave.runtime.ProgressState.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.tools.bashstatus.Regexes.Live, cave.mcp.JobTaskHost.Live } {
                 let logA = pt_join(base, "a.log")
                 pt_write(logA, "alpha-body\n")
                 let logB = pt_join(base, "b.log")
@@ -403,7 +403,7 @@ test "parallel drains deliver each finished job exactly once" {
         provide { std.sys.Env.Test } {
             pt_set_default_env(base)
             let env_snapshot = std.sys.Env.snapshot()
-            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.runtime.CancelState.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.tools.bashstatus.Regexes.Live, cave.mcp.JobTaskHost.Live } {
+            provide { cave.server.DeliveryEnv.Fixed(env_snapshot), cave.runtime.CancelState.Live, cave.runtime.ProgressState.Live, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.tools.bashstatus.Regexes.Live, cave.mcp.JobTaskHost.Live } {
                 let logPath = pt_join(base, "p.log")
                 pt_write(logPath, "parallel\n")
                 let seed = cave.storage.with_shared_db { mut db =>
