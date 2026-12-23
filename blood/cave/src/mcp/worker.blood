@@ -1,0 +1,755 @@
+namespace cave.mcp
+
+// Worker pool entries, task-handle tracker, stdout writer worker, and worker bodies.
+
+pub const WK_REQUEST: u8 = 0u8
+pub const WK_MANAGER: u8 = 1u8
+pub const WK_TOOL: u8 = 2u8
+pub const WK_BASH_START: u8 = 3u8
+
+pub struct WorkItem {
+    pub kind: u8,
+    pub work_uid: u64,
+    pub call_uid: u64,
+    pub id_kind: u8,
+    pub id_num: i64,
+    pub id_str: str,
+    pub method: str,
+    pub params_raw: str,
+    pub uses_new: bool,
+    pub is_modern_meta: bool,
+    pub batch_id: u64,
+    pub batch_slot: u64,
+    pub is_batch_part: bool,
+    pub is_sync: bool,
+    pub req_flag_key: str,
+}
+
+pub fn task_flag_key_of(call_uid: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("taskflag:")
+    out.push_u64(call_uid)
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn done_flag_key_of(call_uid: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("doneflag:")
+    out.push_u64(call_uid)
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn id_key_of_parts(kind: u8, num: i64, s: str) -> str {
+    if kind == ID_NUM {
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_str("i:")
+        out.push_i64(num)
+        return std.bytes.to_str(out.view_of()) ?? ""
+    }
+    if kind == ID_STR { return "s:${s}" }
+    "n:none"
+}
+
+pub fn item_id_key(item: WorkItem) -> str {
+    id_key_of_parts(item.id_kind, item.id_num, item.id_str)
+}
+
+pub struct TaskTracker {
+    pub uids: Vec<u64>,
+    pub tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>,
+    pub is_sync: Vec<bool>,
+    pub idx: Map<u64, u64>,
+}
+
+pub fn new_task_tracker() -> TaskTracker {
+    TaskTracker {
+        uids: Vec.new<u64>(),
+        tasks: Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>(),
+        is_sync: Vec.new<bool>(),
+        idx: Map.new<u64, u64>(),
+    }
+}
+
+pub fn tracker_record(mut tr: TaskTracker, uid: u64, move t: std.tasks.Task<(), std.tasks.NoError>, is_sync: bool) {
+    let i = tr.uids.len()
+    tr.uids.push(uid)
+    tr.tasks.push_linear(move t)
+    tr.is_sync.push(is_sync)
+    tr.idx.insert(uid, i)
+}
+
+pub fn take_tracker_task_at(mut tr: TaskTracker, i: u64, mut was_sync: bool) -> std.Option<std.tasks.Task<(), std.tasks.NoError>> {
+    let removed_uid = tr.uids[i]
+    tr.idx.remove(removed_uid)
+    let t_opt: std.Option<std.tasks.Task<(), std.tasks.NoError>> = try {
+        std.Option.Some(tr.tasks.swap_remove(i)?)
+    } catch {
+        std.NotFound { .. } => std.Option.None,
+    }
+    let _ = tr.uids.swap_remove(i) ?? 0u64
+    was_sync = tr.is_sync.swap_remove(i) ?? false
+    if i < tr.uids.len() {
+        tr.idx.insert(tr.uids[i], i)
+    }
+    t_opt
+}
+
+pub fn try_next_done_u64(done_rx: std.sync.Receiver<u64>) -> std.Option<u64> {
+    match done_rx.try_recv() {
+        .Ok(v) => std.Option.Some(v),
+        .Err(_) => std.Option.None,
+    }
+}
+
+pub fn recv_done_u64(done_rx: std.sync.Receiver<u64>) -> std.Option<u64> {
+    try {
+        std.Option.Some(done_rx.recv()?)
+    } catch {
+        std.sync.ChannelClosed { .. } => std.Option.None,
+    }
+}
+
+pub fn tracker_reap_nonblocking(mut tr: TaskTracker, done_rx: std.sync.Receiver<u64>) -> u64 needs { std.tasks.Tasks } {
+    let count = 0u64
+    while true {
+        match try_next_done_u64(done_rx) {
+            .None => break,
+            .Some(uid) => match tr.idx.lookup(uid) {
+                .Some(i) => {
+                    let sync_flag = false
+                    let t_opt = take_tracker_task_at(mut tr, i, mut sync_flag)
+                    match t_opt {
+                        .Some(t) => {
+                            std.tasks.Task.join_ok(move t)
+                            count = count + 1u64
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            },
+        }
+    }
+    count
+}
+
+pub fn tracker_sync_count(tr: TaskTracker) -> u64 {
+    let c = 0u64
+    for i in 0..tr.is_sync.len() {
+        if tr.is_sync[i] { c = c + 1u64 }
+    }
+    c
+}
+
+// tracker_drain_sync blocks until all non-detached (is_sync) workers have finished and joins them.
+// Background workers that finish meanwhile are also joined as their completion tokens arrive.
+pub fn tracker_drain_sync(mut tr: TaskTracker, done_rx: std.sync.Receiver<u64>) -> u64 needs { std.tasks.Tasks } {
+    let remaining = tracker_sync_count(tr)
+    while remaining > 0u64 {
+        let next = recv_done_u64(done_rx)
+        match next {
+            .None => break,
+            .Some(uid) => match tr.idx.lookup(uid) {
+                .Some(i) => {
+                    let sync_flag = false
+                    let t_opt = take_tracker_task_at(mut tr, i, mut sync_flag)
+                    match t_opt {
+                        .Some(t) => {
+                            std.tasks.Task.join_ok(move t)
+                            if sync_flag && remaining > 0u64 { remaining = remaining - 1u64 }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            },
+        }
+    }
+    remaining
+}
+
+// tracker_cancel_leftover consumes remaining Task handles without joining (Task.cancel never joins).
+pub fn tracker_cancel_leftover(move tr: TaskTracker) needs { std.tasks.Tasks } {
+    std.Vec.drain_with(move tr.tasks, { move t => std.tasks.Task.cancel(move t) })
+}
+
+pub fn tracker_join_all(mut tr: TaskTracker) needs { std.tasks.Tasks } {
+    while tr.uids.len() > 0u64 {
+        let sync_flag = false
+        let t_opt = take_tracker_task_at(mut tr, 0u64, mut sync_flag)
+        match t_opt {
+            .Some(t) => std.tasks.Task.join_ok(move t),
+            .None => (),
+        }
+    }
+}
+
+// taskTracker handles parallel cleanup of linear Vec safely; release inner map keys done via fields.
+pub fn rel_core_lock_h(move m: std.sync.Shared<std.sync.Mutex<ServerCore>>) {
+    release_core_handle(move m)
+}
+
+pub fn rel_wire_rx(move r: std.sync.Receiver<WireOut>) {
+    std.sync.Receiver.release(move r)
+}
+
+pub fn rel_work_rx(move r: std.sync.Receiver<WorkItem>) {
+    std.sync.Receiver.release(move r)
+}
+
+pub fn rel_u64_snk(move s: std.sync.Sink<u64>) {
+    std.sync.Sink.release(move s)
+}
+
+pub fn rel_wire_snk(move s: std.sync.Sink<WireOut>) {
+    std.sync.Sink.release(move s)
+}
+
+pub struct WriterBatch {
+    pub total: u64,
+    pub resolved: u64,
+    pub parts: Vec<str>,
+}
+
+pub fn write_line_bytes(text: str, end_with_nl: bool, mut wbuf: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    wbuf.clear()
+    wbuf.push_str(text)
+    if end_with_nl { wbuf.push_byte(0x0au8) }
+    try {
+        std.sys.Stdio.write_out(wbuf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn writer_worker(move out_rx: std.sync.Receiver<WireOut>) needs { std.sys.Stdio } {
+    defer rel_wire_rx(move out_rx)
+    let batches = Map.new<u64, WriterBatch>()
+    let wbuf = std.bytes.Bytes.with_capacity(8192)
+    while true {
+        let item_opt: std.Option<WireOut> = try {
+            std.Option.Some(out_rx.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => std.Option.None,
+        }
+        match item_opt {
+            .None => break,
+            .Some(item) => {
+                if item.kind == WO_LINE {
+                    if !write_line_bytes(item.text, true, mut wbuf) { break }
+                } else if item.kind == WO_BATCH_START {
+                    let parts = Vec.new<str>()
+                    for i in 0..item.slot { parts.push("") }
+                    batches.insert(item.batch_id, WriterBatch { total: item.slot, resolved: 0u64, parts })
+                } else if item.kind == WO_BATCH_PART {
+                    let bid = item.batch_id
+                    match batches.remove(bid) {
+                        .None => (),
+                        .Some(wb) => {
+                            if item.slot < wb.parts.len() {
+                                wb.parts[item.slot] = item.text
+                            }
+                            wb.resolved = wb.resolved + 1u64
+                            if wb.resolved >= wb.total {
+                                let arr = std.bytes.Bytes.with_capacity(256)
+                                arr.push_byte(0x5bu8)
+                                for j in 0..wb.parts.len() {
+                                    if j > 0u64 { arr.push_byte(0x2cu8) }
+                                    arr.push_str(wb.parts[j])
+                                }
+                                arr.push_byte(0x5du8)
+                                arr.push_byte(0x0au8)
+                                let ok_w = try {
+                                    std.sys.Stdio.write_out(arr.view_of())?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false,
+                                }
+                                if !ok_w { break }
+                            } else {
+                                batches.insert(bid, wb)
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+}
+
+// send_call_response removes inflight entry before enqueueing (conn.go order), checks closing
+// gate atomically with enqueue, and releases removed flag handles outside the mutex.
+pub fn send_call_response(
+    lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
+    out_snk: std.sync.Sink<WireOut>,
+    id_key: str,
+    text: str,
+    is_batch_part: bool,
+    batch_id: u64,
+    slot: u64,
+) {
+    let rf: std.Option<std.sync.Shared<std.sync.WaitFlag>> = Shared.with_mutex(lock) { mut s =>
+        let r = remove_inflight_locked(mut s, id_key)
+        if !s.closing {
+            if id_key != "" {
+                let _ = s.batch_unresolved_ids.remove(id_key)
+            }
+            if text != "" {
+                let k = if is_batch_part { WO_BATCH_PART } else { WO_LINE }
+                let item = WireOut { kind: k, batch_id, slot, text: text.clone() }
+                let _ = std.sync.Sink.try_send(out_snk, move item)
+            }
+        }
+        r
+    }
+    match rf {
+        .Some(f) => close_flag_handle(move f),
+        .None => (),
+    }
+}
+
+pub fn server_name_version(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>) -> (str, str) {
+    Shared.with_mutex(lock) { s => (s.server_name.clone(), s.version.clone()) }
+}
+
+pub fn get_flag_or_new(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, key: str) -> std.sync.Shared<std.sync.WaitFlag> {
+    match core_get_flag_share(lock, key) {
+        .Some(f) => f,
+        .None => std.sync.Shared.new(std.sync.WaitFlag.new()),
+    }
+}
+
+pub struct MFlags {
+    pub req: std.sync.Shared<std.sync.WaitFlag>,
+    pub task: std.sync.Shared<std.sync.WaitFlag>,
+    pub done: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+pub fn close_mflags(move f: MFlags) {
+    let MFlags { req, task, done } = move f
+    close_flag_handle(move req)
+    close_flag_handle(move task)
+    close_flag_handle(move done)
+}
+
+pub fn promo_status_view(lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, call_uid: u64) -> (bool, u8, bool) {
+    Shared.with_mutex(lock) { s =>
+        match s.promotions.get_view(call_uid) {
+            .Some(p) => (true, p.status, p.has_outcome),
+            .None => (false, 0u8, false),
+        }
+    }
+}
+
+pub struct PromoteResult {
+    pub wire: std.Option<TaskWire>,
+    pub immediate: bool,
+    pub task_flag_key: str,
+    pub done_flag_key: str,
+}
+
+pub fn promote_locked(mut s: ServerCore, call_uid: u64, minted: str, now_ns: i64) -> PromoteResult {
+    match s.promotions.remove(call_uid) {
+        .None => PromoteResult { wire: std.Option.None, immediate: false, task_flag_key: "", done_flag_key: "" },
+        .Some(e) => {
+            if e.status != 0u8 {
+                s.promotions.insert(call_uid, e)
+                return PromoteResult { wire: std.Option.None, immediate: false, task_flag_key: "", done_flag_key: "" }
+            }
+            let (_, w) = create_mem_task_locked(mut s, e.session_id, e.task_flag_key, now_ns, minted)
+            let tid = w.task_id.clone()
+            let tfk = e.task_flag_key.clone()
+            let dfk = e.done_flag_key.clone()
+            if e.has_outcome {
+                let oc_err = e.outcome_is_err
+                let oc_code = e.outcome_code
+                let oc_msg = e.outcome_message.clone()
+                let oc_res = e.out_result.clone()
+                finish_mem_task_locked(mut s, tid, now_ns, oc_err, oc_code, oc_msg, oc_res)
+                return PromoteResult { wire: std.Option.Some(w), immediate: true, task_flag_key: tfk, done_flag_key: dfk }
+            }
+            let updated = Promotion {
+                call_uid: e.call_uid,
+                req_id_key: e.req_id_key.clone(),
+                req_flag_key: e.req_flag_key.clone(),
+                task_flag_key: e.task_flag_key.clone(),
+                done_flag_key: e.done_flag_key.clone(),
+                session_id: e.session_id.clone(),
+                id_kind: e.id_kind, id_num: e.id_num, id_str: e.id_str.clone(),
+                uses_new: e.uses_new, is_modern_meta: e.is_modern_meta,
+                batch_id: e.batch_id, batch_slot: e.batch_slot, is_batch_part: e.is_batch_part,
+                status: 1u8,
+                task_id: tid,
+                has_outcome: false,
+                outcome_is_err: false,
+                outcome_code: 0i64,
+                outcome_message: "",
+                outcome_data_json: "",
+                out_result: cave.types.ToolResult { content: [] },
+            }
+            s.promotions.insert(call_uid, updated)
+            PromoteResult { wire: std.Option.Some(w), immediate: false, task_flag_key: tfk, done_flag_key: dfk }
+        },
+    }
+}
+
+pub fn run_manager(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<WireOut>) -> () needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let call_uid = item.call_uid
+    let tflag_key = task_flag_key_of(call_uid)
+    let dflag_key = done_flag_key_of(call_uid)
+    let mf = MFlags {
+        req: get_flag_or_new(lock, item.req_flag_key),
+        task: get_flag_or_new(lock, tflag_key),
+        done: get_flag_or_new(lock, dflag_key),
+    }
+    defer close_mflags(move mf)
+
+    let start_mono = std.sys.Clock.now()
+    let (after_ms, det_ids, sname, sver) = Shared.with_mutex(lock) { s => (s.task_after_ms, s.deterministic_ids, s.server_name.clone(), s.version.clone()) }
+    let after_ns: u64 = if after_ms <= 0i64 { 0u64 } else if after_ms > (9223372036854775807i64 / 1000000i64) { 9223372036854775807u64 } else { (after_ms * 1000000i64).to_u64() }
+    let rid_key = item_id_key(item)
+    let c_notified = false
+    while true {
+        let st = promo_status_view(lock, call_uid)
+        if !st.0 || st.1 != 0u8 { break }
+        let has_out = st.2
+        if has_out {
+            // Consume direct outcome before promotion.
+            let removed = Shared.with_mutex(lock) { mut s => s.promotions.remove(call_uid) }
+            match removed {
+                .None => break,
+                .Some(e) => {
+                    let oc = CallOutcomeData {
+                        is_err: e.outcome_is_err,
+                        code: e.outcome_code,
+                        message: e.outcome_message,
+                        data_json: e.outcome_data_json,
+                        result: e.out_result,
+                    }
+                    let resp = direct_tool_outcome_response(item.id_kind, item.id_num, item.id_str, oc, item.is_modern_meta, item.uses_new, sname, sver)
+                    send_call_response(lock, out_snk, rid_key, resp, item.is_batch_part, item.batch_id, item.batch_slot)
+                    core_release_flag(lock, tflag_key)
+                    core_release_flag(lock, dflag_key)
+                    break
+                },
+            }
+        }
+        let req_cancelled = Shared.with(mf.req) { f => f.is_set() }
+        if req_cancelled && !c_notified {
+            Shared.with(mf.task) { f => f.notify_all() }
+            c_notified = true
+        }
+        if !c_notified {
+            let now_m = std.sys.Clock.now()
+            let elapsed = if now_m >= start_mono { now_m - start_mono } else { 0u64 }
+            if elapsed >= after_ns {
+                let minted = if det_ids { "" } else { random_task_id() }
+                let now_wall = core_now_ns(lock)
+                let pr = Shared.with_mutex(lock) { mut s => promote_locked(mut s, call_uid, minted, now_wall) }
+                match pr.wire {
+                    .Some(w) => {
+                        let body = encode_task_result(w, "task", item.uses_new, sname, sver)
+                        let resp = response_ok_json(item.id_kind, item.id_num, item.id_str, body)
+                        send_call_response(lock, out_snk, rid_key, resp, item.is_batch_part, item.batch_id, item.batch_slot)
+                        if pr.immediate {
+                            core_release_flag(lock, pr.task_flag_key)
+                            core_release_flag(lock, pr.done_flag_key)
+                        }
+                        break
+                    },
+                    .None => break,
+                }
+            }
+        }
+        // Wait on done_flag with a bounded slice so request cancellation is noticed promptly.
+        let wait_ns: u64 = if c_notified {
+            100000000u64
+        } else {
+            let now_m = std.sys.Clock.now()
+            let elapsed = if now_m >= start_mono { now_m - start_mono } else { 0u64 }
+            let rem = if elapsed >= after_ns { 0u64 } else { after_ns - elapsed }
+            let tick = 20000000u64
+            if rem < tick { rem } else { tick }
+        }
+        let _ = Shared.with(mf.done) { f => f.wait_timeout(wait_ns) }
+    }
+}
+
+pub fn decode_arguments_has(params_raw: str) -> bool {
+    if params_raw == "" { return false }
+    let pb = str_bytes_pub(params_raw)
+    let t_opt = parse_jtree(pb, 1000u64)
+    if t_opt.is_none() { return false }
+    let t = t_opt ?? unreachable_tree(pb)
+    j_find_key(t, jtree_root(t), "arguments") != J_NONE
+}
+
+pub fn run_promoted_tool(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<WireOut>, handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost } {
+    let call_uid = item.call_uid
+    let tflag_key = task_flag_key_of(call_uid)
+    let dflag_key = done_flag_key_of(call_uid)
+    let task_flag = get_flag_or_new(lock, tflag_key)
+    let done_flag = get_flag_or_new(lock, dflag_key)
+    defer close_flag_handle(move done_flag)
+
+    let pt_pair = progress_token_from_params(item.params_raw)
+    let ctx = CallContext {
+        tool_name: tool_name_of_params(item.params_raw),
+        session_id: session_id_from_params(item.params_raw),
+        meta: params_meta_value(item.params_raw),
+        has_args: decode_arguments_has(item.params_raw),
+        protocol_version: request_protocol_version_of(item.params_raw, ""),
+        request_id_json: "",
+        has_progress_token: pt_pair.0,
+        progress_token_json: pt_pair.1,
+        flag: task_flag,
+        out: std.sync.Sink.share(out_snk),
+    }
+    defer close_call_ctx(move ctx)
+    let outcome = run_tool_core_with_ctx(lock, item.params_raw, ctx, handler)
+    let now_ns = core_now_ns(lock)
+
+    let rel_pair: (bool, str, str) = Shared.with_mutex(lock) { mut s =>
+        match s.promotions.remove(call_uid) {
+            .None => (false, "", ""),
+            .Some(e) => {
+                if e.status == 1u8 {
+                    finish_mem_task_locked(mut s, e.task_id, now_ns, outcome.is_err, outcome.code, outcome.message, outcome.result)
+                    (true, e.task_flag_key.clone(), e.done_flag_key.clone())
+                } else {
+                    let updated = Promotion {
+                        call_uid: e.call_uid,
+                        req_id_key: e.req_id_key.clone(),
+                        req_flag_key: e.req_flag_key.clone(),
+                        task_flag_key: e.task_flag_key.clone(),
+                        done_flag_key: e.done_flag_key.clone(),
+                        session_id: e.session_id.clone(),
+                        id_kind: e.id_kind, id_num: e.id_num, id_str: e.id_str.clone(),
+                        uses_new: e.uses_new, is_modern_meta: e.is_modern_meta,
+                        batch_id: e.batch_id, batch_slot: e.batch_slot, is_batch_part: e.is_batch_part,
+                        status: e.status,
+                        task_id: e.task_id.clone(),
+                        has_outcome: true,
+                        outcome_is_err: outcome.is_err,
+                        outcome_code: outcome.code,
+                        outcome_message: outcome.message.clone(),
+                        outcome_data_json: outcome.data_json.clone(),
+                        out_result: outcome.result.clone(),
+                    }
+                    s.promotions.insert(call_uid, updated)
+                    (false, "", "")
+                }
+            },
+        }
+    }
+    if rel_pair.0 {
+        core_release_flag(lock, rel_pair.1)
+        core_release_flag(lock, rel_pair.2)
+    }
+    Shared.with(done_flag) { f => f.notify_all() }
+}
+
+pub fn run_plain_request(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<WireOut>, handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost } {
+    let method = item.method.clone()
+    if method == "tools/call" {
+        let flag_ref = get_flag_or_new(lock, item.req_flag_key)
+        let out_ref = std.sync.Sink.share(out_snk)
+        let outcome = execute_tool_call_for_request(lock, item.params_raw, move flag_ref, move out_ref, handler)
+        let (sname, sver) = server_name_version(lock)
+        let resp = direct_tool_outcome_response(item.id_kind, item.id_num, item.id_str, outcome, item.is_modern_meta, item.uses_new, sname, sver)
+        send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+        return
+    }
+    if method == "ping" {
+        let resp = response_ok_json(item.id_kind, item.id_num, item.id_str, "{}")
+        send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+        return
+    }
+    if method == "tools/list" {
+        let arr = Shared.with_mutex(lock) { s => s.tools_list_array_json.clone() }
+        let (sname, sver) = server_name_version(lock)
+        let body = build_tools_list_result_json(arr, item.is_modern_meta, item.uses_new, sname, sver)
+        let resp = response_ok_json(item.id_kind, item.id_num, item.id_str, body)
+        send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+        return
+    }
+    if method == "server/discover" {
+        let req_pv = request_protocol_version_of(item.params_raw, "")
+        Shared.with_mutex(lock) { mut s =>
+            let cur = s.init_protocol_version.clone()
+            s.has_init_params = true
+            s.init_protocol_version = if req_pv != "" { req_pv } else { cur }
+            s.transport_protocol = if s.negotiated_protocol != "" { s.negotiated_protocol.clone() } else { "2025-03-26" }
+        }
+        let (sname, sver, instr, capj, ten) = Shared.with_mutex(lock) { s => (s.server_name.clone(), s.version.clone(), s.instructions.clone(), s.capabilities_json.clone(), s.tasks_enabled) }
+        let body = build_discover_result_json(sname, sver, instr, capj, ten)
+        let resp = response_ok_json(item.id_kind, item.id_num, item.id_str, body)
+        send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+        return
+    }
+    if method == "tasks/get" || method == "tasks/update" || method == "tasks/cancel" {
+        let jobs_dir = Shared.with_mutex(lock) { s => s.jobs_dir.clone() }
+        let resp = tasks_method_response(lock, method, item.params_raw, item.id_kind, item.id_num, item.id_str, item.uses_new, jobs_dir)
+        send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+        return
+    }
+    if method == "logging/setLevel" {
+        let resp = response_ok_json(item.id_kind, item.id_num, item.id_str, "{}")
+        send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+        return
+    }
+    if method == "resources/subscribe" || method == "resources/unsubscribe" {
+        let resp = response_error_json(item.id_kind, item.id_num, item.id_str, -32601i64, "", "", method)
+        send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+        return
+    }
+    if method == "prompts/list" || method == "resources/list" || method == "resources/templates/list" {
+        let cursor = if item.params_raw == "" { "" } else { j_string_field_from_raw(item.params_raw, "cursor") }
+        if cursor != "" {
+            let eresp = response_error_json(item.id_kind, item.id_num, item.id_str, -32602i64, "invalid params", "", method)
+            send_call_response(lock, out_snk, item_id_key(item), eresp, item.is_batch_part, item.batch_id, item.batch_slot)
+            return
+        }
+        let (sname, sver) = server_name_version(lock)
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_byte(0x7bu8)
+        if item.uses_new {
+            out.push_str("\"resultType\":\"complete\",")
+        }
+        if item.uses_new {
+            out.push_str("\"_meta\":")
+            push_server_info_meta(mut out, sname, sver)
+            out.push_byte(0x2cu8)
+        }
+        out.push_str("\"ttlMs\":0,\"cacheScope\":\"public\",")
+        if method == "prompts/list" { out.push_str("\"prompts\":[]") }
+        else if method == "resources/list" { out.push_str("\"resources\":[]") }
+        else { out.push_str("\"resourceTemplates\":[]") }
+        out.push_byte(0x7du8)
+        let body = std.bytes.to_str(out.view_of()) ?? "{}"
+        let resp = response_ok_json(item.id_kind, item.id_num, item.id_str, body)
+        send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+        return
+    }
+    if method == "resources/read" {
+        let uri = if item.params_raw == "" { "" } else { j_string_field_from_raw(item.params_raw, "uri") }
+        let uout = std.bytes.Bytes.with_capacity(uri.len() + 16u64)
+        uout.push_str("{\"uri\":")
+        cave.types.push_go_json_str(mut uout, uri)
+        uout.push_byte(0x7du8)
+        let dj = std.bytes.to_str(uout.view_of()) ?? "{}"
+        let resp = response_error_json(item.id_kind, item.id_num, item.id_str, -32602i64, "Resource not found", dj, method)
+        send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+        return
+    }
+    if method == "prompts/get" {
+        let name = if item.params_raw == "" { "" } else { j_string_field_from_raw(item.params_raw, "name") }
+        let msg = "unknown prompt ${go_quote(name)}"
+        let resp = response_error_json(item.id_kind, item.id_num, item.id_str, -32602i64, msg, "", method)
+        send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+        return
+    }
+    if method == "completion/complete" {
+        let (has_ref, arg_name) = complete_ref_and_arg(item.params_raw)
+        if !has_ref {
+            let resp = response_error_json(item.id_kind, item.id_num, item.id_str, -32602i64, "invalid params: missing required 'ref' field", "", method)
+            send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+            return
+        }
+        if arg_name == "" {
+            let resp = response_error_json(item.id_kind, item.id_num, item.id_str, -32602i64, "invalid params: missing required 'argument.name' field", "", method)
+            send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+            return
+        }
+        let resp = response_error_json(item.id_kind, item.id_num, item.id_str, -32601i64, "", "", method)
+        send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+        return
+    }
+
+    let resp = response_error_json(item.id_kind, item.id_num, item.id_str, -32601i64, "", "", method)
+    send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+}
+
+pub fn j_string_field_from_raw(params_raw: str, key: str) -> str {
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return "" }
+    let t = topt ?? unreachable_tree(pb)
+    j_string_field(t, jtree_root(t), key)
+}
+
+pub fn complete_ref_and_arg(params_raw: str) -> (bool, str) {
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return (false, "") }
+    let t = topt ?? unreachable_tree(pb)
+    let root = jtree_root(t)
+    let ref_idx = j_find_key(t, root, "ref")
+    let has_ref = ref_idx != J_NONE && t.nodes[ref_idx].kind != J_NULL
+    let arg_idx = j_find_key(t, root, "argument")
+    let arg_name = if arg_idx != J_NONE && t.nodes[arg_idx].kind == J_OBJ { j_string_field(t, arg_idx, "name") } else { "" }
+    (has_ref, arg_name)
+}
+
+pub fn run_bash_start_item(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<WireOut>, handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost } {
+    let flag_ref = get_flag_or_new(lock, item.req_flag_key)
+    let out_ref = std.sync.Sink.share(out_snk)
+    let outcome = execute_tool_call_for_request(lock, item.params_raw, move flag_ref, move out_ref, handler)
+    let jobs_dir = Shared.with_mutex(lock) { s => s.jobs_dir.clone() }
+    let resp = bash_start_task_response(lock, outcome, session_id_from_params(item.params_raw), item.is_modern_meta, item.uses_new, item.id_kind, item.id_num, item.id_str, jobs_dir)
+    send_call_response(lock, out_snk, item_id_key(item), resp, item.is_batch_part, item.batch_id, item.batch_slot)
+}
+
+pub fn run_work_item(item: WorkItem, lock: std.sync.Shared<std.sync.Mutex<ServerCore>>, out_snk: std.sync.Sink<WireOut>, handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random, JobTaskHost } {
+    if item.kind == WK_MANAGER {
+        run_manager(item, lock, out_snk)
+    } else if item.kind == WK_TOOL {
+        run_promoted_tool(item, lock, out_snk, handler)
+    } else if item.kind == WK_BASH_START {
+        run_bash_start_item(item, lock, out_snk, handler)
+    } else {
+        run_plain_request(item, lock, out_snk, handler)
+    }
+}
+
+// pool_worker pulls exactly ONE WorkItem from shared MPMC rx and runs it. Infallible so Task is Task<(), NoError>.
+pub fn wait_worker_ready(ready_rx: std.sync.Receiver<u64>) {
+    let _ = try {
+        ready_rx.recv()?
+        true
+    } catch {
+        std.sync.ChannelClosed { .. } => false,
+    }
+}
+
+pub fn pool_worker(
+    move rx: std.sync.Receiver<WorkItem>,
+    move lock: std.sync.Shared<std.sync.Mutex<ServerCore>>,
+    move out_snk: std.sync.Sink<WireOut>,
+    move done_snk: std.sync.Sink<u64>,
+    move ready_snk: std.sync.Sink<u64>,
+    handler: (CallContext, std.json.Value) -> std.Result<cave.types.ToolResult, ToolError>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, JobTaskHost } {
+    defer rel_work_rx(move rx)
+    defer rel_core_lock_h(move lock)
+    defer rel_wire_snk(move out_snk)
+    defer rel_u64_snk(move done_snk)
+    defer rel_u64_snk(move ready_snk)
+
+    let item_opt: std.Option<WorkItem> = try {
+        std.Option.Some(rx.recv()?)
+    } catch {
+        std.sync.ChannelClosed { .. } => std.Option.None,
+    }
+    match item_opt {
+        .None => (),
+        .Some(item) => {
+            let uid = item.work_uid
+            // Handshake so the spawner knows which item this worker claimed.
+            let _ = std.sync.Sink.try_send(ready_snk, uid)
+            run_work_item(item, lock, out_snk, handler)
+            let _ = std.sync.Sink.try_send(done_snk, uid)
+        },
+    }
+}

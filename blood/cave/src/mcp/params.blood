@@ -1,0 +1,520 @@
+namespace cave.mcp
+
+// Segmentio (internal/json) struct unmarshal validation and go-sdk request gating.
+
+pub const SPEC_NONE: u8 = 0u8
+pub const SPEC_INIT: u8 = 1u8
+pub const SPEC_PING: u8 = 2u8
+pub const SPEC_LIST_TOOLS: u8 = 3u8
+pub const SPEC_CALL_TOOL: u8 = 4u8
+pub const SPEC_DISCOVER: u8 = 5u8
+pub const SPEC_TASK_ID: u8 = 6u8
+pub const SPEC_SET_LEVEL: u8 = 7u8
+pub const SPEC_SUBSCRIBE: u8 = 8u8
+pub const SPEC_UNSUBSCRIBE: u8 = 9u8
+pub const SPEC_INITIALIZED: u8 = 10u8
+pub const SPEC_PROGRESS: u8 = 11u8
+pub const SPEC_ROOTS_CHANGED: u8 = 12u8
+pub const SPEC_LIST_PROMPTS: u8 = 13u8
+pub const SPEC_GET_PROMPT: u8 = 14u8
+pub const SPEC_LIST_RESOURCES: u8 = 15u8
+pub const SPEC_LIST_TEMPLATES: u8 = 16u8
+pub const SPEC_READ_RESOURCE: u8 = 17u8
+pub const SPEC_COMPLETE: u8 = 18u8
+pub const SPEC_SUBSCRIPTIONS_LISTEN: u8 = 19u8
+
+const FK_STR: u8 = 0u8
+const FK_MAP: u8 = 1u8
+const FK_BOOL: u8 = 2u8
+const FK_F64: u8 = 3u8
+const FK_ANY: u8 = 4u8
+const FK_STRUCT: u8 = 5u8
+const FK_MAP_STR: u8 = 6u8
+const FK_INPUT_RESP: u8 = 7u8
+const FK_STRING_LIST: u8 = 8u8
+
+const SUB_NONE: u8 = 0u8
+const SUB_IMPLEMENTATION: u8 = 1u8
+const SUB_CAPS_V2: u8 = 2u8
+const SUB_ROOT_CAPS: u8 = 3u8
+const SUB_ICON: u8 = 4u8
+const SUB_SAMPLING_CAPS: u8 = 5u8
+const SUB_ELICIT_CAPS: u8 = 6u8
+const SUB_SAMPLING_CTX: u8 = 7u8
+const SUB_ELICIT_FORM: u8 = 8u8
+
+@derive(Copy)
+pub struct MethodInfo {
+    pub known: bool,
+    pub is_notif: bool,
+    pub missing_ok: bool,
+    pub spec: u8,
+}
+
+pub fn mi(known: bool, is_notif: bool, missing_ok: bool, spec: u8) -> MethodInfo {
+    MethodInfo { known, is_notif, missing_ok, spec }
+}
+
+pub fn method_info_for(method: str, tasks_enabled: bool) -> MethodInfo {
+    if method == "initialize" { return mi(true, false, false, SPEC_INIT) }
+    if method == "ping" { return mi(true, false, true, SPEC_PING) }
+    if method == "server/discover" { return mi(true, false, true, SPEC_DISCOVER) }
+    if method == "tools/list" { return mi(true, false, true, SPEC_LIST_TOOLS) }
+    if method == "tools/call" { return mi(true, false, false, SPEC_CALL_TOOL) }
+    if method == "logging/setLevel" { return mi(true, false, false, SPEC_SET_LEVEL) }
+    if method == "resources/subscribe" { return mi(true, false, false, SPEC_SUBSCRIBE) }
+    if method == "resources/unsubscribe" { return mi(true, false, false, SPEC_UNSUBSCRIBE) }
+    if method == "notifications/initialized" { return mi(true, true, true, SPEC_INITIALIZED) }
+    if method == "notifications/cancelled" { return mi(true, true, true, SPEC_NONE) }
+    if method == "notifications/roots/list_changed" { return mi(true, true, true, SPEC_ROOTS_CHANGED) }
+    if method == "notifications/progress" { return mi(true, true, false, SPEC_PROGRESS) }
+    if method == "prompts/list" { return mi(true, false, true, SPEC_LIST_PROMPTS) }
+    if method == "prompts/get" { return mi(true, false, false, SPEC_GET_PROMPT) }
+    if method == "resources/list" { return mi(true, false, true, SPEC_LIST_RESOURCES) }
+    if method == "resources/templates/list" { return mi(true, false, true, SPEC_LIST_TEMPLATES) }
+    if method == "resources/read" { return mi(true, false, false, SPEC_READ_RESOURCE) }
+    if method == "completion/complete" { return mi(true, false, false, SPEC_COMPLETE) }
+    if method == "subscriptions/listen" { return mi(true, false, false, SPEC_SUBSCRIPTIONS_LISTEN) }
+    if tasks_enabled {
+        if method == "tasks/get" || method == "tasks/update" || method == "tasks/cancel" {
+            return mi(true, false, true, SPEC_TASK_ID)
+        }
+    }
+    mi(false, false, false, SPEC_NONE)
+}
+
+pub fn spec_ptr_type(spec: u8) -> str {
+    if spec == SPEC_INIT { return "*mcp.initializeParamsV2" }
+    if spec == SPEC_PING { return "*mcp.PingParams" }
+    if spec == SPEC_LIST_TOOLS { return "*mcp.ListToolsParams" }
+    if spec == SPEC_CALL_TOOL { return "*mcp.CallToolParamsRaw" }
+    if spec == SPEC_DISCOVER { return "*mcp.DiscoverParams" }
+    if spec == SPEC_TASK_ID { return "*server.taskIDParams" }
+    if spec == SPEC_SET_LEVEL { return "*mcp.SetLoggingLevelParams" }
+    if spec == SPEC_SUBSCRIBE { return "*mcp.SubscribeParams" }
+    if spec == SPEC_UNSUBSCRIBE { return "*mcp.UnsubscribeParams" }
+    if spec == SPEC_INITIALIZED { return "*mcp.InitializedParams" }
+    if spec == SPEC_PROGRESS { return "*mcp.ProgressNotificationParams" }
+    if spec == SPEC_ROOTS_CHANGED { return "*mcp.RootsListChangedParams" }
+    if spec == SPEC_LIST_PROMPTS { return "*mcp.ListPromptsParams" }
+    if spec == SPEC_GET_PROMPT { return "*mcp.GetPromptParams" }
+    if spec == SPEC_LIST_RESOURCES { return "*mcp.ListResourcesParams" }
+    if spec == SPEC_LIST_TEMPLATES { return "*mcp.ListResourceTemplatesParams" }
+    if spec == SPEC_READ_RESOURCE { return "*mcp.ReadResourceParams" }
+    if spec == SPEC_COMPLETE { return "*mcp.CompleteParams" }
+    "*mcp.SubscriptionsListenParams"
+}
+
+pub fn sub_type_name(sub: u8) -> str {
+    if sub == SUB_IMPLEMENTATION { return "mcp.Implementation" }
+    if sub == SUB_CAPS_V2 { return "mcp.clientCapabilitiesV2" }
+    if sub == SUB_ROOT_CAPS { return "mcp.RootCapabilities" }
+    if sub == SUB_ICON { return "mcp.Icon" }
+    if sub == SUB_SAMPLING_CAPS { return "mcp.SamplingCapabilities" }
+    if sub == SUB_ELICIT_CAPS { return "mcp.ElicitationCapabilities" }
+    if sub == SUB_SAMPLING_CTX { return "mcp.SamplingContextCapabilities" }
+    return "mcp.FormElicitationCapabilities"
+}
+
+pub fn spec_type_name(spec: u8) -> str {
+    if spec == SPEC_INIT { return "mcp.initializeParamsV2" }
+    if spec == SPEC_PING { return "mcp.PingParams" }
+    if spec == SPEC_LIST_TOOLS { return "mcp.ListToolsParams" }
+    if spec == SPEC_CALL_TOOL { return "mcp.CallToolParamsRaw" }
+    if spec == SPEC_DISCOVER { return "mcp.DiscoverParams" }
+    if spec == SPEC_TASK_ID { return "server.taskIDParams" }
+    if spec == SPEC_SET_LEVEL { return "mcp.SetLoggingLevelParams" }
+    if spec == SPEC_SUBSCRIBE { return "mcp.SubscribeParams" }
+    if spec == SPEC_UNSUBSCRIBE { return "mcp.UnsubscribeParams" }
+    if spec == SPEC_INITIALIZED { return "mcp.InitializedParams" }
+    if spec == SPEC_PROGRESS { return "mcp.ProgressNotificationParams" }
+    if spec == SPEC_ROOTS_CHANGED { return "mcp.RootsListChangedParams" }
+    if spec == SPEC_LIST_PROMPTS { return "mcp.ListPromptsParams" }
+    if spec == SPEC_GET_PROMPT { return "mcp.GetPromptParams" }
+    if spec == SPEC_LIST_RESOURCES { return "mcp.ListResourcesParams" }
+    if spec == SPEC_LIST_TEMPLATES { return "mcp.ListResourceTemplatesParams" }
+    if spec == SPEC_READ_RESOURCE { return "mcp.ReadResourceParams" }
+    if spec == SPEC_COMPLETE { return "mcp.CompleteParams" }
+    "mcp.SubscriptionsListenParams"
+}
+
+pub struct SegErr {
+    pub is_err: bool,
+    pub custom: bool,
+    pub text: str,
+    pub value_part: str,
+    pub struct_part: str,
+    pub field_part: str,
+    pub type_str: str,
+}
+
+pub fn no_seg_err() -> SegErr {
+    SegErr { is_err: false, custom: false, text: "", value_part: "", struct_part: "", field_part: "", type_str: "" }
+}
+
+pub fn custom_seg_err(msg: str) -> SegErr {
+    SegErr { is_err: true, custom: true, text: msg.clone(), value_part: "", struct_part: "", field_part: "", type_str: "" }
+}
+
+pub fn type_seg_err(t: JTree, vidx: u64, type_str: str) -> SegErr {
+    let b = t.src.view_of()
+    let pre = seg_prefix_bytes(b[t.nodes[vidx].start..])
+    SegErr { is_err: true, custom: false, text: "", value_part: pre, struct_part: "", field_part: "", type_str: type_str.clone() }
+}
+
+pub fn seg_err_text(e: SegErr) -> str {
+    if !e.is_err { return "" }
+    if e.custom { return e.text.clone() }
+    if e.struct_part != "" || e.field_part != "" {
+        return "json: cannot unmarshal ${e.value_part} into Go struct field ${e.struct_part}.${e.field_part} of type ${e.type_str}"
+    }
+    "json: cannot unmarshal ${e.value_part} into Go value of type ${e.type_str}"
+}
+
+pub fn wrap_seg_field(e: SegErr, struct_name: str, key: str) -> SegErr {
+    if !e.is_err || e.custom { return e.clone() }
+    let ns = "${struct_name}${e.struct_part}"
+    let nf = if e.field_part != "" { "${key}.${e.field_part}" } else { key.clone() }
+    SegErr { is_err: true, custom: false, text: "", value_part: e.value_part.clone(), struct_part: ns, field_part: nf, type_str: e.type_str.clone() }
+}
+
+pub fn rules_one(name: str, kind: u8, sub: u8) -> Vec<FieldRule> {
+    let v = Vec.new<FieldRule>()
+    v.push(FieldRule { name: name.clone(), kind, sub })
+    v
+}
+
+pub struct FieldRule {
+    pub name: str,
+    pub kind: u8,
+    pub sub: u8,
+}
+
+pub fn rules_meta() -> Vec<FieldRule> {
+    rules_one("_meta", FK_MAP, SUB_NONE)
+}
+
+fn number_seg_err(t: JTree, vidx: u64, type_str: str) -> SegErr {
+    let pre = seg_prefix_bytes(str_bytes_pub(j_raw_str(t, vidx)))
+    SegErr { is_err: true, custom: false, text: "", value_part: pre, struct_part: "", field_part: "", type_str: type_str.clone() }
+}
+
+fn index_str_u64(i: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    out.push_u64(i)
+    std.bytes.to_str(out.view_of()) ?? "0"
+}
+
+// Go encoding/json rejects JSON numbers outside float64 range while decoding
+// into interface{} maps/lists. Build the same nested field path error.
+fn validate_any_numbers(t: JTree, vidx: u64) -> SegErr {
+    let vn = t.nodes[vidx]
+    if vn.kind == J_NUM {
+        let f = parse_json_number_f64(j_raw_str(t, vidx))
+        if f != f || f - f != 0.0 {
+            return number_seg_err(t, vidx, "float64")
+        }
+        return no_seg_err()
+    }
+    if vn.kind == J_OBJ {
+        let count = j_obj_len(t, vidx)
+        for i in 0..count {
+            let kn = j_key_at(t, vidx, i)
+            let kname = decode_json_string(t.src.view_of()[t.nodes[kn].start..t.nodes[kn].end])
+            let e = validate_any_numbers(t, t.nodes[kn].val_node)
+            if e.is_err { return wrap_seg_field(e, "map[string]interface {}", kname) }
+        }
+        return no_seg_err()
+    }
+    if vn.kind == J_ARR {
+        let count = j_arr_len(t, vidx)
+        for i in 0..count {
+            let e = validate_any_numbers(t, j_elem_at(t, vidx, i))
+            if e.is_err { return wrap_seg_field(e, "[]interface {}", index_str_u64(i)) }
+        }
+        return no_seg_err()
+    }
+    no_seg_err()
+}
+
+pub fn field_rule_err(t: JTree, vidx: u64, r: FieldRule) -> SegErr {
+    let vn = t.nodes[vidx]
+    if r.kind == FK_ANY { return no_seg_err() }
+    if r.kind == FK_STR {
+        if vn.kind == J_STR || vn.kind == J_NULL { return no_seg_err() }
+        return type_seg_err(t, vidx, "string")
+    }
+    if r.kind == FK_MAP {
+        if vn.kind == J_NULL { return no_seg_err() }
+        if vn.kind != J_OBJ { return type_seg_err(t, vidx, "map[string]interface {}") }
+        return validate_any_numbers(t, vidx)
+    }
+    if r.kind == FK_MAP_STR {
+        if vn.kind == J_NULL { return no_seg_err() }
+        if vn.kind != J_OBJ { return type_seg_err(t, vidx, "map[string]string") }
+        let count = j_obj_len(t, vidx)
+        for i in 0..count {
+            let kn = j_key_at(t, vidx, i)
+            let vv = t.nodes[kn].val_node
+            if t.nodes[vv].kind != J_STR && t.nodes[vv].kind != J_NULL {
+                let e0 = type_seg_err(t, vv, "string")
+                return e0
+            }
+        }
+        return no_seg_err()
+    }
+    if r.kind == FK_BOOL {
+        if vn.kind == J_BOOL || vn.kind == J_NULL { return no_seg_err() }
+        return type_seg_err(t, vidx, "bool")
+    }
+    if r.kind == FK_F64 {
+        if vn.kind == J_NULL { return no_seg_err() }
+        if vn.kind != J_NUM { return type_seg_err(t, vidx, "float64") }
+        let f = parse_json_number_f64(j_raw_str(t, vidx))
+        if f != f || f - f != 0.0 { return number_seg_err(t, vidx, "float64") }
+        return no_seg_err()
+    }
+    if r.kind == FK_STRING_LIST {
+        if vn.kind == J_NULL { return no_seg_err() }
+        if vn.kind != J_ARR { return type_seg_err(t, vidx, "[]string") }
+        let count = j_arr_len(t, vidx)
+        for i in 0..count {
+            let ev = j_elem_at(t, vidx, i)
+            if t.nodes[ev].kind != J_STR && t.nodes[ev].kind != J_NULL {
+                return type_seg_err(t, ev, "string")
+            }
+        }
+        return no_seg_err()
+    }
+    if r.kind == FK_INPUT_RESP {
+        return input_resp_err(t, vidx)
+    }
+    if r.kind == FK_STRUCT {
+        if vn.kind == J_NULL { return no_seg_err() }
+        if vn.kind != J_OBJ {
+            return type_seg_err(t, vidx, sub_type_name(r.sub))
+        }
+        return validate_sub_struct(t, vidx, r.sub)
+    }
+    no_seg_err()
+}
+
+pub fn validate_rules(t: JTree, obj_idx: u64, struct_name: str, rules: Vec<FieldRule>) -> SegErr {
+    let nfields = j_obj_len(t, obj_idx)
+    for i in 0..nfields {
+        let kidx = j_key_at(t, obj_idx, i)
+        let vidx = t.nodes[kidx].val_node
+        let kname = decode_json_string(t.src.view_of()[t.nodes[kidx].start..t.nodes[kidx].end])
+        for j in 0..rules.len() {
+            if rules[j].name == kname {
+                let e = field_rule_err(t, vidx, rules[j])
+                if e.is_err { return wrap_seg_field(e, struct_name, kname) }
+            }
+        }
+    }
+    no_seg_err()
+}
+
+pub fn validate_sub_struct(t: JTree, obj_idx: u64, sub: u8) -> SegErr {
+    let sn = sub_type_name(sub)
+    if sub == SUB_IMPLEMENTATION {
+        return validate_impl_fields(t, obj_idx, sn)
+    }
+    if sub == SUB_CAPS_V2 {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "experimental", kind: FK_MAP, sub: SUB_NONE })
+        r.push(FieldRule { name: "extensions", kind: FK_MAP, sub: SUB_NONE })
+        r.push(FieldRule { name: "roots", kind: FK_STRUCT, sub: SUB_ROOT_CAPS })
+        r.push(FieldRule { name: "sampling", kind: FK_STRUCT, sub: SUB_SAMPLING_CAPS })
+        r.push(FieldRule { name: "elicitation", kind: FK_STRUCT, sub: SUB_ELICIT_CAPS })
+        return validate_rules(t, obj_idx, sn, r)
+    }
+    if sub == SUB_ROOT_CAPS {
+        return validate_rules(t, obj_idx, sn, rules_one("listChanged", FK_BOOL, SUB_NONE))
+    }
+    if sub == SUB_SAMPLING_CAPS {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "context", kind: FK_STRUCT, sub: SUB_SAMPLING_CTX })
+        r.push(FieldRule { name: "tools", kind: FK_STRUCT, sub: SUB_SAMPLING_CTX })
+        return validate_rules(t, obj_idx, sn, r)
+    }
+    if sub == SUB_SAMPLING_CTX {
+        return validate_rules(t, obj_idx, sn, rules_one("mode", FK_STR, SUB_NONE))
+    }
+    if sub == SUB_ELICIT_CAPS {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "form", kind: FK_STRUCT, sub: SUB_ELICIT_FORM })
+        r.push(FieldRule { name: "url", kind: FK_STRUCT, sub: SUB_ELICIT_FORM })
+        return validate_rules(t, obj_idx, sn, r)
+    }
+    // Generic object-only capability leaf (form/url capabilities).
+    no_seg_err()
+}
+
+pub fn validate_impl_fields(t: JTree, obj_idx: u64, sn: str) -> SegErr {
+    // Iterate in wire order for Implementation fields.
+    let nfields = j_obj_len(t, obj_idx)
+    for i in 0..nfields {
+        let kidx = j_key_at(t, obj_idx, i)
+        let vidx = t.nodes[kidx].val_node
+        let kname = decode_json_string(t.src.view_of()[t.nodes[kidx].start..t.nodes[kidx].end])
+        if kname == "name" || kname == "title" || kname == "description" || kname == "version" || kname == "websiteUrl" {
+            let e = field_rule_err(t, vidx, FieldRule { name: kname.clone(), kind: FK_STR, sub: SUB_NONE })
+            if e.is_err { return wrap_seg_field(e, sn, kname) }
+        } else if kname == "icons" {
+            let vn = t.nodes[vidx]
+            if vn.kind != J_NULL && vn.kind != J_ARR {
+                return wrap_seg_field(type_seg_err(t, vidx, "[]mcp.Icon"), sn, kname)
+            }
+            if vn.kind == J_ARR {
+                let count = j_arr_len(t, vidx)
+                for j in 0..count {
+                    let ev = j_elem_at(t, vidx, j)
+                    if t.nodes[ev].kind != J_OBJ && t.nodes[ev].kind != J_NULL {
+                        return wrap_seg_field(type_seg_err(t, ev, "mcp.Icon"), sn, kname)
+                    }
+                }
+            }
+        }
+    }
+    no_seg_err()
+}
+
+pub fn stdlib_kind_word(kind: u8) -> str {
+    if kind == J_NUM { "number" } else if kind == J_STR { "string" } else if kind == J_BOOL { "bool" } else if kind == J_ARR { "array" } else { "object" }
+}
+
+pub fn input_resp_err(t: JTree, vidx: u64) -> SegErr {
+    let vn = t.nodes[vidx]
+    if vn.kind == J_NULL { return no_seg_err() }
+    if vn.kind != J_OBJ {
+        let kw = stdlib_kind_word(vn.kind)
+        return custom_seg_err("json: cannot unmarshal $kw into Go value of type map[string]json.RawMessage")
+    }
+    let count = j_obj_len(t, vidx)
+    for i in 0..count {
+        let kidx = j_key_at(t, vidx, i)
+        let key = decode_json_string(t.src.view_of()[t.nodes[kidx].start..t.nodes[kidx].end])
+        let ev = t.nodes[kidx].val_node
+        let en = t.nodes[ev]
+        if en.kind != J_OBJ && en.kind != J_NULL {
+            let kw = stdlib_kind_word(en.kind)
+            let qk = go_quote(key)
+            return custom_seg_err("inputResponses[${qk}]: json: cannot unmarshal $kw into Go value of type struct { Action json.RawMessage \"json:\\\"action\\\"\"; Role json.RawMessage \"json:\\\"role\\\"\"; Roots json.RawMessage \"json:\\\"roots\\\"\" }")
+        }
+        let has_kind = en.kind == J_OBJ && (j_find_key(t, ev, "action") != J_NONE || j_find_key(t, ev, "role") != J_NONE || j_find_key(t, ev, "roots") != J_NONE)
+        if !has_kind {
+            let qk = go_quote(key)
+            return custom_seg_err("inputResponses[${qk}]: cannot determine InputResponse type: expected \"action\", \"role\", or \"roots\" key")
+        }
+    }
+    no_seg_err()
+}
+
+pub fn validate_params_body(spec: u8, params_raw: str) -> str {
+    // Returns "" if valid, else segmentio error message string (unwrapped).
+    let raw_b = str_bytes_pub(params_raw)
+    let t_opt = parse_jtree(raw_b, 1000u64)
+    if t_opt.is_none() { return "" }
+    let t = t_opt ?? unreachable_tree(raw_b)
+    let root = jtree_root(t)
+    let rn = t.nodes[root]
+    if rn.kind == J_NULL { return "" }
+    if rn.kind != J_OBJ {
+        let e = type_seg_err(t, root, spec_type_name(spec))
+        return seg_err_text(e)
+    }
+    if spec == SPEC_INIT {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "_meta", kind: FK_MAP, sub: SUB_NONE })
+        r.push(FieldRule { name: "capabilities", kind: FK_STRUCT, sub: SUB_CAPS_V2 })
+        r.push(FieldRule { name: "protocolVersion", kind: FK_STR, sub: SUB_NONE })
+        r.push(FieldRule { name: "clientInfo", kind: FK_STRUCT, sub: SUB_IMPLEMENTATION })
+        return seg_err_text(validate_rules(t, root, "mcp.initializeParamsV2", r))
+    }
+    if spec == SPEC_TASK_ID {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "_meta", kind: FK_MAP, sub: SUB_NONE })
+        r.push(FieldRule { name: "taskId", kind: FK_STR, sub: SUB_NONE })
+        return seg_err_text(validate_rules(t, root, spec_type_name(spec), r))
+    }
+    if spec == SPEC_PING || spec == SPEC_DISCOVER || spec == SPEC_INITIALIZED || spec == SPEC_ROOTS_CHANGED {
+        return seg_err_text(validate_rules(t, root, spec_type_name(spec), rules_one("_meta", FK_MAP, SUB_NONE)))
+    }
+    if spec == SPEC_LIST_TOOLS || spec == SPEC_LIST_PROMPTS || spec == SPEC_LIST_RESOURCES || spec == SPEC_LIST_TEMPLATES {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "_meta", kind: FK_MAP, sub: SUB_NONE })
+        r.push(FieldRule { name: "cursor", kind: FK_STR, sub: SUB_NONE })
+        return seg_err_text(validate_rules(t, root, spec_type_name(spec), r))
+    }
+    if spec == SPEC_CALL_TOOL {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "_meta", kind: FK_MAP, sub: SUB_NONE })
+        r.push(FieldRule { name: "name", kind: FK_STR, sub: SUB_NONE })
+        r.push(FieldRule { name: "inputResponses", kind: FK_INPUT_RESP, sub: SUB_NONE })
+        r.push(FieldRule { name: "requestState", kind: FK_STR, sub: SUB_NONE })
+        return seg_err_text(validate_rules(t, root, "mcp.CallToolParamsRaw", r))
+    }
+    if spec == SPEC_SET_LEVEL {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "_meta", kind: FK_MAP, sub: SUB_NONE })
+        r.push(FieldRule { name: "level", kind: FK_STR, sub: SUB_NONE })
+        return seg_err_text(validate_rules(t, root, "mcp.SetLoggingLevelParams", r))
+    }
+    if spec == SPEC_SUBSCRIBE || spec == SPEC_UNSUBSCRIBE {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "_meta", kind: FK_MAP, sub: SUB_NONE })
+        r.push(FieldRule { name: "uri", kind: FK_STR, sub: SUB_NONE })
+        return seg_err_text(validate_rules(t, root, spec_type_name(spec), r))
+    }
+    if spec == SPEC_PROGRESS {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "_meta", kind: FK_MAP, sub: SUB_NONE })
+        r.push(FieldRule { name: "message", kind: FK_STR, sub: SUB_NONE })
+        r.push(FieldRule { name: "progress", kind: FK_F64, sub: SUB_NONE })
+        r.push(FieldRule { name: "total", kind: FK_F64, sub: SUB_NONE })
+        return seg_err_text(validate_rules(t, root, "mcp.ProgressNotificationParams", r))
+    }
+    if spec == SPEC_GET_PROMPT {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "_meta", kind: FK_MAP, sub: SUB_NONE })
+        r.push(FieldRule { name: "arguments", kind: FK_MAP_STR, sub: SUB_NONE })
+        r.push(FieldRule { name: "name", kind: FK_STR, sub: SUB_NONE })
+        r.push(FieldRule { name: "inputResponses", kind: FK_INPUT_RESP, sub: SUB_NONE })
+        r.push(FieldRule { name: "requestState", kind: FK_STR, sub: SUB_NONE })
+        return seg_err_text(validate_rules(t, root, "mcp.GetPromptParams", r))
+    }
+    if spec == SPEC_READ_RESOURCE {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "_meta", kind: FK_MAP, sub: SUB_NONE })
+        r.push(FieldRule { name: "uri", kind: FK_STR, sub: SUB_NONE })
+        r.push(FieldRule { name: "inputResponses", kind: FK_INPUT_RESP, sub: SUB_NONE })
+        r.push(FieldRule { name: "requestState", kind: FK_STR, sub: SUB_NONE })
+        return seg_err_text(validate_rules(t, root, "mcp.ReadResourceParams", r))
+    }
+    if spec == SPEC_COMPLETE {
+        let r = Vec.new<FieldRule>()
+        r.push(FieldRule { name: "_meta", kind: FK_MAP, sub: SUB_NONE })
+        return seg_err_text(validate_rules(t, root, "mcp.CompleteParams", r))
+    }
+    seg_err_text(validate_rules(t, root, spec_type_name(spec), rules_meta()))
+}
+
+// Extract a string field honoring segmentio duplicate-key semantics (null is a no-op on string).
+pub fn j_string_field(t: JTree, obj: u64, key: str) -> str {
+    let out = ""
+    let n = j_obj_len(t, obj)
+    for i in 0..n {
+        let kidx = j_key_at(t, obj, i)
+        let kname = decode_json_string(t.src.view_of()[t.nodes[kidx].start..t.nodes[kidx].end])
+        if kname == key {
+            let vidx = t.nodes[kidx].val_node
+            if t.nodes[vidx].kind == J_STR { out = j_str_value(t, vidx) }
+        }
+    }
+    out
+}
+
+pub fn json_last_key_is_present(t: JTree, obj: u64, key: str) -> bool {
+    j_find_key(t, obj, key) != J_NONE
+}

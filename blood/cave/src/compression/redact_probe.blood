@@ -1,0 +1,315 @@
+namespace cave.compression
+
+// Probe driver for go/parityblood/redact. Built via probes/redact.blood.
+
+@derive(std.Json)
+priv struct ProbeReq {
+    f: str,
+    s1: str = "",
+    s2: str = "",
+    s3: str = "",
+    b1: bool = false,
+    i1: i64 = 0,
+    i2: i64 = 0,
+    bench_fn: str = "",
+    opt_i1: Option<i64> = .None,
+    lines1: Vec<str> = [],
+    lines2: Vec<str> = [],
+    sig_kind: str = "",
+    sig_name: str = "",
+    sig_params: str = "",
+    sig_return_type: str = "",
+    sig_is_async: bool = false,
+    sig_is_exported: bool = false,
+    sig_indent: i64 = 0,
+}
+
+priv fn probe_bool_text(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn push_refs(mut out: std.bytes.Bytes, refs: [str]) {
+    out.push_str("[")
+    let i: u64 = 0
+    while i < refs.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        std.json.push_str(mut out, refs[i])
+        i += 1u64
+    }
+    out.push_str("]")
+}
+
+priv fn push_codebook_result(mut out: std.bytes.Bytes, text: str, legend: str, refs: [str], size: i64) {
+    out.push_str("{\"text\":")
+    std.json.push_str(mut out, text)
+    out.push_str(",\"legend\":")
+    std.json.push_str(mut out, legend)
+    out.push_str(",\"refs_used\":")
+    push_refs(mut out, refs)
+    out.push_str(",\"size\":")
+    out.push_i64(size)
+    out.push_str("}")
+}
+
+priv fn push_signatures(mut out: std.bytes.Bytes, sigs: [Signature]) {
+    out.push_str("[")
+    let i: u64 = 0
+    while i < sigs.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let sig = sigs[i]
+        out.push_str("{\"kind\":")
+        std.json.push_str(mut out, sig.kind)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, sig.name)
+        out.push_str(",\"params\":")
+        std.json.push_str(mut out, sig.params)
+        out.push_str(",\"return_type\":")
+        std.json.push_str(mut out, sig.return_type)
+        out.push_str(",\"is_async\":")
+        out.push_str(probe_bool_text(sig.is_async))
+        out.push_str(",\"is_exported\":")
+        out.push_str(probe_bool_text(sig.is_exported))
+        out.push_str(",\"indent\":")
+        out.push_i64(sig.indent)
+        out.push_str("}")
+        i += 1u64
+    }
+    out.push_str("]")
+}
+
+priv fn probe_dispatch(req: ProbeReq) -> str needs { State, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let f = req.f
+
+    if f == "redact_secrets" {
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, redact_secrets(req.s1))
+        out.push_str("}")
+    } else if f == "redaction_count" {
+        out.push_str("{\"ok\":true,\"value\":")
+        out.push_i64(redaction_count())
+        out.push_str("}")
+    } else if f == "reset_redaction_count" {
+        reset_redaction_count()
+        out.push_str("{\"ok\":true,\"value\":true}")
+    } else if f == "classify_command" {
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, classify_command(req.s1))
+        out.push_str("}")
+    } else if f == "repetition_marker" {
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, repetition_marker(req.i1))
+        out.push_str("}")
+    } else if f == "is_repetition_marker" {
+        out.push_str("{\"ok\":true,\"value\":")
+        out.push_str(probe_bool_text(is_repetition_marker(req.s1)))
+        out.push_str("}")
+    } else if f == "collapse_repetition" {
+        let options = CollapseRepetitionOptions {
+            mask_digits: req.b1,
+            min_run: req.opt_i1,
+        }
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, collapse_repetition(req.s1, options))
+        out.push_str("}")
+    } else if f == "extract_signatures" {
+        let sigs = extract_signatures(req.s1, req.s2)
+        out.push_str("{\"ok\":true,\"value\":")
+        push_signatures(mut out, sigs.view_of())
+        out.push_str("}")
+    } else if f == "format_signature" {
+        let sig = Signature {
+            kind: req.sig_kind.clone(),
+            name: req.sig_name.clone(),
+            params: req.sig_params.clone(),
+            return_type: req.sig_return_type.clone(),
+            is_async: req.sig_is_async,
+            is_exported: req.sig_is_exported,
+            indent: req.sig_indent,
+        }
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, format_signature(sig))
+        out.push_str("}")
+    } else if f == "format_signatures" {
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, format_signatures(req.s1, req.s2))
+        out.push_str("}")
+    } else if f == "aggressive_compress" {
+        out.push_str("{\"ok\":true,\"value\":")
+        std.json.push_str(mut out, aggressive_compress(req.s1, req.s2))
+        out.push_str("}")
+    } else if f == "reset_codebook" {
+        reset_codebook()
+        out.push_str("{\"ok\":true,\"value\":true}")
+    } else if f == "add_codebook_file" {
+        add_codebook_file(req.s1, req.s2)
+        out.push_str("{\"ok\":true,\"value\":true}")
+    } else if f == "compress_with_codebook" {
+        let (text, legend, refs_used) = compress_with_codebook(req.s1)
+        let size = get_codebook_size()
+        out.push_str("{\"ok\":true,\"value\":")
+        push_codebook_result(mut out, text, legend, refs_used.view_of(), size)
+        out.push_str("}")
+    } else if f == "get_codebook_size" {
+        out.push_str("{\"ok\":true,\"value\":")
+        out.push_i64(get_codebook_size())
+        out.push_str("}")
+    } else if f == "codebook_local" {
+        let cb = Codebook {}
+        for file_content in req.lines1 {
+            cb.add_file("", file_content)
+        }
+        let (text, refs_used) = cb.compress(req.s1)
+        let legend = if refs_used.len() >= 1u64 {
+            cb.format_legend(refs_used.view_of())
+        } else {
+            ""
+        }
+        let size = cb.size()
+        out.push_str("{\"ok\":true,\"value\":")
+        push_codebook_result(mut out, text, legend, refs_used.view_of(), size)
+        out.push_str("}")
+    } else if f == "bench" {
+        if req.bench_fn == "codebook_local_add_file" {
+            let timer = std.time.Timer.start()
+            let sink: i64 = 0
+            let it: i64 = 0
+            while it < req.i1 {
+                let cb = Codebook {}
+                if req.lines1.len() > 0u64 {
+                    cb.add_file("", req.lines1[0])
+                }
+                sink += cb.size()
+                it += 1i64
+            }
+            let ns = timer.elapsed_ns()
+            out.push_str("{\"ok\":true,\"value\":{\"ns\":")
+            out.push_u64(ns)
+            out.push_str(",\"sink\":")
+            out.push_i64(sink)
+            out.push_str("}}")
+            return out.to_str() ?? ""
+        }
+        if req.bench_fn == "codebook_local_compress" || req.bench_fn == "codebook_local_format_legend" || req.bench_fn == "codebook_local_size" {
+            let cb = Codebook {}
+            for file_content in req.lines1 {
+                cb.add_file("", file_content)
+            }
+            let (initial_text, initial_refs) = cb.compress(req.s1)
+            let sink: i64 = initial_text.len().to_i64() + initial_refs.len().to_i64()
+            let timer = std.time.Timer.start()
+            let it: i64 = 0
+            while it < req.i1 {
+                if req.bench_fn == "codebook_local_compress" {
+                    let (text, refs) = cb.compress(req.s1)
+                    sink += text.len().to_i64() + refs.len().to_i64()
+                } else if req.bench_fn == "codebook_local_format_legend" {
+                    sink += cb.format_legend(initial_refs.view_of()).len().to_i64()
+                } else {
+                    sink += cb.size()
+                }
+                it += 1i64
+            }
+            let ns = timer.elapsed_ns()
+            out.push_str("{\"ok\":true,\"value\":{\"ns\":")
+            out.push_u64(ns)
+            out.push_str(",\"sink\":")
+            out.push_i64(sink)
+            out.push_str("}}")
+            return out.to_str() ?? ""
+        }
+        let timer = std.time.Timer.start()
+        let sink: i64 = 0
+        let it: i64 = 0
+        while it < req.i1 {
+            if req.bench_fn == "redact_secrets" {
+                sink += redact_secrets(req.s1).len().to_i64()
+            } else if req.bench_fn == "classify_command" {
+                sink += classify_command(req.s1).len().to_i64()
+            } else if req.bench_fn == "repetition_marker" {
+                sink += repetition_marker(req.i2).len().to_i64()
+            } else if req.bench_fn == "is_repetition_marker" {
+                sink += if is_repetition_marker(req.s1) { 1i64 } else { 0i64 }
+            } else if req.bench_fn == "collapse_repetition" {
+                let options = CollapseRepetitionOptions { mask_digits: req.b1, min_run: req.opt_i1 }
+                sink += collapse_repetition(req.s1, options).len().to_i64()
+            } else if req.bench_fn == "add_codebook_file" {
+                add_codebook_file(req.s1, req.s2)
+                sink += get_codebook_size()
+            } else if req.bench_fn == "compress_with_codebook" {
+                let (text, legend, refs_used) = compress_with_codebook(req.s1)
+                sink += text.len().to_i64() + legend.len().to_i64() + refs_used.len().to_i64()
+            } else if req.bench_fn == "get_codebook_size" {
+                sink += get_codebook_size()
+            } else if req.bench_fn == "extract_signatures" {
+                sink += extract_signatures(req.s1, req.s2).len().to_i64()
+            } else if req.bench_fn == "format_signature" {
+                let sig = Signature {
+                    kind: req.sig_kind.clone(),
+                    name: req.sig_name.clone(),
+                    params: req.sig_params.clone(),
+                    return_type: req.sig_return_type.clone(),
+                    is_async: req.sig_is_async,
+                    is_exported: req.sig_is_exported,
+                    indent: req.sig_indent,
+                }
+                sink += format_signature(sig).len().to_i64()
+            } else if req.bench_fn == "format_signatures" {
+                sink += format_signatures(req.s1, req.s2).len().to_i64()
+            } else if req.bench_fn == "aggressive_compress" {
+                sink += aggressive_compress(req.s1, req.s2).len().to_i64()
+            } else if req.bench_fn == "codebook_local" {
+                let cb = Codebook {}
+                for file_content in req.lines1 {
+                    cb.add_file("", file_content)
+                }
+                let (text, refs_used) = cb.compress(req.s1)
+                sink += text.len().to_i64() + refs_used.len().to_i64()
+            }
+            it += 1i64
+        }
+        let ns = timer.elapsed_ns()
+        out.push_str("{\"ok\":true,\"value\":{\"ns\":")
+        out.push_u64(ns)
+        out.push_str(",\"sink\":")
+        out.push_i64(sink)
+        out.push_str("}}")
+    } else {
+        out.push_str("{\"ok\":false,\"error\":\"unknown fn\"}")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn probe_run() -> u8 needs { std.sys.Stdio, State, std.sys.Clock } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? return 1u8
+    let d: [u8] = input.view_of()
+    let n: u64 = d.len()
+    let start: u64 = 0
+    while start < n {
+        let pos: u64 = start
+        while pos < n && d[pos] != 10u8 {
+            pos += 1u64
+        }
+        if pos > start {
+            let line = std.text.from_utf8_lossy(d[start..pos])
+            let resp = probe_dispatch(std.json.decode<ProbeReq>(line) ?? ProbeReq { f: "" })
+            let rb = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
+            rb.push_str(resp)
+            rb.push_byte(10u8)
+            std.sys.Stdio.write_out(rb.view_of()) ?? return 1u8
+        }
+        if pos >= n {
+            break
+        }
+        start = pos + 1u64
+    }
+    0u8
+}
+
+pub fn probe_main() -> u8 needs { std.sys.Stdio, std.sys.Clock, State } {
+    probe_run()
+}

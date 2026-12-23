@@ -1,0 +1,257 @@
+namespace cave.runtime
+
+// The durable job worker: one background command, its log, result sidecar and
+// legacy exit marker. Port of go/internal/runtime/job_worker.go (itself a port
+// of job-worker.ts).
+
+/// The worker's exit code when the shell never started: 127, like the shell's
+/// "command not found", so a job that never started is never reported as
+/// success.
+pub const SPAWN_FAILED: i64 = 127
+
+pub struct JobWorker {
+    pub job_id: str = "",
+    pub log_path: str = "",
+    pub result_path: str = "",
+    pub finished: bool = false,
+    pub exit_code: i64 = 0,
+}
+
+/// Runs the durable job worker and returns the process exit code. args is
+/// [jobId, logPath, resultPath, shell, command], exactly the Go argv slice.
+pub fn run_job_worker(args: Vec<str>) -> i64 needs { std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 5u64 || args[0] == "" || args[1] == "" || args[2] == "" || args[3] == "" {
+        std.sys.Stdio.eprintln("cave job worker: invalid arguments")
+        return 1
+    }
+    let worker = JobWorker {
+        job_id: args[0].clone(),
+        log_path: args[1].clone(),
+        result_path: args[2].clone(),
+    }
+    worker.run(args[3].clone(), args[4].clone())
+}
+
+/// Spawns the shell command with stdout and stderr appended to the log and
+/// records completion.
+pub fn JobWorker.run(mut w: JobWorker, shell: str, command: str) -> i64 needs { std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let log_fd = try { std.sys.Fs.open(w.log_path, .Append)? } catch {
+        std.sys.IoError { .. } => return w.finish(.Some(SPAWN_FAILED), .None, .Some("open log failed")),
+    }
+    // Go opens the log first, then rejects an empty command: the worker-error
+    // line still lands in the log and the job never reports 0.
+    if command == "" {
+        std.sys.Fs.close_quiet(move log_fd)
+        return w.finish(.Some(SPAWN_FAILED), .None, .Some(ERR_EMPTY_COMMAND.clone()))
+    }
+    let raw_fd = std.os.into_raw(move log_fd)
+    let spawned = worker_spawn(shell, command, raw_fd)
+    let parent_copy = std.os.from_raw(raw_fd)
+    std.sys.Fs.close_quiet(move parent_copy)
+    match spawned {
+        .Err(kind) => w.finish(.Some(SPAWN_FAILED), .None, .Some(rt_proc_spawn_error_text(shell, kind))),
+        .Ok(pid) => {
+            let handle = BackgroundHandle { pid: pid.to_i64(), child_pid: pid, settled: false }
+            let (code, signal) = BackgroundHandle.wait(mut handle)
+            w.finish(code, signal, .None)
+        },
+    }
+}
+
+// worker_spawn starts the shell in THIS process's group (no SETPGROUP), like
+// Go's configureSpawn(cmd, false): the worker is the group leader, so stopping
+// the job reaches both the worker and the shell it runs.
+priv fn worker_spawn(shell: str, command: str, log_fd: i32) -> std.Result<i32, std.sys.IoKind> needs { std.sys.ProcSys, std.sys.Env } {
+    let argv = Vec.new<str>()
+    argv.push(shell.clone())
+    argv.push("-c")
+    argv.push(command.clone())
+    let envp = env_slice(rt_proc_effective_env(background_context()))
+    let pid: i32 = 0
+    let rc: i32 = {
+        let actions = std.sys.SpawnActions { words: [0u64; 12] }
+        std.sys.ProcSys.actions_init(mut actions)
+        // stdin <- /dev/null, stdout/stderr <- the append-mode log fd.
+        let _ = std.sys.ProcSys.actions_open(mut actions, 0i32, "/dev/null", 0i32, 0u16)
+        let _ = std.sys.ProcSys.actions_dup(mut actions, log_fd, 1i32)
+        let _ = std.sys.ProcSys.actions_dup(mut actions, log_fd, 2i32)
+
+        let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+        std.sys.ProcSys.attrs_init(mut attrs)
+        let flags: i16 = std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+        let _ = std.sys.ProcSys.attrs_flags(mut attrs, flags)
+        let sigpipe_set = std.sys.SigSet { words: [4096u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+        let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut sigpipe_set)
+        let empty_set = std.sys.SigSet { words: [0u64; 16] }
+        let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut empty_set)
+
+        let sp = std.sys.SpawnPid { value: 0i32 }
+        let outcome = try {
+            std.sys.ProcSys.spawn_attrs(mut sp, shell, .Some(actions), .Some(attrs), argv, envp)?
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        std.sys.ProcSys.actions_destroy(mut actions)
+        std.sys.ProcSys.attrs_destroy(mut attrs)
+        pid = sp.value
+        outcome
+    }
+    if rc == 0 && pid > 0 {
+        .Ok(pid)
+    } else {
+        let err = std.sys.io_of(if rc != 0 { rc } else { 1i32 }, shell)
+        match err {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+    }
+}
+
+/// Writes the worker-error line, the structured result sidecar and the legacy
+/// exit marker, then fixes the process exit code. Idempotent like TS's
+/// `finished` guard.
+pub fn JobWorker.finish(mut w: JobWorker, exit_code: Option<i64>, signal: Option<str>, worker_error: Option<str>) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if w.finished {
+        return w.exit_code
+    }
+    w.finished = true
+
+    match worker_error {
+        .Some(message) => {
+            let line = std.bytes.Bytes.new()
+            line.push_str("\n[cave-job worker-error=")
+            json_quote_into(mut line, message)
+            line.push_str("]\n")
+            append_log(w, std.text.from_utf8_lossy(line.view_of()))
+        },
+        .None => (),
+    }
+
+    let result = DurableJobResult {
+        version: 1,
+        job_id: w.job_id.clone(),
+        ended_at: now_ms(),
+        exit_code: exit_code,
+        signal: signal.clone(),
+    }
+    let temp_path = "${w.result_path}.${std.sys.Process.pid()}.tmp"
+    let write_kind: Option<std.sys.IoKind> = .None
+    let write_op = "open"
+    let fd_outcome = try {
+        std.Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp_path), .ReadWriteCreateTrunc, 0o600)?)
+    } catch {
+        e => std.Result<std.os.Fd, std.sys.IoError>.Err(e),
+    }
+    let wrote = match fd_outcome {
+        .Err(e) => {
+            match e {
+                std.sys.IoError { kind, .. } => write_kind = .Some(kind),
+            }
+            false
+        },
+        .Ok(fd) => {
+            let write_outcome = try {
+                std.Result<(), std.sys.IoError>.Ok(std.sys.Fs.write_all(fd, std.bytes.of_str(durable_result_json(result)))?)
+            } catch {
+                e => std.Result<(), std.sys.IoError>.Err(e),
+            }
+            std.sys.Fs.close_quiet(move fd)
+            match write_outcome {
+                .Ok(_) => true,
+                .Err(e) => {
+                    match e {
+                        std.sys.IoError { kind, .. } => {
+                            write_kind = .Some(kind)
+                            write_op = "write"
+                        },
+                    }
+                    false
+                },
+            }
+        },
+    }
+    if wrote {
+        let rename_kind: Option<std.sys.IoKind> = .None
+        // Go's os.Rename reports EEXIST up front when the target is a directory.
+        let dest_is_dir = try {
+            std.sys.Fs.stat(w.result_path)?.kind == std.sys.FileKind.Dir
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let renamed = if dest_is_dir {
+            rename_kind = .Some(std.sys.IoKind.Exists)
+            false
+        } else {
+            try { std.sys.Fs.rename(temp_path, w.result_path)?; true } catch {
+                std.sys.IoError { kind, .. } => {
+                    rename_kind = .Some(kind)
+                    false
+                },
+            }
+        }
+        if !renamed {
+            append_result_error(w, "rename ${temp_path} ${w.result_path}", rename_kind)
+        }
+    } else {
+        append_result_error(w, "${write_op} ${temp_path}", write_kind)
+    }
+    let _ = try { std.sys.Fs.remove(temp_path)?; true } catch { std.sys.IoError { .. } => false }
+
+    let marker = std.bytes.Bytes.new()
+    marker.push_str("\n[cave-job exit=")
+    match exit_code {
+        .Some(code) => push_i64(mut marker, code),
+        .None => marker.push_str("-1"),
+    }
+    match signal {
+        .Some(name) => {
+            marker.push_str(" signal=")
+            marker.push_str(name)
+        },
+        .None => (),
+    }
+    marker.push_str("]\n")
+    append_log(w, std.text.from_utf8_lossy(marker.view_of()))
+
+    // notifyOrcaJobDone is a best-effort, fail-open notice to the Orca
+    // terminal; it never changes the exit code and its file is not part of
+    // this lane (see REPORT.md).
+
+    let code = match exit_code {
+        .Some(value) => value,
+        .None => 1,
+    }
+    let clamped = if code < 0 { 0 } else if code > 255 { 255 } else { code }
+    w.exit_code = clamped
+    w.exit_code
+}
+
+// go_io_text is Go's syscall.Errno text for a Blood IoKind: strerror's message
+// with a lowercase first letter ("no such file or directory").
+pub fn go_io_text(kind: std.sys.IoKind) -> str {
+    let message = std.sys.IoKind.message(kind)
+    let bytes: [u8] = message
+    if bytes.len() == 0u64 { return message }
+    let first = bytes[0]
+    if first >= 65u8 && first <= 90u8 {
+        let lower = std.text.from_scalar((first + 32u8).to_u32())
+        return "${lower}${message[1u64..]}"
+    }
+    message
+}
+
+priv fn append_result_error(w: JobWorker, detail: str, kind: Option<std.sys.IoKind>) needs { std.sys.Fs } {
+    let reason = match kind {
+        .Some(k) => go_io_text(k),
+        .None => "unknown error",
+    }
+    let quoted = std.bytes.Bytes.new()
+    json_quote_into(mut quoted, "${detail}: ${reason}")
+    append_log(w, "\n[cave-job result-error=${std.text.from_utf8_lossy(quoted.view_of())}]\n")
+}
+
+/// Appends to the job log, swallowing errors like TS's try/catch.
+pub fn append_log(w: JobWorker, text: str) needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(w.log_path, .Append)? } catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}

@@ -1,0 +1,101 @@
+namespace cave.mcp
+
+pub fn parse_one_test(line: str) -> WireMsg {
+    match decode_wire_message(str_bytes_pub(line)) {
+        .Ok(m) => m,
+        .Err(_) => unreachable_msg_test(),
+    }
+}
+
+pub fn unreachable_msg_test() -> WireMsg {
+    WireMsg { kind: WM_REQUEST, id_kind: ID_NONE, id_num: 0i64, id_str: "", method: "", params_raw: "", has_params: false }
+}
+
+pub fn gate_tuple(line: str, initialized: bool, tasks: bool) -> (u8, i64, str, str) {
+    let m = parse_one_test(line)
+    let g = gate_request(m, initialized, tasks)
+    (g.action, g.code, g.message, g.data_json)
+}
+
+test "wire decode ids and duplicate method" {
+    let m1 = parse_one_test("{\"jsonrpc\":\"2.0\",\"id\":1.7,\"method\":\"ping\"}")
+    assert m1.id_kind == ID_NUM && m1.id_num == 1i64 && m1.is_call()
+    let m2 = parse_one_test("{\"jsonrpc\":\"2.0\",\"id\":1e20,\"method\":\"ping\"}")
+    assert m2.id_num == -9223372036854775808i64
+    let m3 = parse_one_test("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}")
+    assert !m3.is_call() && m3.id_kind == ID_NONE
+    let m4 = parse_one_test("{\"jsonrpc\":\"2.0\",\"id\":\"dupkey\",\"method\":\"ping\",\"method\":\"nope\"}")
+    assert m4.method == "nope"
+    let m5 = parse_one_test("{\"jsonrpc\":\"2.0\",\"id\":\"methodnull\",\"method\":null}")
+    assert m5.method == ""
+}
+
+test "batch and framing errors match go sdk" {
+    assert decode_wire_message(str_bytes_pub("{}")).is_err()
+    match decode_wire_message(str_bytes_pub("{}")) {
+        .Err(e) => assert e == "invalid message version tag \"\"; expected \"2.0\"",
+        .Ok(_) => assert false,
+    }
+    let b = read_batch_wire(str_bytes_pub("[]"))
+    assert !b.ok && b.err == "empty batch"
+    let bn = read_batch_wire(str_bytes_pub("null"))
+    assert !bn.ok && bn.err == "empty batch"
+    match decode_wire_message(str_bytes_pub("{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}")) {
+        .Err(e) => assert e == "parse error: invalid ID type bool",
+        .Ok(_) => assert false,
+    }
+    match decode_wire_message(str_bytes_pub("{\"jsonrpc\":\"2.0\"}")) {
+        .Err(e) => assert e == "invalid request",
+        .Ok(_) => assert false,
+    }
+    match decode_wire_message(str_bytes_pub("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":5}")) {
+        .Err(e) => assert e == "unmarshaling jsonrpc message: json: cannot unmarshal \"5\" into Go value of type string",
+        .Ok(_) => assert false,
+    }
+}
+
+test "gate pre init and check request errors match go" {
+    let (a1, c1, m1, _) = gate_tuple("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", false, false)
+    assert a1 == GATE_RESPOND && c1 == 0 && m1 == "method \"tools/list\" is invalid during session initialization"
+    let (_, c2, m2, _) = gate_tuple("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\"}", true, false)
+    assert c2 == -32600 && m2 == "invalid request: missing required \"params\""
+    let (_, c3, m3, _) = gate_tuple("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":null}", true, false)
+    assert c3 == -32600 && m3 == "handling 'tools/call': invalid request: missing required \"params\""
+    let (a4, c4, m4, _) = gate_tuple("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}", true, false)
+    assert a4 == GATE_IGNORE
+    let (_, c5, m5, _) = gate_tuple("{\"jsonrpc\":\"2.0\",\"id\":\"ua\",\"method\":\"tools/call\",\"params\":[]}", true, false)
+    assert c5 == -32602
+    assert m5 == "handling 'tools/call': invalid params: unmarshaling \"[]\" into a *mcp.CallToolParamsRaw: json: cannot unmarshal \"[]\" into Go value of type mcp.CallToolParamsRaw"
+    let (_, c6, m6, _) = gate_tuple("{\"jsonrpc\":\"2.0\",\"id\":\"unamenum\",\"method\":\"tools/call\",\"params\":{\"name\":123,\"arguments\":{}}}", true, false)
+    assert c6 == -32602
+    assert m6 == "handling 'tools/call': invalid params: unmarshaling \"{\\\"name\\\":123,\\\"arguments\\\":{}}\" into a *mcp.CallToolParamsRaw: json: cannot unmarshal \"123,\\\"arguments\\\":{}}\" into Go struct field mcp.CallToolParamsRaw.name of type string"
+}
+
+test "gate initialize and modern protocol match go" {
+    let (_, ci1, mi1, _) = gate_tuple("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\"}", false, false)
+    assert ci1 == -32600 && mi1 == "invalid request: missing required \"params\""
+    let (_, ci2, mi2, _) = gate_tuple("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"initialize\",\"params\":null}", false, false)
+    assert ci2 == 0 && mi2 == "handling 'initialize': missing required \"params\""
+    let (_, ci3, mi3, _) = gate_tuple("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"initialize\",\"params\":{\"protocolVersion\":123}}", false, false)
+    assert ci3 == 0
+    assert mi3 == "handling 'initialize': unmarshaling \"{\\\"protocolVersion\\\":123}\" into a *mcp.initializeParamsV2: json: cannot unmarshal \"123}\" into Go struct field mcp.initializeParamsV2.protocolVersion of type string"
+    let modern_discover = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+    let (ag, cg, _, _) = gate_tuple(modern_discover, false, true)
+    assert ag == GATE_EXEC && cg == 0
+    let (_, cb, mb, _) = gate_tuple("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}", false, true)
+    assert cb == -32601 && mb == "method not found: \"ping\""
+    let (_, cu, mu, du) = gate_tuple("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}", false, true)
+    assert cu == -32022 && mu == "unsupported protocol version"
+    assert du == "{\"supported\":[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\",\"2024-11-05\"],\"requested\":\"2099-01-01\"}"
+}
+
+test "session id and task meta helpers" {
+    let meta = std.json.Value.parse("{\"ai.opencode/sessionID\":[\"a\",null,\"b\"],\"sessionID\":\"fallback\"}") ?? std.json.Value.Null
+    assert session_id_from_meta(meta) == "a,,b"
+    assert session_id_from_params("{\"_meta\":{\"ai.opencode/sessionID\":[\"a\",null,\"b\"]}}") == "a,,b"
+    let tm = std.json.Value.parse("{\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}}") ?? std.json.Value.Null
+    assert request_declares_tasks(tm)
+    assert request_declares_tasks_params("{\"_meta\":{\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":null}}}}")
+    let (has_pt, ptj) = progress_token_from_params("{\"_meta\":{\"progressToken\":42}}")
+    assert has_pt && ptj == "42"
+}

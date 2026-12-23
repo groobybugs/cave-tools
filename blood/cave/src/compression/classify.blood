@@ -1,0 +1,97 @@
+namespace cave.compression
+
+// OutputPolicy values (Go's named string type OutputPolicy).
+// port of go/internal/compression/classify.go:OutputPolicy
+
+// PolicyPassthrough leaves interactive or streaming output untouched.
+pub const PolicyPassthrough: str = "passthrough"
+// PolicyVerbatim keeps output text but only trims it by budget.
+pub const PolicyVerbatim: str = "verbatim"
+// PolicyCompressible may be compressed aggressively.
+pub const PolicyCompressible: str = "compressible"
+
+priv const CLASSIFY_PASSTHROUGH_PATTERNS: [str; 29] = [
+    r#"^auth\s+login\b"#,
+    r#"^auth\s+logout\b"#,
+    r#"^auth\s+status\b"#,
+    r#"^gh\s+auth\b"#,
+    r#"^npm\s+login\b"#,
+    r#"^pnpm\s+login\b"#,
+    r#"^yarn\s+login\b"#,
+    r#"^ssh\s"#,
+    r#"^scp\s"#,
+    r#"^rsync\s"#,
+    r#"^docker\s+exec\b"#,
+    r#"^kubectl\s+exec\b"#,
+    r#"\bvim\s"#,
+    r#"\bnano\s"#,
+    r#"\bless\s"#,
+    r#"\bmore\s"#,
+    r#"\bman\s"#,
+    r#"^git\s+commit\b"#,
+    r#"^npm\s+run\s+dev\b"#,
+    r#"^pnpm\s+dev\b"#,
+    r#"^pnpm\s+run\s+dev\b"#,
+    r#"^yarn\s+dev\b"#,
+    r#"^cargo\s+watch\b"#,
+    r#"^next\s+dev\b"#,
+    r#"^vite\b"#,
+    r#"^vitepress\b"#,
+    r#"^astro\s+dev\b"#,
+    r#"^nuxt\s+dev\b"#,
+    r#"^webpack\s+serve\b"#,
+]
+
+priv const CLASSIFY_VERBATIM_PATTERNS: [str; 13] = [
+    r#"^curl\s"#,
+    r#"^wget\s"#,
+    r#"^gh\s+api\b"#,
+    r#"^glab\s+api\b"#,
+    r#"^jq\s"#,
+    r#"^yq\s"#,
+    r#"\bcat\s"#,
+    r#"\bhead\s"#,
+    r#"\btail\s"#,
+    r#"^docker\s+inspect\b"#,
+    r#"^kubectl\s+get\b"#,
+    r#"^terraform\s+show\b"#,
+    // No \b before "--": a space then "-" is not a word boundary.
+    r#"^aws\s.*\s--output(?:\s+|=)json\b"#,
+]
+
+priv fn classify_regexes() -> ClassifyRegexes {
+    let passthrough: Vec<cave.jsre.Regexp> = Vec.with_capacity<cave.jsre.Regexp>(29u64)
+    for p in CLASSIFY_PASSTHROUGH_PATTERNS {
+        passthrough.push(cave.jsre.must_compile(p, "i"))
+    }
+    let verbatim: Vec<cave.jsre.Regexp> = Vec.with_capacity<cave.jsre.Regexp>(13u64)
+    for p in CLASSIFY_VERBATIM_PATTERNS {
+        verbatim.push(cave.jsre.must_compile(p, "i"))
+    }
+    ClassifyRegexes { passthrough: passthrough, verbatim: verbatim }
+}
+
+priv fn classify_command_with_state(mut st: StateData, command: str) -> str {
+    if st.classify_regexes is .None {
+        st.classify_regexes = .Some(classify_regexes())
+    }
+    let .Some(rs) = st.classify_regexes else { return PolicyCompressible }
+    let trimmed = cave.jsre.trim(command)
+    for pattern in rs.passthrough {
+        if cave.jsre.is_match(pattern, trimmed) {
+            return PolicyPassthrough
+        }
+    }
+    for pattern in rs.verbatim {
+        if cave.jsre.is_match(pattern, trimmed) {
+            return PolicyVerbatim
+        }
+    }
+    PolicyCompressible
+}
+
+// classifyCommand picks the output policy for a shell command.
+// port of go/internal/compression/classify.go:classifyCommand
+pub fn classify_command(command: str) -> str needs { State } {
+    State.classify_command(command)
+}

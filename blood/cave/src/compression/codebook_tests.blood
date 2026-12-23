@@ -1,0 +1,159 @@
+namespace cave.compression
+
+test "codebook basic global flow" {
+    provide { State.Live } {
+        reset_codebook()
+        add_codebook_file("a.ts", "import { useState } from 'react';\nexport const THEME = 'dark';\n")
+        add_codebook_file("b.ts", "import { useState } from 'react';\nexport const THEME = 'dark';\n")
+        add_codebook_file("c.ts", "import { useState } from 'react';\nexport const OTHER = 'value';\n")
+        assert get_codebook_size() > 0i64
+
+        let (text, legend, refs_used) = compress_with_codebook("import { useState } from 'react';\nexport const UNIQUE = 'x';")
+        assert std.text.contains(text, "[§")
+        assert std.text.contains(legend, "§CODEBOOK")
+        assert text == "[§0]\nexport const UNIQUE = 'x';"
+        assert legend == "§CODEBOOK:\n  §0=import { useState } from 'react';"
+        assert refs_used.len() == 1u64 && refs_used[0] == "§0"
+        assert get_codebook_size() == 1i64
+    }
+}
+
+test "codebook legend truncation" {
+    provide { State.Live } {
+        reset_codebook()
+        let long_line = "const someVeryLongIdentifierNameThatGoesOnAndOnAndOnBeyondSixtyCharacters = 1;"
+        add_codebook_file("d.ts", "${long_line}\n")
+        add_codebook_file("e.ts", "${long_line}\n")
+        add_codebook_file("f.ts", "${long_line}\n")
+        let (text, legend, refs_used) = compress_with_codebook("${long_line}\n")
+        assert text == "[§0]\n"
+        assert legend == "§CODEBOOK:\n  §0=const someVeryLongIdentifierNameThatGoesOnAndOnAndOnBeyon..."
+        assert refs_used.len() == 1u64 && refs_used[0] == "§0"
+    }
+}
+
+test "codebook normalize line whitespace" {
+    let inputs: Vec<str> = ["a\u{feff}b", "\u{feff}", "  a  b  ", "a\u{00a0}b", "a\u{0085}b", "", "§0 x"]
+    let wants: Vec<str> = ["a b", "", "a b", "a b", "a\u{0085}b", "", "§0 x"]
+    for i in 0..inputs.len() {
+        assert normalize_line(inputs[i]) == wants[i]
+    }
+}
+
+test "codebook normalizes FEFF" {
+    provide { State.Live } {
+        reset_codebook()
+        let feff_line = "const A\u{feff}=\u{feff}1;"
+        add_codebook_file("a.ts", "${feff_line}\n")
+        add_codebook_file("b.ts", "${feff_line}\n")
+        add_codebook_file("c.ts", "${feff_line}\n")
+        let (text, legend, refs_used) = compress_with_codebook("const A = 1;")
+        assert text == "[§0]"
+        assert legend == "§CODEBOOK:\n  §0=const A = 1;"
+        assert refs_used.len() == 1u64 && refs_used[0] == "§0"
+    }
+}
+
+test "codebook legend lone surrogate" {
+    provide { State.Live } {
+        reset_codebook()
+        let long_line = "${std.text.repeat("a", 56u64)}\u{1f600}bcdefghij"
+        add_codebook_file("d.ts", "${long_line}\n")
+        add_codebook_file("e.ts", "${long_line}\n")
+        add_codebook_file("f.ts", "${long_line}\n")
+        let (text, legend, refs_used) = compress_with_codebook("${long_line}\n")
+        assert text == "[§0]\n"
+        assert legend == "§CODEBOOK:\n  §0=${std.text.repeat("a", 56u64)}\u{fffd}..."
+        assert refs_used.len() == 1u64 && refs_used[0] == "§0"
+    }
+}
+
+test "codebook edges and ordering" {
+    provide { State.Live } {
+        reset_codebook()
+        // Empty codebook passes content through.
+        let (t0, l0, r0) = compress_with_codebook("anything")
+        assert t0 == "anything" && l0 == "" && r0.len() == 0u64
+
+        // Fewer than three files never builds entries.
+        add_codebook_file("a.ts", "shared long line one\n")
+        add_codebook_file("b.ts", "shared long line one\n")
+        assert get_codebook_size() == 0i64
+
+        // Third file triggers rebuild; short lines are ignored.
+        add_codebook_file("c.ts", "shared long line one\nshort\n")
+        assert get_codebook_size() == 1i64
+
+        // Stable tie order keeps first-seen order, and duplicate lines in one
+        // file only raise term frequency, not document frequency.
+        reset_codebook()
+        add_codebook_file("a.ts", "shared long line one\nshared long line one\nshared long line two\n")
+        add_codebook_file("b.ts", "shared long line one\nshared long line two\n")
+        add_codebook_file("c.ts", "shared long line one\nshared long line two\n")
+        let (t1, l1, r1) = compress_with_codebook("shared long line one\nshared long line two")
+        assert t1 == "[§0]\n[§1]"
+        assert l1 == "§CODEBOOK:\n  §0=shared long line one\n  §1=shared long line two"
+        assert r1.len() == 2u64 && r1[0] == "§0" && r1[1] == "§1"
+
+        // Lines shared by only two documents stay uncompressed.
+        reset_codebook()
+        add_codebook_file("a.ts", "only in two docs line\n")
+        add_codebook_file("b.ts", "only in two docs line\n")
+        add_codebook_file("c.ts", "other line that is long\n")
+        assert get_codebook_size() == 0i64
+        let (t2, l2, r2) = compress_with_codebook("only in two docs line\n")
+        assert t2 == "only in two docs line\n" && l2 == "" && r2.len() == 0u64
+    }
+}
+
+test "codebook value methods" {
+    let cb = Codebook {}
+    assert cb.size() == 0i64
+    let empty_text = "plain line"
+    let (t0, r0) = cb.compress(empty_text)
+    assert t0 == empty_text && r0.len() == 0u64
+    assert cb.format_legend(r0.view_of()) == ""
+    cb.add_file("a.ts", "shared long line one\n")
+    cb.add_file("b.ts", "shared long line one\n")
+    cb.add_file("c.ts", "shared long line one\n")
+    assert cb.size() == 1i64
+    let (t1, r1) = cb.compress("shared long line one\nother")
+    assert t1 == "[§0]\nother" && r1.len() == 1u64 && r1[0] == "§0"
+    assert cb.format_legend(r1.view_of()) == "§CODEBOOK:\n  §0=shared long line one"
+}
+
+test "codebook caps entries and seals after total lines" {
+    provide { State.Live } {
+        reset_codebook()
+        // 60 distinct shared lines exceed MAX_ENTRIES=50.
+        let lines: Vec<str> = Vec.new<str>()
+        for i in 0..60u64 {
+            lines.push("shared long line number ${i}")
+        }
+        let doc = std.text.join(lines, "\n")
+        add_codebook_file("a.ts", doc)
+        add_codebook_file("b.ts", doc)
+        add_codebook_file("c.ts", doc)
+        assert get_codebook_size() == 50i64
+
+        // Feeding more than MAX_TOTAL_LINES seals the codebook and keeps the
+        // already-learned entries usable.
+        reset_codebook()
+        add_codebook_file("a.ts", "shared long line one\n")
+        add_codebook_file("b.ts", "shared long line one\n")
+        add_codebook_file("c.ts", "shared long line one\n")
+        assert get_codebook_size() == 1i64
+        let huge_lines: Vec<str> = Vec.new<str>()
+        for _ in 0..50001u64 {
+            huge_lines.push("x")
+        }
+        add_codebook_file("d.ts", std.text.join(huge_lines, "\n"))
+        // Sealed: later learning is ignored, existing entries still compress.
+        add_codebook_file("e.ts", "another shared long line\n")
+        add_codebook_file("f.ts", "another shared long line\n")
+        add_codebook_file("g.ts", "another shared long line\n")
+        assert get_codebook_size() == 1i64
+        let (t, l, r) = compress_with_codebook("shared long line one")
+        assert t == "[§0]" && std.text.contains(l, "§0=shared long line one") && r.len() == 1u64
+    }
+}

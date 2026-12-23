@@ -1,0 +1,521 @@
+namespace cave.statusline
+
+// Port of go/internal/statusline/statusline.go: aggregates the savings stats,
+// renders the compact statusline badge and writes it for the Claude Code
+// statusline script.
+
+// ToolBreakdown is one row of the by-tool table.
+pub struct ToolBreakdown {
+    pub name: str = "",
+    pub calls: i64 = 0,
+    pub raw_chars: i64 = 0,
+    pub saved_chars: i64 = 0,
+}
+
+// Budget is the rendered part of one tool's line budget.
+@derive(Copy)
+pub struct Budget {
+    pub max_lines: f64 = 0.0,
+    pub head_lines: f64 = 0.0,
+    pub tail_lines: f64 = 0.0,
+}
+
+// BudgetEntry keeps the insertion order the budget table renders.
+pub struct BudgetEntry {
+    pub name: str = "",
+    pub value: Budget = Budget {},
+}
+
+// Summary is the aggregated view the status command renders.
+pub struct Summary {
+    pub rtk_available: bool = false,
+    pub reduction_pct: f64 = 0.0,
+    pub hit_rate_pct: f64 = 0.0,
+    pub cache_hits: i64 = 0,
+    pub cache_misses: i64 = 0,
+    pub files_tracked: i64 = 0,
+    pub rtk_rewrites: i64 = 0,
+    pub rtk_already_wrapped: i64 = 0,
+    pub rtk_passthrough: i64 = 0,
+    pub total_calls: i64 = 0,
+    pub raw_chars: i64 = 0,
+    pub compressed_chars: i64 = 0,
+    pub compression_saved_chars: i64 = 0,
+    pub dedup_saved_chars: i64 = 0,
+    pub saved_chars: i64 = 0,
+    pub tokens_saved: i64 = 0,
+    pub live_sessions: i64 = 0,
+    pub ended_sessions: i64 = 0,
+    pub visible_sessions: i64 = 0,
+    pub last_update: i64 = 0,
+    pub has_data: bool = false,
+    pub budgets: Vec<BudgetEntry> = Vec.new<BudgetEntry>(),
+    pub by_tool: Vec<ToolBreakdown> = Vec.new<ToolBreakdown>(),
+}
+
+// SUFFIX_NAME is filepath.Base of the badge path: the path is always
+// filepath.Join(dir, SUFFIX_NAME).
+pub const SUFFIX_NAME: str = ".cave-tools-statusline-suffix"
+
+// KNOWN_BUDGET_ORDER is the declaration order of the default budget table.
+// Status renders Object.entries(budgets), so the defaults keep that order and
+// unknown (custom) tools sort after them.
+priv const KNOWN_BUDGET_ORDER: [str; 6] = ["bash", "read", "grep", "web", "find", "ls"]
+
+// known_budget_at indexes KNOWN_BUDGET_ORDER, avoiding a Vec clone per lookup.
+priv fn known_budget_at(index: u64) -> str {
+    KNOWN_BUDGET_ORDER[index].clone()
+}
+
+priv fn contains_string(values: [str], wanted: str) -> bool {
+    for i in 0..values.len() {
+        if values[i] == wanted {
+            return true
+        }
+    }
+    false
+}
+
+// st_filepath_join is Go's filepath.Join for POSIX: drop empty elements, join
+// with '/', then Clean. std.path.join alone does not clean (`/a` + `/b`), but
+// the fixed children here are never absolute, so joining then normalizing
+// matches Go for every base.
+priv fn st_filepath_join(base: str, child: str) -> str {
+    std.path.normalize(std.path.join(base, child))
+}
+
+// BudgetEntries flattens the budget table into render order.
+pub fn budget_entries(budgets: Map<str, cave.storage.BudgetConfig>) -> Vec<BudgetEntry> {
+    let entries: Vec<BudgetEntry> = Vec.new<BudgetEntry>()
+    if budgets.len() == 0u64 {
+        return entries
+    }
+    let order: Vec<str> = Vec.with_capacity<str>(budgets.len())
+    let i: u64 = 0
+    while i < KNOWN_BUDGET_ORDER.len() {
+        let name = known_budget_at(i)
+        if budgets.contains(name) {
+            order.push(name)
+        }
+        i += 1u64
+    }
+    let extra: Vec<str> = Vec.with_capacity<str>(budgets.len())
+    for name in budgets.keys_view() {
+        if !contains_string(KNOWN_BUDGET_ORDER, name) {
+            extra.push(name.clone())
+        }
+    }
+    extra.sort()
+    for i in 0..extra.len() {
+        order.push(extra[i].clone())
+    }
+    for i in 0..order.len() {
+        let budget = budgets.get(order[i].clone()) ?? cave.storage.BudgetConfig {}
+        entries.push(BudgetEntry {
+            name: order[i].clone(),
+            value: Budget {
+                max_lines: budget.max_lines,
+                head_lines: budget.head_lines,
+                tail_lines: budget.tail_lines,
+            },
+        })
+    }
+    entries
+}
+
+// Format renders the compact statusline badge.
+pub fn format(summary: Summary) -> str needs { std.sys.Env } {
+    if !summary.has_data {
+        return ""
+    }
+    let pct = js_to_fixed(summary.reduction_pct, 0i64)
+    let tokens = summary.tokens_saved
+    let amount = ""
+    if tokens >= 1000000i64 {
+        amount = "${js_to_fixed(tokens.to_f64() / 1000000.0, 1i64)}M tok"
+    } else if tokens >= 1000i64 {
+        amount = "${js_to_fixed(tokens.to_f64() / 1000.0, 0i64)}k tok"
+    } else if tokens > 0i64 {
+        std.text.push_i64(mut amount, tokens)
+        amount.push(" tok")
+    } else {
+        std.text.push_i64(mut amount, summary.cache_hits)
+        amount.push("cache")
+    }
+    let arrow = "↓"
+    let bullet = "•"
+    if (std.sys.Env.var("CAVE_TOOLS_ASCII") ?? "") == "1" {
+        arrow = "v"
+        bullet = "|"
+    }
+    "${arrow}${pct}% ${bullet} ${amount}"
+}
+
+// st_claude_dir resolves the Claude config directory: the env override, else
+// $HOME/.claude (Go's os.UserHomeDir on Unix).
+priv fn st_claude_dir() -> str needs { std.sys.Env } {
+    let claude_dir = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    if claude_dir == "" {
+        let home = std.sys.home_dir() ?? ""
+        claude_dir = st_filepath_join(home, ".claude")
+    }
+    claude_dir
+}
+
+// SuffixPath resolves the badge path with the same env/config-dir rules as the
+// status command.
+pub fn suffix_path() -> str needs { std.sys.Env } {
+    st_filepath_join(st_claude_dir(), SUFFIX_NAME)
+}
+
+// st_bytes_equal compares two byte slices without decoding text.
+priv fn st_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Write writes the badge file atomically (temp file + rename), refusing to
+// follow a symlinked target and verifying ownership when the Claude config
+// dir itself is a symlink. Best-effort: every failure is silent.
+pub fn write(suffix: str) needs { std.sys.Fs, std.sys.Env, cave.runtime.Posix } {
+    let claude_dir = st_claude_dir()
+    let _ = try { std.sys.Fs.make_dir_all(claude_dir)? } catch { std.sys.IoError { .. } => return }
+    let real_dir = claude_dir.clone()
+    let info = try { std.sys.Fs.lstat(claude_dir)? } catch { std.sys.IoError { .. } => return }
+    if info.kind == std.sys.FileKind.Symlink {
+        let resolved = try { std.sys.Fs.resolve(claude_dir)? } catch { std.sys.IoError { .. } => return }
+        let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))? } catch { std.sys.IoError { .. } => return }
+        if stat.kind != std.sys.FileKind.Dir {
+            return
+        }
+        if !dir_owner_ok(resolved) {
+            return
+        }
+        real_dir = resolved
+    }
+    let real_path = st_filepath_join(real_dir, SUFFIX_NAME)
+    let exists = try { std.sys.Fs.exists(real_path)? } catch { std.sys.IoError { .. } => return }
+    if exists {
+        let existing = try { std.sys.Fs.lstat(real_path)? } catch { std.sys.IoError { .. } => return }
+        if existing.kind == std.sys.FileKind.Symlink {
+            return
+        }
+    }
+    let current: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(real_path)?) } catch { std.sys.IoError { .. } => .None }
+    if current is .Some(bytes) {
+        if st_bytes_equal(bytes.view_of(), std.bytes.of_str(suffix).view_of()) {
+            return
+        }
+    }
+    st_write_temp(real_dir, real_path, suffix)
+}
+
+// st_write_temp creates the badge beside its destination and renames it into
+// place, removing the temporary on every failure.
+priv fn st_write_temp(real_dir: str, real_path: str, suffix: str) needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(SUFFIX_NAME)
+    let attempt: u64 = 0
+    while attempt < 100u64 {
+        let name = ".cave-tools-statusline-suffix."
+        std.text.push_i64(mut name, pid.to_i64())
+        name.push("-")
+        std.text.push_u64(mut name, nonce + attempt)
+        name.push(".tmp")
+        let path = st_filepath_join(real_dir, name)
+        let opened: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNew)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != std.sys.IoKind.Exists {
+                    return
+                }
+                .None
+            },
+        }
+        match opened {
+            .None => {
+                attempt += 1u64
+                continue
+            },
+            .Some(fd) => {
+                let payload = std.bytes.of_str(suffix)
+                let wrote = try {
+                    std.sys.Fs.write_all(fd, payload.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !wrote {
+                    std.sys.Fs.close_quiet(move fd)
+                    let _ = std.sys.Fs.remove(path) ?? ()
+                    return
+                }
+                let chmodded = try {
+                    std.sys.set_file_mode(fd, 0o600u32)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                std.sys.Fs.close_quiet(move fd)
+                if !chmodded {
+                    let _ = std.sys.Fs.remove(path) ?? ()
+                    return
+                }
+                let renamed = try {
+                    std.sys.Fs.rename(path, real_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !renamed {
+                    let _ = std.sys.Fs.remove(path) ?? ()
+                }
+                return
+            },
+        }
+    }
+}
+
+// st_core_aggregate is the per-visible-session fold build_core_from_data does:
+// latest row, summed counters and the newest update stamp.
+priv struct CoreAggregate {
+    latest_budgets: Option<Map<str, cave.storage.BudgetConfig>>,
+    files_tracked: i64,
+    hits: i64,
+    misses: i64,
+    raw_chars: i64,
+    compressed_chars: i64,
+    compression_saved_chars: i64,
+    dedup_saved_chars: i64,
+    saved_chars: i64,
+    calls: i64,
+    rtk_rewrites: i64,
+    rtk_already_wrapped: i64,
+    rtk_passthrough: i64,
+    last_update: i64,
+}
+
+priv fn st_aggregate(rows: [cave.storage.SessionStatsRow]) -> CoreAggregate {
+    let latest: Option<u64> = .None
+    for i in 0..rows.len() {
+        let updated = rows[i].stats.updated_at
+        if latest is .None {
+            latest = .Some(i)
+        } else if updated > rows[latest ?? 0u64].stats.updated_at {
+            latest = .Some(i)
+        }
+    }
+    let latest_budgets: Option<Map<str, cave.storage.BudgetConfig>> = .None
+    if latest is .Some(index) {
+        latest_budgets = .Some(rows[index].stats.budgets.clone())
+    }
+    let files_tracked: i64 = 0
+    let hits: i64 = 0
+    let misses: i64 = 0
+    let raw_chars: i64 = 0
+    let compressed_chars: i64 = 0
+    let compression_saved_chars: i64 = 0
+    let dedup_saved_chars: i64 = 0
+    let saved_chars: i64 = 0
+    let calls: i64 = 0
+    let rtk_rewrites: i64 = 0
+    let rtk_already_wrapped: i64 = 0
+    let rtk_passthrough: i64 = 0
+    let last_update: i64 = 0
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let compression_saved = row.stats.savings.compression_saved_chars
+        let dedup = row.stats.savings.dedup_saved_chars
+        files_tracked += row.stats.cache.files_tracked
+        hits += row.stats.cache.hits
+        misses += row.stats.cache.misses
+        raw_chars += row.stats.savings.raw_chars
+        compressed_chars += row.stats.savings.compressed_chars
+        compression_saved_chars += compression_saved
+        dedup_saved_chars += dedup
+        saved_chars += compression_saved + dedup
+        calls += row.stats.savings.total_calls
+        rtk_rewrites += row.stats.rtk.rewrites
+        rtk_already_wrapped += row.stats.rtk.already_wrapped
+        rtk_passthrough += row.stats.rtk.passthrough
+        if row.stats.updated_at > last_update {
+            last_update = row.stats.updated_at
+        }
+    }
+    CoreAggregate {
+        latest_budgets,
+        files_tracked,
+        hits,
+        misses,
+        raw_chars,
+        compressed_chars,
+        compression_saved_chars,
+        dedup_saved_chars,
+        saved_chars,
+        calls,
+        rtk_rewrites,
+        rtk_already_wrapped,
+        rtk_passthrough,
+        last_update,
+    }
+}
+
+// BuildCoreFromData aggregates lifetime + visible-session stats from already
+// fetched rows, without the rtk probe or the by-tool table.
+pub fn build_core_from_data(sessions: Vec<cave.storage.SessionStatsRow>, lifetime: cave.storage.LifetimeStats) -> Summary
+    needs { cave.compression.StatsState, std.sys.ProcSys } {
+    let live: Vec<cave.storage.SessionStatsRow> = Vec.with_capacity<cave.storage.SessionStatsRow>(sessions.len())
+    for i in 0..sessions.len() {
+        if cave.runtime.is_process_alive(sessions[i].stats.pid) {
+            live.push(sessions[i].clone())
+        }
+    }
+    let use_live = live.len() > 0u64
+    let visible_count: u64 = if use_live { live.len() } else { sessions.len() }
+    let agg = if use_live { st_aggregate(live.view_of()) } else { st_aggregate(sessions.view_of()) }
+
+    let budget_source = match agg.latest_budgets {
+        .Some(budgets) => budgets,
+        .None => cave.compression.get_all_budgets(),
+    }
+
+    let hits = lifetime.hits + agg.hits
+    let misses = lifetime.misses + agg.misses
+    let raw_chars = lifetime.raw_chars + agg.raw_chars
+    let compressed_chars = lifetime.compressed_chars + agg.compressed_chars
+    let compression_saved_chars = lifetime.compression_saved_chars + agg.compression_saved_chars
+    let dedup_saved_chars = lifetime.dedup_saved_chars + agg.dedup_saved_chars
+    let saved_chars = lifetime.saved_chars + agg.saved_chars
+    let calls = lifetime.calls + agg.calls
+    let rtk_rewrites = lifetime.rtk_rewrites + agg.rtk_rewrites
+    let rtk_already_wrapped = lifetime.rtk_already_wrapped + agg.rtk_already_wrapped
+    let rtk_passthrough = lifetime.rtk_passthrough + agg.rtk_passthrough
+
+    let cache_total = hits + misses
+    let hit_rate = 0.0
+    if cache_total > 0i64 {
+        hit_rate = hits.to_f64() / cache_total.to_f64()
+    }
+    let compression_pct = cave.compression.reduction_percent(raw_chars, compression_saved_chars)
+
+    let last_update = agg.last_update
+    if lifetime.updated_at > 0i64 && lifetime.updated_at > last_update {
+        last_update = lifetime.updated_at
+    }
+
+    Summary {
+        rtk_available: false,
+        reduction_pct: compression_pct,
+        hit_rate_pct: hit_rate * 100.0,
+        cache_hits: hits,
+        cache_misses: misses,
+        files_tracked: agg.files_tracked,
+        rtk_rewrites,
+        rtk_already_wrapped,
+        rtk_passthrough,
+        total_calls: calls,
+        raw_chars,
+        compressed_chars,
+        compression_saved_chars,
+        dedup_saved_chars,
+        saved_chars,
+        tokens_saved: js_math_round(saved_chars.to_f64() / 4.0),
+        live_sessions: live.len().to_i64(),
+        ended_sessions: lifetime.banked_sessions,
+        visible_sessions: visible_count.to_i64(),
+        last_update,
+        has_data: visible_count > 0u64 || lifetime.banked_sessions > 0i64,
+        budgets: budget_entries(budget_source),
+        by_tool: Vec.new<ToolBreakdown>(),
+    }
+}
+
+// st_build_core is Go's unexported buildCore(prune).
+priv fn st_build_core(prune: bool) -> Summary
+    needs { cave.compression.StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+    if prune {
+        cave.compression.prune_dead_sessions()
+    }
+    let lifetime = cave.compression.get_lifetime_stats()
+    let sessions = cave.compression.list_session_stats(false)
+    build_core_from_data(sessions, lifetime)
+}
+
+// BuildCore aggregates lifetime + visible-session stats without the rtk probe
+// or the by-tool table (neither is part of the statusline badge).
+pub fn build_core() -> Summary
+    needs { cave.compression.StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+    st_build_core(true)
+}
+
+// Build returns the full summary: core aggregates plus the rtk probe and the
+// by-tool table the status renderer needs.
+pub fn build() -> Summary
+    needs { cave.compression.StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+    cave.compression.prune_dead_sessions()
+    let lifetime = cave.compression.get_lifetime_stats()
+    let all_sessions = cave.compression.list_session_stats(true)
+    let active: Vec<cave.storage.SessionStatsRow> = Vec.with_capacity<cave.storage.SessionStatsRow>(all_sessions.len())
+    for i in 0..all_sessions.len() {
+        if all_sessions[i].ended_at is .None {
+            active.push(all_sessions[i].clone())
+        }
+    }
+    let summary = build_core_from_data(active, lifetime)
+    summary.rtk_available = cave.compression.is_rtk_available()
+
+    let by_tool_order: Vec<str> = Vec.new<str>()
+    let by_tool_map: Map<str, ToolBreakdown> = Map.new<str, ToolBreakdown>()
+    for si in 0..all_sessions.len() {
+        let session_tools = all_sessions[si].stats.savings.by_tool
+        let names: Vec<str> = Vec.with_capacity<str>(session_tools.len())
+        for name in session_tools.keys_view() {
+            names.push(name.clone())
+        }
+        names.sort()
+        for ni in 0..names.len() {
+            let name = names[ni].clone()
+            let tool = session_tools.get(name.clone()) ?? cave.storage.ToolSavings {}
+            match by_tool_map.lookup(name.clone()) {
+                .Some(current) => {
+                    by_tool_map.insert(name.clone(), ToolBreakdown {
+                        name: current.name,
+                        calls: current.calls + tool.calls,
+                        raw_chars: current.raw_chars + tool.raw_chars,
+                        saved_chars: current.saved_chars + tool.saved_chars,
+                    })
+                },
+                .None => {
+                    by_tool_order.push(name.clone())
+                    by_tool_map.insert(name.clone(), ToolBreakdown {
+                        name,
+                        calls: tool.calls,
+                        raw_chars: tool.raw_chars,
+                        saved_chars: tool.saved_chars,
+                    })
+                },
+            }
+        }
+    }
+    let by_tool: Vec<ToolBreakdown> = Vec.with_capacity<ToolBreakdown>(by_tool_order.len())
+    for i in 0..by_tool_order.len() {
+        if by_tool_map.lookup(by_tool_order[i].clone()) is .Some(tool) {
+            by_tool.push(tool.clone())
+        }
+    }
+    summary.by_tool = by_tool
+    summary
+}
+
+// BuildSuffix is the badge text the CLI would write for the current DB state.
+pub fn build_suffix() -> str
+    needs { cave.compression.StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+    format(st_build_core(false))
+}

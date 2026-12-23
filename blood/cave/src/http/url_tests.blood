@@ -1,0 +1,51 @@
+namespace cave.http
+
+test "url parses absolute references" {
+    let url = parse_url("http://example.com/a/b?q=1#frag") ?? Url {}
+    assert url.scheme == "http"
+    assert url.host == "example.com"
+    assert url.path == "/a/b"
+    assert url.has_query && url.query == "q=1"
+    assert url.has_fragment && url.fragment == "frag"
+    assert !url.has_userinfo
+
+    let with_user = parse_url("https://user:pass@host:8443/x") ?? Url {}
+    assert with_user.scheme == "https"
+    assert with_user.has_userinfo
+    assert with_user.username == "user"
+    assert with_user.password == "pass"
+    assert with_user.host == "host:8443"
+    assert Url.has_credentials(with_user)
+
+    let empty_user = parse_url("http://@host/x") ?? Url {}
+    assert empty_user.has_userinfo
+    assert !Url.has_credentials(empty_user)
+
+    let mailto = parse_url("mailto:a@b") ?? Url {}
+    assert mailto.scheme == "mailto"
+    assert mailto.host == ""
+    assert mailto.path == "a@b"
+
+    assert parse_url("http://exa mple.com").is_none()
+    assert parse_url("http://x/\u{0001}").is_none()
+}
+
+test "url resolves redirect references" {
+    let base = parse_url("http://h/a/b?old=1") ?? Url {}
+    assert Url.render(resolve_url(base, "c") ?? Url {}) == "http://h/a/c"
+    assert Url.render(resolve_url(base, "/x") ?? Url {}) == "http://h/x"
+    assert Url.render(resolve_url(base, "../x") ?? Url {}) == "http://h/x"
+    assert Url.render(resolve_url(base, "?q=2") ?? Url {}) == "http://h/a/b?q=2"
+    assert Url.render(resolve_url(base, "#frag") ?? Url {}) == "http://h/a/b?old=1#frag"
+    assert Url.render(resolve_url(base, "//other/y") ?? Url {}) == "http://other/y"
+    assert Url.render(resolve_url(base, "http://z/p") ?? Url {}) == "http://z/p"
+    assert Url.render(resolve_url(base, "./d/./e/../f") ?? Url {}) == "http://h/a/d/f"
+}
+
+test "url origin compares scheme and host including port" {
+    let a = parse_url("http://Host:80/x") ?? Url {}
+    let b = parse_url("HTTP://host:80/y") ?? Url {}
+    let c = parse_url("http://host/y") ?? Url {}
+    assert Url.origin_equal(a, b)
+    assert !Url.origin_equal(a, c)
+}

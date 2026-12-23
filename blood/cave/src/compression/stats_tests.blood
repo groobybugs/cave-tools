@@ -1,0 +1,367 @@
+namespace cave.compression
+
+// Unit tests for the compression utils port (text transforms, budgets,
+// cache, stats, rtk helpers and parallel state counting).
+
+priv fn sttest_ctx(env: Map<str, str>) -> cave.runtime.CallContext {
+    cave.runtime.CallContext {
+        session_id: "test-session",
+        cwd: "/tmp",
+        env: env.clone(),
+        client_id: "test-client",
+        has_call: true,
+    }
+}
+
+test "compression text transforms exact cases" {
+    provide { StatsRegex.Live } {
+        assert strip_ansi("\u{1b}[31mred\u{1b}[0m plain") == "red plain"
+        assert strip_ansi("\u{9b}31mred\u{9b}0m") == "red"
+        assert collapse_blank_lines("a\n\n\n\nb") == "a\n\nb"
+        assert collapse_blank_lines("a\r\n\r\n\r\nb") == "a\n\nb"
+        assert collapse_blank_lines("a\n\nb") == "a\n\nb"
+        assert collapse_blank_lines("no endings") == "no endings"
+
+        let spam = "2026-08-21T10:00:00Z INFO GET /api/users 200 12ms req=1 user=42\n2026-08-21T10:00:00Z INFO GET /api/users 200 12ms req=2 user=42\n2026-08-21T10:00:00Z INFO GET /api/users 200 12ms req=3 user=42\n2026-08-21T10:00:00Z INFO GET /api/users 200 12ms req=4 user=42\n2026-08-21T10:00:01Z ERROR upstream refused the connection"
+        let collapsed = collapse_repeated_lines(spam)
+        assert collapsed == "2026-08-21T10:00:00Z INFO GET /api/users 200 12ms req=1 user=42\n[... 3 similar lines omitted (cave: run-length) ...]\n2026-08-21T10:00:01Z ERROR upstream refused the connection"
+        assert collapse_repeated_lines(collapsed) == collapsed
+        assert collapse_repeated_lines("short\nunique\nlines\n") == "short\nunique\nlines\n"
+
+        assert truncate_lines("a\nb\nc\nd\ne\nf", 4.0, 2.0, 1.0) == "a\nb\n\n... (3 lines truncated) ...\n\nf"
+        assert truncate_lines("a\nb\nc\nd\ne\nf", 4.0, 1.5, 1.25) == "a\n\n... (3.25 lines truncated) ...\n\nf"
+        assert truncate_lines("a\nb\nc\nd\ne\nf", std.f64.INFINITY, 1.0, 1.0) == "a\nb\nc\nd\ne\nf"
+        assert truncate_lines("a\nb\nc\nd\ne\nf", std.f64.NAN, 1.0, 1.0) == "a\n\n... (4 lines truncated) ...\n\nf"
+        assert truncate_lines("a\nb\nc\nd\ne\nf", 3.0, -2.0, -1.0) == "a\nb\nc\nd\n\n... (9 lines truncated) ...\n\nb\nc\nd\ne\nf"
+        assert truncate_long_output("a\nb") == "a\nb"
+
+        assert truncate_chars("short", std.f64.INFINITY, 1.0, 1.0) == "short"
+        assert truncate_chars("a\nb", -5.0, 0.0, 0.0) == "... (2 chars truncated) ...\nb"
+        assert truncate_chars("a😀b", 2.0, 0.0, 0.0) == "... (0 chars truncated) ...\na😀b"
+        assert compact_json("{\n  \"a\": 1\n}") == .Some("{\"a\":1}")
+        assert compact_json("{\"a\":1}") is .None
+        assert compact_jsonl("{ \"a\": 1 }\n{ \"b\": 2 }\n\n") == .Some("{\"a\":1}\n{\"b\":2}")
+        assert extract_structured_data("not json", "ls") == "not json"
+        assert extract_structured_data("<r>  <a>1</a>\n\n  <b>2</b>  </r>", "ls") == "<r><a>1</a><b>2</b></r>"
+
+        assert reduction_percent(100, 25) == 25.0
+        assert reduction_percent(0, 0) == 0.0
+        assert reduction_percent(10, 4, 10) == 20.0
+        assert efficiency_meter(50.0) == "████████████░░░░░░░░░░░░"
+        assert efficiency_meter(50.0, 10) == "█████░░░░░"
+        assert hash_content(std.bytes.of_str("hello")) == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    }
+}
+
+test "compression budget table and applying" {
+    provide { std.sys.Host, StatsState.Live, StatsRegex.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-stats-budget")?
+        defer tmp.close_quiet()
+        let home = "${tmp.path()}/home"
+        let data = "${tmp.path()}/data"
+        let claude = "${tmp.path()}/claude"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+
+            let ctx = cave.runtime.background_context()
+            assert get_budget("bash").max_lines == 50.0
+            assert get_budget("read").max_chars is .None
+            assert get_budget("no-such-tool").max_lines == 100.0
+            assert fits_budget("hello\nworld", "read")
+            assert !fits_budget(std.text.repeat("x", 60000u64), "read")
+            assert budgeted_text("hello", "read") == "hello"
+            assert !budgeted_text("a\nb\nc\nd\ne\nf\ng\n", "grep").is_empty()
+
+            reset_stats(ctx)
+            let applied = apply_budget(ctx, "a\nb\nc\nd\ne\nf\ng\n", "grep")
+            assert applied == "a\nb\nc\nd\ne\nf\ng\n"
+            let savings = get_savings_stats(ctx)
+            assert savings.total_calls == 1
+            assert savings.raw_chars == 14
+            assert savings.compressed_chars == 14
+
+            set_budget(ctx, "web", 120.0, 60.0, 60.0, .Some(100.0))
+            assert get_budget("web").max_chars == .Some(100.0)
+            set_budget(ctx, "web", 120.0, 60.0, 60.0, .Some(0.0))
+            assert get_budget("web").max_chars is .None
+            set_budget(ctx, "web", 120.0, 60.0, 60.0, .None)
+            assert get_budget("web").max_chars is .None
+
+            set_budget(ctx, "2", 3.0, 1.0, 1.0, .Some(1.5))
+            set_budget(ctx, "10", 3.0, 1.0, 1.0, .Some(1.5))
+            set_budget(ctx, "1", 3.0, 1.0, 1.0, .Some(1.5))
+            let entries = get_all_budget_entries()
+            let names: Vec<str> = Vec.new<str>()
+            for entry in entries {
+                names.push(entry.name.clone())
+            }
+            assert names[0] == "1"
+            assert names[1] == "2"
+            assert names[2] == "10"
+        }
+    }
+}
+
+test "compression bounce and dedup stats" {
+    provide { std.sys.Host, StatsState.Live, StatsRegex.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-stats-bounce")?
+        defer tmp.close_quiet()
+        let home = "${tmp.path()}/home"
+        let data = "${tmp.path()}/data"
+        let claude = "${tmp.path()}/claude"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+
+            let ctx = cave.runtime.background_context()
+            reset_stats(ctx)
+            record_read(ctx, "src/a.rs", true, 50)
+            record_read(ctx, "src/a.rs", false, 500)
+            let stats = get_bounce_stats(ctx)
+            assert stats.total_bounces == 1
+            assert stats.total_wasted_chars == 50
+            record_read(ctx, "src/b.rs", true, 30)
+            record_read(ctx, "src/b.rs", false, 400)
+            assert should_force_full(ctx, "src/c.rs")
+            record_edit(ctx, "src/edited.rs")
+            assert should_force_full(ctx, "src/edited.rs")
+
+            record_range_echo_saved(ctx, 100)
+            let range_stats = get_range_edit_stats(ctx)
+            assert range_stats.edits == 1
+            assert range_stats.echo_saved_chars == 100
+            assert range_stats.estimated_tokens_saved == 25
+            reset_stats(ctx)
+            let cleared = get_range_edit_stats(ctx)
+            assert cleared.edits == 0 && cleared.echo_saved_chars == 0
+
+            record_dedup_diagnostic(ctx, DEDUP_COLD_FIRST)
+            record_dedup_diagnostic(ctx, DEDUP_FORCED_BYPASSED)
+            record_dedup_diagnostic(ctx, DEDUP_REPEATED_MISS)
+            record_dedup_diagnostic(ctx, DEDUP_HIT)
+            let diag = get_dedup_diagnostics(ctx)
+            assert diag.cold_first == 1
+            assert diag.forced_bypassed == 1
+            assert diag.repeated_miss == 1
+            assert diag.hit == 1
+        }
+    }
+}
+
+test "compression file cache dedup and persistence" {
+    provide { std.sys.Host, StatsState.Live, StatsRegex.Live, Snapshots.Live, cave.runtime.ReadRegistry.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-stats-cache")?
+        defer tmp.close_quiet()
+        let home = "${tmp.path()}/home"
+        let data = "${tmp.path()}/data"
+        let claude = "${tmp.path()}/claude"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+
+            let file_path = "${tmp.path()}/a.txt"
+            std.sys.Fs.write(file_path, std.bytes.of_str("hello"))?
+            let ctx = cave.runtime.background_context()
+            let probe_env = Map.new<str, str>()
+            probe_env.insert("CAVE_TOOLS_FORCE_FRESH", "1")
+            let sub_ctx = sttest_ctx(probe_env)
+
+            reset_cache(ctx)
+            reset_stats(ctx)
+            update_file_cache(ctx, file_path, "sess", FileCacheUpdate {})
+            assert is_file_unchanged(ctx, file_path, "sess", DEFAULT_DELIVERY_KEY)
+            assert !is_file_unchanged(sub_ctx, file_path, "sess", DEFAULT_DELIVERY_KEY)
+            assert has_cache_entry(file_path, "sess")
+            assert read_stub_for(file_path, "sess").contains("read #1")
+            mark_full_delivered(file_path, "sess")
+            assert has_delivered_since_last_edit(file_path, "sess", DEFAULT_DELIVERY_KEY)
+
+            let first_key = "full:1:2"
+            update_file_cache(ctx, file_path, "range-session", FileCacheUpdate { delivery_key: .Some(first_key.clone()) })
+            assert is_file_unchanged(ctx, file_path, "range-session", first_key)
+            assert !is_file_unchanged(ctx, file_path, "range-session", "full:3:0")
+            update_file_cache(ctx, file_path, "range-session", FileCacheUpdate { delivery_key: .Some("full:3:0") })
+            assert is_file_unchanged(ctx, file_path, "range-session", "full:3:0")
+            assert read_stub_for(file_path, "range-session").contains("read #2")
+            assert read_stub_for(file_path, DEFAULT_SESSION).contains("session default")
+
+            invalidate_file_cache(ctx, file_path)
+            assert !is_file_unchanged(ctx, file_path, "range-session", "full:3:0")
+
+            // Persistence drains pending buckets and pending read-path writes.
+            reset_cache(ctx)
+            reset_stats(ctx)
+            update_file_cache(ctx, file_path, "persist-session", FileCacheUpdate {})
+            apply_budget(ctx, "a\nb", "read")
+            flush_stats()
+            let my_pid = std.sys.Process.pid().to_i64()
+            let found: bool = false
+            for row in list_session_stats(true) {
+                if row.stats.pid == my_pid {
+                    found = true
+                    assert row.stats.cache.misses >= 1
+                    assert row.stats.savings.total_calls >= 1
+                }
+            }
+            assert found
+            let lifetime = get_lifetime_stats()
+            assert lifetime.banked_sessions == 0
+        }
+    }
+}
+
+test "compression subagent detection" {
+    provide { std.sys.Host, StatsState.Live, StatsRegex.Live } {
+        reset_subagent_context_cache()
+        let empty = Map.new<str, str>()
+        assert !is_subagent_context(sttest_ctx(empty))
+
+        reset_subagent_context_cache()
+        let force = Map.new<str, str>()
+        force.insert("CAVE_TOOLS_FORCE_FRESH", "1")
+        assert is_subagent_context(sttest_ctx(force))
+
+        reset_subagent_context_cache()
+        let known = Map.new<str, str>()
+        known.insert("FOO_TASK_ID", "t")
+        assert is_subagent_context(sttest_ctx(known))
+
+        reset_subagent_context_cache()
+        let unknown = Map.new<str, str>()
+        unknown.insert("MY_SUBAGENT_ID", "x")
+        assert !is_subagent_context(sttest_ctx(unknown))
+
+        reset_subagent_context_cache()
+        let yes = Map.new<str, str>()
+        yes.insert("CAVE_TOOLS_FORCE_FRESH", "true")
+        assert is_subagent_context(sttest_ctx(yes))
+    }
+}
+
+test "compression StatsState counts from parallel tasks" {
+    provide { std.sys.Host, StatsState.Live, StatsRegex.Live, Snapshots.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-stats-parallel")?
+        defer tmp.close_quiet()
+        let home = "${tmp.path()}/home"
+        let data = "${tmp.path()}/data"
+        let claude = "${tmp.path()}/claude"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            let ctx = cave.runtime.CallContext {
+                session_id: "parallel-session",
+                cwd: "/tmp",
+                client_id: "parallel",
+                has_call: true,
+            }
+            reset_stats(ctx)
+            reset_cache(ctx)
+            let content_hash = hash_content(std.bytes.of_str("parallel-content"))
+            let items: Vec<i64> = [0, 1, 2, 3, 4, 5, 6, 7]
+            std.tasks.par_for(items.view_of(), { worker: i64 => {
+                for i in 0..25 {
+                    record_dedup_diagnostic(ctx, DEDUP_HIT)
+                    let _ = apply_budget(ctx, "one\ntwo\nthree", "read")
+                    let path = "/virtual/${worker}_${i}.txt"
+                    StatsState.file_cache_update(ctx, path, "parallel", content_hash, 1.0, DEFAULT_DELIVERY_KEY, 16)
+                }
+            } })
+            let diag = get_dedup_diagnostics(ctx)
+            assert diag.hit == 200
+            let cache_stats = get_cache_stats(ctx)
+            assert cache_stats.misses == 200
+            assert cache_stats.files_tracked == 200
+            let savings = get_savings_stats(ctx)
+            assert savings.total_calls == 200
+
+            save_pending_stats()
+            let my_pid = std.sys.Process.pid().to_i64()
+            let found: bool = false
+            for row in cave.storage.list_session_stats(true) ?? [] {
+                if row.stats.pid == my_pid {
+                    found = true
+                    assert row.stats.cache.misses == 200
+                    assert row.stats.savings.total_calls == 200
+                }
+            }
+            assert found
+        }
+    }
+}
+
+test "compression save pending stats is cheap when idle" {
+    provide { std.sys.Host, StatsState.Live, StatsRegex.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-stats-save")?
+        defer tmp.close_quiet()
+        let home = "${tmp.path()}/home"
+        let data = "${tmp.path()}/data"
+        let claude = "${tmp.path()}/claude"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(claude)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            save_pending_stats()
+            assert !(std.sys.Fs.exists(cave.storage.db_path())?)
+
+            let ctx = cave.runtime.background_context()
+            let _ = apply_budget(ctx, "one\ntwo\nthree", "read")
+            save_pending_stats()
+            assert (std.sys.Fs.exists(cave.storage.db_path())?)
+            let my_pid = std.sys.Process.pid().to_i64()
+            let found: bool = false
+            for row in cave.storage.list_session_stats(true) ?? [] {
+                if row.stats.pid == my_pid {
+                    found = true
+                    assert row.stats.savings.total_calls == 1
+                }
+            }
+            assert found
+
+            // Nothing changed since the last save: no dirty bucket, no writes.
+            save_pending_stats()
+            let found2: bool = false
+            for row in cave.storage.list_session_stats(true) ?? [] {
+                if row.stats.pid == my_pid {
+                    found2 = true
+                    assert row.stats.savings.total_calls == 1
+                }
+            }
+            assert found2
+        }
+    }
+}
+
+test "compression 5mb inputs stay linear" {
+    provide { std.sys.Host, StatsState.Live, StatsRegex.Live } {
+        let block = "2026-08-21T10:00:00Z INFO GET /api/users 200 12ms req=12345 user=42\n"
+        let text = std.text.repeat(block, 75000u64)
+        assert text.len() > 5000000u64
+        assert strip_ansi(text).len() == text.len()
+        assert collapse_blank_lines(text).len() == text.len()
+        let repeated = collapse_repeated_lines(text)
+        assert repeated.len() < text.len()
+        let budgeted = budgeted_text(text, "bash")
+        assert budgeted.len() > 0u64 && budgeted.len() < 6000u64
+        assert compact_json(text) is .None
+    }
+}

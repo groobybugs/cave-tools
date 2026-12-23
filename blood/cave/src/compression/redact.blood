@@ -1,0 +1,830 @@
+namespace cave.compression
+
+// RedactPattern is one labelled secret regex.
+// port of go/internal/compression/redact.go:RedactPattern
+pub struct RedactPattern {
+    pub label: str,
+    pub regex: cave.jsre.Regexp,
+}
+
+// AnchoredPattern is the same regex anchored at offset 0 of a byte slice.
+priv struct AnchoredPattern {
+    pike: regex.Pike
+    num_subexp: u64
+}
+
+// redactRule couples the public pattern with its replacement template.
+// port of go/internal/compression/redact.go:redactRule
+priv struct RedactRule {
+    pattern: RedactPattern
+    replacement: str = ""
+    anchored: AnchoredPattern
+    required: Vec<str> = []
+    fold: bool = false
+    separator: bool = false
+}
+
+// redactNeedle is one prefilter entry: a required literal prefix for a rule.
+// port of go/internal/compression/redact.go:redactNeedle
+priv struct RedactNeedle {
+    rule: u64 = 0
+    text: str = ""
+    second: u8 = 0
+    fold: bool = false
+    separator: bool = false
+}
+
+priv struct RedactRegexes {
+    rules: Vec<RedactRule> = []
+    needles: Vec<RedactNeedle> = []
+    exact_init: Vec<Vec<u64>> = []
+    fold_init: Vec<Vec<u64>> = []
+}
+
+priv const REDACT_MAX_RULES: u64 = 16
+
+priv struct ClassifyRegexes {
+    passthrough: Vec<cave.jsre.Regexp> = []
+    verbatim: Vec<cave.jsre.Regexp> = []
+}
+
+priv struct RepetitionRegexes {
+    marker: cave.jsre.Regexp
+    digits: cave.jsre.Regexp
+}
+
+priv struct StateData {
+    redaction_count: i64 = 0
+    codebook: Codebook = Codebook {}
+    classify_regexes: Option<ClassifyRegexes> = .None
+    repetition_regexes: Option<RepetitionRegexes> = .None
+    signature_regexes: Option<SignatureRegexes> = .None
+    redact_regexes: Option<RedactRegexes> = .None
+}
+
+pub shareable service State default State.Live {
+    fn classify_command(command: str) -> str
+    fn is_repetition_marker(line: str) -> bool
+    fn collapse_repetition(text: str, min_run: i64, mask_digits: bool) -> str
+    fn extract_signatures(content: str, ext: str) -> Vec<Signature>
+    fn format_signature(sig: Signature) -> str
+    fn format_signatures(content: str, ext: str) -> str
+    fn add_codebook_file(path: str, content: str) -> ()
+    fn compress_with_codebook(content: str) -> (str, str, Vec<str>)
+    fn get_codebook_size() -> i64
+    fn reset_codebook() -> ()
+    fn redact_secrets(input: str) -> str
+    fn redaction_count() -> i64
+    fn reset_redaction_count() -> ()
+}
+
+pub layer State.Live(): State {
+    let cell: std.sync.Shared<std.sync.Mutex<StateData>> = std.sync.Shared.new_mutex<StateData>(StateData {})
+
+    fn classify_command(command: str) -> str {
+        std.sync.Shared.with_mutex<StateData, str>(cell, |mut st: StateData| {
+            classify_command_with_state(mut st, command)
+        })
+    }
+    fn is_repetition_marker(line: str) -> bool {
+        std.sync.Shared.with_mutex<StateData, bool>(cell, |mut st: StateData| {
+            if st.repetition_regexes is .None {
+                st.repetition_regexes = .Some(repetition_regexes())
+            }
+            let .Some(rs) = st.repetition_regexes else { return false }
+            is_repetition_marker_re(line, rs.marker)
+        })
+    }
+    fn collapse_repetition(text: str, min_run: i64, mask_digits: bool) -> str {
+        std.sync.Shared.with_mutex<StateData, str>(cell, |mut st: StateData| {
+            if st.repetition_regexes is .None {
+                st.repetition_regexes = .Some(repetition_regexes())
+            }
+            let .Some(rs) = st.repetition_regexes else { return text.clone() }
+            collapse_repetition_with_regexes(text, min_run, mask_digits, rs)
+        })
+    }
+    fn extract_signatures(content: str, ext: str) -> Vec<Signature> {
+        std.sync.Shared.with_mutex<StateData, Vec<Signature>>(cell, |mut st: StateData| {
+            if st.signature_regexes is .None {
+                st.signature_regexes = .Some(signature_regexes())
+            }
+            let .Some(rs) = st.signature_regexes else { return Vec.new<Signature>() }
+            extract_signatures_with_regexes(content, ext, rs)
+        })
+    }
+    fn format_signature(sig: Signature) -> str {
+        std.sync.Shared.with_mutex<StateData, str>(cell, |mut st: StateData| {
+            if st.signature_regexes is .None {
+                st.signature_regexes = .Some(signature_regexes())
+            }
+            let .Some(rs) = st.signature_regexes else { return "" }
+            format_signature_with_regexes(sig, rs.whitespace)
+        })
+    }
+    fn format_signatures(content: str, ext: str) -> str {
+        std.sync.Shared.with_mutex<StateData, str>(cell, |mut st: StateData| {
+            if st.signature_regexes is .None {
+                st.signature_regexes = .Some(signature_regexes())
+            }
+            let .Some(rs) = st.signature_regexes else { return "" }
+            let sigs = extract_signatures_with_regexes(content, ext, rs)
+            if sigs.len() == 0 {
+                return ""
+            }
+            let lines: Vec<str> = Vec.with_capacity<str>(sigs.len())
+            for sig in sigs {
+                lines.push(format_signature_with_regexes(sig, rs.whitespace))
+            }
+            std.text.join(lines, "\n")
+        })
+    }
+    fn add_codebook_file(path: str, content: str) -> () {
+        std.sync.Shared.with_mutex<StateData, ()>(cell, |mut st: StateData| {
+            st.codebook.add_file(path, content)
+        })
+    }
+    fn compress_with_codebook(content: str) -> (str, str, Vec<str>) {
+        std.sync.Shared.with_mutex<StateData, (str, str, Vec<str>)>(cell, |mut st: StateData| {
+            let (text, refs_used) = st.codebook.compress(content)
+            let legend = if refs_used.len() >= 1u64 {
+                st.codebook.format_legend(refs_used.view_of())
+            } else {
+                ""
+            }
+            (text, legend, refs_used)
+        })
+    }
+    fn get_codebook_size() -> i64 {
+        std.sync.Shared.with_mutex<StateData, i64>(cell, |mut st: StateData| {
+            st.codebook.size()
+        })
+    }
+    fn reset_codebook() -> () {
+        std.sync.Shared.with_mutex<StateData, ()>(cell, |mut st: StateData| {
+            st.codebook = Codebook {}
+        })
+    }
+    fn redact_secrets(input: str) -> str {
+        std.sync.Shared.with_mutex<StateData, str>(cell, |mut st: StateData| {
+            if st.redact_regexes is .None {
+                st.redact_regexes = .Some(redact_regexes())
+            }
+            let .Some(rs) = st.redact_regexes else { return input.clone() }
+            let (out, delta) = redact_secrets_with_regexes(input, rs)
+            st.redaction_count += delta
+            out
+        })
+    }
+    fn redaction_count() -> i64 {
+        std.sync.Shared.with_mutex<StateData, i64>(cell, |mut st: StateData| {
+            st.redaction_count
+        })
+    }
+    fn reset_redaction_count() -> () {
+        std.sync.Shared.with_mutex<StateData, ()>(cell, |mut st: StateData| {
+            st.redaction_count = 0
+        })
+    }
+}
+
+priv fn redact_trap() -> AnchoredPattern {
+    assert false
+}
+
+// compile_anchored builds the same regex with `^(?:...)` through jsre's own
+// translation/normalization and compiles a Pike matcher so a candidate offset
+// can be tested on a byte slice without copying the suffix.
+priv fn compile_anchored(source: str, flags: str) -> AnchoredPattern {
+    let anchored_source = "^(?:${source})"
+    let translated = try {
+        cave.jsre.translate(anchored_source, flags)?
+    } catch {
+        cave.jsre.Error { .. } => return redact_trap(),
+    }
+    let norm = try {
+        cave.jsre.normalize_re2_for_blood(translated)?
+    } catch {
+        cave.jsre.Error { .. } => return redact_trap(),
+    }
+    let parsed = try {
+        regex.parse_runtime(norm.pattern)?
+    } catch {
+        regex.Refused { .. } => return redact_trap(),
+    }
+    let pike = try {
+        regex.pike_from_parsed(parsed)?
+    } catch {
+        regex.Refused { .. } => return redact_trap(),
+    }
+    AnchoredPattern { pike: pike, num_subexp: norm.num_subexp }
+}
+
+priv fn make_redact_rule(
+    label: str,
+    source: str,
+    flags: str,
+    required: Vec<str>,
+    replacement: str,
+    fold: bool,
+    separator: bool,
+) -> RedactRule {
+    RedactRule {
+        pattern: RedactPattern {
+            label: label.clone(),
+            regex: cave.jsre.must_compile(source, flags),
+        },
+        replacement: replacement.clone(),
+        anchored: compile_anchored(source, flags),
+        required: required.clone(),
+        fold: fold,
+        separator: separator,
+    }
+}
+
+// patterns mirrors PATTERNS in source order.
+// port of go/internal/compression/redact.go:PATTERNS
+priv fn redact_rules() -> Vec<RedactRule> {
+    let rules: Vec<RedactRule> = Vec.with_capacity<RedactRule>(13u64)
+    rules.push(make_redact_rule(
+        "Bearer token",
+        r#"(bearer\s+)([a-zA-Z0-9\-_.]{8,})"#,
+        "gi",
+        ["bearer"],
+        r#"${1}[REDACTED:Bearer token]"#,
+        true,
+        false,
+    ))
+    rules.push(make_redact_rule(
+        "Authorization header",
+        r#"(authorization:\s*(?:basic|bearer|token)\s+)([^\s\r\n\[]+)"#,
+        "gi",
+        ["authorization:"],
+        r#"${1}[REDACTED:Authorization header]"#,
+        true,
+        false,
+    ))
+    rules.push(make_redact_rule(
+        "AWS key",
+        r#"(AKIA[0-9A-Z]{16})"#,
+        "g",
+        ["AKIA"],
+        r#"[REDACTED:AWS key]"#,
+        false,
+        false,
+    ))
+    rules.push(make_redact_rule(
+        "API key param",
+        r#"((?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|token|password|passwd|pwd|secret)\s*[=:]\s*)([^\s\r\n,;&"'\[]+)"#,
+        "gi",
+        [
+            "apikey", "api_key", "api-key", "accesskey", "access_key", "access-key",
+            "secretkey", "secret_key", "secret-key", "token", "password", "passwd", "pwd", "secret",
+        ],
+        r#"${1}[REDACTED:API key param]"#,
+        true,
+        true,
+    ))
+    rules.push(make_redact_rule(
+        "Private key block",
+        r#"(-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----)([\s\S]*?)(-----END\s+(?:RSA\s+)?PRIVATE\s+KEY-----)"#,
+        "g",
+        ["-----BEGIN"],
+        r#"${1}[REDACTED:Private key block]${3}"#,
+        false,
+        false,
+    ))
+    rules.push(make_redact_rule(
+        "GitHub token",
+        r#"(gh[pousr]_[a-zA-Z0-9]{20,})"#,
+        "g",
+        ["gh"],
+        r#"[REDACTED:GitHub token]"#,
+        false,
+        false,
+    ))
+    rules.push(make_redact_rule(
+        "GitLab PAT",
+        r#"(glpat-[A-Za-z0-9_\-]{20,})"#,
+        "g",
+        ["glpat-"],
+        r#"[REDACTED:GitLab PAT]"#,
+        false,
+        false,
+    ))
+    rules.push(make_redact_rule(
+        "OpenAI key",
+        r#"(sk-[A-Za-z0-9]{20,})"#,
+        "g",
+        ["sk-"],
+        r#"[REDACTED:OpenAI key]"#,
+        false,
+        false,
+    ))
+    rules.push(make_redact_rule(
+        "Anthropic key",
+        r#"(sk-ant-[A-Za-z0-9_\-]{20,})"#,
+        "g",
+        ["sk-ant-"],
+        r#"[REDACTED:Anthropic key]"#,
+        false,
+        false,
+    ))
+    rules.push(make_redact_rule(
+        "npm token",
+        r#"(npm_[A-Za-z0-9]{10,})"#,
+        "g",
+        ["npm_"],
+        r#"[REDACTED:npm token]"#,
+        false,
+        false,
+    ))
+    rules.push(make_redact_rule(
+        "JWT",
+        r#"(eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]*)"#,
+        "g",
+        ["eyJ"],
+        r#"[REDACTED:JWT]"#,
+        false,
+        false,
+    ))
+    rules.push(make_redact_rule(
+        "Database URL",
+        r#"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^\s]*:)([^\s]+)(@)"#,
+        "g",
+        ["postgres", "mysql", "mongodb", "redis"],
+        r#"${1}[REDACTED:Database URL]${3}"#,
+        false,
+        false,
+    ))
+    rules.push(make_redact_rule(
+        "Generic long secret",
+        r#"((?:key|token|secret|password|credential|auth)\s*[=:]\s*['"]?)([a-zA-Z0-9+/=\-_]{32,})(['"]?)"#,
+        "gi",
+        ["key", "token", "secret", "password", "credential", "auth"],
+        r#"${1}[REDACTED:Generic long secret]${3}"#,
+        true,
+        true,
+    ))
+    rules
+}
+
+// redact_regexes builds the rule table and indexes every rule's required
+// needles by first byte so one pass over the input can reject all non-matching
+// rules and find the earliest candidate offset for the rest.
+// port of go/internal/compression/redact.go:initRedactPrefilter
+priv fn redact_regexes() -> RedactRegexes {
+    let rules = redact_rules()
+    if rules.len() > REDACT_MAX_RULES {
+        assert false
+    }
+    let needles: Vec<RedactNeedle> = Vec.new<RedactNeedle>()
+    let exact_init: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(256u64)
+    let fold_init: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(256u64)
+    let bi: u64 = 0
+    while bi < 256u64 {
+        exact_init.push(Vec.new<u64>())
+        fold_init.push(Vec.new<u64>())
+        bi += 1u64
+    }
+    let rule_index: u64 = 0
+    while rule_index < rules.len() {
+        let rule = rules[rule_index]
+        for needle in rule.required {
+            if needle == "" {
+                continue
+            }
+            let second: u8 = if needle.len() > 1u64 { needle.byte(1u64) } else { 0u8 }
+            let id = needles.len()
+            needles.push(RedactNeedle {
+                rule: rule_index,
+                text: needle.clone(),
+                second: second,
+                fold: rule.fold,
+                separator: rule.separator,
+            })
+            if rule.fold {
+                let key = lower_ascii_byte(needle.byte(0u64)).to_u64()
+                fold_init[key].push(id)
+            } else {
+                let key = needle.byte(0u64).to_u64()
+                exact_init[key].push(id)
+            }
+        }
+        rule_index += 1u64
+    }
+    RedactRegexes {
+        rules: rules,
+        needles: needles,
+        exact_init: exact_init,
+        fold_init: fold_init,
+    }
+}
+
+// lowerASCIIByte lower-cases an ASCII byte; other bytes are unchanged.
+priv fn lower_ascii_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        return c + 32u8
+    }
+    c
+}
+
+// isJSASCIISpace reports the ASCII subset of JavaScript's \s.
+priv fn is_js_ascii_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8
+}
+
+priv fn has_exact_needle_at(input: str, at: u64, needle: str) -> bool {
+    let end = at + needle.len()
+    if end > input.len() {
+        return false
+    }
+    let k: u64 = 0
+    while k < needle.len() {
+        if input.byte(at + k) != needle.byte(k) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn has_fold_needle_at(input: str, at: u64, needle: str) -> bool {
+    let end = at + needle.len()
+    if end > input.len() {
+        return false
+    }
+    let k: u64 = 0
+    while k < needle.len() {
+        let c = input.byte(at + k)
+        if c >= 128u8 || lower_ascii_byte(c) != needle.byte(k) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn has_separator_at(input: str, at: u64) -> bool {
+    let k: u64 = at
+    while k < input.len() {
+        let c = input.byte(k)
+        if c >= 128u8 || !is_js_ascii_space(c) {
+            break
+        }
+        k += 1u64
+    }
+    k < input.len() && (input.byte(k) == 61u8 || input.byte(k) == 58u8)
+}
+
+// scanRedactStarts fills earliest and candidate offsets for every rule in one
+// left-to-right byte pass. It returns whether the input contains a non-ASCII
+// byte; when it does, folded rules fall back to scanning from offset 0 through
+// the full Unicode regex.
+// port of go/internal/compression/redact.go:scanRedactStarts
+priv fn scan_redact_starts(
+    input: str,
+    mut earliest: Vec<i64>,
+    mut candidates: Vec<Vec<u64>>,
+    from_rule: u64,
+    rs: RedactRegexes,
+) -> bool {
+    let ri: u64 = 0
+    while ri < earliest.len() {
+        earliest[ri] = -1i64
+        ri += 1u64
+    }
+    ri = 0
+    while ri < candidates.len() {
+        candidates[ri].clear()
+        ri += 1u64
+    }
+
+    let saw_non_ascii: bool = false
+    let input_len = input.len()
+    let input_bytes: [u8] = input
+    let i: u64 = 0
+    while i < input_len {
+        let c = input_bytes[i]
+        if c >= 128u8 {
+            saw_non_ascii = true
+            i += 1u64
+            continue
+        }
+
+        let exact_ids = rs.exact_init[c.to_u64()]
+        if exact_ids.len() > 0u64 {
+            let has_second = i + 1u64 < input_len
+            let c2: u8 = if has_second { input_bytes[i + 1u64] } else { 0u8 }
+            for id in exact_ids {
+                let needle = rs.needles[id]
+                if needle.rule < from_rule {
+                    continue
+                }
+                if needle.second != 0u8 && (!has_second || c2 != needle.second) {
+                    continue
+                }
+                if !has_exact_needle_at(input, i, needle.text) {
+                    continue
+                }
+                if needle.separator && !has_separator_at(input, i + needle.text.len()) {
+                    continue
+                }
+                if earliest[needle.rule] < 0i64 {
+                    earliest[needle.rule] = i.to_i64()
+                }
+                candidates[needle.rule].push(i)
+            }
+        }
+
+        let lower = lower_ascii_byte(c)
+        let fold_ids = rs.fold_init[lower.to_u64()]
+        if fold_ids.len() > 0u64 && !saw_non_ascii && i + 1u64 < input_len {
+            let c2 = input_bytes[i + 1u64]
+            if c2 < 128u8 {
+                let l2 = lower_ascii_byte(c2)
+                for id in fold_ids {
+                    let needle = rs.needles[id]
+                    if needle.rule < from_rule {
+                        continue
+                    }
+                    if needle.second != 0u8 && l2 != needle.second {
+                        continue
+                    }
+                    if !has_fold_needle_at(input, i, needle.text) {
+                        continue
+                    }
+                    if needle.separator && !has_separator_at(input, i + needle.text.len()) {
+                        continue
+                    }
+                    if earliest[needle.rule] < 0i64 {
+                        earliest[needle.rule] = i.to_i64()
+                    }
+                    candidates[needle.rule].push(i)
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if saw_non_ascii {
+        let r: u64 = 0
+        while r < rs.rules.len() {
+            if rs.rules[r].fold {
+                earliest[r] = 0i64
+            }
+            r += 1u64
+        }
+    }
+    saw_non_ascii
+}
+
+priv fn capture_indices_offset(cap: regex.Captures, num_subexp: u64, offset: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity<i64>((num_subexp + 1u64) * 2u64)
+    let g: u64 = 0
+    while g <= num_subexp {
+        match cap.group(g) {
+            .Some((lo, hi)) => {
+                out.push(lo.to_i64() + offset.to_i64())
+                out.push(hi.to_i64() + offset.to_i64())
+            },
+            .None => {
+                out.push(-1i64)
+                out.push(-1i64)
+            },
+        }
+        g += 1u64
+    }
+    out
+}
+
+// expand_redact_template expands the numeric ${N} groups used by the
+// replacement templates from a submatch index vector.
+priv fn expand_redact_template(tpl: str, src: str, cap: [i64]) -> str {
+    let out = std.bytes.Bytes.with_capacity(tpl.len() + 32u64)
+    let src_bytes: [u8] = src
+    let n = tpl.len()
+    let i: u64 = 0
+    while i < n {
+        let b = tpl.byte(i)
+        if b != 36u8 {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n {
+            out.push_byte(36u8)
+            i += 1u64
+            continue
+        }
+        let next = tpl.byte(i + 1u64)
+        if next == 36u8 {
+            out.push_byte(36u8)
+            i += 2u64
+            continue
+        }
+        let num_start: u64 = 0
+        let num_end: u64 = 0
+        let brace: bool = next == 123u8
+        if brace {
+            num_start = i + 2u64
+            let j = num_start
+            while j < n && tpl.byte(j) != 125u8 {
+                j += 1u64
+            }
+            if j >= n {
+                out.push_byte(36u8)
+                i += 1u64
+                continue
+            }
+            num_end = j
+            i = j + 1u64
+        } else if next >= 48u8 && next <= 57u8 {
+            num_start = i + 1u64
+            let j = num_start
+            while j < n && tpl.byte(j) >= 48u8 && tpl.byte(j) <= 57u8 {
+                j += 1u64
+            }
+            num_end = j
+            i = j
+        } else {
+            out.push_byte(36u8)
+            i += 1u64
+            continue
+        }
+        if num_end <= num_start {
+            continue
+        }
+        let group: u64 = 0
+        let ok: bool = true
+        let k = num_start
+        while k < num_end {
+            let digit = tpl.byte(k)
+            if digit < 48u8 || digit > 57u8 {
+                ok = false
+                break
+            }
+            group = group * 10u64 + (digit - 48u8).to_u64()
+            k += 1u64
+        }
+        if ok && group * 2u64 + 1u64 < cap.len() {
+            let lo = cap[group * 2u64]
+            let hi = cap[group * 2u64 + 1u64]
+            if lo >= 0i64 && hi >= lo {
+                out.push_bytes(src_bytes[lo.to_u64()..hi.to_u64()])
+            }
+        }
+    }
+    out.to_str() ?? std.text.from_utf8_lossy(out.view_of())
+}
+
+// apply_redact_rule_full finds all matches by running the rule's own regex.
+priv fn apply_redact_rule_full(result: str, rule: RedactRule) -> (Option<str>, bool, i64) {
+    let matches = cave.jsre.find_all_submatch_index(rule.pattern.regex, result)
+    if matches.len() == 0 {
+        return (.None, false, 0i64)
+    }
+    let src: [u8] = result
+    let replaced = std.bytes.Bytes.with_capacity(result.len() + 64u64)
+    let last: u64 = 0
+    let changed: bool = false
+    let count: i64 = matches.len().to_i64()
+    for cap in matches {
+        let m0 = cap[0].to_u64()
+        let m1 = cap[1].to_u64()
+        replaced.push_bytes(src[last..m0])
+        let expanded = expand_redact_template(rule.replacement, result, cap.view_of())
+        if expanded != result[m0..m1] {
+            changed = true
+        }
+        replaced.push_str(expanded)
+        last = m1
+    }
+    replaced.push_bytes(src[last..result.len()])
+    let text = replaced.to_str() ?? std.text.from_utf8_lossy(replaced.view_of())
+    (.Some(text), changed, count)
+}
+
+// apply_redact_rule_candidates tests only the prefiltered candidate offsets,
+// anchoring the rule at each candidate without copying the suffix.
+priv fn apply_redact_rule_candidates(
+    result: str,
+    rule: RedactRule,
+    candidates: [u64],
+) -> (Option<str>, bool, i64) {
+    let src: [u8] = result
+    let work = regex.Pike.work(rule.anchored.pike)
+    let matches: Vec<Vec<i64>> = Vec.new<Vec<i64>>()
+    let last_end: i64 = 0
+    for pos in candidates {
+        if pos.to_i64() < last_end {
+            continue
+        }
+        match regex.captures_bytes(rule.anchored.pike, mut work, src[pos..], 0u64) {
+            .Some(cap) => {
+                match cap.group(0) {
+                    .Some((lo, _)) => {
+                        if lo == 0u64 {
+                            let indices = capture_indices_offset(cap, rule.anchored.num_subexp, pos)
+                            matches.push(indices)
+                            last_end = pos.to_i64() + cap.group(0).unwrap_or((0u64, 0u64)).1.to_i64()
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    if matches.len() == 0 {
+        return (.None, false, 0i64)
+    }
+    let replaced = std.bytes.Bytes.with_capacity(result.len() + 64u64)
+    let last: u64 = 0
+    let changed: bool = false
+    let count: i64 = matches.len().to_i64()
+    for cap in matches {
+        let m0 = cap[0].to_u64()
+        let m1 = cap[1].to_u64()
+        replaced.push_bytes(src[last..m0])
+        let expanded = expand_redact_template(rule.replacement, result, cap.view_of())
+        if expanded != result[m0..m1] {
+            changed = true
+        }
+        replaced.push_str(expanded)
+        last = m1
+    }
+    replaced.push_bytes(src[last..result.len()])
+    let text = replaced.to_str() ?? std.text.from_utf8_lossy(replaced.view_of())
+    (.Some(text), changed, count)
+}
+
+priv fn redact_secrets_with_regexes(input: str, rs: RedactRegexes) -> (str, i64) {
+    let result = input.clone()
+    let earliest: Vec<i64> = Vec.with_capacity<i64>(REDACT_MAX_RULES)
+    let candidates: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(REDACT_MAX_RULES)
+    let ri: u64 = 0
+    while ri < REDACT_MAX_RULES {
+        earliest.push(-1i64)
+        candidates.push(Vec.new<u64>())
+        ri += 1u64
+    }
+
+    let non_ascii = scan_redact_starts(result, mut earliest, mut candidates, 0u64, rs)
+    let dirty: bool = false
+    let total_count: i64 = 0
+    let rule_index: u64 = 0
+    while rule_index < rs.rules.len() {
+        if dirty {
+            non_ascii = scan_redact_starts(result, mut earliest, mut candidates, rule_index, rs)
+            dirty = false
+        }
+        let rule = rs.rules[rule_index]
+        let possible: bool = earliest[rule_index] >= 0i64
+        if rule.required.len() == 0 {
+            possible = true
+        } else if rule.fold && non_ascii {
+            possible = true
+        }
+        if !possible {
+            rule_index += 1u64
+            continue
+        }
+
+        let use_candidates = rule.required.len() > 0 && !(rule.fold && non_ascii)
+        let outcome: (Option<str>, bool, i64) = if use_candidates {
+            apply_redact_rule_candidates(result, rule, candidates[rule_index].view_of())
+        } else {
+            apply_redact_rule_full(result, rule)
+        }
+        let (new_text, changed, delta) = outcome
+        total_count += delta
+        match new_text {
+            .Some(text) => {
+                if changed {
+                    result = text
+                    dirty = true
+                }
+            },
+            .None => {},
+        }
+        rule_index += 1u64
+    }
+    (result, total_count)
+}
+
+// RedactSecrets replaces every known secret shape with a labelled marker.
+// port of go/internal/compression/redact.go:redactSecrets
+pub fn redact_secrets(input: str) -> str needs { State } {
+    State.redact_secrets(input)
+}
+
+// RedactionCount reports the process-wide redaction match counter.
+pub fn redaction_count() -> i64 needs { State } {
+    State.redaction_count()
+}
+
+// ResetRedactionCount resets the process-wide redaction match counter.
+pub fn reset_redaction_count() -> () needs { State } {
+    State.reset_redaction_count()
+}

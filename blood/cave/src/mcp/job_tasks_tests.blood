@@ -1,0 +1,40 @@
+namespace cave.mcp
+
+test "sha256 and hmac vectors and rfc3339 nano" {
+    let h = sha256_bytes(b"")
+    assert hex_encode_lower(h.view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let key = Vec.new<u8>()
+    for i in 0..20u64 { key.push(0x0bu8) }
+    let mac = hmac_sha256_vec(key.view_of(), b"Hi There")
+    assert hex_encode_lower(mac.view_of()) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    assert format_rfc3339_ns(1700000000123456789i64) == "2023-11-14T22:13:20.123456789Z"
+    assert format_rfc3339_ns(1700000000000000000i64) == "2023-11-14T22:13:20Z"
+}
+
+test "job task capability roundtrip and pure wire" {
+    let key = str_bytes_pub("01234567890123456789012345678901")
+    let tid = job_task_id_with_key(key, "job-1", "sess-a")
+    assert tid.starts_with("job-1.")
+    assert job_id_from_task_id_with_key(key, tid, "sess-a") is .Some
+    assert job_id_from_task_id_with_key(key, tid, "sess-b") is .None
+    assert job_id_from_task_id_with_key(key, "job-1", "sess-a") is .None
+
+    let r = types_dummy_text_result("jobId: abc\n")
+    assert job_id_from_tool_result(r) == "abc"
+    let rerr = types_dummy_err_result("jobId: nope\n")
+    assert job_id_from_tool_result(rerr) == ""
+
+    let job = JobTaskInfo { job_id: "job-1", session_id: "s", started_ms: 1700000000000i64, has_ended: true, ended_ms: 1700000001500i64, state: "exited" }
+    let w = job_record_task_wire_pure("tid", job, 1700000000000000000i64, "{\"content\":[]}")
+    assert w.status == "completed" && w.has_ttl && w.ttl_ms == 3601500i64
+    let js = encode_task_result(w, "complete", false, "cave-tools", "1.2.3")
+    assert js == "{\"resultType\":\"complete\",\"taskId\":\"tid\",\"jobId\":\"job-1\",\"status\":\"completed\",\"createdAt\":\"2023-11-14T22:13:20Z\",\"lastUpdatedAt\":\"2023-11-14T22:13:21.5Z\",\"ttlMs\":3601500,\"result\":{\"content\":[]}}"
+}
+
+fn types_dummy_text_result(s: str) -> cave.types.ToolResult {
+    cave.types.ToolResult { content: [cave.types.Content.Text(cave.types.text(s))] }
+}
+
+fn types_dummy_err_result(s: str) -> cave.types.ToolResult {
+    cave.types.ToolResult { content: [cave.types.Content.Text(cave.types.text(s))], is_error: true }
+}

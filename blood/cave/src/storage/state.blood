@@ -1,0 +1,125 @@
+namespace cave.storage
+
+/// The process-wide SQLite handle, mirroring Go's package-level `db`/`dbMu`.
+/// An enum so a linear database can be consumed exactly once at shutdown.
+pub enum SharedDb {
+    Empty,
+    Open { db: bsqlite.Database, dir: str },
+}
+
+/// Shared storage state. Go keeps one open SQLite handle for the life of the
+/// process (`openDB`); Blood has no mutable globals, so the handle lives in this
+/// shareable service. `with_db` serializes callers through one mutex, like Go's
+/// single pooled connection (SetMaxOpenConns(1)).
+///
+/// The handle is cached on first use. A later data-directory change does not
+/// reopen it: Go's `openDB` returns the cached `db` and only tests reset it.
+/// `reset` is that test-only hook (`resetDB`), for callers that really need a
+/// second directory in one process.
+pub shareable service StorageState {
+    /// Runs `f` with the process-wide connection, opening it on first use.
+    /// `fresh` is true only for the call that opened it, so a caller can run
+    /// one-time setup (legacy migration) without a second open.
+    fn with_db(dir: str, f: (mut bsqlite.Database, bool) -> std.Result<(), bsqlite.Error>) -> std.Result<(), bsqlite.Error>
+    /// Closes and forgets the shared connection (Go's `resetDB`).
+    fn reset()
+}
+
+priv fn tighten_dir(path: str) needs { std.sys.Fs } {
+    let opened = try { std.sys.Fs.open(path, .Read)? }
+    match opened {
+        .Ok(fd) => {
+            let _ = try { std.sys.set_file_mode(fd, 0o700)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Fs.close_quiet(move fd)
+        },
+        .Err(_) => (),
+    }
+}
+
+// open_shared_db prepares the data directory like Go's openDB (mkdir 0700 for
+// data/jobs/archives, db 0600 sidecars and schema) and returns the open handle.
+// Legacy JSON migration is the caller's step because it needs std.sys.Env,
+// which a shareable service layer may not hold.
+priv fn open_shared_db(dir: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let jobs = filepath_join(dir, "jobs")
+    let archives = filepath_join(dir, "archives")
+    let prepared = try {
+        cave.runtime.mkdir_all_mode(dir, 0o700u32)?
+        cave.runtime.mkdir_all_mode(jobs, 0o700u32)?
+        cave.runtime.mkdir_all_mode(archives, 0o700u32)?
+        true
+    }
+    if prepared is .Err(_) { fail bsqlite.Error.Io }
+    tighten_dir(dir)
+    tighten_dir(jobs)
+    tighten_dir(archives)
+    open_db_at(filepath_join(dir, "cave-tools.db"))?
+}
+
+// retire consumes a displaced state value, closing its connection.
+priv fn retire(move state: SharedDb) needs { std.sys.Fs } {
+    match state {
+        .Empty => (),
+        .Open { db, .. } => bsqlite.Database.close(move db),
+    }
+}
+
+// release_shared consumes the service's shared cell at layer shutdown so the
+// linear database inside it is disposed exactly once.
+priv fn release_shared(move cell: std.sync.Shared<std.sync.Mutex<SharedDb>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move cell) { move state =>
+        match state {
+            .Empty => (),
+            .Open { db, .. } => bsqlite.Database.close(move db),
+        }
+    }
+}
+
+pub layer StorageState.Live: StorageState needs { std.sys.Fs, std.sys.Clock } {
+    let cell: std.sync.Shared<std.sync.Mutex<SharedDb>> =
+        std.sync.Shared.new_mutex<SharedDb>(SharedDb.Empty);
+    defer release_shared(move cell)
+    fn with_db(dir: str, f: (mut bsqlite.Database, bool) -> std.Result<(), bsqlite.Error>) -> std.Result<(), bsqlite.Error> {
+        std.sync.Shared.with_mutex<SharedDb, std.Result<(), bsqlite.Error>>(
+            cell,
+            |mut st: SharedDb| {
+                let current = std.mem.replace(mut st, SharedDb.Empty)
+                match current {
+                    .Open { db, dir: opened_dir } => {
+                        let outcome = f(mut db, false)
+                        let previous = std.mem.replace(mut st, SharedDb.Open { db: move db, dir: opened_dir })
+                        retire(move previous)
+                        outcome
+                    },
+                    .Empty => {
+                        let opened = try { open_shared_db(dir)? } catch { e => return .Err(e) }
+                        let outcome = f(mut opened, true)
+                        let previous = std.mem.replace(mut st, SharedDb.Open { db: move opened, dir: dir.clone() })
+                        retire(move previous)
+                        outcome
+                    },
+                }
+            },
+        )
+    }
+    fn reset() {
+        std.sync.Shared.with_mutex<SharedDb, ()>(cell, |mut st: SharedDb| {
+            let current = std.mem.replace(mut st, SharedDb.Empty)
+            retire(move current)
+        })
+    }
+}
+
+/// Runs `f` on the shared connection for the current data directory. On the
+/// first open it also runs the legacy JSON migration, exactly like Go's
+/// `openDB`. Needs `std.sys.Env`, so use `StorageState.with_db` directly from
+/// parallel workers.
+pub fn with_shared_db(f: (mut bsqlite.Database) -> std.Result<(), bsqlite.Error>) -> std.Result<(), bsqlite.Error> needs { StorageState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = data_dir()
+    StorageState.with_db(dir, |mut db: bsqlite.Database, fresh: bool| {
+        if fresh {
+            let _ = try { migrate_legacy_data(mut db)? } catch { e => return .Err(e) }
+        }
+        f(mut db)
+    })
+}

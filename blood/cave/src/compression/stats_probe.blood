@@ -1,0 +1,1429 @@
+namespace cave.compression
+
+// Probe driver for the compression statistics/text port. The probe binary is
+// built from blood/cave/probes/stats.blood; it reads JSON requests on stdin and
+// writes one JSON reply per line.
+
+priv fn stprobe_arg_str(args: std.json.DocNode, key: str) -> str {
+    match args.get(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn stprobe_arg_bool(args: std.json.DocNode, key: str, fallback: bool) -> bool {
+    match args.get(key) {
+        .Some(v) => v.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn stprobe_arg_i64(args: std.json.DocNode, key: str, fallback: i64) -> i64 {
+    match args.get(key) {
+        .Some(v) => v.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn stprobe_f64_from_node(v: std.json.DocNode, fallback: f64) -> f64 {
+    if v.as_f64() is .Some(f) {
+        return f
+    }
+    if v.as_str() is .Some(s) {
+        if s == "Infinity" {
+            return std.f64.INFINITY
+        }
+        if s == "-Infinity" {
+            return std.f64.NEG_INFINITY
+        }
+        if s == "NaN" {
+            return std.f64.NAN
+        }
+        return std.num.parse_f64(s) ?? fallback
+    }
+    fallback
+}
+
+priv fn stprobe_opt_f64(args: std.json.DocNode, key: str) -> Option<f64> {
+    match args.get(key) {
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                .Some(stprobe_f64_from_node(v, 0.0))
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn stprobe_node_f64(node: std.json.DocNode, key: str, fallback: f64) -> f64 {
+    match node.get(key) {
+        .Some(v) => stprobe_f64_from_node(v, fallback),
+        .None => fallback,
+    }
+}
+
+priv fn stprobe_node_opt_i64(node: std.json.DocNode, key: str) -> Option<i64> {
+    match node.get(key) {
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                .Some(v.as_i64() ?? 0)
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn stprobe_node_str(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn stprobe_strings_array(args: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match args.get(key) {
+        .Some(arr) => {
+            if arr.is_array() {
+                for i in 0..arr.len() {
+                    match arr.at(i) {
+                        .Some(v) => out.push(v.as_str() ?? ""),
+                        .None => out.push(""),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn stprobe_env_map(args: std.json.DocNode) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    match args.get("env") {
+        .Some(obj) => {
+            if obj.is_object() {
+                let it = obj.fields()
+                loop {
+                    match it.next(obj) {
+                        .None => break,
+                        .Some(f) => out.insert(f.key_str(), f.value.as_str() ?? ""),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn stprobe_ctx_obj(n: std.json.DocNode) -> cave.runtime.CallContext {
+    let out = cave.runtime.CallContext {}
+    out.session_id = stprobe_node_str(n, "session_id")
+    out.cwd = stprobe_node_str(n, "cwd")
+    out.client_id = stprobe_node_str(n, "client_id")
+    out.client_pid = stprobe_node_opt_i64(n, "client_pid")
+    out.has_call = match n.get("has_call") {
+        .Some(v) => v.as_bool() ?? true,
+        .None => true,
+    }
+    match n.get("env") {
+        .Some(obj) => {
+            if obj.is_object() {
+                let env = Map.new<str, str>()
+                let it = obj.fields()
+                loop {
+                    match it.next(obj) {
+                        .None => break,
+                        .Some(f) => env.insert(f.key_str(), f.value.as_str() ?? ""),
+                    }
+                }
+                out.env = env
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn stprobe_ctx(args: std.json.DocNode) -> cave.runtime.CallContext {
+    if stprobe_arg_bool(args, "background", false) {
+        return cave.runtime.background_context()
+    }
+    match args.get("ctx") {
+        .Some(n) => stprobe_ctx_obj(n),
+        .None => cave.runtime.CallContext {
+            session_id: "stats-probe",
+            cwd: "/tmp",
+            env: stprobe_env_map(args),
+            client_id: "stats-probe",
+            has_call: true,
+        },
+    }
+}
+
+// ----- JSON response builders -----
+
+priv fn stprobe_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_push_opt_str(mut out: std.bytes.Bytes, value: Option<str>) {
+    match value {
+        .Some(s) => std.json.push_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn stprobe_json_opt_str(value: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    stprobe_push_opt_str(mut out, value)
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_push_str_array(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_byte(91u8)
+    for i in 0..xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, xs[i])
+    }
+    out.push_byte(93u8)
+}
+
+priv fn stprobe_push_bool_array(mut out: std.bytes.Bytes, xs: Vec<bool>) {
+    out.push_byte(91u8)
+    for i in 0..xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(if xs[i] { "true" } else { "false" })
+    }
+    out.push_byte(93u8)
+}
+
+priv fn stprobe_push_i64_array(mut out: std.bytes.Bytes, xs: Vec<i64>) {
+    out.push_byte(91u8)
+    for i in 0..xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_i64(xs[i])
+    }
+    out.push_byte(93u8)
+}
+
+priv fn stprobe_push_f64_array(mut out: std.bytes.Bytes, xs: Vec<f64>) {
+    out.push_byte(91u8)
+    for i in 0..xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(cave.storage.go_json_float(xs[i]))
+    }
+    out.push_byte(93u8)
+}
+
+priv fn stprobe_push_budget(mut out: std.bytes.Bytes, b: cave.storage.BudgetConfig) {
+    out.push_str("{\"maxLines\":")
+    out.push_str(cave.storage.go_json_float(b.max_lines))
+    out.push_str(",\"headLines\":")
+    out.push_str(cave.storage.go_json_float(b.head_lines))
+    out.push_str(",\"tailLines\":")
+    out.push_str(cave.storage.go_json_float(b.tail_lines))
+    if b.max_chars is .Some(mc) {
+        out.push_str(",\"maxChars\":")
+        out.push_str(cave.storage.go_json_float(mc))
+    }
+    out.push_byte(125u8)
+}
+
+priv fn stprobe_push_budget_map(mut out: std.bytes.Bytes, m: Map<str, cave.storage.BudgetConfig>) {
+    let keys = m.keys()
+    keys.sort()
+    out.push_byte(123u8)
+    for i in 0..keys.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, keys[i])
+        out.push_byte(58u8)
+        match m.get_view(keys[i]) {
+            .Some(b) => stprobe_push_budget(mut out, b.to_owned()),
+            .None => out.push_str("{}"),
+        }
+    }
+    out.push_byte(125u8)
+}
+
+priv fn stprobe_push_bounce_stats(mut out: std.bytes.Bytes, b: cave.storage.BounceStats) {
+    out.push_str("{\"totalReads\":")
+    out.push_i64(b.total_reads)
+    out.push_str(",\"bounces\":")
+    out.push_i64(b.bounces)
+    out.push_str(",\"wastedChars\":")
+    out.push_i64(b.wasted_chars)
+    out.push_byte(125u8)
+}
+
+priv fn stprobe_push_bounce_summary(mut out: std.bytes.Bytes, b: cave.storage.BounceSummary) {
+    out.push_str("{\"totalBounces\":")
+    out.push_i64(b.total_bounces)
+    out.push_str(",\"totalWastedChars\":")
+    out.push_i64(b.total_wasted_chars)
+    out.push_str(",\"byExtension\":{")
+    let keys = b.by_extension.keys()
+    keys.sort()
+    for i in 0..keys.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, keys[i])
+        out.push_byte(58u8)
+        match b.by_extension.get_view(keys[i]) {
+            .Some(e) => stprobe_push_bounce_stats(mut out, e.to_owned()),
+            .None => out.push_str("{}"),
+        }
+    }
+    out.push_str("}}")
+}
+
+priv fn stprobe_push_tool_savings(mut out: std.bytes.Bytes, t: cave.storage.ToolSavings) {
+    out.push_str("{\"calls\":")
+    out.push_i64(t.calls)
+    out.push_str(",\"rawChars\":")
+    out.push_i64(t.raw_chars)
+    out.push_str(",\"compressedChars\":")
+    out.push_i64(t.compressed_chars)
+    out.push_str(",\"savedChars\":")
+    out.push_i64(t.saved_chars)
+    out.push_byte(125u8)
+}
+
+priv fn stprobe_push_cache_stats(mut out: std.bytes.Bytes, c: cave.storage.CacheStats) {
+    out.push_str("{\"hits\":")
+    out.push_i64(c.hits)
+    out.push_str(",\"misses\":")
+    out.push_i64(c.misses)
+    out.push_str(",\"total\":")
+    out.push_i64(c.total)
+    out.push_str(",\"hitRate\":")
+    out.push_str(cave.storage.go_json_float(c.hit_rate))
+    out.push_str(",\"filesTracked\":")
+    out.push_i64(c.files_tracked)
+    out.push_byte(125u8)
+}
+
+priv fn stprobe_push_savings_stats(mut out: std.bytes.Bytes, s: cave.storage.SavingsStats) {
+    out.push_str("{\"totalCalls\":")
+    out.push_i64(s.total_calls)
+    out.push_str(",\"rawChars\":")
+    out.push_i64(s.raw_chars)
+    out.push_str(",\"compressedChars\":")
+    out.push_i64(s.compressed_chars)
+    out.push_str(",\"compressionSavedChars\":")
+    out.push_i64(s.compression_saved_chars)
+    out.push_str(",\"dedupSavedChars\":")
+    out.push_i64(s.dedup_saved_chars)
+    out.push_str(",\"savedChars\":")
+    out.push_i64(s.saved_chars)
+    out.push_str(",\"estimatedTokensSaved\":")
+    out.push_i64(s.estimated_tokens_saved)
+    out.push_str(",\"byTool\":{")
+    let keys = s.by_tool.keys()
+    keys.sort()
+    for i in 0..keys.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, keys[i])
+        out.push_byte(58u8)
+        match s.by_tool.get_view(keys[i]) {
+            .Some(t) => stprobe_push_tool_savings(mut out, t.to_owned()),
+            .None => out.push_str("{}"),
+        }
+    }
+    out.push_str("}}")
+}
+
+priv fn stprobe_push_rtk_stats(mut out: std.bytes.Bytes, r: cave.storage.RtkStats) {
+    out.push_str("{\"rewrites\":")
+    out.push_i64(r.rewrites)
+    out.push_str(",\"alreadyWrapped\":")
+    out.push_i64(r.already_wrapped)
+    out.push_str(",\"passthrough\":")
+    out.push_i64(r.passthrough)
+    out.push_byte(125u8)
+}
+
+priv fn stprobe_push_persisted(mut out: std.bytes.Bytes, p: cave.storage.PersistedStats) {
+    out.push_str("{\"pid\":")
+    out.push_i64(p.pid)
+    out.push_str(",\"sessionStart\":")
+    out.push_i64(p.session_start)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(p.updated_at)
+    out.push_str(",\"cache\":")
+    stprobe_push_cache_stats(mut out, p.cache)
+    out.push_str(",\"savings\":")
+    stprobe_push_savings_stats(mut out, p.savings)
+    out.push_str(",\"rtk\":")
+    stprobe_push_rtk_stats(mut out, p.rtk)
+    out.push_str(",\"budgets\":")
+    stprobe_push_budget_map(mut out, p.budgets)
+    out.push_str(",\"bounces\":")
+    stprobe_push_bounce_summary(mut out, p.bounces)
+    out.push_byte(125u8)
+}
+
+priv fn stprobe_push_lifetime(mut out: std.bytes.Bytes, l: cave.storage.LifetimeStats) {
+    out.push_str("{\"bankedSessions\":")
+    out.push_i64(l.banked_sessions)
+    out.push_str(",\"calls\":")
+    out.push_i64(l.calls)
+    out.push_str(",\"rawChars\":")
+    out.push_i64(l.raw_chars)
+    out.push_str(",\"compressedChars\":")
+    out.push_i64(l.compressed_chars)
+    out.push_str(",\"compressionSavedChars\":")
+    out.push_i64(l.compression_saved_chars)
+    out.push_str(",\"dedupSavedChars\":")
+    out.push_i64(l.dedup_saved_chars)
+    out.push_str(",\"savedChars\":")
+    out.push_i64(l.saved_chars)
+    out.push_str(",\"hits\":")
+    out.push_i64(l.hits)
+    out.push_str(",\"misses\":")
+    out.push_i64(l.misses)
+    out.push_str(",\"rtkRewrites\":")
+    out.push_i64(l.rtk_rewrites)
+    out.push_str(",\"rtkAlreadyWrapped\":")
+    out.push_i64(l.rtk_already_wrapped)
+    out.push_str(",\"rtkPassthrough\":")
+    out.push_i64(l.rtk_passthrough)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(l.updated_at)
+    out.push_str(",\"totalBounces\":")
+    out.push_i64(l.total_bounces)
+    out.push_str(",\"totalWastedChars\":")
+    out.push_i64(l.total_wasted_chars)
+    out.push_byte(125u8)
+}
+
+priv fn stprobe_ok_value(value_json: str) -> str {
+    "{\"ok\":true,\"value\":${value_json}}"
+}
+
+priv fn stprobe_err(message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+// ----- pure handlers -----
+
+priv fn stprobe_handle_string_batch(args: std.json.DocNode, op: str) -> str
+    needs { StatsRegex } {
+    let inputs = stprobe_strings_array(args, "inputs")
+    let values: Vec<str> = Vec.with_capacity<str>(inputs.len())
+    for input in inputs {
+        if op == "strip_ansi" {
+            values.push(strip_ansi(input))
+        } else if op == "collapse_blank_lines" {
+            values.push(collapse_blank_lines(input))
+        } else if op == "collapse_repeated_lines" {
+            values.push(collapse_repeated_lines(input))
+        } else if op == "truncate_long_output" {
+            values.push(truncate_long_output(input))
+        } else if op == "compact_json" {
+            match compact_json(input) {
+                .Some(v) => values.push(v),
+                .None => values.push("__NULL__"),
+            }
+        } else if op == "compact_jsonl" {
+            match compact_jsonl(input) {
+                .Some(v) => values.push(v),
+                .None => values.push("__NULL__"),
+            }
+        } else if op == "hash_content" {
+            values.push(hash_content(std.bytes.of_str(input)))
+        } else if op == "trim" {
+            values.push(cave.jsre.trim(input))
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_str_array(mut out, values)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_option_string_batch(args: std.json.DocNode, op: str) -> str
+    needs { StatsRegex } {
+    let inputs = stprobe_strings_array(args, "inputs")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    for i in 0..inputs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if op == "compact_json" {
+            stprobe_push_opt_str(mut out, compact_json(inputs[i]))
+        } else {
+            stprobe_push_opt_str(mut out, compact_jsonl(inputs[i]))
+        }
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_truncate_lines(args: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    match args.get("cases") {
+        .Some(cases) => {
+            for i in 0..cases.len() {
+                let item = cases.at(i) ?? args
+                if i > 0u64 { out.push_byte(44u8) }
+                let text = stprobe_node_str(item, "text")
+                let max_lines = stprobe_node_f64(item, "max_lines", 0.0)
+                let head = stprobe_node_f64(item, "head_lines", 0.0)
+                let tail = stprobe_node_f64(item, "tail_lines", 0.0)
+                std.json.push_str(mut out, truncate_lines(text, max_lines, head, tail))
+            }
+        },
+        .None => (),
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_truncate_chars(args: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    match args.get("cases") {
+        .Some(cases) => {
+            for i in 0..cases.len() {
+                let item = cases.at(i) ?? args
+                if i > 0u64 { out.push_byte(44u8) }
+                let text = stprobe_node_str(item, "text")
+                let max_chars = stprobe_node_f64(item, "max_chars", 0.0)
+                let head = stprobe_node_f64(item, "head_lines", 0.0)
+                let tail = stprobe_node_f64(item, "tail_lines", 0.0)
+                std.json.push_str(mut out, truncate_chars(text, max_chars, head, tail))
+            }
+        },
+        .None => (),
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_extract_structured(args: std.json.DocNode) -> str needs { StatsRegex } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    match args.get("cases") {
+        .Some(cases) => {
+            for i in 0..cases.len() {
+                let item = cases.at(i) ?? args
+                if i > 0u64 { out.push_byte(44u8) }
+                let text = stprobe_node_str(item, "text")
+                let hint = stprobe_node_str(item, "command_hint")
+                std.json.push_str(mut out, extract_structured_data(text, hint))
+            }
+        },
+        .None => (),
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_strip_leading(args: std.json.DocNode) -> str needs { StatsRegex } {
+    let inputs = stprobe_strings_array(args, "inputs")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    for i in 0..inputs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let (value, stripped) = strip_leading_rtk(inputs[i])
+        out.push_byte(91u8)
+        std.json.push_str(mut out, value)
+        out.push_byte(44u8)
+        out.push_str(if stripped { "true" } else { "false" })
+        out.push_byte(93u8)
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_redact(args: std.json.DocNode) -> str needs { State } {
+    let inputs = stprobe_strings_array(args, "inputs")
+    let values: Vec<str> = Vec.with_capacity<str>(inputs.len())
+    for input in inputs {
+        values.push(cave.compression.redact_secrets(input))
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_str_array(mut out, values)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_passthrough_prefix(args: std.json.DocNode) -> str needs { StatsRegex, State } {
+    let inputs = stprobe_strings_array(args, "inputs")
+    let values: Vec<str> = Vec.with_capacity<str>(inputs.len())
+    for input in inputs {
+        values.push(st_passthrough_prefix(input))
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_str_array(mut out, values)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_fits_budget(args: std.json.DocNode) -> str needs { StatsState } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    match args.get("cases") {
+        .Some(cases) => {
+            for i in 0..cases.len() {
+                let item = cases.at(i) ?? args
+                if i > 0u64 { out.push_byte(44u8) }
+                let text = stprobe_node_str(item, "text")
+                let tool = stprobe_node_str(item, "tool")
+                let fits = match stprobe_node_opt_i64(item, "max_bytes") {
+                    .Some(limit) => fits_budget(text, tool, limit),
+                    .None => fits_budget(text, tool),
+                }
+                out.push_str(if fits { "true" } else { "false" })
+            }
+        },
+        .None => (),
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_budgeted_text(args: std.json.DocNode) -> str needs { StatsState, StatsRegex } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    match args.get("cases") {
+        .Some(cases) => {
+            for i in 0..cases.len() {
+                let item = cases.at(i) ?? args
+                if i > 0u64 { out.push_byte(44u8) }
+                let text = stprobe_node_str(item, "text")
+                let tool = stprobe_node_str(item, "tool")
+                std.json.push_str(mut out, budgeted_text(text, tool))
+            }
+        },
+        .None => (),
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_reduction_percent(args: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    match args.get("cases") {
+        .Some(cases) => {
+            for i in 0..cases.len() {
+                let item = cases.at(i) ?? args
+                if i > 0u64 { out.push_byte(44u8) }
+                let raw = item.get("raw_chars") ?? args
+                let saved = item.get("saved_chars") ?? args
+                let raw_v: i64 = raw.as_i64() ?? 0
+                let saved_v: i64 = saved.as_i64() ?? 0
+                let v = match item.get("dedup_saved_chars") {
+                    .Some(d) => reduction_percent(raw_v, saved_v, d.as_i64() ?? 0),
+                    .None => reduction_percent(raw_v, saved_v),
+                }
+                out.push_str(cave.storage.go_json_float(v))
+            }
+        },
+        .None => (),
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_efficiency_meter(args: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    match args.get("cases") {
+        .Some(cases) => {
+            for i in 0..cases.len() {
+                let item = cases.at(i) ?? args
+                if i > 0u64 { out.push_byte(44u8) }
+                let pct = stprobe_node_f64(item, "percent", 0.0)
+                let text = match item.get("width") {
+                    .Some(w) => efficiency_meter(pct, w.as_i64() ?? 24),
+                    .None => efficiency_meter(pct),
+                }
+                std.json.push_str(mut out, text)
+            }
+        },
+        .None => (),
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_count_lines(args: std.json.DocNode) -> str {
+    let inputs = stprobe_strings_array(args, "inputs")
+    let values: Vec<i64> = Vec.with_capacity<i64>(inputs.len())
+    for input in inputs {
+        values.push(st_count_lines(input))
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_i64_array(mut out, values)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_fs_write(args: std.json.DocNode) -> str needs { std.sys.Fs } {
+    let path = stprobe_arg_str(args, "path")
+    let content = stprobe_arg_str(args, "content")
+    let ok: bool = try {
+        std.sys.Fs.write(path, std.bytes.of_str(content))?
+        if args.get("mtime_ms") is .Some(mn) {
+            let ms = mn.as_i64() ?? 0
+            let ts = std.time.Timestamp { ns: ms * 1000000i64 }
+            std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: ts })?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    stprobe_ok_value(if ok { "true" } else { "false" })
+}
+
+priv fn stprobe_handle_get_file_hash(args: std.json.DocNode) -> str needs { std.sys.Fs } {
+    let inputs = stprobe_strings_array(args, "paths")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    for i in 0..inputs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        stprobe_push_opt_str(mut out, get_file_hash(inputs[i]))
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+// ----- stateful handlers -----
+
+priv fn stprobe_handle_update_file_cache(args: std.json.DocNode) -> str
+    needs { StatsState, StatsRegex, cave.runtime.ReadRegistry, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ctx = stprobe_ctx(args)
+    let file_path = stprobe_arg_str(args, "file_path")
+    let session_id = stprobe_arg_str(args, "session_id")
+    let update = FileCacheUpdate {}
+    if args.get("update") is .Some(u) {
+        update.delivery_key = match u.get("delivery_key") {
+            .Some(v) => if v.is_null() { .None } else { .Some(v.as_str() ?? "") },
+            .None => .None,
+        }
+        update.content = match u.get("content") {
+            .Some(v) => if v.is_null() { .None } else { .Some(std.bytes.of_str(v.as_str() ?? "")) },
+            .None => .None,
+        }
+        update.hash = stprobe_node_str(u, "hash")
+        update.mtime_ms = match u.get("mtime_ms") {
+            .Some(v) => if v.is_null() { .None } else { .Some(stprobe_f64_from_node(v, 0.0)) },
+            .None => .None,
+        }
+        update.emitted_chars = stprobe_node_opt_i64(u, "emitted_chars")
+    }
+    update_file_cache(ctx, file_path, session_id, update)
+    "{\"ok\":true,\"value\":null}"
+}
+
+priv fn stprobe_handle_is_file_unchanged(args: std.json.DocNode) -> str
+    needs { StatsState, StatsRegex, cave.runtime.ReadRegistry, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let ctx = stprobe_ctx(args)
+    let value = is_file_unchanged(ctx, stprobe_arg_str(args, "file_path"), stprobe_arg_str(args, "session_id"), stprobe_arg_str(args, "delivery_key"))
+    stprobe_ok_value(if value { "true" } else { "false" })
+}
+
+priv fn stprobe_handle_subagent(args: std.json.DocNode) -> str
+    needs { StatsState, StatsRegex, std.sys.Env, std.sys.Stdio } {
+    let ctx = stprobe_ctx(args)
+    let value = is_subagent_context(ctx)
+    stprobe_ok_value(if value { "true" } else { "false" })
+}
+
+priv fn stprobe_handle_record_read(args: std.json.DocNode) -> str
+    needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ctx = stprobe_ctx(args)
+    record_read(ctx, stprobe_arg_str(args, "file_path"), stprobe_arg_bool(args, "was_compressed", false), stprobe_arg_i64(args, "chars_sent", 0))
+    "{\"ok\":true,\"value\":null}"
+}
+
+priv fn stprobe_handle_record_edit(args: std.json.DocNode) -> str
+    needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ctx = stprobe_ctx(args)
+    record_edit(ctx, stprobe_arg_str(args, "file_path"))
+    "{\"ok\":true,\"value\":null}"
+}
+
+priv fn stprobe_handle_record_range(args: std.json.DocNode) -> str
+    needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ctx = stprobe_ctx(args)
+    record_range_echo_saved(ctx, stprobe_arg_i64(args, "chars", 0))
+    "{\"ok\":true,\"value\":null}"
+}
+
+priv fn stprobe_handle_get_range_edit_stats(args: std.json.DocNode) -> str needs { StatsState } {
+    let s = get_range_edit_stats(stprobe_ctx(args))
+    stprobe_ok_value("{\"edits\":${s.edits},\"echoSavedChars\":${s.echo_saved_chars},\"estimatedTokensSaved\":${s.estimated_tokens_saved}}")
+}
+
+priv fn stprobe_handle_should_force_full(args: std.json.DocNode) -> str needs { StatsState } {
+    let v = should_force_full(stprobe_ctx(args), stprobe_arg_str(args, "file_path"))
+    stprobe_ok_value(if v { "true" } else { "false" })
+}
+
+priv fn stprobe_handle_get_bounce_stats(args: std.json.DocNode) -> str needs { StatsState } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_bounce_summary(mut out, get_bounce_stats(stprobe_ctx(args)))
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_get_bounce_view(args: std.json.DocNode) -> str needs { StatsState } {
+    let v = get_bounce_stats_view(stprobe_ctx(args))
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":{\"summary\":")
+    stprobe_push_bounce_summary(mut out, v.summary)
+    out.push_str(",\"order\":")
+    stprobe_push_str_array(mut out, v.order)
+    out.push_str("}}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_get_dedup(args: std.json.DocNode) -> str needs { StatsState } {
+    let d = get_dedup_diagnostics(stprobe_ctx(args))
+    stprobe_ok_value("{\"coldFirst\":${d.cold_first},\"forcedBypassed\":${d.forced_bypassed},\"repeatedMiss\":${d.repeated_miss},\"hit\":${d.hit}}")
+}
+
+priv fn stprobe_handle_record_dedup(args: std.json.DocNode) -> str
+    needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    record_dedup_diagnostic(stprobe_ctx(args), stprobe_arg_str(args, "kind"))
+    "{\"ok\":true,\"value\":null}"
+}
+
+priv fn stprobe_handle_set_budget(args: std.json.DocNode) -> str
+    needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ctx = stprobe_ctx(args)
+    set_budget(ctx, stprobe_arg_str(args, "tool"), stprobe_node_f64(args, "max_lines", 0.0), stprobe_node_f64(args, "head_lines", 0.0), stprobe_node_f64(args, "tail_lines", 0.0), stprobe_opt_f64(args, "max_chars"))
+    "{\"ok\":true,\"value\":null}"
+}
+
+priv fn stprobe_handle_get_budget(args: std.json.DocNode) -> str needs { StatsState } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_budget(mut out, get_budget(stprobe_arg_str(args, "tool")))
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_get_all_budgets(args: std.json.DocNode) -> str needs { StatsState } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_budget_map(mut out, get_all_budgets())
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_get_all_budget_entries(args: std.json.DocNode) -> str needs { StatsState } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    let entries = get_all_budget_entries()
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, entries[i].name)
+        out.push_str(",\"budget\":")
+        stprobe_push_budget(mut out, entries[i].budget)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_apply_budget(args: std.json.DocNode) -> str
+    needs { StatsState, StatsRegex, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ctx = stprobe_ctx(args)
+    let out = stprobe_apply_budget(ctx, stprobe_arg_str(args, "text"), stprobe_arg_str(args, "tool"))
+    stprobe_ok_value(stprobe_json_str(out))
+}
+
+priv fn stprobe_apply_budget(ctx: cave.runtime.CallContext, text: str, tool: str) -> str
+    needs { StatsState, StatsRegex, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    apply_budget(ctx, text, tool)
+}
+
+priv fn stprobe_handle_get_cache_stats(args: std.json.DocNode) -> str needs { StatsState } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_cache_stats(mut out, get_cache_stats(stprobe_ctx(args)))
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_get_savings(args: std.json.DocNode) -> str needs { StatsState } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_savings_stats(mut out, get_savings_stats(stprobe_ctx(args)))
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_get_rtk_stats(args: std.json.DocNode) -> str needs { StatsState } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_rtk_stats(mut out, get_rtk_stats(stprobe_ctx(args)))
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_get_rtk_top(args: std.json.DocNode) -> str needs { StatsState, std.sys.Env } {
+    let entries = get_rtk_top_passthrough(stprobe_ctx(args))
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"prefix\":")
+        std.json.push_str(mut out, entries[i].prefix)
+        out.push_str(",\"count\":")
+        out.push_i64(entries[i].count)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_build_stats(args: std.json.DocNode) -> str needs { StatsState } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_persisted(mut out, build_stats(stprobe_ctx(args), .None))
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_build_stats_normalized(args: std.json.DocNode) -> str needs { StatsState } {
+    let stats = build_stats(stprobe_ctx(args), .None)
+    stats.pid = 0
+    stats.session_start = 0
+    stats.updated_at = 0
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_persisted(mut out, stats)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_session_bounces(args: std.json.DocNode) -> str needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let want_pid = stprobe_arg_i64(args, "pid", 0)
+    let found = cave.storage.BounceSummary {}
+    for row in list_session_stats(true) {
+        if row.stats.pid == want_pid {
+            found = row.stats.bounces.clone()
+            break
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_bounce_summary(mut out, found)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_upsert_session(args: std.json.DocNode) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let pid = if stprobe_arg_bool(args, "self_pid", false) { std.sys.Process.pid().to_i64() } else { stprobe_arg_i64(args, "pid", 0) }
+    let stats = cave.storage.PersistedStats {
+        pid: pid,
+        session_start: stprobe_arg_i64(args, "session_start", 1000),
+        updated_at: stprobe_arg_i64(args, "updated_at", 2000),
+    }
+    let _ = cave.storage.upsert_session_stats(stats) ?? ()
+    stprobe_ok_value("true")
+}
+
+priv fn stprobe_handle_local_persisted_stats(args: std.json.DocNode) -> str needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let _ = args
+    let my = std.sys.Process.pid().to_i64()
+    let found = cave.storage.PersistedStats {}
+    for row in list_session_stats(true) {
+        if row.stats.pid == my {
+            found = row.stats.clone()
+            break
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":{\"cache\":")
+    stprobe_push_cache_stats(mut out, found.cache)
+    out.push_str(",\"savings\":")
+    stprobe_push_savings_stats(mut out, found.savings)
+    out.push_str(",\"rtk\":")
+    stprobe_push_rtk_stats(mut out, found.rtk)
+    out.push_str(",\"bounces\":")
+    stprobe_push_bounce_summary(mut out, found.bounces)
+    out.push_str("}}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_session_ended(args: std.json.DocNode) -> str needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let pid = if stprobe_arg_bool(args, "self_pid", false) { std.sys.Process.pid().to_i64() } else { stprobe_arg_i64(args, "pid", 0) }
+    let ended: bool = false
+    for row in list_session_stats(true) {
+        if row.stats.pid == pid {
+            ended = row.ended_at is .Some(_)
+            break
+        }
+    }
+    stprobe_ok_value(if ended { "true" } else { "false" })
+}
+
+
+priv fn stprobe_handle_release_client(args: std.json.DocNode) -> str
+    needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    release_client_stats(stprobe_ctx(args), stprobe_arg_i64(args, "pid", 0))
+    "{\"ok\":true,\"value\":null}"
+}
+
+priv fn stprobe_handle_flush_stats(args: std.json.DocNode) -> str
+    needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    flush_stats()
+    "{\"ok\":true,\"value\":null}"
+}
+
+priv fn stprobe_handle_list_sessions(args: std.json.DocNode) -> str
+    needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let rows = list_session_stats(stprobe_arg_bool(args, "include_ended", false))
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":[")
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        stprobe_push_persisted(mut out, rows[i].stats.clone())
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_get_lifetime(args: std.json.DocNode) -> str
+    needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"value\":")
+    stprobe_push_lifetime(mut out, get_lifetime_stats())
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_prune(args: std.json.DocNode) -> str
+    needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+    stprobe_ok_value("${prune_dead_sessions()}")
+}
+
+priv fn stprobe_handle_read_stub(args: std.json.DocNode) -> str needs { StatsState } {
+    stprobe_ok_value(stprobe_json_str(read_stub_for(stprobe_arg_str(args, "file_path"), stprobe_arg_str(args, "session_id"))))
+}
+
+priv fn stprobe_handle_bool_simple(args: std.json.DocNode, op: str) -> str needs { StatsState } {
+    let v: bool = false
+    if op == "has_cache_entry" {
+        v = has_cache_entry(stprobe_arg_str(args, "file_path"), stprobe_arg_str(args, "session_id"))
+    } else if op == "has_delivered_since_last_edit" {
+        v = has_delivered_since_last_edit(stprobe_arg_str(args, "file_path"), stprobe_arg_str(args, "session_id"), stprobe_arg_str(args, "delivery_key"))
+    }
+    stprobe_ok_value(if v { "true" } else { "false" })
+}
+
+priv fn stprobe_handle_rtk_available(args: std.json.DocNode) -> str needs { StatsState, std.sys.Process } {
+    let v = is_rtk_available()
+    stprobe_ok_value(if v { "true" } else { "false" })
+}
+
+priv fn stprobe_handle_rewrite_rtk(args: std.json.DocNode) -> str
+    needs { StatsState, StatsRegex, State, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let ctx = stprobe_ctx(args)
+    let v = rewrite_command_with_rtk(ctx, stprobe_arg_str(args, "command"), stprobe_arg_bool(args, "incoming_already_wrapped", false))
+    stprobe_ok_value(stprobe_json_str(v))
+}
+
+priv fn stprobe_handle_note_passthrough(args: std.json.DocNode) -> str
+    needs { StatsState, StatsRegex, State, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let ctx = stprobe_ctx(args)
+    st_note_passthrough(ctx, stprobe_arg_str(args, "command"))
+    save_pending_stats()
+    "{\"ok\":true,\"value\":null}"
+}
+
+priv fn stprobe_handle_void(args: std.json.DocNode, op: str) -> str
+    needs { StatsState, StatsRegex, Snapshots, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if op == "suppress_subagent_env_log" {
+        suppress_subagent_env_log()
+    } else if op == "reset_subagent_context_cache" {
+        reset_subagent_context_cache()
+    } else if op == "reset_cache" {
+        reset_cache(stprobe_ctx(args))
+    } else if op == "reset_stats" {
+        reset_stats(stprobe_ctx(args))
+    } else if op == "reset_rtk_availability_cache" {
+        reset_rtk_availability_cache()
+    } else if op == "mark_full_delivered" {
+        mark_full_delivered(stprobe_arg_str(args, "file_path"), stprobe_arg_str(args, "session_id"))
+    } else if op == "invalidate_file_cache" {
+        invalidate_file_cache(stprobe_ctx(args), stprobe_arg_str(args, "file_path"))
+    } else if op == "save_pending_stats" {
+        save_pending_stats()
+    }
+    "{\"ok\":true,\"value\":null}"
+}
+
+priv fn stprobe_handle_contract_consts(args: std.json.DocNode) -> str {
+    let _ = args
+    stprobe_ok_value("{\"defaultSession\":${stprobe_json_str(DEFAULT_SESSION)},\"defaultDeliveryKey\":${stprobe_json_str(DEFAULT_DELIVERY_KEY)},\"readStub\":${stprobe_json_str(READ_STUB)},\"budgetFastPathMaxBytes\":${BUDGET_FAST_PATH_MAX_BYTES}}")
+}
+
+priv fn st_bench_once(op: str, text: str, tool: str, path: str) -> i64
+    needs { StatsState, StatsRegex, State, cave.runtime.ReadRegistry, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } {
+    if op == "strip_ansi" {
+        return strip_ansi(text).len().to_i64()
+    }
+    if op == "collapse_blank_lines" {
+        return collapse_blank_lines(text).len().to_i64()
+    }
+    if op == "collapse_repeated_lines" {
+        return collapse_repeated_lines(text).len().to_i64()
+    }
+    if op == "truncate_lines" {
+        return truncate_lines(text, 500.0, 200.0, 100.0).len().to_i64()
+    }
+    if op == "truncate_long_output" {
+        return truncate_long_output(text).len().to_i64()
+    }
+    if op == "truncate_chars" {
+        return truncate_chars(text, 6000.0, 15.0, 35.0).len().to_i64()
+    }
+    if op == "compact_json" {
+        match compact_json(text) {
+            .Some(v) => return v.len().to_i64(),
+            .None => return 0i64,
+        }
+    }
+    if op == "compact_jsonl" {
+        match compact_jsonl(text) {
+            .Some(v) => return v.len().to_i64(),
+            .None => return 0i64,
+        }
+    }
+    if op == "extract_structured_data" {
+        return extract_structured_data(text, "ls").len().to_i64()
+    }
+    if op == "fits_budget" {
+        return if fits_budget(text, tool) { 1i64 } else { 0i64 }
+    }
+    if op == "budgeted_text" {
+        return budgeted_text(text, tool).len().to_i64()
+    }
+    if op == "apply_budget" {
+        return apply_budget(cave.runtime.background_context(), text, tool).len().to_i64()
+    }
+    if op == "hash_content" {
+        return hash_content(std.bytes.of_str(text)).len().to_i64()
+    }
+    if op == "strip_leading_rtk" {
+        let (value, stripped) = strip_leading_rtk(text)
+        return value.len().to_i64() + (if stripped { 1i64 } else { 0i64 })
+    }
+    if op == "passthrough_prefix" {
+        return st_passthrough_prefix(text).len().to_i64()
+    }
+    if op == "get_file_hash" {
+        match get_file_hash(path) {
+            .Some(h) => return h.len().to_i64(),
+            .None => return 0i64,
+        }
+    }
+    if op == "update_file_cache" {
+        update_file_cache(cave.runtime.background_context(), path, "bench", FileCacheUpdate {
+            content: .Some(std.bytes.of_str(text)),
+            mtime_ms: .Some(1.0),
+        })
+        return text.len().to_i64()
+    }
+    if op == "redact_secrets" {
+        return cave.compression.redact_secrets(text).len().to_i64()
+    }
+    if op == "collapse_repetition" {
+        return cave.compression.collapse_repetition(text).len().to_i64()
+    }
+    if op == "archive_handle" {
+        if cave.compression.archive_handle(text, "", "bench:archive") != "" {
+            return 1i64
+        }
+        return 0i64
+    }
+    0i64
+}
+
+priv fn stprobe_handle_bench(args: std.json.DocNode) -> str
+    needs { StatsState, StatsRegex, State, cave.runtime.ReadRegistry, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } {
+    let op = stprobe_arg_str(args, "op")
+    let text = stprobe_arg_str(args, "text")
+    let tool = stprobe_arg_str(args, "tool")
+    let path = stprobe_arg_str(args, "path")
+    let iters = stprobe_arg_i64(args, "iters", 1)
+    let checksum: i64 = 0
+    let warm = st_bench_once(op, text, tool, path)
+    let _ = warm
+    let timer = std.time.Timer.start()
+    for i in 0..iters {
+        checksum += st_bench_once(op, text, tool, path)
+        let _ = i
+    }
+    let ns = timer.elapsed_ns()
+    stprobe_ok_value("{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}")
+}
+
+priv fn stprobe_dispatch(fn_name: str, args: std.json.DocNode) -> str
+    needs { StatsState, StatsRegex, State, Snapshots, cave.runtime.ReadRegistry, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    if fn_name == "strip_ansi" || fn_name == "collapse_blank_lines" ||
+        fn_name == "collapse_repeated_lines" || fn_name == "truncate_long_output" ||
+        fn_name == "hash_content" || fn_name == "trim" {
+        return stprobe_handle_string_batch(args, fn_name)
+    }
+    if fn_name == "compact_json" || fn_name == "compact_jsonl" {
+        return stprobe_handle_option_string_batch(args, fn_name)
+    }
+    if fn_name == "truncate_lines" { return stprobe_handle_truncate_lines(args) }
+    if fn_name == "truncate_chars" { return stprobe_handle_truncate_chars(args) }
+    if fn_name == "extract_structured_data" { return stprobe_handle_extract_structured(args) }
+    if fn_name == "strip_leading_rtk" { return stprobe_handle_strip_leading(args) }
+    if fn_name == "passthrough_prefix" { return stprobe_handle_passthrough_prefix(args) }
+    if fn_name == "redact_secrets" { return stprobe_handle_redact(args) }
+    if fn_name == "fits_budget" { return stprobe_handle_fits_budget(args) }
+    if fn_name == "budgeted_text" { return stprobe_handle_budgeted_text(args) }
+    if fn_name == "reduction_percent" { return stprobe_handle_reduction_percent(args) }
+    if fn_name == "efficiency_meter" { return stprobe_handle_efficiency_meter(args) }
+    if fn_name == "count_lines" { return stprobe_handle_count_lines(args) }
+    if fn_name == "get_file_hash" { return stprobe_handle_get_file_hash(args) }
+    if fn_name == "fs_write" { return stprobe_handle_fs_write(args) }
+    if fn_name == "update_file_cache" { return stprobe_handle_update_file_cache(args) }
+    if fn_name == "is_file_unchanged" { return stprobe_handle_is_file_unchanged(args) }
+    if fn_name == "is_subagent_context" { return stprobe_handle_subagent(args) }
+    if fn_name == "record_read" { return stprobe_handle_record_read(args) }
+    if fn_name == "record_edit" { return stprobe_handle_record_edit(args) }
+    if fn_name == "record_range_echo_saved" { return stprobe_handle_record_range(args) }
+    if fn_name == "get_range_edit_stats" { return stprobe_handle_get_range_edit_stats(args) }
+    if fn_name == "should_force_full" { return stprobe_handle_should_force_full(args) }
+    if fn_name == "get_bounce_stats" { return stprobe_handle_get_bounce_stats(args) }
+    if fn_name == "get_bounce_stats_view" { return stprobe_handle_get_bounce_view(args) }
+    if fn_name == "get_dedup_diagnostics" { return stprobe_handle_get_dedup(args) }
+    if fn_name == "record_dedup_diagnostic" { return stprobe_handle_record_dedup(args) }
+    if fn_name == "set_budget" { return stprobe_handle_set_budget(args) }
+    if fn_name == "get_budget" { return stprobe_handle_get_budget(args) }
+    if fn_name == "get_all_budgets" { return stprobe_handle_get_all_budgets(args) }
+    if fn_name == "get_all_budget_entries" { return stprobe_handle_get_all_budget_entries(args) }
+    if fn_name == "apply_budget" { return stprobe_handle_apply_budget(args) }
+    if fn_name == "get_cache_stats" { return stprobe_handle_get_cache_stats(args) }
+    if fn_name == "get_savings_stats" { return stprobe_handle_get_savings(args) }
+    if fn_name == "get_rtk_stats" { return stprobe_handle_get_rtk_stats(args) }
+    if fn_name == "get_rtk_top_passthrough" { return stprobe_handle_get_rtk_top(args) }
+    if fn_name == "build_stats" { return stprobe_handle_build_stats(args) }
+    if fn_name == "build_stats_normalized" { return stprobe_handle_build_stats_normalized(args) }
+    if fn_name == "session_bounces" { return stprobe_handle_session_bounces(args) }
+    if fn_name == "upsert_session" { return stprobe_handle_upsert_session(args) }
+    if fn_name == "local_persisted_stats" { return stprobe_handle_local_persisted_stats(args) }
+    if fn_name == "session_ended" { return stprobe_handle_session_ended(args) }
+    if fn_name == "release_client_stats" { return stprobe_handle_release_client(args) }
+    if fn_name == "flush_stats" { return stprobe_handle_flush_stats(args) }
+    if fn_name == "list_session_stats" { return stprobe_handle_list_sessions(args) }
+    if fn_name == "get_lifetime_stats" { return stprobe_handle_get_lifetime(args) }
+    if fn_name == "prune_dead_sessions" { return stprobe_handle_prune(args) }
+    if fn_name == "read_stub_for" { return stprobe_handle_read_stub(args) }
+    if fn_name == "has_cache_entry" || fn_name == "has_delivered_since_last_edit" {
+        return stprobe_handle_bool_simple(args, fn_name)
+    }
+    if fn_name == "is_rtk_available" { return stprobe_handle_rtk_available(args) }
+    if fn_name == "rewrite_command_with_rtk" { return stprobe_handle_rewrite_rtk(args) }
+    if fn_name == "note_passthrough" { return stprobe_handle_note_passthrough(args) }
+    if fn_name == "suppress_subagent_env_log" || fn_name == "reset_subagent_context_cache" ||
+        fn_name == "reset_cache" || fn_name == "reset_stats" || fn_name == "reset_rtk_availability_cache" ||
+        fn_name == "mark_full_delivered" || fn_name == "invalidate_file_cache" ||
+        fn_name == "save_pending_stats" {
+        return stprobe_handle_void(args, fn_name)
+    }
+    if fn_name == "contract_consts" { return stprobe_handle_contract_consts(args) }
+    if fn_name == "remember_snapshot" {
+        remember_snapshot(
+            stprobe_arg_str(args, "session_id"),
+            stprobe_arg_str(args, "file_path"),
+            stprobe_arg_str(args, "hash"),
+            stprobe_arg_str(args, "content"),
+        )
+        return "{\"ok\":true,\"value\":null}"
+    }
+    if fn_name == "reset_snapshots" {
+        reset_snapshots()
+        return "{\"ok\":true,\"value\":null}"
+    }
+    if fn_name == "snapshot_stats" {
+        let (files, bytes) = get_snapshot_stats()
+        return stprobe_ok_value("{\"files\":${files},\"bytes\":${bytes}}")
+    }
+    if fn_name == "bench" { return stprobe_handle_bench(args) }
+    stprobe_err("unknown fn")
+}
+
+// stats_state_json renders the in-memory statistics view used by the tool
+// parity probes. Not part of the production API.
+pub fn stats_state_json(ctx: cave.runtime.CallContext) -> str needs { StatsState, Snapshots } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"cache\":")
+    stprobe_push_cache_stats(mut out, get_cache_stats(ctx))
+    out.push_str(",\"savings\":")
+    stprobe_push_savings_stats(mut out, get_savings_stats(ctx))
+    out.push_str(",\"rangeEdit\":{")
+    let re = get_range_edit_stats(ctx)
+    out.push_str("\"edits\":")
+    out.push_i64(re.edits)
+    out.push_str(",\"echoSavedChars\":")
+    out.push_i64(re.echo_saved_chars)
+    out.push_str(",\"estimatedTokensSaved\":")
+    out.push_i64(re.estimated_tokens_saved)
+    out.push_str("},\"rtk\":")
+    stprobe_push_rtk_stats(mut out, get_rtk_stats(ctx))
+    out.push_str(",\"bounces\":")
+    stprobe_push_bounce_summary(mut out, get_bounce_stats(ctx))
+    out.push_str(",\"dedup\":{")
+    let dd = get_dedup_diagnostics(ctx)
+    out.push_str("\"coldFirst\":")
+    out.push_i64(dd.cold_first)
+    out.push_str(",\"forcedBypassed\":")
+    out.push_i64(dd.forced_bypassed)
+    out.push_str(",\"repeatedMiss\":")
+    out.push_i64(dd.repeated_miss)
+    out.push_str(",\"hit\":")
+    out.push_i64(dd.hit)
+    out.push_str("},\"snapshots\":{")
+    let (files, bytes) = get_snapshot_stats()
+    out.push_str("\"files\":")
+    out.push_i64(files)
+    out.push_str(",\"bytes\":")
+    out.push_i64(bytes)
+    out.push_str("}}")
+    out.to_str() ?? ""
+}
+
+pub fn reset_stats_state(ctx: cave.runtime.CallContext) needs { StatsState, Snapshots } {
+    reset_cache(ctx)
+    reset_stats(ctx)
+}
+
+pub fn local_persisted_stats_json() -> str needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let my = std.sys.Process.pid().to_i64()
+    let found: Option<cave.storage.PersistedStats> = .None
+    for row in list_session_stats(true) {
+        if row.stats.pid == my {
+            found = .Some(row.stats.clone())
+            break
+        }
+    }
+    match found {
+        .None => "null",
+        .Some(p) => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"cache\":")
+            stprobe_push_cache_stats(mut out, p.cache)
+            out.push_str(",\"savings\":")
+            stprobe_push_savings_stats(mut out, p.savings)
+            out.push_str(",\"rtk\":")
+            stprobe_push_rtk_stats(mut out, p.rtk)
+            out.push_str(",\"bounces\":")
+            stprobe_push_bounce_summary(mut out, p.bounces)
+            out.push_byte(125u8)
+            out.to_str() ?? ""
+        },
+    }
+}
+
+pub fn archive_entries_json() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let entries = cave.compression.list_archives()
+    entries.sort_by({ (a: cave.storage.ArchiveEntry, b: cave.storage.ArchiveEntry) -> std.Ordering =>
+        if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+    })
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, entries[i].id)
+        out.push_str(",\"command\":")
+        std.json.push_str(mut out, entries[i].command)
+        out.push_str(",\"sizeChars\":")
+        out.push_i64(entries[i].size_chars)
+        out.push_str(",\"contentPath\":")
+        std.json.push_str(mut out, entries[i].content_path)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    out.to_str() ?? ""
+}
+
+priv fn stprobe_handle_request_line(raw: [u8]) -> str
+    needs { StatsState, StatsRegex, State, Snapshots, cave.runtime.ReadRegistry, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let doc = try {
+        std.json.Doc.parse_bytes(raw)?
+    } catch {
+        std.json.Bad { .. } => return "{\"ok\":false,\"error\":\"invalid request json\"}",
+    }
+    let root = doc.root()
+    let fn_name = stprobe_arg_str(root, "fn")
+    let args = match root.get("args") {
+        .Some(a) => a,
+        .None => root,
+    }
+    stprobe_dispatch(fn_name, args)
+}
+
+pub fn stats_probe_main() -> u8
+    needs { StatsState, StatsRegex, State, Snapshots, cave.runtime.ReadRegistry, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let read_more = true
+    while read_more {
+        chunk.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if line.len() > 0u64 {
+                let resp = stprobe_handle_request_line(line.view_of())
+                let rb = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
+                rb.push_str(resp)
+                rb.push_byte(10u8)
+                std.sys.Stdio.write_out(rb.view_of()) ?? ()
+            }
+            read_more = false
+            break
+        }
+        let cb: [u8] = chunk.view_of()
+        let at: u64 = 0
+        while at < cb.len() {
+            let nl = std.bytes.find_byte(cb, at, cb.len(), 10u8)
+            line.push_bytes(cb[at..nl])
+            if nl < cb.len() {
+                if line.len() > 0u64 {
+                    let resp = stprobe_handle_request_line(line.view_of())
+                    let rb = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
+                    rb.push_str(resp)
+                    rb.push_byte(10u8)
+                    std.sys.Stdio.write_out(rb.view_of()) ?? ()
+                }
+                line.clear()
+            }
+            at = if nl < cb.len() { nl + 1u64 } else { cb.len() }
+        }
+    }
+    0u8
+}

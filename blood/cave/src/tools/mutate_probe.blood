@@ -1,0 +1,419 @@
+namespace cave.tools.mutate_probe
+
+// JSON-lines probe driver for go/parityblood/mutate.
+// Input: {"fn": "...", "args": {...}} -> {"ok":true,"result":...} or {"ok":false,"error":"..."}.
+
+priv fn mt_arg_str(root: std.json.DocNode, key: str) -> str {
+    match root.get(key) {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn mt_arg_map(root: std.json.DocNode, key: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    match root.get(key) {
+        .Some(obj) => {
+            if obj.is_object() {
+                let it = obj.fields()
+                loop {
+                    match it.next(obj) {
+                        .None => break,
+                        .Some(f) => out.insert(f.key_str(), f.value.as_str() ?? ""),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn mt_arg_ctx(root: std.json.DocNode) -> cave.runtime.CallContext {
+    let c = cave.runtime.CallContext {}
+    match root.get("ctx") {
+        .Some(n) => {
+            if n.is_object() {
+                c.session_id = mt_arg_str(n, "session_id")
+                c.cwd = mt_arg_str(n, "cwd")
+                if n.get("env") is .Some(_) {
+                    c.env = mt_arg_map(n, "env")
+                }
+                c.client_id = mt_arg_str(n, "client_id")
+                c.has_call = match n.get("has_call") {
+                    .Some(x) => x.as_bool() ?? true,
+                    .None => true,
+                }
+            }
+        },
+        .None => (),
+    }
+    c
+}
+
+priv fn mt_definition_json(tool: str) -> str {
+    let def = if tool == "edit" {
+        cave.tools.edit.definition()
+    } else if tool == "write" {
+        cave.tools.write.definition()
+    } else if tool == "apply_patch" {
+        cave.tools.applypatch.definition()
+    } else {
+        cave.tools.invalidate.definition()
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    if !cave.types.push_tool_definition(mut out, def) {
+        return "null"
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn mt_run_handle(tool: str, ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    fails { cave.runtime.RuntimeError } {
+    if tool == "edit" {
+        return cave.tools.edit.handle(ctx, args)?
+    }
+    if tool == "write" {
+        return cave.tools.write.handle(ctx, args)?
+    }
+    if tool == "apply_patch" {
+        return cave.tools.applypatch.handle(ctx, args)?
+    }
+    cave.tools.invalidate.handle(ctx, args)?
+}
+
+priv fn mt_parallel_one(ctx: cave.runtime.CallContext, file: str, token: str) -> str
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    let old_string = token.clone()
+    let new_string = "TOK${token[3..]}"
+    let obj = std.json.object()
+    obj.push("file_path", std.json.Value.Str { value: file.clone() })
+    obj.push("old_string", std.json.Value.Str { value: old_string })
+    obj.push("new_string", std.json.Value.Str { value: new_string })
+    let args = obj.finish()
+    let res: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+        .Ok(cave.tools.edit.handle(ctx, args)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(result) => {
+            if result.is_error {
+                return "ERR:${cave.types.encode_tool_result_opts(result, true)}"
+            }
+            match result.content[0] {
+                cave.types.Content.Text(t) => return t.text.clone(),
+                _ => return "ERR:non-text",
+            }
+        },
+        .Err(e) => "ERR:${e.message}",
+    }
+}
+
+priv fn mt_parallel_edit(args_node: std.json.DocNode) -> str
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.tasks.Tasks, cave.runtime.FileMutation, cave.compression.StatsState } {
+    let ctx = mt_arg_ctx(args_node)
+    let file = mt_arg_str(args_node, "file")
+    let count: i64 = match args_node.get("count") {
+        .Some(n) => n.as_i64() ?? 4i64,
+        .None => 4i64,
+    }
+    let items = Vec.new<str>()
+    for i in 0..count.to_u64() {
+        items.push("tok${i}")
+    }
+    let cwd = ctx.cwd.clone()
+    let env = ctx.env.clone()
+    let results = std.tasks.par_map<str, str>(items, { token: str => {
+        let task_ctx = cave.runtime.CallContext {
+            session_id: "mutate-parity",
+            cwd: cwd.clone(),
+            env: env.clone(),
+            client_id: "local",
+            has_call: true,
+        }
+        mt_parallel_one(task_ctx, file, token)
+    } })
+    results.sort()
+    let content_res: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(file)?)
+    } catch {
+        e => .Err(e),
+    }
+    let content = match content_res {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+        .Err(_) => "",
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"results\":[")
+    for i in 0..results.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, results[i])
+    }
+    out.push_str("],\"content\":")
+    std.json.push_str(mut out, content)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn mt_bench(args_node: std.json.DocNode) -> str
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, cave.runtime.FileMutation, cave.compression.StatsState } {
+    let tool = mt_arg_str(args_node, "tool")
+    let op = mt_arg_str(args_node, "op")
+    let iters: u64 = match args_node.get("iters") {
+        .Some(n) => n.as_u64() ?? 1u64,
+        .None => 1u64,
+    }
+    let checksum: u64 = 0
+    let total_ns: u64 = 0
+    if op == "definition" {
+        let timer = std.time.Timer.start()
+        let i: u64 = 0
+        while i < iters {
+            let def = if tool == "edit" {
+                cave.tools.edit.definition()
+            } else if tool == "write" {
+                cave.tools.write.definition()
+            } else if tool == "apply_patch" {
+                cave.tools.applypatch.definition()
+            } else {
+                cave.tools.invalidate.definition()
+            }
+            checksum += def.name.len()
+            i += 1
+        }
+        total_ns = timer.elapsed_ns()
+    } else {
+        let ctx = mt_arg_ctx(args_node)
+        let raw_args = match args_node.get("args") {
+            .Some(a) => a.to_value(),
+            .None => std.json.Value.Null,
+        }
+        let reset_path = mt_arg_str(args_node, "reset_path")
+        let reset_content = mt_arg_str(args_node, "reset_content")
+        if reset_path.is_empty() {
+            let timer = std.time.Timer.start()
+            let i: u64 = 0
+            while i < iters {
+                let result = mt_run_handle(tool, ctx, raw_args) ?? cave.types.ToolResult { content: [] }
+                if !result.content.is_empty() {
+                    match result.content[0] {
+                        cave.types.Content.Text(t) => checksum += t.text.len(),
+                        _ => (),
+                    }
+                }
+                i += 1
+            }
+            total_ns = timer.elapsed_ns()
+        } else {
+            let i: u64 = 0
+            while i < iters {
+                std.sys.Fs.write(reset_path, std.bytes.of_str(reset_content)) ?? ()
+                let timer = std.time.Timer.start()
+                let result = mt_run_handle(tool, ctx, raw_args) ?? cave.types.ToolResult { content: [] }
+                total_ns += timer.elapsed_ns()
+                if !result.content.is_empty() {
+                    match result.content[0] {
+                        cave.types.Content.Text(t) => checksum += t.text.len(),
+                        _ => (),
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    "{\"ns\":${total_ns},\"iters\":${iters},\"checksum\":${checksum}}"
+}
+
+priv fn mt_json_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn mt_seed_cache(args_node: std.json.DocNode) -> str
+    needs { cave.compression.StatsState, cave.compression.StatsRegex, cave.runtime.ReadRegistry, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ctx = mt_arg_ctx(args_node)
+    let file_path = mt_arg_str(args_node, "file_path")
+    let session_id = mt_arg_str(args_node, "session_id")
+    let delivery_key = mt_arg_str(args_node, "delivery_key")
+    let update = cave.compression.FileCacheUpdate {}
+    if delivery_key != "" {
+        update.delivery_key = .Some(delivery_key.clone())
+    }
+    match args_node.get("content") {
+        .Some(content_node) => {
+            if !content_node.is_null() {
+                update.content = .Some(std.bytes.of_str(content_node.as_str() ?? ""))
+            }
+        },
+        .None => (),
+    }
+    cave.compression.update_file_cache(ctx, file_path, session_id, update)
+    "{\"ok\":true,\"result\":null}"
+}
+
+priv fn mt_cache_state(args_node: std.json.DocNode) -> str needs { cave.compression.StatsState } {
+    let ctx = mt_arg_ctx(args_node)
+    let session_id = mt_arg_str(args_node, "session_id")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"result\":[")
+    match args_node.get("paths") {
+        .Some(paths) => {
+            for i in 0..paths.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                let item = paths.at(i) ?? paths
+                let path = item.as_str() ?? ""
+                let has_cache = cave.compression.has_cache_entry(path, session_id)
+                let force_full = cave.compression.should_force_full(ctx, path)
+                let delivered = cave.compression.has_delivered_since_last_edit(path, session_id, cave.compression.DEFAULT_DELIVERY_KEY)
+                out.push_str("{\"path\":")
+                std.json.push_str(mut out, path)
+                out.push_str(",\"hasCache\":")
+                out.push_str(mt_json_bool(has_cache))
+                out.push_str(",\"forceFull\":")
+                out.push_str(mt_json_bool(force_full))
+                out.push_str(",\"hasDelivered\":")
+                out.push_str(mt_json_bool(delivered))
+                out.push_byte(125u8)
+            }
+        },
+        .None => (),
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn mt_handle_line(line: [u8]) -> str
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, cave.runtime.FileMutation, cave.runtime.ReadRegistry, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.Snapshots } {
+    let doc = try {
+        std.json.Doc.parse_bytes(line)?
+    } catch {
+        std.json.Bad { .. } => return "{\"ok\":false,\"error\":\"invalid request json\"}",
+    }
+    let root = doc.root()
+    let fn_name = mt_arg_str(root, "fn")
+    let args_node = match root.get("args") {
+        .Some(a) => a,
+        .None => root,
+    }
+    if fn_name == "definition" {
+        let tool = mt_arg_str(args_node, "tool")
+        let def_json = mt_definition_json(tool)
+        let out = std.bytes.Bytes.with_capacity(def_json.len() + 32u64)
+        out.push_str("{\"ok\":true,\"result\":")
+        out.push_str(def_json)
+        out.push_byte(125u8)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    if fn_name == "handle" {
+        let tool = mt_arg_str(args_node, "tool")
+        let ctx = mt_arg_ctx(args_node)
+        let raw_args = match args_node.get("args") {
+            .Some(a) => a.to_value(),
+            .None => std.json.Value.Null,
+        }
+        let res: Result<cave.types.ToolResult, cave.runtime.RuntimeError> = try {
+            .Ok(mt_run_handle(tool, ctx, raw_args)?)
+        } catch {
+            e => .Err(e),
+        }
+        let out = std.bytes.Bytes.with_capacity(128)
+        match res {
+            .Ok(result) => {
+                out.push_str("{\"ok\":true,\"result\":")
+                out.push_str(cave.types.encode_tool_result_opts(result, true))
+                out.push_byte(125u8)
+            },
+            .Err(e) => {
+                out.push_str("{\"ok\":false,\"error\":")
+                std.json.push_str(mut out, e.message)
+                out.push_byte(125u8)
+            },
+        }
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    if fn_name == "parallel" {
+        let result = mt_parallel_edit(args_node)
+        let out = std.bytes.Bytes.with_capacity(result.len() + 32u64)
+        out.push_str("{\"ok\":true,\"result\":")
+        out.push_str(result)
+        out.push_byte(125u8)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    if fn_name == "bench" {
+        let result = mt_bench(args_node)
+        let out = std.bytes.Bytes.with_capacity(result.len() + 32u64)
+        out.push_str("{\"ok\":true,\"result\":")
+        out.push_str(result)
+        out.push_byte(125u8)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    if fn_name == "reset_state" {
+        cave.compression.reset_stats_state(mt_arg_ctx(args_node))
+        return "{\"ok\":true,\"result\":null}"
+    }
+    if fn_name == "state" {
+        let state = cave.compression.stats_state_json(mt_arg_ctx(args_node))
+        return "{\"ok\":true,\"result\":${state}}"
+    }
+    if fn_name == "save_pending_stats" {
+        cave.compression.save_pending_stats()
+        return "{\"ok\":true,\"result\":null}"
+    }
+    if fn_name == "persisted_stats" {
+        cave.compression.save_pending_stats()
+        let stats = cave.compression.local_persisted_stats_json()
+        return "{\"ok\":true,\"result\":${stats}}"
+    }
+    if fn_name == "seed_cache" {
+        return mt_seed_cache(args_node)
+    }
+    if fn_name == "cache_state" {
+        return mt_cache_state(args_node)
+    }
+    "{\"ok\":false,\"error\":\"unknown fn\"}"
+}
+
+pub fn mutate_probe_main() -> u8
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, cave.runtime.FileMutation, cave.runtime.ReadRegistry, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.Snapshots } {
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let read_more = true
+    while read_more {
+        chunk.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if line.len() > 0u64 {
+                let out = mt_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_str(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+            }
+            read_more = false
+            break
+        }
+        let cb: [u8] = chunk.view_of()
+        let at: u64 = 0
+        while at < cb.len() {
+            let nl = std.bytes.find_byte(cb, at, cb.len(), 10u8)
+            line.push_bytes(cb[at..nl])
+            if nl < cb.len() {
+                let out = mt_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_str(out)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+                line.clear()
+            }
+            at = if nl < cb.len() { nl + 1u64 } else { cb.len() }
+        }
+    }
+    0u8
+}

@@ -1,0 +1,329 @@
+namespace cave.server
+
+// Rooted daily JSONL writer, bounded first-line validation, retention pruning and
+// concurrent once-only record methods from go/internal/server/call_metrics.go.
+// Uses descriptor-relative *at calls (openat/fstatat/unlinkat) relative to the opened
+// metrics directory fd (Go os.Root equivalent) with O_NOFOLLOW on final components.
+
+priv fn cm_stat_path(path: str, follow: bool) -> (i32, std.sys.CStat) needs { std.os.Libc } {
+    let bytes = std.bytes.of_str(path)
+    if follow {
+        return try {
+            (0i32, std.os.stat_bytes(bytes)?)
+        } catch {
+            std.os.Errno { code } => (code, std.sys.zero_stat()),
+        }
+    }
+    let st = std.sys.zero_stat()
+    let code = std.os.lstat_bytes_code(bytes, mut st)
+    (code, st)
+}
+
+priv fn cm_is_dir_stat(st: std.sys.CStat) -> bool {
+    std.sys.stat_meta(st).kind is std.sys.FileKind.Dir
+}
+
+priv fn cm_is_regular_stat(st: std.sys.CStat) -> bool {
+    std.sys.stat_meta(st).kind is std.sys.FileKind.File
+}
+
+priv fn cm_is_symlink_stat(st: std.sys.CStat) -> bool {
+    std.sys.stat_meta(st).kind is std.sys.FileKind.Symlink
+}
+
+priv fn cm_parent_dir(clean: str) -> str {
+    if clean == "/" || clean == "." || clean == ".." || clean == "" { return "." }
+    let b: [u8] = clean
+    let n = b.len()
+    let i: u64 = n
+    while i > 0u64 {
+        if b[i - 1u64] == 47u8 {
+            if i - 1u64 == 0u64 { return "/" }
+            return clean[0..(i - 1u64)].clone()
+        }
+        i = i - 1u64
+    }
+    "."
+}
+
+priv fn cm_mkdir_one(path: str, mode: u32) -> i32 needs { std.os.Libc } {
+    try {
+        std.os.mkdir_bytes(std.bytes.of_str(path), mode)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+priv fn cm_mkdir_all_rec(clean: str, depth: u64) -> bool needs { std.os.Libc } {
+    if depth > 4096u64 { return false }
+    let (code, st) = cm_stat_path(clean, true)
+    if code == 0i32 {
+        return cm_is_dir_stat(st)
+    }
+    if code != std.os.ENOENT { return false }
+    let parent = cm_parent_dir(clean)
+    if parent != clean {
+        if !cm_mkdir_all_rec(parent, depth + 1u64) { return false }
+    }
+    let mcode = cm_mkdir_one(clean, 0o700u32)
+    if mcode == 0i32 { return true }
+    // Go MkdirAll double-checks Lstat(path).IsDir() after Mkdir error (EEXIST race etc.).
+    let (lcode, lst) = cm_stat_path(clean, false)
+    lcode == 0i32 && cm_is_dir_stat(lst)
+}
+
+priv fn cm_mkdir_all_0700(path: str) -> bool needs { std.os.Libc } {
+    let clean = std.path.normalize(path)
+    cm_mkdir_all_rec(clean, 0u64)
+}
+
+// An existing metrics folder is used as found (never chmodded, never followed when a symlink).
+priv fn cm_ensure_metrics_dir(dir: str) -> bool needs { std.os.Libc } {
+    let (code, st) = cm_stat_path(dir, false)
+    if code == 0i32 {
+        if cm_is_symlink_stat(st) || !cm_is_dir_stat(st) { return false }
+        return true
+    }
+    if code != std.os.ENOENT { return false }
+    if !cm_mkdir_all_0700(dir) { return false }
+    let (code2, st2) = cm_stat_path(dir, false)
+    code2 == 0i32 && !cm_is_symlink_stat(st2) && cm_is_dir_stat(st2)
+}
+
+priv fn cm_open_root_dir(dir: str) -> Result<std.os.DirFd, i32> needs { std.os.Libc } {
+    try {
+        .Ok(std.os.DirFd.open_dir_nofollow(dir)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+}
+
+priv fn cm_open_at(bdir: std.os.BorrowedDirFd, name: [u8], flags: i32, mode: u32) -> Result<std.os.Fd, i32> needs { std.os.Libc } {
+    try {
+        .Ok(bdir.open_at_bytes(name, flags, mode)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+}
+
+priv fn cm_fstatat(bdir: std.os.BorrowedDirFd, name: [u8], flags: i32) -> (i32, std.sys.CStat) needs { std.os.Libc } {
+    try {
+        (0i32, bdir.fstatat_bytes(name, flags)?)
+    } catch {
+        std.os.Errno { code } => (code, std.sys.zero_stat()),
+    }
+}
+
+priv fn cm_fstat_fd(fd: std.os.Fd) -> (i32, std.sys.CStat) needs { std.os.Libc } {
+    try {
+        (0i32, fd.borrow().fstat()?)
+    } catch {
+        std.os.Errno { code } => (code, std.sys.zero_stat()),
+    }
+}
+
+priv fn cm_write_all(raw: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    try {
+        std.os.write_raw_all(raw, bytes)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+// Returns bytes read (0 = EOF) or negative errno on failure. Caller supplies non-empty dst.
+priv fn cm_read_some(fd: std.os.Fd, mut dst: [u8]) -> i64 needs { std.os.Libc } {
+    try {
+        fd.borrow().read(mut dst)?.to_i64()
+    } catch {
+        std.os.Errno { code } => 0i64 - code.to_i64(),
+    }
+}
+
+priv fn cm_root_first_line_valid_in(bdir: std.os.BorrowedDirFd, name: [u8], date_str: str) -> bool needs { std.os.Libc } {
+    let opened = cm_open_at(bdir, name, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0u32)
+    let fd = match move opened {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    defer std.os.close_quiet(move fd)
+    let (scode, st) = cm_fstat_fd(fd)
+    if scode != 0i32 || !cm_is_regular_stat(st) { return false }
+
+    let buf = std.bytes.Bytes.with_capacity(8193u64)
+    buf.resize(8193u64, 0u8)
+    let total: u64 = 0u64
+    while total < 8193u64 {
+        let slice = buf.slice_mut(total, 8193u64)
+        let n = cm_read_some(fd, mut slice)
+        if n < 0i64 { return false }
+        if n == 0i64 { break }
+        total = total + n.to_u64()
+    }
+    if total == 0u64 { return false }
+    let data: [u8] = buf.view_of()[0u64..total]
+    let nl = std.bytes.find_byte(data, 0u64, total, 10u8)
+    if nl >= total && total > 8192u64 { return false }
+    let end = if nl < total { nl } else { total }
+    is_valid_call_metric_line(data[0u64..end], date_str)
+}
+
+// pruneOldCallMetricLogs body operating on an already-open directory (called at most once
+// per freshly opened directory, so list_dir starts at cursor 0).
+priv fn cm_prune_old_in_root(bdir: std.os.BorrowedDirFd, now_unix_ms: i64) -> () needs { std.os.Libc } {
+    let today_days = cm_floor_div_i64(now_unix_ms, 86400000i64)
+    let cutoff_days = today_days - CALL_METRIC_RETENTION_DAYS
+    let entries = bdir.list_dir() ?? Vec.new<std.sys.DirEntry>()
+    for entry in entries {
+        let name: str = entry.name
+        if name.len() != 16u64 { continue }
+        if !name.ends_with(".jsonl") { continue }
+        let date_str: view str = entry.name[0u64..10u64]
+        let .Some(parsed_days) = cm_parse_date_days(date_str) else { continue }
+        if parsed_days >= cutoff_days { continue }
+        if !(entry.kind is std.sys.FileKind.File) { continue }
+        if !cm_root_first_line_valid_in(bdir, name, date_str) { continue }
+        bdir.unlink_at_bytes(name, 0i32) ?? ()
+    }
+}
+
+// writeCallMetricAt appends one sanitized record to dir/YYYY-MM-DD.jsonl for now_unix_ms (UTC)
+// using only std.os.Libc (shareable): safe to call from fork / par_for workers and given a
+// pre-resolved dir. Disabling and env dir resolution belong to write_call_metric.
+pub fn write_call_metric_at(input: CallMetricInput, dir: str, now_unix_ms: i64) -> bool needs { std.os.Libc } {
+    let rec = build_call_metric_record(input, now_unix_ms)
+    let line = call_metric_record_line(rec)
+    if !cm_ensure_metrics_dir(dir) { return false }
+
+    let root_res = cm_open_root_dir(dir)
+    let root_dir = match move root_res {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    defer std.os.DirFd.close_quiet(move root_dir)
+    let bdir = root_dir.borrow_dir()
+
+    let date_str = cm_format_date_ms(now_unix_ms)
+    let nb = std.bytes.Bytes.with_capacity(24u64)
+    nb.push_str(date_str)
+    nb.push_str(".jsonl")
+    let name_bytes: [u8] = nb.view_of()
+
+    // Never append through a symlink or onto a non-regular file (Lstat first).
+    let (lcode, lst) = cm_fstatat(bdir, name_bytes, std.os.AT_SYMLINK_NOFOLLOW)
+    if lcode == 0i32 {
+        if cm_is_symlink_stat(lst) || !cm_is_regular_stat(lst) { return false }
+    } else if lcode != std.os.ENOENT {
+        return false
+    }
+
+    // Exclusive creation detects whether this write creates today's file (pruning runs only then).
+    let excl_flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_APPEND |
+        std.os.O_CLOEXEC | std.os.o_nofollow()
+    let first_open = cm_open_at(bdir, name_bytes, excl_flags, 0o600u32)
+    let created: bool = true
+    let file_fd = match move first_open {
+        .Ok(fd) => fd,
+        .Err(code0) => {
+            created = false
+            let code = if code0 == std.os.ELOOP { std.os.EEXIST } else { code0 }
+            if code != std.os.EEXIST { return false }
+            let app_flags = std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CLOEXEC | std.os.o_nofollow()
+            let second_open = cm_open_at(bdir, name_bytes, app_flags, 0u32)
+            match move second_open {
+                .Ok(fd2) => fd2,
+                .Err(_) => return false,
+            }
+        },
+    }
+    defer std.os.close_quiet(move file_fd)
+
+    let (scode, st) = cm_fstat_fd(file_fd)
+    if scode != 0i32 || !cm_is_regular_stat(st) { return false }
+
+    if created {
+        cm_prune_old_in_root(bdir, now_unix_ms)
+    }
+
+    cm_write_all(file_fd.borrow().raw_fd(), line)
+}
+
+priv fn wall_now_ms() -> i64 needs { std.sys.Clock } {
+    cm_floor_div_i64(std.sys.Clock.wall().ns, 1000000i64)
+}
+
+// writeCallMetric appends one sanitized record (fail-open: returns false on disabled metrics,
+// filesystem problems, or symlink/non-regular final file, never failing the tool response).
+pub fn write_call_metric(input: CallMetricInput) -> bool needs { std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if call_metrics_disabled() { return false }
+    let now_ms = match input.now_unix_ms {
+        .Some(ms) => {
+            // Go time.Time.IsZero() holds for the exact instant 0001-01-01T00:00:00Z
+            // (unix ms -62135596800000): writeCallMetric treats that as missing Now and uses time.Now().
+            if ms == -62135596800000i64 { wall_now_ms() } else { ms }
+        },
+        .None => wall_now_ms(),
+    }
+    let dir = call_metrics_dir()
+    if dir == "" { return false }
+    write_call_metric_at(input, dir, now_ms)
+}
+
+// pruneOldCallMetricLogs on a rooted metrics directory path. now_unix_ms is UTC milliseconds.
+pub fn prune_old_call_metric_logs(dir: str, now_unix_ms: i64) -> () needs { std.os.Libc } {
+    let root_res = cm_open_root_dir(dir)
+    let root_dir = match move root_res {
+        .Ok(d) => d,
+        .Err(_) => return,
+    }
+    defer std.os.DirFd.close_quiet(move root_dir)
+    cm_prune_old_in_root(root_dir.borrow_dir(), now_unix_ms)
+}
+
+// rootFirstLineIsValidMetric for a single-leaf name inside dir (root-confined).
+pub fn root_first_line_is_valid_metric(dir: str, name: str, date_str: str) -> bool needs { std.os.Libc } {
+    if name == "" || name == "." || name == ".." || name.contains("/") { return false }
+    let root_res = cm_open_root_dir(dir)
+    let root_dir = match move root_res {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    defer std.os.DirFd.close_quiet(move root_dir)
+    cm_root_first_line_valid_in(root_dir.borrow_dir(), std.bytes.of_str(name), date_str)
+}
+
+// recordOK: only the first call on a given state wins (CAS once); fractional ms preserved,
+// negative elapsed clamped to 0; writes with runtime="go", event="call", no lagMs, wall now UTC.
+// Uses only shareable services so task finishers may call it from fork tasks.
+pub fn call_metric_state_record_ok(state: Option<CallMetricState>, ok: bool, elapsed_ns: i64) -> () needs { CallMetrics, std.sys.Clock, std.os.Libc } {
+    let .Some(s) = state else { return }
+    let .Some(spec) = CallMetrics.claim_state(s.id) else { return }
+    let raw_ms: f64 = elapsed_ns.to_f64() / 1000000.0
+    let ms = if raw_ms < 0.0 { 0.0 } else { raw_ms }
+    if spec.disabled { return }
+    let now_ms = wall_now_ms()
+    let input = CallMetricInput {
+        version: spec.version,
+        host: spec.host,
+        runtime: "go",
+        event: "call",
+        ok: ok,
+        ms: ms,
+        tool: spec.tool,
+        lag_ms: .None,
+        now_unix_ms: .Some(now_ms),
+    }
+    let _ = write_call_metric_at(input, spec.dir, now_ms)
+}
+
+// record classifies outcome via callOutcomeOK and records with elapsed = time.Since(started).
+pub fn call_metric_state_record(state: Option<CallMetricState>, result: Option<cave.types.ToolResult>, has_error: bool) -> () needs { CallMetrics, std.sys.Clock, std.os.Libc } {
+    let .Some(s) = state else { return }
+    let elapsed = match CallMetrics.elapsed_ns(s.id, std.perf.now_ns()) {
+        .Some(ns) => ns,
+        .None => return,
+    }
+    let ok = call_outcome_ok(result, has_error)
+    call_metric_state_record_ok(state, ok, elapsed)
+}

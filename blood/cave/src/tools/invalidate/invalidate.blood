@@ -1,0 +1,83 @@
+namespace cave.tools.invalidate
+
+// Port of go/internal/tools/invalidate.
+
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__invalidate",
+        annotations: r#"{"readOnlyHint":true}"#,
+        description: "Drop cave__read cache entries (no disk write). Call after editing files outside Cave Tools.",
+        input_schema: r#"{"type":"object","properties":{"file_paths":{"type":"array","items":{"type":"string"},"description":"Absolute paths"}},"required":["file_paths"]}"#,
+    }
+}
+
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.compression.StatsState }
+    fails { cave.runtime.RuntimeError } {
+    let paths = Vec.new<str>()
+    match args {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == "file_paths" {
+                    if values[i].is_array() {
+                        let items = values[i].len()
+                        for j in 0..items {
+                            let item = values[i].at_view(j)
+                            if item is .Some(v) {
+                                let text = inv_js_string(v)
+                                if !text.is_empty() {
+                                    paths.push(text)
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        },
+        _ => (),
+    }
+    if paths.is_empty() {
+        return cave.types.ToolResult {
+            content: [cave.types.Content.Text(cave.types.text("Error: `file_paths` must be a non-empty array"))],
+            is_error: true,
+        }
+    }
+    for file_path in paths {
+        cave.compression.invalidate_file_cache(ctx, file_path)
+    }
+    let count = paths.len()
+    cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text("Invalidated cache for ${count} file(s)"))],
+    }
+}
+
+priv fn inv_js_string(value: view std.json.Value) -> str {
+    match value {
+        std.json.Value.Null => "null",
+        std.json.Value.Bool { value: b } => if b { "true" } else { "false" },
+        std.json.Value.Str { value: s } => s.clone(),
+        std.json.Value.Number { value: num } => {
+            let parsed = std.num.parse_f64(num.text) ?? 0.0
+            cave.runtime.js_number_string(parsed)
+        },
+        std.json.Value.List { .. } => {
+            let out = std.bytes.Bytes.with_capacity(32)
+            let n = value.len()
+            for i in 0..n {
+                if i > 0 {
+                    out.push_byte(44u8)
+                }
+                let item = value.at_view(i)
+                if item is .Some(v) {
+                    if !v.is_null() {
+                        out.push_str(inv_js_string(v))
+                    }
+                }
+            }
+            std.text.from_utf8_lossy(out.view_of())
+        },
+        std.json.Value.Object { .. } => "[object Object]",
+    }
+}

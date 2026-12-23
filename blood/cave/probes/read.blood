@@ -1,0 +1,29 @@
+namespace read_probe
+
+pub fn main() -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Process,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.Snapshots,
+    cave.compression.State,
+    cave.runtime.ReadRegistry,
+} {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.Snapshots.Live,
+        cave.compression.State.Live,
+        cave.runtime.ReadRegistry.Live,
+    } {
+        return cave.tools.read_probe.read_probe_main()
+    }
+}

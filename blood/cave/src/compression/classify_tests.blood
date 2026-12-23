@@ -1,0 +1,32 @@
+namespace cave.compression
+
+test "classify command policies" {
+    provide { State.Live } {
+        assert classify_command("npm run dev") == PolicyPassthrough
+        assert classify_command("gh auth login") == PolicyPassthrough
+        assert classify_command("curl https://api.example.com") == PolicyVerbatim
+        assert classify_command("gh api repos/owner/repo/issues") == PolicyVerbatim
+        assert classify_command("cargo test") == PolicyCompressible
+        assert classify_command("git status") == PolicyCompressible
+
+        assert classify_command("  ssh host  ") == PolicyPassthrough
+        assert classify_command("pnpm dev") == PolicyPassthrough
+        assert classify_command("vite") == PolicyPassthrough
+        assert classify_command("git commit -m x") == PolicyPassthrough
+        assert classify_command("docker inspect x") == PolicyVerbatim
+        assert classify_command("docker exec -it x sh") == PolicyPassthrough
+        assert classify_command("cat file") == PolicyVerbatim
+        assert classify_command("aws s3api list-buckets --output json") == PolicyVerbatim
+        assert classify_command("aws s3 ls --output=json") == PolicyVerbatim
+        assert classify_command("aws s3 ls") == PolicyCompressible
+        assert classify_command("kubectl get pods") == PolicyVerbatim
+        assert classify_command("npm install") == PolicyCompressible
+        assert classify_command(" echo hi ") == PolicyCompressible
+
+        // Muse regression: JS \s matches NBSP and U+FEFF.
+        assert classify_command("ssh\u{00a0}host") == PolicyPassthrough
+        assert classify_command("cat\u{00a0}file") == PolicyVerbatim
+        assert classify_command("\u{00a0}ssh\u{00a0}host\u{00a0}") == PolicyPassthrough
+        assert classify_command("\u{feff}ssh\u{00a0}host") == PolicyPassthrough
+    }
+}

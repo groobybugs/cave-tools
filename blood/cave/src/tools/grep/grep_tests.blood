@@ -1,0 +1,165 @@
+namespace cave.tools.grep
+
+test "format_matches empty" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
+        let matches = Vec.new<cave.runtime.GrepMatch>()
+        let (output, full) = format_matches(matches, "/tmp", "/tmp", 0.0, false, 100.0)
+        assert output == ""
+        assert full == ""
+    }
+}
+
+test "format_matches per-file cap and notices" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
+        let matches = Vec.new<cave.runtime.GrepMatch>()
+        for i in 1..=12 {
+            matches.push(cave.runtime.GrepMatch { path: "a.ts", line: i.to_i64(), text: "line ${i}" })
+        }
+        for i in 1..=3 {
+            matches.push(cave.runtime.GrepMatch { path: "b.ts", line: i.to_i64(), text: "b line ${i}" })
+        }
+        let (output, full) = format_matches(matches, "/tmp/x", "/tmp/x", 0.0, true, 100.0)
+        assert std.text.contains(output, "+2 more in a.ts")
+        assert !std.text.contains(output, "more in b.ts")
+        assert std.text.contains(output, "[100 matches limit. Use limit=200 for more, or refine pattern]")
+        assert std.text.contains(full, "a.ts:12: line 12")
+        assert !std.text.contains(full, "+2 more")
+    }
+}
+
+test "format_matches truncation notice" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
+        let matches = Vec.new<cave.runtime.GrepMatch>()
+        matches.push(cave.runtime.GrepMatch { path: "a.ts", line: 1, text: "tail ..." })
+        let (output, _) = format_matches(matches, "/tmp/x", "/tmp/x", 0.0, false, 100.0)
+        assert std.text.contains(output, "[Some lines truncated. Use cave__read to see full lines]")
+    }
+}
+
+test "format_matches context window" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
+        let dir = std.r#test.TempDir.with_prefix("grep-ctx")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(cave.runtime.resolve_path(base, "ctx.txt"), "one\ntwo\nthree\nfour\nfive\n")?
+        let matches = Vec.new<cave.runtime.GrepMatch>()
+        matches.push(cave.runtime.GrepMatch { path: "ctx.txt", line: 3, text: "three" })
+        let (output, full) = format_matches(matches, base, base, 1.0, false, 100.0)
+        assert output == "ctx.txt-2- two\nctx.txt:3: three\nctx.txt-4- four"
+        assert full == output
+    }
+}
+
+test "handle rejects empty and missing pattern" {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
+        let ctx = cave.runtime.CallContext { cwd: "/tmp", has_call: true }
+        let missing = std.json.Value.parse("{}") ?? std.json.Value.Null
+        let result = handle(ctx, missing)?
+        assert result.is_error
+        let blank = std.json.Value.parse("{\"pattern\":\"   \"}") ?? std.json.Value.Null
+        let result2 = handle(ctx, blank)?
+        assert result2.is_error
+        let nulled = std.json.Value.parse("{\"pattern\":null}") ?? std.json.Value.Null
+        let result3 = handle(ctx, nulled)?
+        assert result3.is_error
+    }
+}
+
+test "handle missing path error text" {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
+        let ctx = cave.runtime.CallContext { cwd: "/tmp", has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"x\",\"path\":\"nope\"}") ?? std.json.Value.Null
+        let result = handle(ctx, args)?
+        assert result.is_error
+        assert cave.tools.grep.content_text(result) == "Path not found: /tmp/nope. Check path, or use cave__find to locate files."
+    }
+}
+
+test "handle invalid pattern hint" {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
+        let dir = std.r#test.TempDir.with_prefix("grep-bad")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let env = Map.new<str, str>()
+        env.insert("PATH", std.sys.Env.var("PATH") ?? "")
+        env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
+        env.insert("HOME", std.path.join(base, "home"))
+        let ctx = cave.runtime.CallContext { cwd: base, env, has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"(\",\"path\":\".\"}") ?? std.json.Value.Null
+        let result = handle(ctx, args)?
+        assert result.is_error
+        assert std.text.contains(cave.tools.grep.content_text(result), "Hint: pattern is regex by default")
+    }
+}
+
+test "handle finds matches in a directory" {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
+        let dir = std.r#test.TempDir.with_prefix("grep-run")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "a.ts"), "export const ALPHA = 1;\n")?
+        std.sys.write_text(std.path.join(base, "b.md"), "ALPHA reference\n")?
+        let env = Map.new<str, str>()
+        env.insert("PATH", std.sys.Env.var("PATH") ?? "")
+        env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
+        env.insert("HOME", std.path.join(base, "home"))
+        let ctx = cave.runtime.CallContext { cwd: base, env, has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"ALPHA\",\"path\":\".\",\"limit\":10}") ?? std.json.Value.Null
+        let result = handle(ctx, args)?
+        assert !result.is_error
+        let text = cave.tools.grep.content_text(result)
+        assert std.text.contains(text, "a.ts:1: export const ALPHA = 1;")
+        assert std.text.contains(text, "b.md:1: ALPHA reference")
+    }
+}
+
+test "handle single file search" {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
+        let dir = std.r#test.TempDir.with_prefix("grep-file")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "a.ts"), "ALPHA\nbeta\n")?
+        let env = Map.new<str, str>()
+        env.insert("PATH", std.sys.Env.var("PATH") ?? "")
+        env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
+        env.insert("HOME", std.path.join(base, "home"))
+        let ctx = cave.runtime.CallContext { cwd: base, env, has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"ALPHA\",\"path\":\"a.ts\"}") ?? std.json.Value.Null
+        let result = handle(ctx, args)?
+        assert !result.is_error
+        assert cave.tools.grep.content_text(result) == "a.ts:1: ALPHA"
+    }
+}
+
+// content_text returns the first text block of a result.
+pub fn content_text(result: cave.types.ToolResult) -> str {
+    match result.content[0] {
+        cave.types.Content.Text(block) => block.text.clone(),
+        _ => "",
+    }
+}
+
+test "handle respects gitignore, searches hidden files, skips symlinks" {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
+        let dir = std.r#test.TempDir.with_prefix("grep-ignore")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "visible.ts"), "ALPHA visible\n")?
+        std.sys.write_text(std.path.join(base, "ignored.ts"), "ALPHA ignored\n")?
+        std.sys.write_text(std.path.join(base, ".hidden.ts"), "ALPHA hidden\n")?
+        std.sys.write_text(std.path.join(base, ".gitignore"), "ignored.ts\n")?
+        std.sys.Fs.make_dir_all(std.path.join(base, ".git"))?
+        std.sys.Fs.symlink(std.path.join(base, "visible.ts"), std.path.join(base, "linked.ts"))?
+        let env = Map.new<str, str>()
+        env.insert("PATH", std.sys.Env.var("PATH") ?? "")
+        env.insert("CAVE_TOOLS_DATA_DIR", std.path.join(base, "data"))
+        env.insert("HOME", std.path.join(base, "home"))
+        let ctx = cave.runtime.CallContext { cwd: base, env, has_call: true }
+        let args = std.json.Value.parse("{\"pattern\":\"ALPHA\",\"path\":\".\"}") ?? std.json.Value.Null
+        let text = cave.tools.grep.content_text(handle(ctx, args)?)
+        assert std.text.contains(text, "visible.ts:1: ALPHA visible")
+        assert std.text.contains(text, ".hidden.ts:1: ALPHA hidden")
+        assert !std.text.contains(text, "ignored.ts")
+        assert !std.text.contains(text, "linked.ts")
+    }
+}

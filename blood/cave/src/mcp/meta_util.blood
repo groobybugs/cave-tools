@@ -1,0 +1,272 @@
+namespace cave.mcp
+
+// sessionIDFromMeta, jsString, and requestDeclaresTasks from index.go / tasks.go.
+
+priv fn value_number_f64(text: str) -> f64 {
+    parse_json_number_f64(text)
+}
+
+priv fn js_string_value(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => cave.types.js_number_string(value_number_f64(value.text)),
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let out = std.bytes.Bytes.with_capacity(32)
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_byte(0x2cu8) }
+                if items[i] is .Null { continue }
+                let part = js_string_value(items[i])
+                out.push_str(part)
+            }
+            std.bytes.to_str(out.view_of()) ?? ""
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+priv fn value_map_has_key(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn session_id_from_meta(meta: std.json.Value) -> str {
+    match meta {
+        .Object { keys, values } => {
+            // Mirror Go map semantics (last duplicate wins if constructed programmatically).
+            let op_val: std.Option<std.json.Value> = .None
+            let legacy_val: std.Option<std.json.Value> = .None
+            let i = 0u64
+            while i < keys.len() {
+                let k = keys[i]
+                if k == "ai.opencode/sessionID" { op_val = .Some(values[i].clone()) }
+                if k == "sessionID" { legacy_val = .Some(values[i].clone()) }
+                i = i + 1u64
+            }
+            match op_val {
+                .Some(v) => {
+                    if !(v is .Null) { return js_string_value(v) }
+                },
+                .None => (),
+            }
+            match legacy_val {
+                .Some(v) => {
+                    if !(v is .Null) { return js_string_value(v) }
+                },
+                .None => (),
+            }
+            "default"
+        },
+        _ => "default",
+    }
+}
+
+priv fn request_declares_tasks(meta: std.json.Value) -> bool {
+    match meta {
+        .Object { keys, values } => {
+            // find last clientCapabilities
+            let caps: std.Option<std.json.Value> = .None
+            for i in 0..keys.len() {
+                if keys[i] == META_KEY_CLIENT_CAPS { caps = .Some(values[i].clone()) }
+            }
+            match caps {
+                .Some(cv) => match cv {
+                    .Object { keys: ck, values: cvv } => {
+                        let ext: std.Option<std.json.Value> = .None
+                        for j in 0..ck.len() {
+                            if ck[j] == "extensions" { ext = .Some(cvv[j].clone()) }
+                        }
+                        match ext {
+                            .Some(ev) => value_map_has_key(ev, TASKS_EXTENSION),
+                            .None => false,
+                        }
+                    },
+                    _ => false,
+                },
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+pub fn js_string_jnode(t: JTree, idx: u64) -> str {
+    let n = t.nodes[idx]
+    if n.kind == J_NULL { return "null" }
+    if n.kind == J_STR { return decode_json_string(t.src.view_of()[n.start..n.end]) }
+    if n.kind == J_BOOL {
+        let raw = j_raw_str(t, idx)
+        if raw == "true" { return "true" }
+        return "false"
+    }
+    if n.kind == J_NUM {
+        return cave.types.js_number_string(parse_json_number_f64(j_raw_str(t, idx)))
+    }
+    if n.kind == J_ARR {
+        let out = std.bytes.Bytes.with_capacity(32)
+        let count = j_arr_len(t, idx)
+        for i in 0..count {
+            if i > 0u64 { out.push_byte(0x2cu8) }
+            let e = j_elem_at(t, idx, i)
+            if t.nodes[e].kind == J_NULL { continue }
+            out.push_str(js_string_jnode(t, e))
+        }
+        return std.bytes.to_str(out.view_of()) ?? ""
+    }
+    "[object Object]"
+}
+
+pub fn session_id_from_params(params_raw: str) -> str {
+    if params_raw == "" { return "default" }
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return "default" }
+    let t = topt ?? unreachable_tree(pb)
+    let proot = jtree_root(t)
+    if t.nodes[proot].kind != J_OBJ { return "default" }
+    let midx = j_find_key(t, proot, "_meta")
+    if midx == J_NONE || t.nodes[midx].kind != J_OBJ { return "default" }
+    let op = j_find_key(t, midx, "ai.opencode/sessionID")
+    if op != J_NONE && t.nodes[op].kind != J_NULL {
+        return js_string_jnode(t, op)
+    }
+    let leg = j_find_key(t, midx, "sessionID")
+    if leg != J_NONE && t.nodes[leg].kind != J_NULL {
+        return js_string_jnode(t, leg)
+    }
+    "default"
+}
+
+pub fn request_declares_tasks_params(params_raw: str) -> bool {
+    if params_raw == "" { return false }
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return false }
+    let t = topt ?? unreachable_tree(pb)
+    let proot = jtree_root(t)
+    if t.nodes[proot].kind != J_OBJ { return false }
+    let midx = j_find_key(t, proot, "_meta")
+    if midx == J_NONE || t.nodes[midx].kind != J_OBJ { return false }
+    let cc = j_find_key(t, midx, META_KEY_CLIENT_CAPS)
+    if cc == J_NONE || t.nodes[cc].kind != J_OBJ { return false }
+    let ext = j_find_key(t, cc, "extensions")
+    if ext == J_NONE || t.nodes[ext].kind != J_OBJ { return false }
+    j_find_key(t, ext, TASKS_EXTENSION) != J_NONE
+}
+
+// progressTokenFromCallParams: returns (present_non_null, token_json_go) where token_json_go
+// matches Go encoding/json on mcp.Meta["progressToken"] (float64 numbers, sorted map keys).
+pub fn progress_token_from_params(params_raw: str) -> (bool, str) {
+    if params_raw == "" { return (false, "") }
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return (false, "") }
+    let t = topt ?? unreachable_tree(pb)
+    let proot = jtree_root(t)
+    if t.nodes[proot].kind != J_OBJ { return (false, "") }
+    let midx = j_find_key(t, proot, "_meta")
+    if midx == J_NONE || t.nodes[midx].kind != J_OBJ { return (false, "") }
+    let pt = j_find_key(t, midx, "progressToken")
+    if pt == J_NONE || t.nodes[pt].kind == J_NULL { return (false, "") }
+    let out = std.bytes.Bytes.with_capacity(32)
+    push_jnode_go_json(mut out, t, pt)
+    (true, std.bytes.to_str(out.view_of()) ?? "null")
+}
+
+pub fn push_jnode_go_json(mut out: std.bytes.Bytes, t: JTree, idx: u64) {
+    let n = t.nodes[idx]
+    if n.kind == J_NULL { out.push_str("null"); return }
+    if n.kind == J_BOOL {
+        let raw = j_raw_str(t, idx)
+        out.push_str(raw)
+        return
+    }
+    if n.kind == J_NUM {
+        let f = parse_json_number_f64(j_raw_str(t, idx))
+        out.push_str(cave.types.format_go_float(f))
+        return
+    }
+    if n.kind == J_STR {
+        cave.types.push_go_json_str(mut out, decode_json_string(t.src.view_of()[n.start..n.end]))
+        return
+    }
+    if n.kind == J_ARR {
+        out.push_byte(0x5bu8)
+        let count = j_arr_len(t, idx)
+        for i in 0..count {
+            if i > 0u64 { out.push_byte(0x2cu8) }
+            push_jnode_go_json(mut out, t, j_elem_at(t, idx, i))
+        }
+        out.push_byte(0x5du8)
+        return
+    }
+    // Object: sort keys with Go map order and last duplicate key wins.
+    let count = j_obj_len(t, idx)
+    let entries = Vec.new<MetaEntry>()
+    for i in 0..count {
+        let kidx = j_key_at(t, idx, i)
+        entries.push(MetaEntry {
+            key: decode_json_string(t.src.view_of()[t.nodes[kidx].start..t.nodes[kidx].end]),
+            val_idx: t.nodes[kidx].val_node,
+            ord: i,
+        })
+    }
+    entries.sort_by { (a: MetaEntry, b: MetaEntry) -> std.Ordering =>
+        if a.key < b.key { .Less } else if a.key > b.key { .Greater } else if a.ord < b.ord { .Less } else { .Greater }
+    }
+    out.push_byte(0x7bu8)
+    let wrote = false
+    let pos = 0u64
+    while pos < entries.len() {
+        let next_i = pos + 1u64
+        while next_i < entries.len() && entries[next_i].key == entries[pos].key {
+            next_i = next_i + 1u64
+        }
+        if wrote { out.push_byte(0x2cu8) }
+        wrote = true
+        cave.types.push_go_json_str(mut out, entries[pos].key)
+        out.push_byte(0x3au8)
+        push_jnode_go_json(mut out, t, entries[next_i - 1u64].val_idx)
+        pos = next_i
+    }
+    out.push_byte(0x7du8)
+}
+
+pub struct MetaEntry {
+    pub key: str,
+    pub val_idx: u64,
+    pub ord: u64,
+}
+
+pub fn jnode_to_value(t: JTree, idx: u64) -> std.json.Value {
+    let n = t.nodes[idx]
+    if n.kind == J_NULL { return .Null }
+    if n.kind == J_BOOL {
+        return .Bool { value: j_raw_str(t, idx) == "true" }
+    }
+    if n.kind == J_NUM {
+        return .Number { value: std.json.Number { text: j_raw_str(t, idx) } }
+    }
+    if n.kind == J_STR {
+        return .Str { value: decode_json_string(t.src.view_of()[n.start..n.end]) }
+    }
+    if n.kind == J_ARR {
+        let raw = j_raw_str(t, idx)
+        return std.json.Value.parse(raw) ?? std.json.Value.Null
+    }
+    let ob = std.json.object()
+    let count = j_obj_len(t, idx)
+    for i in 0..count {
+        let kidx = j_key_at(t, idx, i)
+        ob.push(j_str_value(t, kidx), jnode_to_value(t, t.nodes[kidx].val_node))
+    }
+    ob.finish()
+}

@@ -1,0 +1,71 @@
+namespace cave.compression
+
+test "aggressive compress languages" {
+    let python_source = "#!/usr/bin/env python3\n# This is a comment\n\ndef hello():\n    # inline comment\n    return 'world'\n\n\nclass Foo:\n    pass\n"
+    let js_source = "// header comment\nconst x = 1;\n\n\n\nconst y = 2;\n"
+    let ts_lines: Vec<str> = [
+        r#"const url = "https://example.com//x"; // trailing comment"#,
+        "/** doc */",
+        "/**",
+        " * block doc",
+        " */",
+        "/* normal */",
+        "const t = `template // not comment`;",
+        "//! directive",
+        "const s = 'a // b';",
+        "export function f() {",
+        "  /* inline */ const z = 1;",
+        "}",
+    ]
+    let ts_source = std.text.join(ts_lines, "\n")
+    let html_source = "<html>\n<!-- comment -->\n<body>hi</body>\n</html>\n"
+
+    assert aggressive_compress(python_source, ".py") == "#!/usr/bin/env python3\n\ndef hello():\n\n    return 'world'\n\nclass Foo:\n    pass"
+    assert aggressive_compress(js_source, ".js") == "const x = 1;\n\nconst y = 2;"
+    let ts_expected: Vec<str> = [
+        r#"const url = "https://example.com//x";"#,
+        "/** doc */",
+        "/**",
+        " * block doc",
+        " */",
+        "const t = `template // not comment`;",
+        "//! directive",
+        "const s = 'a // b';",
+        "export function f() {",
+        "}",
+    ]
+    assert aggressive_compress(ts_source, ".TS") == std.text.join(ts_expected, "\n")
+    assert aggressive_compress(html_source, ".html") == "<html>\n<body>hi</body>\n</html>"
+    assert aggressive_compress("a\nb", ".md") == "a\nb"
+}
+
+test "aggressive compress JS whitespace" {
+    assert aggressive_compress("\u{feff}#!/usr/bin/env python3\n# comment\n\n\nprint(1)\n", ".py") == "\u{feff}#!/usr/bin/env python3\n\nprint(1)"
+    assert aggressive_compress("\u{feff}#!/usr/bin/env python3\n# comment\n\n\nprint(1)\n", ".ts") == "\u{feff}#!/usr/bin/env python3\n# comment\n\nprint(1)"
+    assert aggressive_compress("const a = 1;\n\u{feff}\n\n\nconst b = 2;\n", ".ts") == "const a = 1;\n\nconst b = 2;"
+}
+
+test "aggressive compress edges and near misses" {
+    // Unknown extensions and empty input.
+    assert aggressive_compress("", ".ts") == ""
+    assert aggressive_compress("x", "") == "x"
+    assert aggressive_compress("x", ".unknown") == "x"
+    // SQL line and block comments.
+    assert aggressive_compress("-- lead\nSELECT 1; /* trailing */\n-- drop\n", ".sql") == "SELECT 1;"
+    // Nested block comment: Go checks BlockEnd before BlockStart while already
+    // inside a block, so the line holding both ends the block and does not nest.
+    assert aggressive_compress("a\n/* one\n/* two */\nstill */\nb\n", ".js") == "a\nstill */\nb"
+    // Unterminated block comment hides the rest; the shorter output wins.
+    assert aggressive_compress("a\n/* open\nb\nc\n", ".js") == "a"
+    // Code before a block comment on the same line is kept.
+    assert aggressive_compress("const a = 1; /* note */\nconst b = 2;\n", ".js") == "const a = 1;\nconst b = 2;"
+    // Escaped quotes keep a // inside a string.
+    assert aggressive_compress("const s = \"a \\\" // b\"; // c\n", ".js") == "const s = \"a \\\" // b\";"
+    // Comment markers inside quotes are not stripped.
+    assert aggressive_compress("const s = '//keep'; // drop\n", ".js") == "const s = '//keep';"
+    // Config table coverage for every language family.
+    assert aggressive_compress("# comment\nx = 1\n", ".rb") == "x = 1"
+    assert aggressive_compress("<!-- c -->\n<body>\n", ".vue") == "<body>"
+    // Return original when compression is not shorter.
+    assert aggressive_compress("const x = 1;", ".js") == "const x = 1;"
+}
