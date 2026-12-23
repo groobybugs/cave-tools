@@ -1,0 +1,656 @@
+namespace cave.storage
+
+priv fn pd_bool_result(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn pd_i64(o: view std.json.Value, key: str) -> i64 {
+    match o.get_view(key) {
+        .Some(v) => (v.as_i64() ?? 0),
+        .None => 0,
+    }
+}
+
+priv fn pd_f64(o: view std.json.Value, key: str) -> f64 {
+    match o.get_view(key) {
+        .Some(v) => (v.as_f64() ?? 0.0),
+        .None => 0.0,
+    }
+}
+
+priv fn pd_bool(o: view std.json.Value, key: str, def: bool) -> bool {
+    match o.get_view(key) {
+        .Some(v) => (v.as_bool() ?? def),
+        .None => def,
+    }
+}
+
+priv fn pd_opt_i64(o: view std.json.Value, key: str) -> Option<i64> {
+    match o.get_view(key) {
+        .Some(v) => {
+            if v.is_null() { .None } else { v.as_i64() }
+        }
+        .None => .None,
+    }
+}
+
+priv fn pd_opt_str(o: view std.json.Value, key: str) -> Option<str> {
+    match o.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn pd_sec_i64(root: view std.json.Value, sec: str, field: str) -> i64 {
+    match root.get_view(sec) {
+        .Some(s) => pd_i64(s, field),
+        .None => 0,
+    }
+}
+
+priv fn pd_sec_f64(root: view std.json.Value, sec: str, field: str) -> f64 {
+    match root.get_view(sec) {
+        .Some(s) => pd_f64(s, field),
+        .None => 0.0,
+    }
+}
+
+priv fn pd_push_opt_i64(mut out: std.bytes.Bytes, v: Option<i64>) {
+    match v {
+        .Some(x) => out.push_i64(x),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn pd_push_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => std.json.push_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn pd_tool_map_in(v: view std.json.Value) -> Map<str, ToolSavings> {
+    let out = Map.new<str, ToolSavings>()
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let ev = values[i]
+                out.insert(keys[i].clone(), ToolSavings {
+                    calls: pd_i64(ev, "calls"),
+                    raw_chars: pd_i64(ev, "rawChars"),
+                    compressed_chars: pd_i64(ev, "compressedChars"),
+                    saved_chars: pd_i64(ev, "savedChars"),
+                })
+            }
+        }
+        _ => {},
+    }
+    out
+}
+
+priv fn pd_tools_at(obj: view std.json.Value, key: str) -> Map<str, ToolSavings> {
+    match obj.get_view(key) {
+        .Some(v) => pd_tool_map_in(v),
+        .None => Map.new<str, ToolSavings>(),
+    }
+}
+
+priv fn pd_tools_sec(root: view std.json.Value, sec: str, key: str) -> Map<str, ToolSavings> {
+    match root.get_view(sec) {
+        .Some(s) => pd_tools_at(s, key),
+        .None => Map.new<str, ToolSavings>(),
+    }
+}
+
+priv fn pd_budget_map_in(v: view std.json.Value) -> Map<str, BudgetConfig> {
+    let out = Map.new<str, BudgetConfig>()
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                out.insert(keys[i].clone(), budget_arg_to_config(parse_budget_arg(values[i])))
+            }
+        }
+        _ => {},
+    }
+    out
+}
+
+priv fn pd_budgets_at(obj: view std.json.Value, key: str) -> Map<str, BudgetConfig> {
+    match obj.get_view(key) {
+        .Some(v) => pd_budget_map_in(v),
+        .None => Map.new<str, BudgetConfig>(),
+    }
+}
+
+priv fn pd_bounce_map_in(v: view std.json.Value) -> Map<str, BounceStats> {
+    let out = Map.new<str, BounceStats>()
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let ev = values[i]
+                out.insert(keys[i].clone(), BounceStats {
+                    total_reads: pd_i64(ev, "totalReads"),
+                    bounces: pd_i64(ev, "bounces"),
+                    wasted_chars: pd_i64(ev, "wastedChars"),
+                })
+            }
+        }
+        _ => {},
+    }
+    out
+}
+
+priv fn pd_bounces_sec(root: view std.json.Value, sec: str, key: str) -> Map<str, BounceStats> {
+    match root.get_view(sec) {
+        .Some(s) => {
+            match s.get_view(key) {
+                .Some(v) => pd_bounce_map_in(v),
+                .None => Map.new<str, BounceStats>(),
+            }
+        }
+        .None => Map.new<str, BounceStats>(),
+    }
+}
+
+priv fn pd_parse_persisted(v: view std.json.Value) -> PersistedStats {
+    PersistedStats {
+        pid: pd_i64(v, "pid"),
+        session_start: pd_i64(v, "sessionStart"),
+        updated_at: pd_i64(v, "updatedAt"),
+        cache: CacheStats {
+            hits: pd_sec_i64(v, "cache", "hits"),
+            misses: pd_sec_i64(v, "cache", "misses"),
+            total: pd_sec_i64(v, "cache", "total"),
+            hit_rate: pd_sec_f64(v, "cache", "hitRate"),
+            files_tracked: pd_sec_i64(v, "cache", "filesTracked"),
+        },
+        savings: SavingsStats {
+            total_calls: pd_sec_i64(v, "savings", "totalCalls"),
+            raw_chars: pd_sec_i64(v, "savings", "rawChars"),
+            compressed_chars: pd_sec_i64(v, "savings", "compressedChars"),
+            compression_saved_chars: pd_sec_i64(v, "savings", "compressionSavedChars"),
+            dedup_saved_chars: pd_sec_i64(v, "savings", "dedupSavedChars"),
+            saved_chars: pd_sec_i64(v, "savings", "savedChars"),
+            estimated_tokens_saved: pd_sec_i64(v, "savings", "estimatedTokensSaved"),
+            by_tool: pd_tools_sec(v, "savings", "byTool"),
+        },
+        rtk: RtkStats {
+            rewrites: pd_sec_i64(v, "rtk", "rewrites"),
+            already_wrapped: pd_sec_i64(v, "rtk", "alreadyWrapped"),
+            passthrough: pd_sec_i64(v, "rtk", "passthrough"),
+        },
+        budgets: pd_budgets_at(v, "budgets"),
+        bounces: BounceSummary {
+            total_bounces: pd_sec_i64(v, "bounces", "totalBounces"),
+            total_wasted_chars: pd_sec_i64(v, "bounces", "totalWastedChars"),
+            by_extension: pd_bounces_sec(v, "bounces", "byExtension"),
+        },
+    }
+}
+
+priv fn pd_parse_archive(v: view std.json.Value) -> ArchiveEntry {
+    ArchiveEntry {
+        id: a_str(v, "id", ""),
+        command: a_str(v, "command", ""),
+        size_chars: pd_i64(v, "sizeChars"),
+        created_at: pd_i64(v, "createdAt"),
+        content_path: a_str(v, "contentPath", ""),
+    }
+}
+
+priv fn pd_parse_job(v: view std.json.Value) -> JobRecord {
+    JobRecord {
+        job_id: a_str(v, "jobId", ""),
+        pid: pd_i64(v, "pid"),
+        session_id: a_str(v, "sessionId", ""),
+        command: a_str(v, "command", ""),
+        workdir: pd_opt_str(v, "workdir"),
+        started_at: pd_i64(v, "startedAt"),
+        ended_at: pd_opt_i64(v, "endedAt"),
+        exit_code: pd_opt_i64(v, "exitCode"),
+        signal: pd_opt_str(v, "signal"),
+        state: a_str(v, "state", ""),
+        log_path: a_str(v, "logPath", ""),
+    }
+}
+
+priv fn pd_parse_job_update(v: view std.json.Value) -> JobUpdate {
+    let ended_at = match v.get_view("endedAt") {
+        .Some(x) => {
+            if x.is_null() { null_i64() } else { some_i64(x.as_i64() ?? 0) }
+        }
+        .None => unset_i64(),
+    }
+    let exit_code = match v.get_view("exitCode") {
+        .Some(x) => {
+            if x.is_null() { null_i64() } else { some_i64(x.as_i64() ?? 0) }
+        }
+        .None => unset_i64(),
+    }
+    let signal = match v.get_view("signal") {
+        .Some(x) => {
+            if x.is_null() { null_str() } else { some_str(x.as_str() ?? "") }
+        }
+        .None => unset_str(),
+    }
+    JobUpdate {
+        state: a_str(v, "state", ""),
+        ended_at: ended_at,
+        exit_code: exit_code,
+        signal: signal,
+    }
+}
+
+priv fn pd_push_tool_map(mut out: std.bytes.Bytes, m: Map<str, ToolSavings>) {
+    out.push_byte(123u8)
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let first = true
+    for k in keys {
+        if !first { out.push_byte(44u8) }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_str(":{\"calls\":")
+        if m.get_view(k) is .Some(t) {
+            out.push_i64(t.calls)
+            out.push_str(",\"rawChars\":")
+            out.push_i64(t.raw_chars)
+            out.push_str(",\"compressedChars\":")
+            out.push_i64(t.compressed_chars)
+            out.push_str(",\"savedChars\":")
+            out.push_i64(t.saved_chars)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn pd_push_budget_map(mut out: std.bytes.Bytes, m: Map<str, BudgetConfig>) {
+    out.push_byte(123u8)
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let first = true
+    for k in keys {
+        if !first { out.push_byte(44u8) }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_str(":{\"maxLines\":")
+        if m.get_view(k) is .Some(b) {
+            push_json_budget_number(mut out, b.max_lines)
+            out.push_str(",\"headLines\":")
+            push_json_budget_number(mut out, b.head_lines)
+            out.push_str(",\"tailLines\":")
+            push_json_budget_number(mut out, b.tail_lines)
+            if b.max_chars is .Some(mc) {
+                out.push_str(",\"maxChars\":")
+                push_json_budget_number(mut out, mc)
+            }
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn pd_push_bounce_map(mut out: std.bytes.Bytes, m: Map<str, BounceStats>) {
+    out.push_byte(123u8)
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let first = true
+    for k in keys {
+        if !first { out.push_byte(44u8) }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_str(":{\"totalReads\":")
+        if m.get_view(k) is .Some(b) {
+            out.push_i64(b.total_reads)
+            out.push_str(",\"bounces\":")
+            out.push_i64(b.bounces)
+            out.push_str(",\"wastedChars\":")
+            out.push_i64(b.wasted_chars)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn pd_push_persisted_fields(mut out: std.bytes.Bytes, p: PersistedStats) {
+    out.push_str("\"pid\":")
+    out.push_i64(p.pid)
+    out.push_str(",\"sessionStart\":")
+    out.push_i64(p.session_start)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(p.updated_at)
+    out.push_str(",\"cache\":{\"hits\":")
+    out.push_i64(p.cache.hits)
+    out.push_str(",\"misses\":")
+    out.push_i64(p.cache.misses)
+    out.push_str(",\"total\":")
+    out.push_i64(p.cache.total)
+    out.push_str(",\"hitRate\":")
+    push_json_budget_number(mut out, p.cache.hit_rate)
+    out.push_str(",\"filesTracked\":")
+    out.push_i64(p.cache.files_tracked)
+    out.push_str("},\"savings\":{\"totalCalls\":")
+    out.push_i64(p.savings.total_calls)
+    out.push_str(",\"rawChars\":")
+    out.push_i64(p.savings.raw_chars)
+    out.push_str(",\"compressedChars\":")
+    out.push_i64(p.savings.compressed_chars)
+    out.push_str(",\"compressionSavedChars\":")
+    out.push_i64(p.savings.compression_saved_chars)
+    out.push_str(",\"dedupSavedChars\":")
+    out.push_i64(p.savings.dedup_saved_chars)
+    out.push_str(",\"savedChars\":")
+    out.push_i64(p.savings.saved_chars)
+    out.push_str(",\"estimatedTokensSaved\":")
+    out.push_i64(p.savings.estimated_tokens_saved)
+    out.push_str(",\"byTool\":")
+    pd_push_tool_map(mut out, p.savings.by_tool)
+    out.push_str("},\"rtk\":{\"rewrites\":")
+    out.push_i64(p.rtk.rewrites)
+    out.push_str(",\"alreadyWrapped\":")
+    out.push_i64(p.rtk.already_wrapped)
+    out.push_str(",\"passthrough\":")
+    out.push_i64(p.rtk.passthrough)
+    out.push_str("},\"budgets\":")
+    pd_push_budget_map(mut out, p.budgets)
+    out.push_str(",\"bounces\":{\"totalBounces\":")
+    out.push_i64(p.bounces.total_bounces)
+    out.push_str(",\"totalWastedChars\":")
+    out.push_i64(p.bounces.total_wasted_chars)
+    out.push_str(",\"byExtension\":")
+    pd_push_bounce_map(mut out, p.bounces.by_extension)
+    out.push_str("}")
+}
+
+priv fn pd_session_rows_json(rows: Vec<SessionStatsRow>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    let first = true
+    for r in rows {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_byte(123u8)
+        pd_push_persisted_fields(mut out, r.stats)
+        out.push_str(",\"endedAt\":")
+        pd_push_opt_i64(mut out, r.ended_at)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pd_lifetime_json(lt: LifetimeStats) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"bankedSessions\":")
+    out.push_i64(lt.banked_sessions)
+    out.push_str(",\"calls\":")
+    out.push_i64(lt.calls)
+    out.push_str(",\"rawChars\":")
+    out.push_i64(lt.raw_chars)
+    out.push_str(",\"compressedChars\":")
+    out.push_i64(lt.compressed_chars)
+    out.push_str(",\"compressionSavedChars\":")
+    out.push_i64(lt.compression_saved_chars)
+    out.push_str(",\"dedupSavedChars\":")
+    out.push_i64(lt.dedup_saved_chars)
+    out.push_str(",\"savedChars\":")
+    out.push_i64(lt.saved_chars)
+    out.push_str(",\"hits\":")
+    out.push_i64(lt.hits)
+    out.push_str(",\"misses\":")
+    out.push_i64(lt.misses)
+    out.push_str(",\"rtkRewrites\":")
+    out.push_i64(lt.rtk_rewrites)
+    out.push_str(",\"rtkAlreadyWrapped\":")
+    out.push_i64(lt.rtk_already_wrapped)
+    out.push_str(",\"rtkPassthrough\":")
+    out.push_i64(lt.rtk_passthrough)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(lt.updated_at)
+    out.push_str(",\"totalBounces\":")
+    out.push_i64(lt.total_bounces)
+    out.push_str(",\"totalWastedChars\":")
+    out.push_i64(lt.total_wasted_chars)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pd_push_archive_entry(mut out: std.bytes.Bytes, a: ArchiveEntry) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, a.id)
+    out.push_str(",\"command\":")
+    std.json.push_str(mut out, a.command)
+    out.push_str(",\"sizeChars\":")
+    out.push_i64(a.size_chars)
+    out.push_str(",\"createdAt\":")
+    out.push_i64(a.created_at)
+    out.push_str(",\"contentPath\":")
+    std.json.push_str(mut out, a.content_path)
+    out.push_byte(125u8)
+}
+
+priv fn pd_archives_json(arr: Vec<ArchiveEntry>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    let first = true
+    for a in arr {
+        if !first { out.push_byte(44u8) }
+        first = false
+        pd_push_archive_entry(mut out, a)
+    }
+    out.push_byte(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pd_push_job(mut out: std.bytes.Bytes, j: JobRecord) {
+    out.push_str("{\"jobId\":")
+    std.json.push_str(mut out, j.job_id)
+    out.push_str(",\"pid\":")
+    out.push_i64(j.pid)
+    out.push_str(",\"sessionId\":")
+    std.json.push_str(mut out, j.session_id)
+    out.push_str(",\"command\":")
+    std.json.push_str(mut out, j.command)
+    out.push_str(",\"workdir\":")
+    pd_push_opt_str(mut out, j.workdir)
+    out.push_str(",\"startedAt\":")
+    out.push_i64(j.started_at)
+    out.push_str(",\"endedAt\":")
+    pd_push_opt_i64(mut out, j.ended_at)
+    out.push_str(",\"exitCode\":")
+    pd_push_opt_i64(mut out, j.exit_code)
+    out.push_str(",\"signal\":")
+    pd_push_opt_str(mut out, j.signal)
+    out.push_str(",\"state\":")
+    std.json.push_str(mut out, j.state)
+    out.push_str(",\"logPath\":")
+    std.json.push_str(mut out, j.log_path)
+    out.push_byte(125u8)
+}
+
+priv fn pd_jobs_json(arr: Vec<JobRecord>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    let first = true
+    for j in arr {
+        if !first { out.push_byte(44u8) }
+        first = false
+        pd_push_job(mut out, j)
+    }
+    out.push_byte(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pd_schema_pragmas_json() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let jm = pragma_text(mut db, "PRAGMA journal_mode")?
+    let sync = pragma_i64(mut db, "PRAGMA synchronous")?
+    let busy = pragma_i64(mut db, "PRAGMA busy_timeout")?
+    let uv = pragma_i64(mut db, "PRAGMA user_version")?
+    let trs = db.query_params("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", [])?
+    let irs = db.query_params("SELECT name FROM sqlite_schema WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name", [])?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"journalMode\":")
+    std.json.push_str(mut out, jm)
+    out.push_str(",\"synchronous\":")
+    out.push_i64(sync)
+    out.push_str(",\"busyTimeout\":")
+    out.push_i64(busy)
+    out.push_str(",\"userVersion\":")
+    out.push_i64(uv)
+    out.push_str(",\"tables\":[")
+    for i in 0..trs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, row_str(trs, i, 0u64)?)
+    }
+    out.push_str("],\"indexes\":[")
+    for i in 0..irs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, row_str(irs, i, 0u64)?)
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pd_read_registry_json() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query_params("SELECT path, hash, last_read_at FROM read_registry ORDER BY path", [])?
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    for i in 0..rs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"path\":")
+        std.json.push_str(mut out, row_str(rs, i, 0u64)?)
+        out.push_str(",\"hash\":")
+        pd_push_opt_str(mut out, row_opt_str(rs, i, 1u64)?)
+        out.push_str(",\"last_read_at\":")
+        out.push_i64(row_i64(rs, i, 2u64)?)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pd_set_budgets_json(pid: i64, raw: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db()?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("UPDATE sessions SET budgets_json = ? WHERE pid = ?", [.Text(std.bytes.of_str(raw)), .Int(pid)])?
+}
+
+pub fn probe_db_dispatch(fn_name: str, args: view std.json.Value) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if fn_name == "schema_pragmas" {
+        return .Some(pd_schema_pragmas_json()?)
+    }
+    if fn_name == "dump" {
+        return .Some(json_string_result(probe_dump_text()?))
+    }
+    if fn_name == "upsert_session" {
+        if args.get_view("stats") is .Some(sv) {
+            upsert_session_stats(pd_parse_persisted(sv))?
+            return .Some("true")
+        }
+        fail bsqlite.Error.Usage
+    }
+    if fn_name == "list_session_stats" {
+        let rows = list_session_stats(pd_bool(args, "includeEnded", false))?
+        return .Some(pd_session_rows_json(rows))
+    }
+    if fn_name == "mark_session_ended" {
+        let changed = mark_session_ended(pd_i64(args, "pid"), pd_opt_i64(args, "at"))?
+        return .Some(pd_bool_result(changed))
+    }
+    if fn_name == "get_lifetime_stats" {
+        return .Some(pd_lifetime_json(get_lifetime_stats()?))
+    }
+    if fn_name == "register_read_path" {
+        register_read_path(a_str(args, "path", ""), pd_opt_str(args, "hash"))
+        return .Some("true")
+    }
+    if fn_name == "register_read_path_at" {
+        register_read_path_at_ms(a_str(args, "path", ""), pd_opt_str(args, "hash"), pd_i64(args, "at"))?
+        return .Some("true")
+    }
+    if fn_name == "read_registry_rows" {
+        return .Some(pd_read_registry_json()?)
+    }
+    if fn_name == "record_archive" {
+        if args.get_view("entry") is .Some(ev) {
+            record_archive(pd_parse_archive(ev))?
+            return .Some("true")
+        }
+        fail bsqlite.Error.Usage
+    }
+    if fn_name == "list_archives" {
+        return .Some(pd_archives_json(list_archives()?))
+    }
+    if fn_name == "archive_stats" {
+        let at = archive_stats()?
+        return .Some("{\"count\":${at.count},\"totalChars\":${at.total_chars}}")
+    }
+    if fn_name == "delete_archive" {
+        delete_archive(a_str(args, "id", ""))?
+        return .Some("true")
+    }
+    if fn_name == "insert_job" {
+        if args.get_view("job") is .Some(jv) {
+            insert_job(pd_parse_job(jv))?
+            return .Some("true")
+        }
+        fail bsqlite.Error.Usage
+    }
+    if fn_name == "update_job_state" {
+        let job_id = a_str(args, "jobId", "")
+        if args.get_view("update") is .Some(uv) {
+            update_job_state(job_id, pd_parse_job_update(uv))?
+            return .Some("true")
+        }
+        fail bsqlite.Error.Usage
+    }
+    if fn_name == "get_job" {
+        return .Some(match get_job(a_str(args, "jobId", ""))? {
+            .Some(j) => {
+                let out = std.bytes.Bytes.new()
+                pd_push_job(mut out, j)
+                std.text.from_utf8_lossy(out.view_of())
+            }
+            .None => "null",
+        })
+    }
+    if fn_name == "list_jobs" {
+        return .Some(pd_jobs_json(list_jobs(pd_opt_str(args, "sessionId"))?))
+    }
+    if fn_name == "list_running_jobs" {
+        return .Some(pd_jobs_json(list_running_jobs()?))
+    }
+    if fn_name == "delete_job" {
+        delete_job(a_str(args, "jobId", ""))?
+        return .Some("true")
+    }
+    if fn_name == "list_jobs_ended_before" {
+        return .Some(pd_jobs_json(list_jobs_ended_before(pd_i64(args, "cutoffMs"))?))
+    }
+    if fn_name == "set_budgets_json" {
+        pd_set_budgets_json(pd_i64(args, "pid"), a_str(args, "raw", ""))?
+        return .Some("true")
+    }
+    if fn_name == "sql_exec" {
+        let db = open_db()?
+        defer bsqlite.Database.close(move db)
+        let q = a_str(args, "query", "")
+        let r = try { let _ = db.exec(q)?; true }
+        match r {
+            .Ok(_) => return .Some("true"),
+            .Err(_) => return .Some("false"),
+        }
+    }
+    .None
+}

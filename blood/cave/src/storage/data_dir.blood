@@ -1,0 +1,120 @@
+namespace cave.storage
+
+priv fn is_js_whitespace_cp(cp: u32) -> bool {
+    if cp == 0x09u32 || cp == 0x0au32 || cp == 0x0bu32 || cp == 0x0cu32 || cp == 0x0du32 ||
+        cp == 0x20u32 || cp == 0xa0u32 || cp == 0x1680u32 || cp == 0x2028u32 ||
+        cp == 0x2029u32 || cp == 0x202fu32 || cp == 0x205fu32 || cp == 0x3000u32 ||
+        cp == 0xfeffu32 {
+        return true
+    }
+    cp >= 0x2000u32 && cp <= 0x200au32
+}
+
+priv fn decode_utf8_at(bytes: [u8], at: u64) -> (u32, u64) {
+    let b0 = bytes[at]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if (b0 & 0xe0u8) == 0xc0u8 && at + 1u64 < bytes.len {
+        let cp = ((b0 & 0x1fu8).to_u32() << 6u32) | (bytes[at + 1u64] & 0x3fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if (b0 & 0xf0u8) == 0xe0u8 && at + 2u64 < bytes.len {
+        let cp = ((b0 & 0x0fu8).to_u32() << 12u32) |
+            ((bytes[at + 1u64] & 0x3fu8).to_u32() << 6u32) |
+            (bytes[at + 2u64] & 0x3fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if (b0 & 0xf8u8) == 0xf0u8 && at + 3u64 < bytes.len {
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32) |
+            ((bytes[at + 1u64] & 0x3fu8).to_u32() << 12u32) |
+            ((bytes[at + 2u64] & 0x3fu8).to_u32() << 6u32) |
+            (bytes[at + 3u64] & 0x3fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (b0.to_u32(), 1u64)
+}
+
+/// JavaScript String.prototype.trim whitespace (jsre.Trim): strips U+FEFF and NBSP,
+/// keeps U+0085 (NEL), unlike Blood's Unicode White_Space `.trim()`.
+pub fn js_trim(s: str) -> str {
+    let bytes: [u8] = s
+    let n = bytes.len
+    let i: u64 = 0u64
+    while i < n {
+        let d = decode_utf8_at(bytes, i)
+        if !is_js_whitespace_cp(d.0) { break }
+        i = i + d.1
+    }
+    let start = i
+    let last_end = i
+    while i < n {
+        let d = decode_utf8_at(bytes, i)
+        if !is_js_whitespace_cp(d.0) { last_end = i + d.1 }
+        i = i + d.1
+    }
+    if last_end <= start { return "" }
+    s[start..last_end].clone()
+}
+
+/// POSIX filepath.Join for two elements: joins with '/', then cleans like Go.
+pub fn filepath_join(base: str, child: str) -> str {
+    if base.len() == 0u64 && child.len() == 0u64 { return "" }
+    if base.len() == 0u64 { return std.path.normalize(child) }
+    let out = base.clone()
+    out.push("/")
+    out.push(child)
+    std.path.normalize(out)
+}
+
+/// Pure core of CaveToolsDataDir with explicit override and home values.
+pub fn cave_tools_data_dir_of(override: str, home: str) -> str {
+    let trimmed = js_trim(override)
+    if trimmed.len() > 0u64 { return trimmed }
+    filepath_join(filepath_join(home, ".cache"), "cave-tools")
+}
+
+/// Directory holding SQLite stats, archives and jobs (CAVE_TOOLS_DATA_DIR override or ~/.cache/cave-tools).
+pub fn cave_tools_data_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let override = std.sys.Env.var("CAVE_TOOLS_DATA_DIR") ?? ""
+    cave_tools_data_dir_of(override, home)
+}
+
+/// Alias matching the gate helper name.
+pub fn data_dir() -> str needs { std.sys.Env } {
+    cave_tools_data_dir()
+}
+
+pub fn sessions_dir() -> str needs { std.sys.Env } {
+    filepath_join(cave_tools_data_dir(), "sessions")
+}
+
+pub fn lifetime_file() -> str needs { std.sys.Env } {
+    filepath_join(cave_tools_data_dir(), "lifetime.json")
+}
+
+pub fn archive_dir() -> str needs { std.sys.Env } {
+    filepath_join(cave_tools_data_dir(), "archives")
+}
+
+pub fn jobs_dir() -> str needs { std.sys.Env } {
+    filepath_join(cave_tools_data_dir(), "jobs")
+}
+
+/// Legacy read-registry text file path (CLAUDE_CONFIG_DIR, else ~/.claude).
+pub fn read_registry_file() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let configured = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    let base = if configured.len() > 0u64 {
+        configured
+    } else {
+        filepath_join(home, ".claude")
+    }
+    filepath_join(filepath_join(base, "cave-tools"), "read-registry.txt")
+}
+
+/// Shared SQLite database path.
+pub fn db_path() -> str needs { std.sys.Env } {
+    filepath_join(cave_tools_data_dir(), "cave-tools.db")
+}

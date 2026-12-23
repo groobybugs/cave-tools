@@ -1,0 +1,453 @@
+namespace cave.storage
+
+priv fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let result = try { std.sys.Fs.read(path)? }
+    match result {
+        .Ok(bytes) => .Some(bytes),
+        .Err(_) => .None,
+    }
+}
+
+priv fn list_dir_res(path: str) -> Result<Vec<std.sys.DirEntry>, std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        std.Result<Vec<std.sys.DirEntry>, std.sys.IoError>.Ok(std.sys.Fs.list(path)?)
+    } catch {
+        e => std.Result<Vec<std.sys.DirEntry>, std.sys.IoError>.Err(e),
+    }
+}
+
+priv fn obj_i64_field(obj: view std.json.Value, key: str) -> i64 {
+    match obj.get_view(key) {
+        .Some(v) => {
+            match v.as_f64() {
+                .Some(f) => go_f64_to_i64(f),
+                .None => 0,
+            }
+        }
+        .None => 0,
+    }
+}
+
+priv fn obj_f64_field(obj: view std.json.Value, key: str) -> f64 {
+    match obj.get_view(key) {
+        .Some(v) => (v.as_f64() ?? 0.0),
+        .None => 0.0,
+    }
+}
+
+priv fn section_i64(root: view std.json.Value, section: str, field: str) -> i64 {
+    match root.get_view(section) {
+        .Some(sec) => obj_i64_field(sec, field),
+        .None => 0,
+    }
+}
+
+priv fn section_f64(root: view std.json.Value, section: str, field: str) -> f64 {
+    match root.get_view(section) {
+        .Some(sec) => obj_f64_field(sec, field),
+        .None => 0.0,
+    }
+}
+
+priv fn parse_by_tool_map(root: view std.json.Value) -> Map<str, ToolSavings> {
+    let out = Map.new<str, ToolSavings>()
+    if root.get_view("savings") is .Some(sv) {
+        if sv.get_view("byTool") is .Some(bt) {
+            match bt {
+                std.json.Value.Object { keys, values } => {
+                    let n = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        let ev = values[i]
+                        out.insert(keys[i].clone(), ToolSavings {
+                            calls: obj_i64_field(ev, "calls"),
+                            raw_chars: obj_i64_field(ev, "rawChars"),
+                            compressed_chars: obj_i64_field(ev, "compressedChars"),
+                            saved_chars: obj_i64_field(ev, "savedChars"),
+                        })
+                    }
+                }
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_by_ext_map(root: view std.json.Value) -> Map<str, BounceStats> {
+    let out = Map.new<str, BounceStats>()
+    if root.get_view("bounces") is .Some(bv) {
+        if bv.get_view("byExtension") is .Some(be) {
+            match be {
+                std.json.Value.Object { keys, values } => {
+                    let n = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        let ev = values[i]
+                        out.insert(keys[i].clone(), BounceStats {
+                            total_reads: obj_i64_field(ev, "totalReads"),
+                            bounces: obj_i64_field(ev, "bounces"),
+                            wasted_chars: obj_i64_field(ev, "wastedChars"),
+                        })
+                    }
+                }
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+/// Mirrors Go json.Unmarshal into a non-pointer BudgetConfig struct:
+/// root null or object; known fields accept number (finite f64) or null (no-op on
+/// scalars, resets maxChars); any wrong-typed occurrence rejects the entry.
+pub fn parse_budget_config_value(v: view std.json.Value) -> Option<BudgetConfig> {
+    if v.is_null() { return .Some(BudgetConfig {}) }
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let cfg = BudgetConfig {}
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key = keys[i]
+                let fv = values[i]
+                if key == "maxLines" {
+                    if !fv.is_null() {
+                        let .Some(f) = fv.as_f64() else { return .None }
+                        cfg.max_lines = f
+                    }
+                } else if key == "headLines" {
+                    if !fv.is_null() {
+                        let .Some(f) = fv.as_f64() else { return .None }
+                        cfg.head_lines = f
+                    }
+                } else if key == "tailLines" {
+                    if !fv.is_null() {
+                        let .Some(f) = fv.as_f64() else { return .None }
+                        cfg.tail_lines = f
+                    }
+                } else if key == "maxChars" {
+                    if fv.is_null() {
+                        cfg.max_chars = .None
+                    } else {
+                        let .Some(f) = fv.as_f64() else { return .None }
+                        cfg.max_chars = .Some(f)
+                    }
+                }
+            }
+            .Some(cfg)
+        }
+        _ => .None,
+    }
+}
+
+pub fn parse_budgets(raw: str) -> Map<str, BudgetConfig> {
+    if raw.len() == 0u64 { return Map.new<str, BudgetConfig>() }
+    let root = std.json.Value.parse_bytes(std.bytes.of_str(raw)) ?? std.json.Value.Null
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let out = Map.new<str, BudgetConfig>()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let .Some(cfg) = parse_budget_config_value(values[i]) else {
+                    return Map.new<str, BudgetConfig>()
+                }
+                out.insert(keys[i].clone(), cfg)
+            }
+            out
+        }
+        _ => Map.new<str, BudgetConfig>(),
+    }
+}
+
+pub fn normalize_legacy_stats(raw: [u8]) -> Option<PersistedStats> {
+    let root = std.json.Value.parse_bytes(raw) ?? std.json.Value.Null
+    if !root.is_object() { return .None }
+    let pid: i64 = match root.get_view("pid") {
+        .Some(pv) => {
+            match pv.as_f64() {
+                .Some(f) => go_f64_to_i64(f),
+                .None => return .None,
+            }
+        }
+        .None => return .None,
+    }
+    let by_tool = parse_by_tool_map(root)
+    let by_ext = parse_by_ext_map(root)
+    let budgets = Map.new<str, BudgetConfig>()
+    if root.get_view("budgets") is .Some(bv) {
+        match bv {
+            std.json.Value.Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    if parse_budget_config_value(values[i]) is .Some(cfg) {
+                        budgets.insert(keys[i].clone(), cfg)
+                    }
+                }
+            }
+            _ => {},
+        }
+    }
+    .Some(PersistedStats {
+        pid: pid,
+        session_start: obj_i64_field(root, "sessionStart"),
+        updated_at: obj_i64_field(root, "updatedAt"),
+        cache: CacheStats {
+            hits: section_i64(root, "cache", "hits"),
+            misses: section_i64(root, "cache", "misses"),
+            total: section_i64(root, "cache", "total"),
+            hit_rate: section_f64(root, "cache", "hitRate"),
+            files_tracked: section_i64(root, "cache", "filesTracked"),
+        },
+        savings: SavingsStats {
+            total_calls: section_i64(root, "savings", "totalCalls"),
+            raw_chars: section_i64(root, "savings", "rawChars"),
+            compressed_chars: section_i64(root, "savings", "compressedChars"),
+            compression_saved_chars: section_i64(root, "savings", "compressionSavedChars"),
+            dedup_saved_chars: section_i64(root, "savings", "dedupSavedChars"),
+            saved_chars: section_i64(root, "savings", "savedChars"),
+            estimated_tokens_saved: section_i64(root, "savings", "estimatedTokensSaved"),
+            by_tool: by_tool,
+        },
+        rtk: RtkStats {
+            rewrites: section_i64(root, "rtk", "rewrites"),
+            already_wrapped: section_i64(root, "rtk", "alreadyWrapped"),
+            passthrough: section_i64(root, "rtk", "passthrough"),
+        },
+        budgets: budgets,
+        bounces: BounceSummary {
+            total_bounces: section_i64(root, "bounces", "totalBounces"),
+            total_wasted_chars: section_i64(root, "bounces", "totalWastedChars"),
+            by_extension: by_ext,
+        },
+    })
+}
+
+priv fn parse_lifetime_bytes(raw: [u8]) -> Option<LifetimeStats> {
+    let root = std.json.Value.parse_bytes(raw) ?? std.json.Value.Null
+    if root.is_null() { return .Some(LifetimeStats {}) }
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let lt = LifetimeStats {}
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key = keys[i]
+                let fv = values[i]
+                let known = key == "bankedSessions" || key == "calls" || key == "rawChars" ||
+                    key == "compressedChars" || key == "compressionSavedChars" || key == "dedupSavedChars" ||
+                    key == "savedChars" || key == "hits" || key == "misses" || key == "rtkRewrites" ||
+                    key == "rtkAlreadyWrapped" || key == "rtkPassthrough" || key == "updatedAt" ||
+                    key == "totalBounces" || key == "totalWastedChars"
+                if !known || fv.is_null() { continue }
+                let .Some(x) = fv.as_i64() else { return .None }
+                if key == "bankedSessions" { lt.banked_sessions = x }
+                else if key == "calls" { lt.calls = x }
+                else if key == "rawChars" { lt.raw_chars = x }
+                else if key == "compressedChars" { lt.compressed_chars = x }
+                else if key == "compressionSavedChars" { lt.compression_saved_chars = x }
+                else if key == "dedupSavedChars" { lt.dedup_saved_chars = x }
+                else if key == "savedChars" { lt.saved_chars = x }
+                else if key == "hits" { lt.hits = x }
+                else if key == "misses" { lt.misses = x }
+                else if key == "rtkRewrites" { lt.rtk_rewrites = x }
+                else if key == "rtkAlreadyWrapped" { lt.rtk_already_wrapped = x }
+                else if key == "rtkPassthrough" { lt.rtk_passthrough = x }
+                else if key == "updatedAt" { lt.updated_at = x }
+                else if key == "totalBounces" { lt.total_bounces = x }
+                else if key == "totalWastedChars" { lt.total_wasted_chars = x }
+            }
+            .Some(lt)
+        }
+        _ => .None,
+    }
+}
+
+priv fn parse_archive_meta_bytes(raw: [u8]) -> Option<(str, str, i64, i64)> {
+    let root = std.json.Value.parse_bytes(raw) ?? std.json.Value.Null
+    if root.is_null() {
+        let empty_t: (str, str, i64, i64) = ("", "", 0, 0)
+        return .Some(empty_t)
+    }
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let id = ""
+            let command = ""
+            let size_chars: i64 = 0
+            let created_at: i64 = 0
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key = keys[i]
+                let fv = values[i]
+                if key == "id" {
+                    if !fv.is_null() {
+                        let .Some(s) = fv.as_str() else { return .None }
+                        id = s
+                    }
+                } else if key == "command" {
+                    if !fv.is_null() {
+                        let .Some(s) = fv.as_str() else { return .None }
+                        command = s
+                    }
+                } else if key == "sizeChars" {
+                    if !fv.is_null() {
+                        let .Some(x) = fv.as_i64() else { return .None }
+                        size_chars = x
+                    }
+                } else if key == "createdAt" {
+                    if !fv.is_null() {
+                        let .Some(x) = fv.as_i64() else { return .None }
+                        created_at = x
+                    }
+                }
+            }
+            .Some((id, command, size_chars, created_at))
+        }
+        _ => .None,
+    }
+}
+
+priv fn migrate_lifetime(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let lifetime = LifetimeStats {}
+    if read_bytes_opt(lifetime_file()) is .Some(raw) {
+        if parse_lifetime_bytes(raw.view_of()) is .Some(v) {
+            lifetime = v
+        }
+    }
+    let _ = db.exec_params(r#"
+    INSERT OR IGNORE INTO lifetime_baseline (
+      id, banked_sessions, calls, raw_chars, compressed_chars,
+      compression_saved_chars, dedup_saved_chars, saved_chars,
+      hits, misses, rtk_rewrites, rtk_already_wrapped, rtk_passthrough,
+      updated_at, total_bounces, total_wasted_chars
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  "#,
+        [
+            .Int(lifetime.banked_sessions),
+            .Int(lifetime.calls),
+            .Int(lifetime.raw_chars),
+            .Int(lifetime.compressed_chars),
+            .Int(lifetime.compression_saved_chars),
+            .Int(lifetime.dedup_saved_chars),
+            .Int(lifetime.saved_chars),
+            .Int(lifetime.hits),
+            .Int(lifetime.misses),
+            .Int(lifetime.rtk_rewrites),
+            .Int(lifetime.rtk_already_wrapped),
+            .Int(lifetime.rtk_passthrough),
+            .Int(lifetime.updated_at),
+            .Int(lifetime.total_bounces),
+            .Int(lifetime.total_wasted_chars),
+        ],
+    )?
+}
+
+priv fn migrate_sessions(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let sdir = sessions_dir()
+    match list_dir_res(sdir) {
+        .Err(e) => {
+            if e.kind is .NotFound { return }
+            // Go readdirSync/openDB fails on ENOTDIR, EACCES, etc., not just ENOENT.
+            fail bsqlite.Error.Io
+        }
+        .Ok(entries) => {
+            let names: Vec<str> = []
+            for entry in entries {
+                if entry.name.ends_with(".json") {
+                    names.push(entry.name.clone())
+                }
+            }
+            names.sort()
+            for name in names {
+                let path = filepath_join(sdir, name)
+                if read_bytes_opt(path) is .Some(raw) {
+                    if normalize_legacy_stats(raw.view_of()) is .Some(stats) {
+                        let saved = try {
+                            upsert_session_with_db(mut db, stats, .None)?
+                            true
+                        }
+                        let _ = saved
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn migrate_read_registry(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if read_bytes_opt(read_registry_file()) is .Some(raw) {
+        let now = std.time.wall_ns() / 1000000
+        let text = std.text.from_utf8_lossy(raw.view_of())
+        for line in text.split("\n") {
+            let trimmed = js_trim(line)
+            if trimmed.len() > 0u64 {
+                let _ = db.exec_params(
+                    "INSERT OR IGNORE INTO read_registry (path, hash, last_read_at) VALUES (?, NULL, ?)",
+                    [.Text(std.bytes.of_str(trimmed)), .Int(now)],
+                )?
+            }
+        }
+    }
+}
+
+priv fn migrate_archives(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let adir = archive_dir()
+    match list_dir_res(adir) {
+        .Err(_) => return,
+        .Ok(prefixes) => {
+            let pnames: Vec<str> = []
+            for p in prefixes {
+                pnames.push(p.name.clone())
+            }
+            pnames.sort()
+            for pname in pnames {
+                let prefix_dir = filepath_join(adir, pname)
+                match list_dir_res(prefix_dir) {
+                    .Err(_) => continue,
+                    .Ok(files) => {
+                        let fnames: Vec<str> = []
+                        for file in files {
+                            if file.name.ends_with(".meta.json") {
+                                fnames.push(file.name.clone())
+                            }
+                        }
+                        fnames.sort()
+                        for fname in fnames {
+                            let meta_path = filepath_join(prefix_dir, fname)
+                            if read_bytes_opt(meta_path) is .Some(raw) {
+                                if parse_archive_meta_bytes(raw.view_of()) is .Some(meta) {
+                                    let id = meta.0
+                                    let command = meta.1
+                                    let size_chars = meta.2
+                                    let created_at = meta.3
+                                    let txt_name = id.clone()
+                                    txt_name.push(".txt")
+                                    let content_path = filepath_join(prefix_dir, txt_name)
+                                    let _ = db.exec_params(r#"
+    INSERT OR IGNORE INTO archive_meta (id, command, size_chars, created_at, content_path)
+    VALUES (?, ?, ?, ?, ?)
+  "#, [
+                                        .Text(std.bytes.of_str(id)),
+                                        .Text(std.bytes.of_str(command)),
+                                        .Int(size_chars),
+                                        .Int(created_at),
+                                        .Text(std.bytes.of_str(content_path)),
+                                    ])?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn migrate_legacy_data(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let marker = db.query_params("SELECT value FROM meta WHERE key = ?", [.Text(std.bytes.of_str("legacy_migration_v1"))])?
+    if marker.len() > 0u64 && row_str(marker, 0u64, 0u64)? == "done" { return }
+    let _ = db.transaction(|mut tx: bsqlite.Database| -> bool {
+        migrate_lifetime(mut tx)?
+        migrate_sessions(mut tx)?
+        migrate_read_registry(mut tx)?
+        migrate_archives(mut tx)?
+        let _ = tx.exec_params("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [.Text(std.bytes.of_str("legacy_migration_v1")), .Text(std.bytes.of_str("done"))])?
+        true
+    })?
+}
