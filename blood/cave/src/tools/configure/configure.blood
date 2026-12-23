@@ -1,0 +1,283 @@
+namespace cave.tools.configure
+
+// Port of go/internal/tools/configure: the cave__configure tool.
+
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__configure",
+        description: "Set per-tool budgets, reset cache, or reset stats.",
+        input_schema: r#"{"type":"object","properties":{"action":{"type":"string","enum":["set_budget","reset_cache","reset_stats"]},"tool_name":{"type":"string","description":"set_budget target (bash, read, grep, web)"},"max_lines":{"type":"number"},"head_lines":{"type":"number"},"tail_lines":{"type":"number"},"max_chars":{"type":"number","description":"0 disables; omit to keep"}},"required":["action"]}"#,
+    }
+}
+
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+    needs { cave.compression.StatsState, cave.compression.Snapshots }
+    fails { cave.runtime.RuntimeError } {
+    let action = cf_arg_string(args, "action")
+
+    if action == "set_budget" {
+        let tool_name = match cave.tools.find.arg(args, "tool_name") {
+            .Some(value) => if cave.tools.find.js_truthy(value) { cf_string(value) } else { "bash" },
+            .None => "bash",
+        }
+        let max_lines = cf_number_or(cave.tools.find.arg(args, "max_lines"), 100.0)
+        let head_lines = cf_number_or(cave.tools.find.arg(args, "head_lines"), 50.0)
+        let tail_lines = cf_number_or(cave.tools.find.arg(args, "tail_lines"), 50.0)
+        let max_chars: Option<f64> = match cave.tools.find.arg(args, "max_chars") {
+            .Some(value) => match cf_number(value) {
+                .Some(number) => if number != 0.0 && !std.f64.is_nan(number) { Option.Some(number) } else { Option.None },
+                .None => Option.None,
+            },
+            .None => cave.compression.get_budget(tool_name).max_chars,
+        }
+
+        cave.compression.set_budget(ctx, tool_name, max_lines, head_lines, tail_lines, max_chars)
+
+        let text = "Set budget for ${tool_name}: max=${cave.runtime.js_number_string(max_lines)}, head=${cave.runtime.js_number_string(head_lines)}, tail=${cave.runtime.js_number_string(tail_lines)}"
+        match max_chars {
+            .Some(number) => {
+                if number != 0.0 && !std.f64.is_nan(number) {
+                    text.push(", chars=${cave.runtime.js_number_string(number)}")
+                }
+            },
+            .None => (),
+        }
+        return cf_text_result(text)
+    }
+
+    if action == "reset_cache" {
+        cave.compression.reset_cache(ctx)
+        return cf_text_result("Cache reset")
+    }
+
+    if action == "reset_stats" {
+        cave.compression.reset_stats(ctx)
+        return cf_text_result("Statistics reset")
+    }
+
+    return cave.types.ToolResult {
+        content: [cave.types.Content.Text(cave.types.text("Unknown action: ${action}"))],
+        is_error: true,
+    }
+}
+
+priv fn cf_text_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content }
+}
+
+// cf_arg_string mirrors configure's jsString(args, key): missing keys are
+// "undefined", explicit null is "null", everything else goes through cf_string.
+priv fn cf_arg_string(args: std.json.Value, key: str) -> str {
+    match cave.tools.find.arg(args, key) {
+        .Some(value) => cf_string(value),
+        .None => "undefined",
+    }
+}
+
+// cf_string mirrors configure's jsStringValue: primitives stringify directly;
+// other values first try Number(value) (so [] is "0", [7] is "7", [null] is
+// "0"), then arrays join recursively with null items as "", then objects.
+priv fn cf_string(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Str { value: text } => text.clone(),
+        .Bool { value: b } => if b { "true" } else { "false" },
+        .Number { value: num } => cave.runtime.js_number_string(cave.tools.find.json_number_f64(num)),
+        _ => {
+            match cf_number(value) {
+                .Some(number) => return cave.runtime.js_number_string(number),
+                .None => (),
+            }
+            match value {
+                .List { items } => {
+                    let parts = Vec.new<str>()
+                    for i in 0..items.len() {
+                        match items[i] {
+                            .Null => parts.push(""),
+                            _ => parts.push(cf_string(items[i])),
+                        }
+                    }
+                    std.text.join(parts, ",")
+                },
+                _ => "[object Object]",
+            }
+        },
+    }
+}
+
+// cf_number_or mirrors `Number(value) || fallback`.
+priv fn cf_number_or(value: Option<std.json.Value>, fallback: f64) -> f64 {
+    match value {
+        .Some(v) => match cf_number(v) {
+            .Some(number) => if number != 0.0 && !std.f64.is_nan(number) { number } else { fallback },
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+// cf_number mirrors JS Number(value), with None standing for NaN.
+priv fn cf_number(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Null => .Some(0.0),
+        .Bool { value: b } => if b { .Some(1.0) } else { .Some(0.0) },
+        .Number { value: num } => {
+            let parsed = cave.tools.find.json_number_f64(num)
+            if std.f64.is_nan(parsed) { .None } else { .Some(parsed) }
+        },
+        .Str { value: text } => cf_number_from_string(text),
+        .List { items } => {
+            let n = items.len()
+            if n == 0u64 {
+                .Some(0.0)
+            } else if n == 1u64 {
+                cf_number(items[0])
+            } else {
+                .None
+            }
+        },
+        .Object { .. } => .None,
+    }
+}
+
+// cf_number_from_string mirrors JS Number(string): trim, empty zero,
+// Infinity spellings, 0x/0b/0o literals and decimal/exponent syntax.
+priv fn cf_number_from_string(raw: str) -> Option<f64> {
+    let text = cave.jsre.trim(raw)
+    if text == "" {
+        return .Some(0.0)
+    }
+    if text == "Infinity" || text == "+Infinity" {
+        return .Some(std.f64.INFINITY)
+    }
+    if text == "-Infinity" {
+        return .Some(std.f64.NEG_INFINITY)
+    }
+    let radix: u32 = 0u32
+    if std.text.starts_with(text, "0x") || std.text.starts_with(text, "0X") {
+        radix = 16u32
+    } else if std.text.starts_with(text, "0b") || std.text.starts_with(text, "0B") {
+        radix = 2u32
+    } else if std.text.starts_with(text, "0o") || std.text.starts_with(text, "0O") {
+        radix = 8u32
+    }
+    if radix != 0u32 {
+        let digits: view str = text[2..text.len()]
+        if digits.len() == 0u64 || !cf_valid_radix_digits(digits, radix) {
+            return .None
+        }
+        let parsed: Option<std.bigint.BigInt> = try {
+            .Some(std.bigint.BigInt.parse_radix(digits, radix)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match parsed {
+            .Some(number) => return .Some(std.bigint.BigInt.to_f64(number)),
+            .None => return .None,
+        }
+    }
+
+    // A decimal literal starts with a digit, '.', or a sign followed by one.
+    let unsigned = text
+    if std.text.starts_with(unsigned, "+") || std.text.starts_with(unsigned, "-") {
+        unsigned = unsigned[1..unsigned.len()]
+    }
+    if unsigned.len() == 0u64 {
+        return .None
+    }
+    let first = unsigned.byte(0)
+    if first != 46u8 && (first < 48u8 || first > 57u8) {
+        return .None
+    }
+    if text.contains("_") || unsigned.contains("x") || unsigned.contains("X") || unsigned.contains("p") || unsigned.contains("P") {
+        return .None
+    }
+    if !cf_is_decimal_literal(unsigned) {
+        return .None
+    }
+    // Use the Blood parser; valid literals that overflow/underflow become
+    // +/-Infinity or 0 like strconv.ParseFloat's ErrRange result.
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(number) => .Some(number),
+        .None => {
+            if cf_decimal_negative(text) {
+                if cf_decimal_exp_negative(text) { .Some(0.0) } else { .Some(std.f64.NEG_INFINITY) }
+            } else if cf_decimal_exp_negative(text) {
+                .Some(0.0)
+            } else {
+                .Some(std.f64.INFINITY)
+            }
+        },
+    }
+}
+
+// cf_is_decimal_literal checks the whole unsigned literal: digits with an
+// optional point and exponent. The parser reports malformed text and range
+// errors alike, so malformed text has to be rejected before parsing.
+priv fn cf_is_decimal_literal(text: view str) -> bool {
+    let bytes: [u8] = text
+    let i = 0u64
+    let digits = 0u64
+    let seen_point = false
+    while i < bytes.len() && ((bytes[i] >= 48u8 && bytes[i] <= 57u8) || (bytes[i] == 46u8 && !seen_point)) {
+        if bytes[i] == 46u8 { seen_point = true } else { digits += 1u64 }
+        i += 1u64
+    }
+    if digits == 0u64 {
+        return false
+    }
+    if i == bytes.len() {
+        return true
+    }
+    if bytes[i] != 101u8 && bytes[i] != 69u8 {
+        return false
+    }
+    i += 1u64
+    if i < bytes.len() && (bytes[i] == 43u8 || bytes[i] == 45u8) {
+        i += 1u64
+    }
+    let exponent_start = i
+    while i < bytes.len() && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+        i += 1u64
+    }
+    i == bytes.len() && i > exponent_start
+}
+
+priv fn cf_valid_radix_digits(text: view str, radix: u32) -> bool {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let value: u32 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u32()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 97u8).to_u32() + 10u32
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 65u8).to_u32() + 10u32
+        } else {
+            return false
+        }
+        if value >= radix {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cf_decimal_negative(text: str) -> bool {
+    text.len() > 0u64 && text.byte(0) == 45u8
+}
+
+priv fn cf_decimal_exp_negative(text: str) -> bool {
+    let bytes: [u8] = text
+    let epos = std.bytes.find_byte(bytes, 0u64, bytes.len(), 101u8)
+    let epos2 = std.bytes.find_byte(bytes, 0u64, bytes.len(), 69u8)
+    let at = if epos < bytes.len() { epos } else { epos2 }
+    at + 1u64 < bytes.len() && bytes[at + 1u64] == 45u8
+}

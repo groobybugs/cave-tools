@@ -1,0 +1,567 @@
+namespace cave.statusline
+
+// Probe backend for blood/cave/probes/statusline.blood: reads JSON lines
+// {"fn": ..., "args": ...} on stdin and writes one JSON result per line. The
+// Go parity harness in go/parityblood/statusline drives the same requests
+// through the real Go functions and compares the replies.
+
+priv fn stp_ok(raw_result: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"result\":")
+    out.push_str(raw_result)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn stp_json_string(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn stp_json_i64(x: i64) -> str {
+    let out = ""
+    std.text.push_i64(mut out, x)
+    out
+}
+
+priv fn stp_json_bool(x: bool) -> str {
+    if x {
+        return "true"
+    }
+    "false"
+}
+
+priv fn stp_a_str(a: view std.json.Value, key: str, def: str) -> str {
+    match a.get_view(key) {
+        .Some(v) => (v.as_str() ?? def.clone()),
+        .None => def.clone(),
+    }
+}
+
+priv fn stp_a_i64(a: view std.json.Value, key: str, def: i64) -> i64 {
+    match a.get_view(key) {
+        .Some(v) => (v.as_i64() ?? def),
+        .None => def,
+    }
+}
+
+priv fn stp_a_bool(a: view std.json.Value, key: str, def: bool) -> bool {
+    match a.get_view(key) {
+        .Some(v) => (v.as_bool() ?? def),
+        .None => def,
+    }
+}
+
+priv fn stp_f64_arg(v: view std.json.Value) -> f64 {
+    if v.is_number() {
+        return v.as_f64() ?? 0.0
+    }
+    if v.is_str() {
+        let s = v.as_str() ?? ""
+        if s == "NaN" {
+            return std.f64.NAN
+        }
+        if s == "Infinity" || s == "Inf" || s == "+Inf" {
+            return std.f64.INFINITY
+        }
+        if s == "-Infinity" || s == "-Inf" {
+            return -std.f64.INFINITY
+        }
+    }
+    0.0
+}
+
+priv fn stp_a_f64(a: view std.json.Value, key: str, def: f64) -> f64 {
+    match a.get_view(key) {
+        .Some(v) => stp_f64_arg(v),
+        .None => def,
+    }
+}
+
+priv fn stp_hex_digit(n: u64) -> u8 {
+    if n < 10u64 {
+        return 48u8 + n.to_u8()
+    }
+    87u8 + n.to_u8()
+}
+
+priv fn stp_push_hex64(mut out: str, x: u64) {
+    let i = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        std.text.push_scalar(mut out, stp_hex_digit((x >> (i * 4u64)) & 0xFu64).to_u32())
+    }
+}
+
+priv fn stp_push_hex_str(mut out: str, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        std.text.push_scalar(mut out, stp_hex_digit(b.to_u64() >> 4u64).to_u32())
+        std.text.push_scalar(mut out, stp_hex_digit(b.to_u64() & 0xFu64).to_u32())
+    }
+}
+
+priv fn stp_push_i64(mut out: str, key: str, x: i64) {
+    out.push(key)
+    out.push("=")
+    std.text.push_i64(mut out, x)
+    out.push("|")
+}
+
+priv fn stp_push_f64(mut out: str, key: str, x: f64) {
+    out.push(key)
+    out.push("=")
+    stp_push_hex64(mut out, std.f64.to_bits(x))
+    out.push("|")
+}
+
+priv fn stp_push_bool(mut out: str, key: str, x: bool) {
+    out.push(key)
+    out.push("=")
+    if x {
+        out.push("1")
+    } else {
+        out.push("0")
+    }
+    out.push("|")
+}
+
+// stp_summary_text is the canonical Summary encoding shared with the Go
+// parity harness: fixed field order, integers decimal, floats as bit patterns
+// in hex, names hex-encoded.
+pub fn stp_summary_text(s: Summary) -> str {
+    let out = ""
+    stp_push_bool(mut out, "rtk", s.rtk_available)
+    stp_push_f64(mut out, "red", s.reduction_pct)
+    stp_push_f64(mut out, "hit", s.hit_rate_pct)
+    stp_push_i64(mut out, "ch", s.cache_hits)
+    stp_push_i64(mut out, "cm", s.cache_misses)
+    stp_push_i64(mut out, "ft", s.files_tracked)
+    stp_push_i64(mut out, "rr", s.rtk_rewrites)
+    stp_push_i64(mut out, "rw", s.rtk_already_wrapped)
+    stp_push_i64(mut out, "rp", s.rtk_passthrough)
+    stp_push_i64(mut out, "tc", s.total_calls)
+    stp_push_i64(mut out, "raw", s.raw_chars)
+    stp_push_i64(mut out, "cmp", s.compressed_chars)
+    stp_push_i64(mut out, "cs", s.compression_saved_chars)
+    stp_push_i64(mut out, "ds", s.dedup_saved_chars)
+    stp_push_i64(mut out, "sv", s.saved_chars)
+    stp_push_i64(mut out, "tok", s.tokens_saved)
+    stp_push_i64(mut out, "live", s.live_sessions)
+    stp_push_i64(mut out, "ended", s.ended_sessions)
+    stp_push_i64(mut out, "vis", s.visible_sessions)
+    stp_push_i64(mut out, "lu", s.last_update)
+    stp_push_bool(mut out, "has", s.has_data)
+    out.push("budgets=")
+    for i in 0..s.budgets.len() {
+        let e = s.budgets[i]
+        stp_push_hex_str(mut out, e.name)
+        out.push(":")
+        stp_push_hex64(mut out, std.f64.to_bits(e.value.max_lines))
+        out.push(",")
+        stp_push_hex64(mut out, std.f64.to_bits(e.value.head_lines))
+        out.push(",")
+        stp_push_hex64(mut out, std.f64.to_bits(e.value.tail_lines))
+        out.push(";")
+    }
+    out.push("|by=")
+    for i in 0..s.by_tool.len() {
+        let t = s.by_tool[i]
+        stp_push_hex_str(mut out, t.name)
+        out.push(":")
+        std.text.push_i64(mut out, t.calls)
+        out.push(",")
+        std.text.push_i64(mut out, t.raw_chars)
+        out.push(",")
+        std.text.push_i64(mut out, t.saved_chars)
+        out.push(";")
+    }
+    out
+}
+
+priv fn stp_budget_in(v: view std.json.Value) -> cave.storage.BudgetConfig {
+    cave.storage.BudgetConfig {
+        max_lines: stp_a_f64(v, "maxLines", 0.0),
+        head_lines: stp_a_f64(v, "headLines", 0.0),
+        tail_lines: stp_a_f64(v, "tailLines", 0.0),
+        max_chars: .None,
+    }
+}
+
+priv fn stp_budget_map_in(v: view std.json.Value) -> Map<str, cave.storage.BudgetConfig> {
+    let out = Map.new<str, cave.storage.BudgetConfig>()
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                out.insert(keys[i].clone(), stp_budget_in(values[i]))
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn stp_summary_in(v: view std.json.Value) -> Summary {
+    Summary {
+        rtk_available: stp_a_bool(v, "rtk_available", false),
+        reduction_pct: stp_a_f64(v, "reduction_pct", 0.0),
+        hit_rate_pct: stp_a_f64(v, "hit_rate_pct", 0.0),
+        cache_hits: stp_a_i64(v, "cache_hits", 0i64),
+        tokens_saved: stp_a_i64(v, "tokens_saved", 0i64),
+        has_data: stp_a_bool(v, "has_data", false),
+    }
+}
+
+priv fn stp_apply_env(args: view std.json.Value, outer_home: str, outer_claude: str, outer_data: str) needs { std.sys.Env.TestControl } {
+    let home = stp_a_str(args, "home", outer_home)
+    let claude = stp_a_str(args, "claudeDir", outer_claude)
+    let data = stp_a_str(args, "dataDir", outer_data)
+    std.sys.Env.Test.set("HOME", home)
+    std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+    std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+    std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+    match args.get_view("ascii") {
+        .Some(v) => {
+            if v.as_bool() ?? false {
+                std.sys.Env.Test.set("CAVE_TOOLS_ASCII", "1")
+            } else {
+                std.sys.Env.Test.unset("CAVE_TOOLS_ASCII")
+            }
+        },
+        .None => std.sys.Env.Test.unset("CAVE_TOOLS_ASCII"),
+    }
+    match args.get_view("savingsDisabled") {
+        .Some(v) => {
+            if v.as_bool() ?? false {
+                std.sys.Env.Test.set("CAVE_TOOLS_STATUSLINE_SAVINGS", "0")
+            } else {
+                std.sys.Env.Test.unset("CAVE_TOOLS_STATUSLINE_SAVINGS")
+            }
+        },
+        .None => std.sys.Env.Test.unset("CAVE_TOOLS_STATUSLINE_SAVINGS"),
+    }
+}
+
+priv fn stp_bench(args: view std.json.Value) -> str needs {
+    cave.compression.StatsState,
+    cave.runtime.Posix,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.Process,
+} {
+    let op = stp_a_str(args, "op", "")
+    let text = stp_a_str(args, "text", "")
+    let iters = stp_a_i64(args, "iters", 1i64)
+    let digits = stp_a_i64(args, "digits", 0i64)
+    let checksum: i64 = 0
+    if op == "budget_entries" {
+        let doc = std.json.Value.parse_bytes(std.bytes.of_str(text)) ?? std.json.Value.Null
+        let budgets = stp_budget_map_in(doc)
+        let timer = std.time.Timer.start()
+        for i in 0..iters.to_u64() {
+            checksum += budget_entries(budgets).len().to_i64()
+        }
+        let ns = timer.elapsed_ns()
+        return "{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}"
+    }
+    if op == "suffix_path" {
+        let timer = std.time.Timer.start()
+        for i in 0..iters.to_u64() {
+            checksum += suffix_path().len.to_i64()
+        }
+        let ns = timer.elapsed_ns()
+        return "{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}"
+    }
+    if op == "js_math_round" {
+        let timer = std.time.Timer.start()
+        for i in 0..iters.to_u64() {
+            checksum += js_math_round(38.4 + i.to_f64())
+        }
+        let ns = timer.elapsed_ns()
+        return "{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}"
+    }
+    if op == "emit_disabled" {
+        let timer = std.time.Timer.start()
+        for i in 0..iters.to_u64() {
+            if emit_disabled() {
+                checksum += 1i64
+            }
+        }
+        let ns = timer.elapsed_ns()
+        return "{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}"
+    }
+    if op == "js_to_fixed" {
+        let timer = std.time.Timer.start()
+        for i in 0..iters.to_u64() {
+            checksum += js_to_fixed(38.4, digits).len.to_i64()
+        }
+        let ns = timer.elapsed_ns()
+        return "{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}"
+    }
+    if op == "format" {
+        let summary = match args.get_view("summary") {
+            .Some(v) => stp_summary_in(v),
+            .None => Summary {},
+        }
+        let timer = std.time.Timer.start()
+        for i in 0..iters.to_u64() {
+            checksum += format(summary).len.to_i64()
+        }
+        let ns = timer.elapsed_ns()
+        return "{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}"
+    }
+    if op == "write" {
+        let timer = std.time.Timer.start()
+        for i in 0..iters.to_u64() {
+            let suffix = "${i}-${text}"
+            write(suffix)
+            checksum += suffix.len.to_i64()
+        }
+        let ns = timer.elapsed_ns()
+        return "{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}"
+    }
+    if op == "build_suffix" {
+        let timer = std.time.Timer.start()
+        for i in 0..iters.to_u64() {
+            checksum += build_suffix().len.to_i64()
+        }
+        let ns = timer.elapsed_ns()
+        return "{\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}"
+    }
+    "{\"ns\":0,\"iters\":0,\"checksum\":0}"
+}
+
+priv fn stp_dispatch(fn_name: str, args: view std.json.Value) -> str needs {
+    cave.compression.StatsState,
+    cave.runtime.Posix,
+    EmitterState,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.Process,
+} {
+    if fn_name == "js_to_fixed" {
+        let x = match args.get_view("x") {
+            .Some(v) => stp_f64_arg(v),
+            .None => 0.0,
+        }
+        return stp_json_string(js_to_fixed(x, stp_a_i64(args, "digits", 0i64)))
+    }
+    if fn_name == "js_math_round" {
+        let x = match args.get_view("x") {
+            .Some(v) => stp_f64_arg(v),
+            .None => 0.0,
+        }
+        return stp_json_i64(js_math_round(x))
+    }
+    if fn_name == "format" {
+        let summary = match args.get_view("summary") {
+            .Some(v) => stp_summary_in(v),
+            .None => Summary {},
+        }
+        return stp_json_string(format(summary))
+    }
+    if fn_name == "budget_entries" {
+        let budgets = match args.get_view("budgets") {
+            .Some(v) => stp_budget_map_in(v),
+            .None => Map.new<str, cave.storage.BudgetConfig>(),
+        }
+        let entries = budget_entries(budgets)
+        let out = ""
+        for i in 0..entries.len() {
+            let e = entries[i]
+            stp_push_hex_str(mut out, e.name)
+            out.push(":")
+            stp_push_hex64(mut out, std.f64.to_bits(e.value.max_lines))
+            out.push(",")
+            stp_push_hex64(mut out, std.f64.to_bits(e.value.head_lines))
+            out.push(",")
+            stp_push_hex64(mut out, std.f64.to_bits(e.value.tail_lines))
+            out.push(";")
+        }
+        return stp_json_string(out)
+    }
+    if fn_name == "suffix_path" {
+        return stp_json_string(suffix_path())
+    }
+    if fn_name == "write" {
+        write(stp_a_str(args, "suffix", ""))
+        return stp_json_string("ok")
+    }
+    if fn_name == "build" {
+        return stp_json_string(stp_summary_text(build()))
+    }
+    if fn_name == "build_core" {
+        return stp_json_string(stp_summary_text(build_core()))
+    }
+    if fn_name == "build_suffix" {
+        return stp_json_string(build_suffix())
+    }
+    if fn_name == "bench" {
+        return stp_bench(args)
+    }
+    if fn_name == "emit_disabled" {
+        return stp_json_bool(emit_disabled())
+    }
+    if fn_name == "emitter_set_delay" {
+        EmitterState.set_delay(stp_a_i64(args, "ns", 0i64).to_u64())
+        return stp_json_i64(EmitterState.delay().to_i64())
+    }
+    if fn_name == "emitter_schedule" {
+        schedule()
+        return stp_json_bool(EmitterState.pending())
+    }
+    if fn_name == "emitter_tick" {
+        let was = EmitterState.pending()
+        tick()
+        return stp_json_bool(was && !EmitterState.pending())
+    }
+    if fn_name == "emitter_flush" {
+        let was = EmitterState.pending()
+        flush()
+        return stp_json_bool(was && !EmitterState.pending())
+    }
+    if fn_name == "emitter_pending" {
+        return stp_json_bool(EmitterState.pending())
+    }
+    if fn_name == "sleep_ms" {
+        std.sys.Clock.sleep(std.time.millis(stp_a_i64(args, "ms", 0i64)))
+        return stp_json_i64(std.sys.Clock.now().to_i64())
+    }
+    stp_json_string("unknown fn")
+}
+
+priv fn stp_handle_request(line: str) -> str needs {
+    cave.compression.StatsState,
+    cave.runtime.Posix,
+    EmitterState,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.Process,
+} {
+    let req = std.json.Value.parse_bytes(std.bytes.of_str(line)) ?? std.json.Value.Null
+    if !req.is_object() {
+        return stp_json_string("invalid JSON request")
+    }
+    let fn_name = stp_a_str(req, "fn", "")
+    let empty_obj = std.json.Value.Null
+    let outer_home = std.sys.Env.var("HOME") ?? ""
+    let outer_claude = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    let outer_data = std.sys.Env.var("CAVE_TOOLS_DATA_DIR") ?? ""
+    provide { std.sys.Env.Test } {
+        let raw = match req.get_view("args") {
+            .Some(args) => {
+                stp_apply_env(args, outer_home, outer_claude, outer_data)
+                stp_dispatch(fn_name, args)
+            },
+            .None => {
+                stp_apply_env(empty_obj, outer_home, outer_claude, outer_data)
+                stp_dispatch(fn_name, empty_obj)
+            },
+        }
+        stp_ok(raw)
+    }
+}
+
+priv fn stp_find_newline(bytes: [u8], start: u64) -> (bool, u64) {
+    let n = bytes.len
+    let i = start
+    while i < n {
+        if bytes[i] == 10u8 {
+            return (true, i)
+        }
+        i += 1u64
+    }
+    (false, n)
+}
+
+priv fn stp_stdio_read(mut b: std.bytes.Bytes) -> Option<u64> needs { std.sys.Stdio } {
+    let r = try { std.sys.Stdio.read_in(mut b)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(r)
+}
+
+priv fn stp_write_all(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// Incremental JSON-lines reader: scans each byte for a newline at most once.
+priv fn stp_run_json_loop() -> u8 needs {
+    cave.compression.StatsState,
+    cave.runtime.Posix,
+    EmitterState,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let inbuf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let scanned: u64 = 0
+    loop {
+        let meta = stp_find_newline(inbuf.view_of(), scanned)
+        if meta.0 {
+            let line = std.text.from_utf8_lossy(inbuf.view_of()[pos..meta.1])
+            pos = meta.1 + 1u64
+            scanned = pos
+            if line.trim().len() > 0u64 {
+                let out_line = "${stp_handle_request(line)}\n"
+                if !stp_write_all(std.bytes.of_str(out_line).view_of()) {
+                    return 1u8
+                }
+            }
+            continue
+        }
+        let n = inbuf.len()
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(inbuf.view_of()[pos..n])
+        pos = 0
+        scanned = next.len()
+        match stp_stdio_read(mut next) {
+            .Some(got) => {
+                if got == 0u64 {
+                    if next.len() > 0u64 {
+                        let line = std.text.from_utf8_lossy(next.view_of())
+                        if line.trim().len() > 0u64 {
+                            let out_line = "${stp_handle_request(line)}\n"
+                            if !stp_write_all(std.bytes.of_str(out_line).view_of()) {
+                                return 1u8
+                            }
+                        }
+                    }
+                    break
+                }
+                inbuf = next
+            },
+            .None => return 1u8,
+        }
+    }
+    0u8
+}
+
+pub fn statusline_probe_main() -> u8 needs {
+    cave.compression.StatsState,
+    cave.runtime.Posix,
+    EmitterState,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    stp_run_json_loop()
+}

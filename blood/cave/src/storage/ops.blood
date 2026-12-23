@@ -170,9 +170,9 @@ pub fn upsert_session_stats(stats: PersistedStats) needs { std.sys.Fs, std.sys.E
 
 pub fn list_session_stats_with_db(mut db: bsqlite.Database, include_ended: bool) -> Vec<SessionStatsRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let query = if include_ended {
-        "SELECT ${SESSION_COLUMNS} FROM sessions ORDER BY updated_at DESC"
+        "SELECT ${SESSION_COLUMNS} FROM sessions ORDER BY updated_at DESC, pid ASC"
     } else {
-        "SELECT ${SESSION_COLUMNS} FROM sessions WHERE ended_at IS NULL ORDER BY updated_at DESC"
+        "SELECT ${SESSION_COLUMNS} FROM sessions WHERE ended_at IS NULL ORDER BY updated_at DESC, pid ASC"
     }
     let srows = db.query_params(query, [])?
     let rows: Vec<SessionRow> = []
@@ -400,7 +400,7 @@ pub fn record_archive(entry: ArchiveEntry) needs { std.sys.Fs, std.sys.Env, std.
 }
 
 pub fn list_archives_with_db(mut db: bsqlite.Database) -> Vec<ArchiveEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params("SELECT id, command, size_chars, created_at, content_path FROM archive_meta ORDER BY created_at DESC", [])?
+    let rows = db.query_params("SELECT id, command, size_chars, created_at, content_path FROM archive_meta ORDER BY created_at DESC, rowid DESC", [])?
     let out: Vec<ArchiveEntry> = []
     for i in 0..rows.len() {
         out.push(ArchiveEntry {
@@ -552,8 +552,8 @@ pub fn get_job(job_id: str) -> Option<JobRecord> needs { std.sys.Fs, std.sys.Env
 
 pub fn list_jobs_with_db(mut db: bsqlite.Database, session_id: Option<str>) -> Vec<JobRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = match session_id {
-        .Some(sid) => db.query_params("SELECT ${JOB_COLUMNS} FROM jobs WHERE session_id = ? ORDER BY started_at DESC", [.Text(std.bytes.of_str(sid))])?,
-        .None => db.query_params("SELECT ${JOB_COLUMNS} FROM jobs ORDER BY started_at DESC", [])?,
+        .Some(sid) => db.query_params("SELECT ${JOB_COLUMNS} FROM jobs WHERE session_id = ? ORDER BY started_at DESC, rowid DESC", [.Text(std.bytes.of_str(sid))])?,
+        .None => db.query_params("SELECT ${JOB_COLUMNS} FROM jobs ORDER BY started_at DESC, rowid DESC", [])?,
     }
     let out: Vec<JobRecord> = []
     for i in 0..rows.len() {
@@ -569,7 +569,7 @@ pub fn list_jobs(session_id: Option<str>) -> Vec<JobRecord> needs { std.sys.Fs, 
 }
 
 pub fn list_running_jobs_with_db(mut db: bsqlite.Database) -> Vec<JobRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params("SELECT ${JOB_COLUMNS} FROM jobs WHERE state = 'running' ORDER BY started_at DESC", [])?
+    let rows = db.query_params("SELECT ${JOB_COLUMNS} FROM jobs WHERE state = 'running' ORDER BY started_at DESC, rowid DESC", [])?
     let out: Vec<JobRecord> = []
     for i in 0..rows.len() {
         out.push(scan_job(rows, i)?)
@@ -594,7 +594,7 @@ pub fn delete_job(job_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } 
 }
 
 pub fn list_jobs_ended_before_with_db(mut db: bsqlite.Database, cutoff_ms: i64) -> Vec<JobRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params("SELECT ${JOB_COLUMNS} FROM jobs WHERE state != 'running' AND started_at < ? ORDER BY started_at DESC", [.Int(cutoff_ms)])?
+    let rows = db.query_params("SELECT ${JOB_COLUMNS} FROM jobs WHERE state != 'running' AND started_at < ? ORDER BY started_at DESC, rowid DESC", [.Int(cutoff_ms)])?
     let out: Vec<JobRecord> = []
     for i in 0..rows.len() {
         out.push(scan_job(rows, i)?)

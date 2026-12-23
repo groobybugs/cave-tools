@@ -1,0 +1,1394 @@
+namespace cave.tools.read
+
+// Port of go/internal/tools/read/read.go: the cave__read MCP tool.
+
+pub const MAX_IMAGE_BYTES: i64 = 20971520
+pub const MAX_PDF_BYTES: i64 = 20971520
+pub const MAX_LINE_LENGTH: i64 = 2000
+pub const MAX_BYTES: i64 = 51200
+pub const DIFF_MAX_RATIO: f64 = 0.4
+pub const DIFF_HEADER: str = "[cave: changed since last read in this session — unified diff; no prior copy? re-read with force=true]"
+
+@derive(std.Eq)
+pub struct ReadError {
+    pub message: str,
+    pub not_found: bool = false,
+}
+
+pub struct SelectResult {
+    pub body: str = "",
+    pub last_read_line: i64 = 0,
+    pub truncated: bool = false,
+    pub truncated_by_bytes: bool = false,
+}
+
+pub struct DirectoryRow {
+    pub name: str,
+    pub kind: str,
+}
+
+pub fn image_mime(ext: str) -> Option<str> {
+    match ext {
+        ".png" => .Some("image/png"),
+        ".jpg" | ".jpeg" => .Some("image/jpeg"),
+        ".gif" => .Some("image/gif"),
+        ".webp" => .Some("image/webp"),
+        ".bmp" => .Some("image/bmp"),
+        ".svg" => .Some("image/svg+xml"),
+        _ => .None,
+    }
+}
+
+pub fn is_binary_ext(ext: str) -> bool {
+    match ext {
+        ".zip" | ".tar" | ".gz" | ".tgz" | ".bz2" | ".xz" | ".7z" | ".rar"
+        | ".exe" | ".dll" | ".so" | ".dylib" | ".bin" | ".dat" | ".obj" | ".o" | ".a" | ".lib"
+        | ".class" | ".jar" | ".war" | ".wasm" | ".pyc" | ".pyo"
+        | ".doc" | ".docx" | ".xls" | ".xlsx" | ".ppt" | ".pptx" | ".odt" | ".ods" | ".odp"
+        | ".woff" | ".woff2" | ".ttf" | ".otf" | ".eot"
+        | ".mp3" | ".mp4" | ".avi" | ".mov" | ".mkv" | ".wav" | ".flac" | ".ogg"
+        | ".ico" | ".tiff" | ".tif" | ".heic" | ".psd" => true,
+        _ => false,
+    }
+}
+
+pub fn bytes_start_with(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if bytes[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn detect_image_magic(bytes: [u8]) -> Option<str> {
+    if bytes_start_with(bytes, b"\x89PNG\r\n\x1a\n") {
+        return .Some("image/png")
+    }
+    if bytes_start_with(bytes, b"\xff\xd8\xff") {
+        return .Some("image/jpeg")
+    }
+    if bytes_start_with(bytes, b"GIF8") {
+        return .Some("image/gif")
+    }
+    if bytes.len() >= 12u64 && bytes_start_with(bytes, b"RIFF") && bytes_start_with(bytes[8..bytes.len()], b"WEBP") {
+        return .Some("image/webp")
+    }
+    .None
+}
+
+pub fn read_header(file_path: str, max_bytes: i64) -> Vec<u8> needs { std.sys.Fs } {
+    if max_bytes <= 0 {
+        return Vec.new<u8>()
+    }
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(file_path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let fd = match opened {
+        .Some(f) => f,
+        .None => return Vec.new<u8>(),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let b = std.bytes.Bytes.with_capacity(max_bytes.to_u64())
+    let n = try {
+        std.sys.Fs.read_some_max(fd, mut b, max_bytes.to_u64())?
+    } catch {
+        std.sys.IoError { .. } => return Vec.new<u8>(),
+    }
+    b.view_of()[0..n].to_vec()
+}
+
+pub fn sniff_image_mime(file_path: str, ext: str) -> Option<str> needs { std.sys.Fs } {
+    if ext == ".svg" {
+        return image_mime(ext)
+    }
+    let extension_mime = image_mime(ext)
+    let head = read_header(file_path, 16)
+    let magic = detect_image_magic(head.view_of())
+    match magic {
+        .Some(m) => .Some(m),
+        .None => extension_mime,
+    }
+}
+
+fn invalid_utf8_error(file_path: str) -> ReadError {
+    ReadError { message: "File is not valid UTF-8: ${file_path}", not_found: false }
+}
+
+fn undef_length_error() -> ReadError {
+    ReadError { message: "Cannot read properties of undefined (reading 'length')", not_found: false }
+}
+
+fn is_cont_byte(b: u8) -> bool {
+    b >= 0x80u8 && b <= 0xbfu8
+}
+
+// utf8_valid mirrors Go utf8.Valid with zero heap allocation.
+pub fn utf8_valid(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+            continue
+        }
+        if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+            if i + 1u64 >= n || !is_cont_byte(bytes[i + 1u64]) {
+                return false
+            }
+            i += 2u64
+        } else if b0 >= 0xe0u8 && b0 <= 0xefu8 {
+            if i + 2u64 >= n {
+                return false
+            }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            if !is_cont_byte(b2) {
+                return false
+            }
+            if b0 == 0xe0u8 {
+                if b1 < 0xa0u8 || b1 > 0xbfu8 {
+                    return false
+                }
+            } else if b0 == 0xedu8 {
+                if b1 < 0x80u8 || b1 > 0x9fu8 {
+                    return false
+                }
+            } else if !is_cont_byte(b1) {
+                return false
+            }
+            i += 3u64
+        } else if b0 >= 0xf0u8 && b0 <= 0xf4u8 {
+            if i + 3u64 >= n {
+                return false
+            }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            let b3 = bytes[i + 3u64]
+            if !is_cont_byte(b2) || !is_cont_byte(b3) {
+                return false
+            }
+            if b0 == 0xf0u8 {
+                if b1 < 0x90u8 || b1 > 0xbfu8 {
+                    return false
+                }
+            } else if b0 == 0xf4u8 {
+                if b1 < 0x80u8 || b1 > 0x8fu8 {
+                    return false
+                }
+            } else if !is_cont_byte(b1) {
+                return false
+            }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// decode_utf8_strict mirrors TextDecoder("utf-8", {fatal: true}): strict UTF-8
+// validation, and a leading BOM is stripped.
+pub fn decode_utf8_strict(bytes: [u8]) -> Option<str> {
+    if !utf8_valid(bytes) {
+        return .None
+    }
+    let body: [u8] = if bytes.len() >= 3u64 && bytes[0] == 0xefu8 && bytes[1] == 0xbbu8 && bytes[2] == 0xbfu8 {
+        bytes[3..bytes.len()]
+    } else {
+        bytes
+    }
+    let s = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(s)
+}
+
+pub fn is_binary_header(bytes: [u8], ext: str) -> bool {
+    if is_binary_ext(ext) {
+        return true
+    }
+    if bytes.len() == 0u64 {
+        return false
+    }
+    let non_printable: i64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 0u8 {
+            return true
+        }
+        if b < 9u8 || (b > 13u8 && b < 32u8) {
+            non_printable += 1
+        }
+    }
+    non_printable.to_f64() / bytes.len().to_f64() > 0.3
+}
+
+pub fn is_incomplete_utf8_tail(tail: [u8]) -> bool {
+    let length = tail.len()
+    if length == 0u64 || length > 3u64 {
+        return false
+    }
+    let b0 = tail[0]
+    if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+        return length == 1u64
+    }
+    if b0 >= 0xe0u8 && b0 <= 0xefu8 {
+        if length > 2u64 {
+            return false
+        }
+        if length == 2u64 {
+            let b1 = tail[1]
+            if b1 < 0x80u8 || b1 > 0xbfu8 {
+                return false
+            }
+            if b0 == 0xe0u8 && b1 < 0xa0u8 {
+                return false
+            }
+            if b0 == 0xedu8 && b1 > 0x9fu8 {
+                return false
+            }
+        }
+        return true
+    }
+    if b0 >= 0xf0u8 && b0 <= 0xf4u8 {
+        if length > 3u64 {
+            return false
+        }
+        if length >= 2u64 {
+            let b1 = tail[1]
+            if b1 < 0x80u8 || b1 > 0xbfu8 {
+                return false
+            }
+            if b0 == 0xf0u8 && b1 < 0x90u8 {
+                return false
+            }
+            if b0 == 0xf4u8 && b1 > 0x8fu8 {
+                return false
+            }
+        }
+        if length == 3u64 {
+            let b2 = tail[2]
+            if b2 < 0x80u8 || b2 > 0xbfu8 {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+// validate_utf8_chunk validates a raw chunk while carrying an incomplete UTF-8
+// prefix across chunk boundaries. Returns the carried bytes in .Some, or .None
+// when the stream is invalid UTF-8.
+pub fn validate_utf8_chunk(chunk: [u8], pending: [u8]) -> Option<Vec<u8>> {
+    // Avoid allocating/copying when there is no carried prefix, like Go's data := chunk.
+    let joined = std.bytes.Bytes.with_capacity(pending.len())
+    if pending.len() > 0u64 {
+        joined.push_bytes(pending)
+        joined.push_bytes(chunk)
+    }
+    let data: [u8] = if pending.len() > 0u64 { joined.view_of() } else { chunk }
+    if utf8_valid(data) {
+        return .Some(Vec.new<u8>())
+    }
+    let n = data.len()
+    let max_tail: u64 = if n < 3u64 { n } else { 3u64 }
+    let take: u64 = 1u64
+    while take <= max_tail {
+        let tail = data[n - take..n]
+        if is_incomplete_utf8_tail(tail) && utf8_valid(data[0..n - take]) {
+            return .Some(tail.to_vec())
+        }
+        take += 1u64
+    }
+    .None
+}
+
+fn io_kind_errno_code(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        std.sys.IoKind.NotFound => std.os.ENOENT,
+        std.sys.IoKind.Denied => std.os.EACCES,
+        std.sys.IoKind.NotDir => std.os.ENOTDIR,
+        std.sys.IoKind.IsDir => std.os.EISDIR,
+        std.sys.IoKind.Invalid => std.os.EINVAL,
+        std.sys.IoKind.Exists => std.os.EEXIST,
+        std.sys.IoKind.NotEmpty => std.os.ENOTEMPTY,
+        std.sys.IoKind.TimedOut => std.os.ETIMEDOUT,
+        std.sys.IoKind.BrokenPipe => std.os.EPIPE,
+        std.sys.IoKind.WouldBlock => std.os.EAGAIN,
+        std.sys.IoKind.Other { code } => code,
+        _ => -1,
+    }
+}
+
+fn lower_first_ascii(s: str) -> str {
+    if s.len() == 0u64 {
+        return s.clone()
+    }
+    let b0 = s.byte(0)
+    if b0 >= 65u8 && b0 <= 90u8 {
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        out.push_byte(b0 + 32u8)
+        out.push_bytes(s[1..s.len()])
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    s.clone()
+}
+
+fn errno_fallback_text(kind: std.sys.IoKind, code: i32) -> str {
+    if code >= 0 {
+        return go_errno_text_full(code)
+    }
+    match kind {
+        std.sys.IoKind.NotFound => "no such file or directory",
+        std.sys.IoKind.Denied => "permission denied",
+        std.sys.IoKind.NotDir => "not a directory",
+        std.sys.IoKind.IsDir => "is a directory",
+        _ => lower_first_ascii(kind.message()),
+    }
+}
+
+// node_errno_info mirrors nodeErrno: returns (codeName, description) when matched.
+fn node_errno_info(kind: std.sys.IoKind, code: i32) -> Option<(str, str)> {
+    if kind == std.sys.IoKind.Denied || code == std.os.EACCES || code == std.os.EPERM {
+        return .Some(("EACCES", "permission denied"))
+    }
+    if code == std.os.ENOTDIR || kind == std.sys.IoKind.NotDir {
+        return .Some(("ENOTDIR", "not a directory"))
+    }
+    if code == std.os.EISDIR || kind == std.sys.IoKind.IsDir {
+        return .Some(("EISDIR", "illegal operation on a directory"))
+    }
+    if code == std.os.ELOOP {
+        return .Some(("ELOOP", "too many symbolic links encountered"))
+    }
+    if code == std.os.ENAMETOOLONG {
+        return .Some(("ENAMETOOLONG", "name too long"))
+    }
+    if code == std.os.ENOSPC {
+        return .Some(("ENOSPC", "no space left on device"))
+    }
+    if code == std.os.EMFILE {
+        return .Some(("EMFILE", "too many open files"))
+    }
+    .None
+}
+
+pub fn node_error_message_for(kind: std.sys.IoKind, op: str, path: str) -> str {
+    let code = io_kind_errno_code(kind)
+    let info = node_errno_info(kind, code)
+    match info {
+        .Some(pair) => "${pair.0}: ${pair.1}, ${op} '${path}'",
+        .None => {
+            let msg = errno_fallback_text(kind, code)
+            "${op} ${path}: ${msg}"
+        },
+    }
+}
+
+fn io_kind_to_error(kind: std.sys.IoKind, op: str, path: str) -> ReadError {
+    let code = io_kind_errno_code(kind)
+    ReadError {
+        message: node_error_message_for(kind, op, path),
+        not_found: code == std.os.ENOENT,
+    }
+}
+
+fn stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn mtime_millis_of(info: std.sys.Stat) -> f64 {
+    info.modified.ns.to_f64() / 1000000.0
+}
+
+fn file_stat_mtime_opt(info: Option<std.sys.Stat>) -> Option<f64> {
+    match info {
+        .Some(st) => .Some(mtime_millis_of(st)),
+        .None => .None,
+    }
+}
+
+pub fn read_file_all(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ReadError } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind: k, .. } => fail io_kind_to_error(k, "open", path),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        let n = try {
+            std.sys.Fs.read_some_max(fd, mut out, 65536u64)?
+        } catch {
+            std.sys.IoError { kind: k, .. } => fail io_kind_to_error(k, "read", path),
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn read_utf8_strict_snapshot(file_path: str) -> (str, str) needs { std.sys.Fs } fails { ReadError } {
+    let raw = read_file_all(file_path)?
+    let content = match decode_utf8_strict(raw.view_of()) {
+        .Some(s) => s,
+        .None => fail invalid_utf8_error(file_path),
+    }
+    let hash = cave.compression.hash_content(raw.view_of())
+    (content, hash)
+}
+
+pub fn select_lines(lines: [str], offset: f64, limit: f64, line_numbers: bool) -> SelectResult fails { ReadError } {
+    let start = go_math_max(0.0, offset - 1.0)
+    let end = go_math_min(lines.len().to_f64(), start + limit)
+    let raw: Vec<str> = Vec.new<str>()
+    let byte_count: i64 = 0
+    let truncated_by_bytes = false
+    let start_index: i64 = 0
+
+    if start < end {
+        if start != std.f64.trunc(start) {
+            fail undef_length_error()
+        }
+        start_index = start.to_i64()
+        let i: i64 = start_index
+        while i.to_f64() < end {
+            let line_src: str = lines[i.to_u64()].clone()
+            let line: str = if utf16_len(line_src) > MAX_LINE_LENGTH {
+                std.text.concat(utf16_prefix(line_src, MAX_LINE_LENGTH), "...")
+            } else {
+                line_src.clone()
+            }
+            let extra: i64 = if raw.len() > 0u64 { 1 } else { 0 }
+            let size = line.len().to_i64() + extra
+            if byte_count + size > MAX_BYTES {
+                truncated_by_bytes = true
+                break
+            }
+            byte_count += size
+            raw.push(line)
+            i += 1
+        }
+    }
+
+    let start_value: i64 = if start <= 2147483647.0 { start.to_i64() } else { 0 }
+    let last_read_line = start_value + raw.len().to_i64()
+    if raw.len() == 0u64 && offset != 1.0 {
+        return SelectResult { body: "", last_read_line, truncated: false, truncated_by_bytes }
+    }
+    let body = if line_numbers {
+        let numbered: Vec<str> = Vec.new<str>()
+        for index in 0..raw.len() {
+            numbered.push(cave.tools.format_numbered_line(start_index + index.to_i64() + 1, raw[index], true))
+        }
+        std.text.join(numbered, "\n")
+    } else {
+        std.text.join(raw, "\n")
+    }
+    SelectResult {
+        body,
+        last_read_line,
+        truncated: last_read_line < lines.len().to_i64() || truncated_by_bytes,
+        truncated_by_bytes,
+    }
+}
+
+priv struct BoundedAcc {
+    start: f64 = 0.0,
+    end_exclusive: f64 = 0.0,
+    raw: Vec<str> = Vec.new<str>(),
+    bytes: i64 = 0,
+    truncated_by_bytes: bool = false,
+    byte_cap: bool = false,
+    total_lines: i64 = 0,
+    line_index: i64 = 0,
+    last_ended_with_newline: bool = false,
+}
+
+priv struct BoundedStream {
+    buf: std.bytes.Bytes,
+    hasher: std.crypto.Sha256,
+    path: str,
+    rpos: u64 = 0u64,
+    wend: u64 = 0u64,
+    eof: bool = false,
+}
+
+@derive(Copy)
+priv struct LineChunk {
+    had_data: bool,
+    ended_nl: bool,
+    eof: bool,
+}
+
+fn process_bounded_line(mut acc: BoundedAcc, line_in: [u8], file_path: str) fails { ReadError } {
+    let line_bytes: [u8] = if acc.line_index == 0 && line_in.len() >= 3u64 && line_in[0] == 0xefu8 && line_in[1] == 0xbbu8 && line_in[2] == 0xbfu8 {
+        line_in[3..line_in.len()]
+    } else {
+        line_in
+    }
+    if !utf8_valid(line_bytes) {
+        fail invalid_utf8_error(file_path)
+    }
+    let idx = acc.line_index.to_f64()
+    if idx >= acc.start && idx < acc.end_exclusive && !acc.byte_cap {
+        let decoded = try {
+            std.text.from_utf8_slice(line_bytes)?
+        } catch {
+            std.Malformed { .. } => fail invalid_utf8_error(file_path),
+        }
+        let line: str = if utf16_len(decoded) > MAX_LINE_LENGTH {
+            std.text.concat(utf16_prefix(decoded, MAX_LINE_LENGTH), "...")
+        } else {
+            decoded
+        }
+        let extra: i64 = if acc.raw.len() > 0u64 { 1 } else { 0 }
+        let size = line.len().to_i64() + extra
+        if acc.bytes + size > MAX_BYTES {
+            acc.truncated_by_bytes = true
+            acc.byte_cap = true
+        } else {
+            acc.bytes += size
+            acc.raw.push(line)
+        }
+    }
+    acc.total_lines += 1
+    acc.line_index += 1
+}
+
+fn stream_fill(mut s: BoundedStream, fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { ReadError } {
+    if s.eof {
+        return 0u64
+    }
+    s.buf.clear()
+    let n = try {
+        std.sys.Fs.read_some_max(fd, mut s.buf, 65536u64)?
+    } catch {
+        std.sys.IoError { kind: k, .. } => fail io_kind_to_error(k, "read", s.path),
+    }
+    s.rpos = 0u64
+    s.wend = n
+    if n == 0u64 {
+        s.eof = true
+        return 0u64
+    }
+    s.hasher.update(s.buf.view_of())
+    n
+}
+
+fn stream_read_line(mut s: BoundedStream, fd: std.os.Fd, mut line: std.bytes.Bytes) -> LineChunk needs { std.sys.Fs } fails { ReadError } {
+    line.clear()
+    loop {
+        if s.rpos < s.wend {
+            let slice = s.buf.view_of()[s.rpos..s.wend]
+            let nl = std.bytes.find_byte(slice, 0u64, slice.len(), 10u8)
+            if nl < slice.len() {
+                line.push_bytes(slice[0..nl])
+                s.rpos += nl + 1u64
+                return LineChunk { had_data: true, ended_nl: true, eof: false }
+            }
+            line.push_bytes(slice)
+            s.rpos = s.wend
+        }
+        let got = stream_fill(mut s, fd)?
+        if got == 0u64 {
+            return LineChunk { had_data: line.len() > 0u64, ended_nl: false, eof: true }
+        }
+    }
+}
+
+pub fn read_bounded_slice(file_path: str, offset: f64, limit: f64) -> (str, SelectResult) needs { std.sys.Fs } fails { ReadError } {
+    let fd = try {
+        std.sys.Fs.open(file_path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind: k, .. } => fail io_kind_to_error(k, "open", file_path),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let s = BoundedStream {
+        buf: std.bytes.Bytes.with_capacity(65536u64),
+        hasher: std.crypto.Sha256.new(),
+        path: file_path.clone(),
+    }
+    let start = go_math_max(0.0, offset - 1.0)
+    let end_exclusive = start + limit
+    let acc = BoundedAcc { start, end_exclusive }
+    let selection_finished = false
+    let has_more_lines = false
+    let pending: Vec<u8> = Vec.new<u8>()
+    let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+
+    loop {
+        if selection_finished {
+            if s.rpos < s.wend {
+                let carried = validate_utf8_chunk(s.buf.view_of()[s.rpos..s.wend], pending.view_of())
+                match carried {
+                    .None => fail invalid_utf8_error(file_path),
+                    .Some(np) => {
+                        pending = np
+                        s.rpos = s.wend
+                    },
+                }
+            }
+            loop {
+                let n = stream_fill(mut s, fd)?
+                if n == 0u64 {
+                    if pending.len() > 0u64 {
+                        fail invalid_utf8_error(file_path)
+                    }
+                    break
+                }
+                let carried = validate_utf8_chunk(s.buf.view_of(), pending.view_of())
+                match carried {
+                    .None => fail invalid_utf8_error(file_path),
+                    .Some(np) => pending = np,
+                }
+            }
+            break
+        }
+
+        let lc = stream_read_line(mut s, fd, mut line_buf)?
+        if lc.had_data {
+            acc.last_ended_with_newline = lc.ended_nl
+            process_bounded_line(mut acc, line_buf.view_of(), file_path)?
+            if acc.byte_cap {
+                selection_finished = true
+            } else if acc.line_index.to_f64() >= end_exclusive {
+                selection_finished = true
+                if lc.ended_nl {
+                    has_more_lines = true
+                }
+            }
+        }
+        if lc.eof {
+            if !lc.had_data && (acc.total_lines == 0 || acc.last_ended_with_newline) {
+                process_bounded_line(mut acc, line_buf.view_of(), file_path)?
+            }
+            break
+        }
+    }
+
+    let start_value: i64 = if start <= 2147483647.0 { start.to_i64() } else { 0 }
+    let last_read_line = start_value + acc.raw.len().to_i64()
+    let h = s.hasher
+    let digest = h.finish()
+    let content_hash = std.enc.hex_str(digest[0..32])
+    if acc.raw.len() == 0u64 && offset != 1.0 {
+        return (content_hash, SelectResult { body: "", last_read_line, truncated: false, truncated_by_bytes: acc.truncated_by_bytes })
+    }
+    let body = std.text.join(acc.raw, "\n")
+    (content_hash, SelectResult {
+        body,
+        last_read_line,
+        truncated: has_more_lines || last_read_line < acc.total_lines || acc.truncated_by_bytes,
+        truncated_by_bytes: acc.truncated_by_bytes,
+    })
+}
+
+pub struct RawEntry {
+    pub raw: Vec<u8>,
+    pub valid: bool,
+    pub name: str,
+}
+
+// lossy_per_byte replaces each invalid UTF-8 byte with one U+FFFD, matching Go's
+// encoding/json string sanitization (utf8.DecodeRune advances 1 byte on error).
+pub fn lossy_per_byte(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1u64
+            continue
+        }
+        let matched = false
+        for w in 2u64..5u64 {
+            if !matched && i + w <= n && utf8_valid(bytes[i..i + w]) {
+                out.push_bytes(bytes[i..i + w])
+                i += w
+                matched = true
+            }
+        }
+        if !matched {
+            out.push_byte(0xefu8)
+            out.push_byte(0xbfu8)
+            out.push_byte(0xbdu8)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn collect_raw_entries(listing: std.os.DirListing) -> Vec<RawEntry> {
+    let out: Vec<RawEntry> = Vec.new<RawEntry>()
+    for i in 0..listing.entries.len() {
+        let nm = listing.entries[i].name.clone()
+        out.push(RawEntry { raw: std.bytes.of_str(nm), valid: true, name: nm })
+    }
+    for i in 0..listing.invalid.len() {
+        let rb: Vec<u8> = listing.invalid[i].clone()
+        let display = lossy_per_byte(rb.view_of())
+        out.push(RawEntry { raw: rb, valid: false, name: display })
+    }
+    out.sort_by({ a, b => std.bytes.cmp(a.raw.view_of(), b.raw.view_of()) })
+    out
+}
+
+pub fn suggest_paths(file_path: str) -> str needs { std.sys.Fs } {
+    let dir = node_dirname(file_path)
+    let base = cave.jsre.to_lower_js(node_basename(file_path))
+    let listing = try {
+        std.sys.Fs.list_lossless(dir)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    let raw_entries = collect_raw_entries(listing)
+    let matches: Vec<str> = Vec.new<str>()
+    for i in 0..raw_entries.len() {
+        let name = raw_entries[i].name
+        let lower = cave.jsre.to_lower_js(name)
+        if !lower.contains(base) && !base.contains(lower) {
+            continue
+        }
+        matches.push(filepath_join(dir, name))
+        if matches.len() == 3u64 {
+            break
+        }
+    }
+    if matches.len() == 0u64 {
+        return ""
+    }
+    std.text.concat("\n\nDid you mean one of these?\n", std.text.join(matches, "\n"))
+}
+
+pub fn format_read_error(err: ReadError, file_path: str) -> str needs { std.sys.Fs } {
+    if err.not_found {
+        return "File not found: ${file_path}${suggest_paths(file_path)}"
+    }
+    "Error reading file: ${err.message}"
+}
+
+pub fn truncation_hint(sel: SelectResult) -> str {
+    if !sel.truncated {
+        return ""
+    }
+    let next = sel.last_read_line + 1
+    if sel.truncated_by_bytes {
+        return "\n\n(Output truncated at ${MAX_BYTES} bytes. Use offset=${next} and limit, or force=true to re-read.)"
+    }
+    "\n\n(File has more lines. Use offset=${next} and limit, or force=true to re-read.)"
+}
+
+pub fn text_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content }
+}
+
+pub fn error_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content, is_error: true }
+}
+
+priv fn remember_if_full(
+    session_id: str,
+    file_path: str,
+    hash: str,
+    content: str,
+    sel: SelectResult,
+    offset: f64,
+    line_numbers: bool,
+) needs { cave.compression.Snapshots } {
+    if offset != 1.0 || line_numbers || sel.truncated || sel.body != content {
+        return
+    }
+    cave.compression.remember_snapshot(session_id, file_path, hash, content)
+}
+
+fn media_key_or_unknown(ext: str) -> str {
+    if ext == "" { "unknown" } else { ext.clone() }
+}
+
+fn update_cache_for_read(
+    ctx: cave.runtime.CallContext,
+    file_path: str,
+    session_id: str,
+    delivery_key: str,
+    hash: str,
+    mtime_ms: Option<f64>,
+    emitted_chars: i64,
+) needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.runtime.ReadRegistry,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    cave.compression.update_file_cache(ctx, file_path, session_id, cave.compression.FileCacheUpdate {
+        delivery_key: .Some(delivery_key.clone()),
+        content: .None,
+        hash: hash.clone(),
+        mtime_ms,
+        emitted_chars: .Some(emitted_chars),
+    })
+}
+
+fn list_directory(
+    ctx: cave.runtime.CallContext,
+    file_path: str,
+    offset: f64,
+    limit: f64,
+) -> Option<cave.types.ToolResult> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+} {
+    let listing = try {
+        std.sys.Fs.list_lossless(file_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let raw_entries = collect_raw_entries(listing)
+    let resolved_dir_opt = eval_symlinks(file_path)
+
+    let rows: Vec<DirectoryRow> = Vec.new<DirectoryRow>()
+    for i in 0..raw_entries.len() {
+        let entry = raw_entries[i]
+        let name = entry.name
+        if entry.valid {
+            let full_path = filepath_join(file_path, name)
+            let target = match eval_symlinks(full_path) {
+                .Some(t) => t,
+                .None => continue(),
+            }
+            if !cave.runtime.contains_path(file_path, target) {
+                continue
+            }
+            let info = match stat_follow(full_path) {
+                .Some(st) => st,
+                .None => continue(),
+            }
+            if info.kind == std.sys.FileKind.Dir {
+                rows.push(DirectoryRow { name: std.text.concat(name, "/"), kind: "directory" })
+            } else if info.kind == std.sys.FileKind.File {
+                rows.push(DirectoryRow { name: name.clone(), kind: "file" })
+            }
+        } else {
+            // Non-UTF-8 leaf name: build lossless OsPath for stat calls so the
+            // kernel sees the exact raw bytes; names cannot contain '/' or be '.'/'..'.
+            let rb = std.bytes.Bytes.new()
+            rb.push_str(file_path)
+            if file_path.len() > 0u64 && file_path.byte(file_path.len() - 1u64) != 47u8 {
+                rb.push_byte(47u8)
+            }
+            rb.push_bytes(entry.raw.view_of())
+            let os_p = std.path.OsPath.from_bytes(rb.view_of())
+            let lst = try {
+                std.sys.Fs.stat_os(os_p)?
+            } catch {
+                std.sys.IoError { .. } => continue(),
+            }
+            if lst.kind == std.sys.FileKind.Symlink {
+                continue
+            }
+            let resolved_dir = match resolved_dir_opt {
+                .Some(rd) => rd,
+                .None => continue(),
+            }
+            let target_str = filepath_join(resolved_dir, name)
+            if !cave.runtime.contains_path(file_path, target_str) {
+                continue
+            }
+            let info = try {
+                std.sys.Fs.stat_follow_os(os_p)?
+            } catch {
+                std.sys.IoError { .. } => continue(),
+            }
+            if info.kind == std.sys.FileKind.Dir {
+                rows.push(DirectoryRow { name: std.text.concat(name, "/"), kind: "directory" })
+            } else if info.kind == std.sys.FileKind.File {
+                rows.push(DirectoryRow { name: name.clone(), kind: "file" })
+            }
+        }
+    }
+    cave.runtime.sort_stable_by_locale(mut rows, { row => row.name })
+
+    // Stable partition: directories to the front, preserving locale order inside
+    // each group (equivalent to sort.SliceStable on kind == "directory").
+    let ordered: Vec<DirectoryRow> = Vec.new<DirectoryRow>()
+    for i in 0..rows.len() {
+        if rows[i].kind == "directory" {
+            ordered.push(rows[i].clone())
+        }
+    }
+    for i in 0..rows.len() {
+        if rows[i].kind != "directory" {
+            ordered.push(rows[i].clone())
+        }
+    }
+
+    let (from, to) = js_slice_bounds(offset - 1.0, offset - 1.0 + limit, ordered.len().to_i64())
+    let selected: Vec<str> = Vec.new<str>()
+    for i in from.to_u64()..to.to_u64() {
+        selected.push(ordered[i].name.clone())
+    }
+    if selected.len() == 0u64 && offset != 1.0 {
+        return .Some(error_result("Offset ${js_number_string(offset)} is out of range"))
+    }
+    let text = if selected.len() == 0u64 {
+        "(empty directory)"
+    } else {
+        std.text.join(selected, "\n")
+    }
+    let out = if offset - 1.0 + selected.len().to_f64() < ordered.len().to_f64() {
+        std.text.concat(text, std.text.concat("\n\n(Directory has more entries. Use 'offset'=", std.text.concat(js_number_string(offset + selected.len().to_f64()), ")")))
+    } else {
+        text
+    }
+    .Some(text_result(cave.compression.apply_budget(ctx, out, "read")))
+}
+
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__read",
+        annotations: "{\"readOnlyHint\":true}",
+        description: "Read files instead of cat or shell slices. Use offset/limit for pages, line_numbers=true before range edits, force=true to refresh an unchanged stub. Images return as image blocks, PDFs as resources; other binary files are rejected.",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\",\"description\":\"File to read; prefer an absolute path.\"},\"offset\":{\"type\":\"number\",\"description\":\"1-indexed start line\",\"default\":1},\"limit\":{\"type\":\"number\",\"description\":\"Maximum lines per page in full mode.\",\"default\":200},\"mode\":{\"type\":\"string\",\"enum\":[\"full\",\"signatures\",\"aggressive\"],\"description\":\"signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit.\",\"default\":\"full\"},\"line_numbers\":{\"type\":\"boolean\",\"description\":\"Tag lines and append a file_hash/range_checksum footer for cave__edit range mode. Disables codebook compression.\",\"default\":false},\"force\":{\"type\":\"boolean\",\"description\":\"Bypass dedup cache\",\"default\":false}},\"required\":[\"file_path\"]}",
+    }
+}
+
+fn or_default_str(value: std.json.Value, fallback: str) -> str {
+    if is_falsy(value) { fallback } else { js_string(value) }
+}
+
+fn is_bool_true(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value: b } => b,
+        _ => false,
+    }
+}
+
+fn is_null_opt(v: Option<std.json.Value>) -> bool {
+    match v {
+        .None => true,
+        .Some(inner) => match inner {
+            .Null => true,
+            _ => false,
+        },
+    }
+}
+
+fn fmt_offset_err(offset: f64) -> cave.types.ToolResult {
+    error_result("Offset ${js_number_string(offset)} is out of range")
+}
+
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.Snapshots,
+    cave.compression.State,
+    cave.runtime.ReadRegistry,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+} fails { cave.runtime.RuntimeError } {
+    let first_path = arg(args, "file_path")
+    let raw_path = if is_null_opt(first_path) {
+        let alias = arg(args, "path")
+        if alias is .Some(_) { alias } else { first_path }
+    } else {
+        first_path
+    }
+    let file_path = match raw_path {
+        .Some(v) => match v {
+            .Str { value: text } => {
+                if trim_space_is_empty(text) {
+                    return error_result("file_path must be a non-empty string. Retry cave__read with file_path, not path.")
+                }
+                text
+            },
+            _ => return error_result("file_path must be a non-empty string. Retry cave__read with file_path, not path."),
+        },
+        .None => return error_result("file_path must be a non-empty string. Retry cave__read with file_path, not path."),
+    }
+
+    let raw_offset = js_number(arg_or_null(args, "offset"))
+    let offset = if raw_offset == 0.0 || std.f64.is_nan(raw_offset) { 1.0 } else { raw_offset }
+    let raw_limit = js_number(arg_or_null(args, "limit"))
+    let limit = if raw_limit == 0.0 || std.f64.is_nan(raw_limit) { 200.0 } else { raw_limit }
+    let mode = or_default_str(arg_or_null(args, "mode"), "full")
+    let line_numbers = is_bool_true(arg_or_null(args, "line_numbers"))
+    let force = is_bool_true(arg_or_null(args, "force"))
+    let numbered_tag = if line_numbers { "true" } else { "false" }
+    let text_delivery_key = "text:${mode}:offset=${js_number_string(offset)}:limit=${js_number_string(limit)}:numbered=${numbered_tag}"
+
+    let mut_session = cave.compression.DEFAULT_SESSION
+    let sid_arg = arg(args, "__sessionId")
+    if sid_arg is .Some(rs) {
+        if !match rs { .Null => true, _ => false } {
+            mut_session = js_string(rs)
+        }
+    }
+    let session_id = mut_session
+
+    let ext = cave.jsre.to_lower_js(node_extname(file_path))
+    let media_delivery_key = "media:${media_key_or_unknown(ext)}"
+
+    let file_stat = stat_follow(file_path)
+    if file_stat is .Some(st) {
+        if st.kind == std.sys.FileKind.Dir {
+            let dir_res = list_directory(ctx, file_path, offset, limit)
+            if dir_res is .Some(r) {
+                return r
+            }
+        }
+    }
+
+    let is_image_ext = image_mime(ext).is_some()
+    let image_mime_val = ""
+    let is_image = false
+    let is_pdf = ext == ".pdf"
+    let header_bytes: Vec<u8> = Vec.new<u8>()
+    let has_header = false
+
+    if is_image_ext {
+        let sniffed = sniff_image_mime(file_path, ext)
+        if sniffed is .Some(sm) {
+            image_mime_val = sm
+            is_image = true
+        }
+    } else if ext == "" {
+        header_bytes = read_header(file_path, 4096)
+        has_header = true
+        let magic = detect_image_magic(header_bytes.view_of())
+        if magic is .Some(m) {
+            image_mime_val = m
+            is_image = true
+        } else if bytes_start_with(header_bytes.view_of(), b"%PDF-") {
+            is_pdf = true
+        }
+    }
+
+    if is_image {
+        if !force && cave.compression.is_file_unchanged(ctx, file_path, session_id, media_delivery_key) {
+            return text_result(cave.compression.read_stub_for(file_path, session_id))
+        }
+        let mut_image_stat = file_stat
+        if mut_image_stat is .None {
+            mut_image_stat = stat_follow(file_path)
+        }
+        let image_info = match mut_image_stat {
+            .Some(info) => info,
+            .None => {
+                let msg = try {
+                    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file_path))?
+                    "stat ${file_path}: unknown error"
+                } catch {
+                    std.sys.IoError { kind: k, .. } => node_error_message_for(k, "stat", file_path),
+                }
+                return error_result("Error reading image: ${msg}")
+            },
+        }
+        if image_info.len.to_i64() > MAX_IMAGE_BYTES {
+            return error_result("Image too large (${image_info.len} bytes, max ${MAX_IMAGE_BYTES}). Resize or crop before reading.")
+        }
+        if ext == ".svg" {
+            let svg = try {
+                read_utf8_strict_snapshot(file_path)?
+            } catch {
+                e => return error_result("Error reading image: ${e.message}"),
+            }
+            let (svg_text, svg_hash) = svg
+            update_cache_for_read(ctx, file_path, session_id, media_delivery_key, svg_hash, .Some(mtime_millis_of(image_info)), utf16_len(svg_text))
+            return text_result(svg_text)
+        }
+        let buffer = try {
+            read_file_all(file_path)?
+        } catch {
+            e => return error_result("Error reading image: ${e.message}"),
+        }
+        let data = std.enc.base64_str(buffer.view_of(), std.enc.Base64.Standard)
+        update_cache_for_read(ctx, file_path, session_id, media_delivery_key, cave.compression.hash_content(buffer.view_of()), .Some(mtime_millis_of(image_info)), data.len().to_i64())
+        let content = Vec.new<cave.types.Content>()
+        content.push(cave.types.Content.Image(cave.types.image(data, image_mime_val)))
+        return cave.types.ToolResult { content }
+    }
+
+    if is_pdf {
+        if !force && cave.compression.is_file_unchanged(ctx, file_path, session_id, media_delivery_key) {
+            return text_result(cave.compression.read_stub_for(file_path, session_id))
+        }
+        let pdf_info = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file_path))?
+        } catch {
+            std.sys.IoError { kind: k, .. } => return error_result("Error reading PDF: ${node_error_message_for(k, "stat", file_path)}"),
+        }
+        if pdf_info.len.to_i64() > MAX_PDF_BYTES {
+            return error_result("PDF too large (${pdf_info.len} bytes, max ${MAX_PDF_BYTES}).")
+        }
+        let pdf_buf = try {
+            read_file_all(file_path)?
+        } catch {
+            e => return error_result("Error reading PDF: ${e.message}"),
+        }
+        let blob = std.enc.base64_str(pdf_buf.view_of(), std.enc.Base64.Standard)
+        update_cache_for_read(ctx, file_path, session_id, media_delivery_key, cave.compression.hash_content(pdf_buf.view_of()), .Some(mtime_millis_of(pdf_info)), blob.len().to_i64())
+        let content = Vec.new<cave.types.Content>()
+        content.push(cave.types.Content.Resource(cave.types.resource_block(std.text.concat("file://", file_path), "application/pdf", blob)))
+        return cave.types.ToolResult { content }
+    }
+
+    if !has_header {
+        if is_binary_ext(ext) {
+            header_bytes = Vec.new<u8>()
+        } else {
+            header_bytes = read_header(file_path, 4096)
+        }
+    }
+    if is_binary_header(header_bytes.view_of(), ext) {
+        return error_result("Cannot read binary file: ${file_path}")
+    }
+
+    let had_prev_snapshot = false
+    if mode == "full" && offset == 1.0 && !line_numbers && !force && !cave.compression.is_subagent_context(ctx) {
+        let prev_opt = cave.compression.get_snapshot(session_id, file_path)
+        if prev_opt is .Some(previous) {
+            had_prev_snapshot = true
+            let prev_read: Option<(str, str)> = try {
+                .Some(read_utf8_strict_snapshot(file_path)?)
+            } catch {
+                ReadError { .. } => .None,
+            }
+            if prev_read is .Some(cur) {
+                let (cur_content, cur_hash) = cur
+                if cur_hash != previous.hash {
+                    let sel_opt: Option<SelectResult> = try {
+                        let cur_lines = cur_content.split("\n")
+                        .Some(select_lines(cur_lines.view_of(), 1.0, limit, false)?)
+                    } catch {
+                        ReadError { .. } => .None,
+                    }
+                    if sel_opt is .Some(sel) {
+                        if !sel.truncated && sel.body == cur_content {
+                            let diff_opt = cave.compression.unified_diff(previous.content, cur_content)
+                            if diff_opt is .Some(d) {
+                                if utf16_len(d).to_f64() < DIFF_MAX_RATIO * utf16_len(cur_content).to_f64() {
+                                    let text = std.text.concat(DIFF_HEADER, std.text.concat("\n", d))
+                                    cave.compression.remember_snapshot(session_id, file_path, cur_hash, cur_content)
+                                    update_cache_for_read(ctx, file_path, session_id, text_delivery_key, cur_hash, file_stat_mtime_opt(file_stat), utf16_len(text))
+                                    cave.compression.record_read(ctx, file_path, false, utf16_len(text))
+                                    return text_result(text)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if cave.compression.should_force_full(ctx, file_path) {
+        let plain_full_text = mode == "full" && !line_numbers
+        if !force && plain_full_text && !cave.compression.is_subagent_context(ctx)
+            && cave.compression.has_delivered_since_last_edit(file_path, session_id, text_delivery_key)
+            && cave.compression.is_file_unchanged(ctx, file_path, session_id, text_delivery_key) {
+            cave.compression.record_dedup_diagnostic(ctx, cave.compression.DEDUP_HIT)
+            let stub = cave.compression.read_stub_for(file_path, session_id)
+            cave.compression.record_read(ctx, file_path, false, utf16_len(stub))
+            return text_result(stub)
+        }
+        let full_pair = try {
+            read_utf8_strict_snapshot(file_path)?
+        } catch {
+            e => return error_result(format_read_error(e, file_path)),
+        }
+        let (content, content_hash) = full_pair
+        let sel = try {
+            let flines = content.split("\n")
+            select_lines(flines.view_of(), offset, limit, line_numbers)?
+        } catch {
+            e => return error_result(format_read_error(e, file_path)),
+        }
+        if sel.body == "" && offset != 1.0 {
+            return fmt_offset_err(offset)
+        }
+        let text = std.text.concat(sel.body, truncation_hint(sel))
+        if !force && plain_full_text && !cave.compression.is_subagent_context(ctx) {
+            if cave.compression.has_cache_entry(file_path, session_id) {
+                cave.compression.record_dedup_diagnostic(ctx, cave.compression.DEDUP_REPEATED_MISS)
+            } else {
+                cave.compression.record_dedup_diagnostic(ctx, cave.compression.DEDUP_COLD_FIRST)
+            }
+        }
+        cave.compression.record_dedup_diagnostic(ctx, cave.compression.DEDUP_FORCED_BYPASSED)
+        remember_if_full(session_id, file_path, content_hash, content, sel, offset, line_numbers)
+        update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat_mtime_opt(file_stat), utf16_len(text))
+        cave.compression.record_read(ctx, file_path, false, utf16_len(text))
+        return text_result(text)
+    }
+
+    if !force && cave.compression.is_file_unchanged(ctx, file_path, session_id, text_delivery_key) {
+        let stub = cave.compression.read_stub_for(file_path, session_id)
+        cave.compression.record_read(ctx, file_path, false, utf16_len(stub))
+        return text_result(stub)
+    }
+
+    let base_streaming = mode == "full" && !line_numbers && !force
+        && !cave.compression.is_subagent_context(ctx) && !had_prev_snapshot
+        && !std.f64.is_nan(offset) && !std.f64.is_infinite(offset) && offset == std.f64.trunc(offset)
+        && !std.f64.is_nan(limit) && !std.f64.is_infinite(limit) && limit == std.f64.trunc(limit)
+        && limit > 0.0 && offset >= 1.0
+    let mut_use_streaming = base_streaming
+    if mut_use_streaming {
+        match file_stat {
+            .Some(st) => {
+                if st.len.to_i64() <= cave.compression.MAX_SNAPSHOT_FILE_BYTES + 4 {
+                    mut_use_streaming = false
+                }
+            },
+            .None => mut_use_streaming = false,
+        }
+    }
+
+    if mut_use_streaming {
+        let stream_res: Result<(str, SelectResult), ReadError> = try {
+            .Ok(read_bounded_slice(file_path, offset, limit)?)
+        } catch {
+            e => .Err(e),
+        }
+        match stream_res {
+            .Err(e) => return error_result(format_read_error(e, file_path)),
+            .Ok(pair) => {
+                let content_hash = pair.0
+                let sel = pair.1
+                if sel.body == "" && offset != 1.0 {
+                    return fmt_offset_err(offset)
+                }
+                if cave.compression.fits_budget(sel.body, "read", MAX_BYTES) {
+                    let out_text = std.text.concat(sel.body, truncation_hint(sel))
+                    update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat_mtime_opt(file_stat), utf16_len(out_text))
+                    cave.compression.record_read(ctx, file_path, false, utf16_len(out_text))
+                    return text_result(out_text)
+                }
+            },
+        }
+    }
+
+    let final_pair = try {
+        read_utf8_strict_snapshot(file_path)?
+    } catch {
+        e => return error_result(format_read_error(e, file_path)),
+    }
+    let (content, content_hash) = final_pair
+
+    if mode == "aggressive" {
+        let compressed_content = cave.compression.aggressive_compress(content, ext)
+        let output = if utf16_len(compressed_content) < utf16_len(content) { compressed_content } else { content }
+        let compressed = cave.compression.apply_budget(ctx, output, "read")
+        let was_compressed = utf16_len(compressed) < utf16_len(output)
+        update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat_mtime_opt(file_stat), utf16_len(compressed))
+        cave.compression.record_read(ctx, file_path, was_compressed, utf16_len(compressed))
+        return text_result(compressed)
+    }
+
+    if mode == "signatures" {
+        let signatures = cave.compression.format_signatures(content, ext)
+        let output = if signatures == "" { "(no signatures extracted for this file type)" } else { signatures }
+        let compressed = cave.compression.apply_budget(ctx, output, "read")
+        let was_compressed = utf16_len(compressed) < utf16_len(output)
+        update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat_mtime_opt(file_stat), utf16_len(compressed))
+        cave.compression.record_read(ctx, file_path, was_compressed, utf16_len(compressed))
+        return text_result(compressed)
+    }
+
+    let lines = content.split("\n")
+    let sel = try {
+        select_lines(lines.view_of(), offset, limit, line_numbers)?
+    } catch {
+        e => return error_result(format_read_error(e, file_path)),
+    }
+    if sel.body == "" && offset != 1.0 {
+        return fmt_offset_err(offset)
+    }
+    let skip_pipeline = cave.compression.fits_budget(sel.body, "read", MAX_BYTES)
+
+    let out_text = ""
+    if line_numbers {
+        let b = std.bytes.Bytes.with_capacity(sel.body.len() + 256u64)
+        b.push_str(sel.body)
+        b.push_str("\n--- cave_edit_meta ---\npath: ")
+        b.push_str(file_path)
+        b.push_str("\nlines: ")
+        let first = go_float_to_int(go_math_max(1.0, offset))
+        let last = sel.last_read_line
+        b.push_i64(first)
+        b.push_str("-")
+        b.push_i64(last)
+        b.push_str(" of ")
+        b.push_i64(lines.len().to_i64())
+        b.push_str("\n")
+        if content_hash != "" {
+            b.push_str("file_hash: ")
+            b.push_str(content_hash[0..16])
+            b.push_str("\n")
+        }
+        let window_checksum = if last >= first {
+            cave.tools.range_checksum(cave.tools.to_lf_lines(content), first, last)
+        } else {
+            ""
+        }
+        if window_checksum != "" {
+            b.push_str("range_checksum: ")
+            b.push_i64(first)
+            b.push_str("-")
+            b.push_i64(last)
+            b.push_str(":")
+            b.push_str(window_checksum)
+            b.push_str("\n")
+        }
+        b.push_str("// cave__edit: start_line/end_line/content + expected_hash and/or expected_range_checksum\n")
+        out_text = std.text.from_utf8_lossy(b.view_of())
+    } else if skip_pipeline {
+        out_text = sel.body.clone()
+    } else {
+        cave.compression.add_codebook_file(file_path, content)
+        let (codebook_text, legend, _) = cave.compression.compress_with_codebook(sel.body)
+        out_text = if legend != "" { std.text.concat(codebook_text, std.text.concat("\n\n", legend)) } else { codebook_text }
+    }
+    out_text.push(truncation_hint(sel))
+
+    if skip_pipeline {
+        remember_if_full(session_id, file_path, content_hash, content, sel, offset, line_numbers)
+        update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat_mtime_opt(file_stat), utf16_len(out_text))
+        cave.compression.record_read(ctx, file_path, false, utf16_len(out_text))
+        return text_result(out_text)
+    }
+
+    let compressed = cave.compression.apply_budget(ctx, out_text, "read")
+    let was_compressed = utf16_len(compressed) < utf16_len(sel.body)
+    update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat_mtime_opt(file_stat), utf16_len(compressed))
+    cave.compression.record_read(ctx, file_path, was_compressed, utf16_len(compressed))
+    text_result(compressed)
+}

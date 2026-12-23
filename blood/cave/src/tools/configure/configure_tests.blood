@@ -1,0 +1,151 @@
+namespace cave.tools.configure
+
+priv fn cf_test_env_setup(tmp_path: str) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let home = cave.storage.filepath_join(tmp_path, "home")
+    let data = cave.storage.filepath_join(tmp_path, "data")
+    let claude = cave.storage.filepath_join(tmp_path, "claude")
+    let emptybin = cave.storage.filepath_join(tmp_path, "bin")
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.make_dir_all(data)?
+    std.sys.Fs.make_dir_all(claude)?
+    std.sys.Fs.make_dir_all(emptybin)?
+    std.sys.Env.Test.set("HOME", home)
+    std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", data)
+    std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", claude)
+    std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+    std.sys.Env.Test.set("PATH", emptybin)
+}
+
+priv fn cf_test_text(r: cave.types.ToolResult) -> str {
+    match r.content[0] {
+        cave.types.Content.Text(t) => t.text.clone(),
+        _ => "",
+    }
+}
+
+test "configure definition metadata" {
+    let def = definition()
+    assert def.name == "cave__configure"
+    assert def.annotations == ""
+    assert def.description == "Set per-tool budgets, reset cache, or reset stats."
+    assert def.input_schema == r#"{"type":"object","properties":{"action":{"type":"string","enum":["set_budget","reset_cache","reset_stats"]},"tool_name":{"type":"string","description":"set_budget target (bash, read, grep, web)"},"max_lines":{"type":"number"},"head_lines":{"type":"number"},"tail_lines":{"type":"number"},"max_chars":{"type":"number","description":"0 disables; omit to keep"}},"required":["action"]}"#
+}
+
+test "configure actions, coercions and resets" {
+    provide {
+        std.sys.Host,
+        std.sys.FsSys,
+        cave.compression.State.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.StructuredState.Live,
+        cave.compression.Snapshots.Live,
+        cave.storage.StorageState.Live,
+        cave.runtime.ReadRegistry.Live,
+        cave.runtime.FileMutation.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("configure-tool")?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Test } {
+            cf_test_env_setup(tmp.path())?
+            let ctx = cave.runtime.background_context()
+
+            let obj = std.json.object()
+            obj.push("action", std.json.Value.Str { value: "set_budget" })
+            obj.push("tool_name", std.json.Value.Str { value: "grep" })
+            obj.push("max_lines", std.json.Value.Number { value: std.json.Number { text: "5" } })
+            obj.push("head_lines", std.json.Value.Number { value: std.json.Number { text: "2" } })
+            obj.push("tail_lines", std.json.Value.Number { value: std.json.Number { text: "2" } })
+            let r = handle(ctx, obj.finish())?
+            assert !r.is_error
+            assert cf_test_text(r) == "Set budget for grep: max=5, head=2, tail=2, chars=6000"
+            let budget = cave.compression.get_budget("grep")
+            assert budget.max_lines == 5.0
+            assert budget.head_lines == 2.0
+            assert budget.tail_lines == 2.0
+            assert budget.max_chars == .Some(6000.0)
+
+            let no_tool = std.json.object()
+            no_tool.push("action", std.json.Value.Str { value: "set_budget" })
+            no_tool.push("tool_name", std.json.Value.Str { value: "no-such-tool" })
+            no_tool.push("max_lines", std.json.Value.Number { value: std.json.Number { text: "10" } })
+            let r2 = handle(ctx, no_tool.finish())?
+            assert cf_test_text(r2) == "Set budget for no-such-tool: max=10, head=50, tail=50"
+
+            let frac = std.json.object()
+            frac.push("action", std.json.Value.Str { value: "set_budget" })
+            frac.push("tool_name", std.json.Value.Str { value: "frac" })
+            frac.push("max_lines", std.json.Value.Number { value: std.json.Number { text: "12.7" } })
+            frac.push("head_lines", std.json.Value.Number { value: std.json.Number { text: "2.5" } })
+            frac.push("tail_lines", std.json.Value.Number { value: std.json.Number { text: "1.25" } })
+            frac.push("max_chars", std.json.Value.Number { value: std.json.Number { text: "12.7" } })
+            let rf = handle(ctx, frac.finish())?
+            assert cf_test_text(rf) == "Set budget for frac: max=12.7, head=2.5, tail=1.25, chars=12.7"
+
+            let radix = std.json.object()
+            radix.push("action", std.json.Value.Str { value: "set_budget" })
+            radix.push("tool_name", std.json.Value.Str { value: "radix" })
+            radix.push("max_lines", std.json.Value.Str { value: "0b11" })
+            radix.push("head_lines", std.json.Value.Str { value: "0o17" })
+            radix.push("tail_lines", std.json.Value.Str { value: "0x10" })
+            radix.push("max_chars", std.json.Value.Str { value: "0o17" })
+            let rr = handle(ctx, radix.finish())?
+            assert cf_test_text(rr) == "Set budget for radix: max=3, head=15, tail=16, chars=15"
+
+            let web = std.json.object()
+            web.push("action", std.json.Value.Str { value: "set_budget" })
+            web.push("tool_name", std.json.Value.Str { value: "web" })
+            web.push("max_lines", std.json.Value.Number { value: std.json.Number { text: "120" } })
+            web.push("head_lines", std.json.Value.Number { value: std.json.Number { text: "60" } })
+            web.push("tail_lines", std.json.Value.Number { value: std.json.Number { text: "60" } })
+            web.push("max_chars", std.json.Value.Number { value: std.json.Number { text: "100" } })
+            let _ = handle(ctx, web.finish())?
+            assert cave.compression.get_budget("web").max_chars == .Some(100.0)
+
+            let web0 = std.json.object()
+            web0.push("action", std.json.Value.Str { value: "set_budget" })
+            web0.push("tool_name", std.json.Value.Str { value: "web" })
+            web0.push("max_lines", std.json.Value.Number { value: std.json.Number { text: "120" } })
+            web0.push("head_lines", std.json.Value.Number { value: std.json.Number { text: "60" } })
+            web0.push("tail_lines", std.json.Value.Number { value: std.json.Number { text: "60" } })
+            web0.push("max_chars", std.json.Value.Number { value: std.json.Number { text: "0" } })
+            let rw0 = handle(ctx, web0.finish())?
+            assert cf_test_text(rw0) == "Set budget for web: max=120, head=60, tail=60"
+            assert cave.compression.get_budget("web").max_chars is .None
+
+            // Empty list tool_name follows configure's jsStringValue: Number([]) = 0.
+            let list_name = std.json.object()
+            list_name.push("action", std.json.Value.Str { value: "set_budget" })
+            list_name.push("tool_name", std.json.Value.List { items: std.buf.new<std.json.Value>() })
+            list_name.push("max_lines", std.json.Value.Str { value: "7" })
+            let rl = handle(ctx, list_name.finish())?
+            assert cf_test_text(rl) == "Set budget for 0: max=7, head=50, tail=50"
+
+            let cache = std.json.object()
+            cache.push("action", std.json.Value.Str { value: "reset_cache" })
+            let rc = handle(ctx, cache.finish())?
+            assert cf_test_text(rc) == "Cache reset"
+
+            let stats = std.json.object()
+            stats.push("action", std.json.Value.Str { value: "reset_stats" })
+            let rs = handle(ctx, stats.finish())?
+            assert cf_test_text(rs) == "Statistics reset"
+
+            let unknown = std.json.object()
+            unknown.push("action", std.json.Value.Str { value: "frobnicate" })
+            let ru = handle(ctx, unknown.finish())?
+            assert ru.is_error
+            assert cf_test_text(ru) == "Unknown action: frobnicate"
+
+            let missing = handle(ctx, std.json.Value.Null)?
+            assert missing.is_error
+            assert cf_test_text(missing) == "Unknown action: undefined"
+
+            let action_num = std.json.object()
+            action_num.push("action", std.json.Value.Number { value: std.json.Number { text: "42" } })
+            let rn = handle(ctx, action_num.finish())?
+            assert rn.is_error
+            assert cf_test_text(rn) == "Unknown action: 42"
+        }
+    }
+}

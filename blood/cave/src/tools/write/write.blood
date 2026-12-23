@@ -28,20 +28,8 @@ pub fn definition() -> cave.types.ToolDefinition {
     }
 }
 
-// Integration point: stands for go/internal/compression.InvalidateFileCache.
-priv fn wr_invalidate_file_cache(ctx: cave.runtime.CallContext, file_path: str) -> () {
-    let _ = ctx
-    let _ = file_path
-}
-
-// Integration point: stands for go/internal/compression.RecordEdit.
-priv fn wr_record_edit(ctx: cave.runtime.CallContext, file_path: str) -> () {
-    let _ = ctx
-    let _ = file_path
-}
-
 pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
-    needs { cave.runtime.FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
     fails { cave.runtime.RuntimeError } {
     let file_path = ""
     let truncate = false
@@ -88,9 +76,9 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         .Ok(v) => v,
         .Err(_) => return wr_err("cannot write ${file_path}"),
     }
-    wr_invalidate_file_cache(ctx, result.canonical)
-    wr_invalidate_file_cache(ctx, file_path)
-    wr_record_edit(ctx, result.canonical)
+    cave.compression.invalidate_file_cache(ctx, result.canonical)
+    cave.compression.invalidate_file_cache(ctx, file_path)
+    cave.compression.record_edit(ctx, result.canonical)
     if truncate {
         return wr_ok("Truncated ${result.canonical} (0 bytes)")
     }

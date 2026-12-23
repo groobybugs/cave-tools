@@ -3,17 +3,23 @@ namespace cave.compression
 // Port of go/internal/compression/utils.go budget table and budgeting entry
 // points.
 
-// stats_persist_pending drains the debounced dirty-bucket list outside the
-// StatsState lock and writes each snapshot to storage. Storage failures are
-// ignored, matching Go's `_ = storage.UpsertSessionStats(...)`.
-priv fn stats_persist_pending() needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let snapshots = StatsState.take_dirty_stats()
+// SavePendingStats writes every pending statistics bucket snapshot and
+// pending read-registry entry to storage. It is cheap when nothing is pending,
+// safe from parallel tasks, and never holds the StatsState mutex during disk
+// work. The server, daemon and CLI call it after each tool call, matching Go's
+// background persistStats write after every statistics change. Storage
+// failures are ignored, matching Go's `_ = storage.UpsertSessionStats(...)`.
+pub fn save_pending_stats() needs { StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    while !StatsState.try_begin_save() {
+        std.time.sleep(std.time.millis(1))
+    }
+    defer StatsState.end_save()
+    let (snapshots, read_paths) = StatsState.take_pending()
     for snapshot in snapshots {
         let _ = cave.storage.upsert_session_stats(snapshot) ?? ()
     }
-    let read_paths = StatsState.take_pending_read_paths()
     for pending in read_paths {
-        stats_register_db_read_path(pending.0, pending.1)
+        cave.storage.register_read_path(pending.0, .Some(pending.1.clone()))
     }
 }
 

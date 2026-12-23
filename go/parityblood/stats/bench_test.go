@@ -159,6 +159,15 @@ func goBenchOnce(ctx context.Context, op, text, path string) int64 {
 			MtimeMs: &m,
 		})
 		return int64(len(text))
+	case "redact_secrets":
+		return int64(len(compression.RedactSecrets(text)))
+	case "collapse_repetition":
+		return int64(len(compression.CollapseRepetition(text)))
+	case "archive_handle":
+		if compression.ArchiveHandle(text, "", "bench:archive") != "" {
+			return 1
+		}
+		return 0
 	}
 	return 0
 }
@@ -187,6 +196,9 @@ func TestBenchmarkComparison(t *testing.T) {
 		"strip_leading_rtk",
 		"get_file_hash",
 		"update_file_cache",
+		"redact_secrets",
+		"collapse_repetition",
+		"archive_handle",
 	}
 	for _, size := range sizes {
 		filePath := filepath.Join(t.TempDir(), fmt.Sprintf("bench-%d.txt", size))

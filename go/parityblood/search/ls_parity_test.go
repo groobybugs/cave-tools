@@ -11,6 +11,7 @@ func TestLsParity(t *testing.T) {
 	dir := lsFixture(t)
 	empty := t.TempDir()
 	p := startProbe(t)
+	resetStates(t, p, dir, processEnv())
 	cases := []struct {
 		name string
 		args string

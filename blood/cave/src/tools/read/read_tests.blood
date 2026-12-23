@@ -1,0 +1,485 @@
+namespace cave.tools.read
+
+// Tests for the Blood port of go/internal/tools/read.
+
+@overflow(wrap)
+fn rt_rand_step(state: u64) -> (u64, u64) {
+    let next = state * 6364136223846793005u64 + 1442695040888963407u64
+    (next, next >> 32u64)
+}
+
+fn rt_rand_mod(state: u64, modulus: u64) -> (u64, u64) {
+    let (ns, v) = rt_rand_step(state)
+    (ns, if modulus == 0u64 { 0u64 } else { v % modulus })
+}
+
+fn read_test_ctx(root: str, env: Map<str, str>) -> cave.runtime.CallContext {
+    let e = Map.new<str, str>()
+    e.insert("HOME", root.clone())
+    e.insert("CAVE_TOOLS_DATA_DIR", std.path.join(root, "data"))
+    e.insert("CLAUDE_CONFIG_DIR", std.path.join(root, "claude"))
+    e.insert("CAVE_TOOLS_DAEMON", "0")
+    for k in env.keys_view() {
+        e.insert(k.clone(), env.get_cloned_str(k) ?? "")
+    }
+    cave.runtime.CallContext {
+        cwd: root.clone(),
+        env: e,
+        client_id: "read-test-local",
+        has_call: true,
+    }
+}
+
+fn reset_read_state() needs { cave.compression.StatsState, cave.compression.Snapshots } {
+    let ctx = cave.runtime.background_context()
+    cave.compression.reset_cache(ctx)
+    cave.compression.reset_stats(ctx)
+    cave.compression.reset_snapshots()
+    cave.compression.reset_subagent_context_cache()
+}
+
+fn json_path_args(file_path: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"file_path\":")
+    std.json.push_str(mut b, file_path)
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn handle_path(ctx: cave.runtime.CallContext, file_path: str) -> cave.types.ToolResult needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.Snapshots,
+    cave.compression.State,
+    cave.runtime.ReadRegistry,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+} fails { cave.runtime.RuntimeError, std.json.Bad } {
+    handle(ctx, std.json.Value.parse(json_path_args(file_path))?)?
+}
+
+fn handle_json(ctx: cave.runtime.CallContext, json_args: str) -> cave.types.ToolResult needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.Snapshots,
+    cave.compression.State,
+    cave.runtime.ReadRegistry,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+} fails { cave.runtime.RuntimeError, std.json.Bad } {
+    handle(ctx, std.json.Value.parse(json_args)?)?
+}
+
+fn text_of(r: cave.types.ToolResult) -> str {
+    assert r.content.len() == 1u64
+    match r.content[0] {
+        .Text(t) => t.text.clone(),
+        _ => "",
+    }
+}
+
+test "read definition matches reference metadata" {
+    let d = definition()
+    assert d.name == "cave__read"
+    assert d.annotations == "{\"readOnlyHint\":true}"
+    assert d.description == "Read files instead of cat or shell slices. Use offset/limit for pages, line_numbers=true before range edits, force=true to refresh an unchanged stub. Images return as image blocks, PDFs as resources; other binary files are rejected."
+    assert d.input_schema.contains("\"required\":[\"file_path\"]")
+}
+
+test "read node path helpers match node posix table" {
+    let cases: [(str, str, str, str)] = [
+        ("", ".", "", ""),
+        (".", ".", ".", ""),
+        ("..", ".", "..", ""),
+        ("/", "/", "", ""),
+        ("//", "/", "", ""),
+        ("///", "/", "", ""),
+        ("a", ".", "a", ""),
+        ("a/", ".", "a", ""),
+        ("a/b", "a", "b", ""),
+        ("a/b/", "a", "b", ""),
+        ("/a", "/", "a", ""),
+        ("/a/", "/", "a", ""),
+        ("/a/b", "/a", "b", ""),
+        ("/a/b/", "/a", "b", ""),
+        ("//a", "//", "a", ""),
+        ("//a/b", "//a", "b", ""),
+        ("a//b", "a/", "b", ""),
+        ("/a//b//", "/a/", "b", ""),
+        ("a.", ".", "a.", "."),
+        ("a..", ".", "a..", "."),
+        (".a", ".", ".a", ""),
+        (".a.b", ".", ".a.b", ".b"),
+        ("..a", ".", "..a", ".a"),
+        ("...", ".", "...", "."),
+        ("....", ".", "....", "."),
+        ("a/.", "a", ".", ""),
+        ("a/..", "a", "..", ""),
+        ("/a/b.", "/a", "b.", "."),
+        ("x.tar.gz", ".", "x.tar.gz", ".gz"),
+        (".hidden.txt", ".", ".hidden.txt", ".txt"),
+        ("a/b/.c", "a/b", ".c", ""),
+    ]
+    for tc in cases {
+        assert node_dirname(tc.0) == tc.1
+        assert node_basename(tc.0) == tc.2
+        assert node_extname(tc.0) == tc.3
+    }
+}
+
+test "read js coercions and number formatting" {
+    assert js_number_string(0.0) == "0"
+    assert js_number_string(std.f64.copysign(0.0, -1.0)) == "0"
+    assert js_number_string(1.5) == "1.5"
+    assert js_number_string(1e21) == "1e+21"
+    assert js_number_string(1e20) == "100000000000000000000"
+    assert js_number_string(1e-7) == "1e-7"
+    assert js_number_string(0.000001) == "0.000001"
+    assert js_number_string(123456789012345680000.0) == "123456789012345680000"
+    assert js_number_string(std.f64.NAN) == "NaN"
+    assert js_number_string(std.f64.INFINITY) == "Infinity"
+    assert js_number_string(std.f64.NEG_INFINITY) == "-Infinity"
+
+    assert js_string(std.json.Value.Null) == "undefined"
+    assert js_string(std.json.Value.parse("[\"a\",1,null]") ?? std.json.Value.Null) == "a,1,"
+    assert js_string(std.json.Value.parse("{\"a\":1}") ?? std.json.Value.Null) == "[object Object]"
+    assert js_string(std.json.Value.parse("true") ?? std.json.Value.Null) == "true"
+
+    let num_cases: [(str, f64)] = [
+        ("null", std.f64.NAN),
+        ("true", 1.0),
+        ("false", 0.0),
+        ("\"\"", 0.0),
+        ("\"  \"", 0.0),
+        ("\"3\"", 3.0),
+        ("\" 3.5 \"", 3.5),
+        ("\"abc\"", std.f64.NAN),
+        ("\"0x10\"", 16.0),
+        ("\"0b101\"", 5.0),
+        ("\"0o17\"", 15.0),
+        ("\"Infinity\"", std.f64.INFINITY),
+        ("\"-Infinity\"", std.f64.NEG_INFINITY),
+        ("\"1e3\"", 1000.0),
+        ("\"1_000\"", std.f64.NAN),
+        ("[]", 0.0),
+        ("[\"7\"]", 7.0),
+        ("{}", std.f64.NAN),
+        ("\"0x\"", std.f64.NAN),
+        ("\"0x10000000000000000\"", 18446744073709551616.0),
+    ]
+    for nc in num_cases {
+        let v = std.json.Value.parse(nc.0) ?? std.json.Value.Null
+        let got = js_number(v)
+        if std.f64.is_nan(nc.1) {
+            assert std.f64.is_nan(got)
+        } else {
+            assert got == nc.1
+        }
+    }
+
+    assert is_falsy(std.json.Value.Null)
+    assert !is_falsy(std.json.Value.parse("[]") ?? std.json.Value.Null)
+    assert !is_falsy(std.json.Value.parse("{}") ?? std.json.Value.Null)
+    assert is_falsy(std.json.Value.parse("0") ?? std.json.Value.Null)
+    assert is_falsy(std.json.Value.parse("\"\"") ?? std.json.Value.Null)
+}
+
+test "read utf16 and slice helpers" {
+    assert utf16_len("abc") == 3
+    assert utf16_len("a😀b") == 4
+    assert utf16_prefix("a😀b", 2) == "a"
+    assert utf16_prefix("a😀b", 3) == "a😀"
+    assert utf16_prefix("abc", 10) == "abc"
+    assert utf16_prefix("abc", 0) == ""
+
+    let b1 = js_slice_bounds(0.0, 2.0, 5)
+    assert b1.0 == 0 && b1.1 == 2
+    let b2 = js_slice_bounds(-3.0, 197.0, 5)
+    assert b2.0 == 2 && b2.1 == 5
+    let b3 = js_slice_bounds(4.0, 2.0, 5)
+    assert b3.0 == 4 && b3.1 == 4
+    let b4 = js_slice_bounds(std.f64.NAN, 2.0, 5)
+    assert b4.0 == 0 && b4.1 == 2
+}
+
+test "read binary magic and strict utf8 helpers" {
+    assert detect_image_magic(b"\x89PNG\r\n\x1a\n\x00\x00") == .Some("image/png")
+    assert detect_image_magic(b"\xff\xd8\xff\xe0") == .Some("image/jpeg")
+    assert detect_image_magic(b"GIF89a") == .Some("image/gif")
+    assert detect_image_magic(b"RIFF\x00\x00\x00\x00WEBP") == .Some("image/webp")
+    assert detect_image_magic(b"RIFF") == .None
+    assert decode_utf8_strict(b"\xef\xbb\xbfabc") == .Some("abc")
+    assert decode_utf8_strict(b"abc\xef\xbb\xbf") == .Some("abc\u{feff}")
+    assert decode_utf8_strict(b"\xc3\x28") == .None
+    assert decode_utf8_strict(b"\xed\xa0\x80") == .None
+    assert decode_utf8_strict(b"\xf4\x90\x80\x80") == .None
+    assert utf8_valid(b"valid \xf0\x9f\x98\x80")
+
+    assert is_binary_header(b"\x00abc", ".txt")
+    assert is_binary_header(b"plain text", ".zip")
+    assert !is_binary_header(b"plain text", ".txt")
+    assert !is_binary_header(b"", ".txt")
+    assert !is_binary_header(b"\x7f\x7f\x7f\x7f", ".txt")
+
+    let whole = b"x\xf0\x9f\x98\x80y"
+    let p1 = validate_utf8_chunk(whole[0..2], b"") ?? []
+    assert p1.len() == 1u64
+    let p2 = validate_utf8_chunk(whole[2..3], p1.view_of()) ?? []
+    assert p2.len() == 2u64
+    let p3 = validate_utf8_chunk(whole[3..whole.len()], p2.view_of()) ?? []
+    assert p3.len() == 0u64
+    assert validate_utf8_chunk(b"\xff", b"").is_none()
+    assert is_incomplete_utf8_tail(b"\xe0\xa0")
+    assert !is_incomplete_utf8_tail(b"\xe0\x80")
+    assert go_errno_text_full(62) != ""
+}
+
+test "read select lines caps hints and errors" {
+    let long_line = std.text.repeat("a", 2500)
+    let one_line: [str] = [long_line, "next"]
+    let sel = select_lines(one_line, 1.0, 2.0, false)?
+    assert sel.body.split("\n")[0].ends_with("...")
+    assert !sel.truncated
+    assert utf16_len(sel.body.split("\n")[0]) == 2003
+
+    let many_lines = Vec.new<str>()
+    for _ in 0..300 {
+        many_lines.push(std.text.repeat("b", 300))
+    }
+    let sel2 = select_lines(many_lines.view_of(), 1.0, 300.0, false)?
+    assert sel2.truncated_by_bytes
+    assert sel2.body.len() <= MAX_BYTES.to_u64()
+    assert truncation_hint(sel2).contains("Output truncated at 51200 bytes")
+
+    let sel3 = select_lines(many_lines.view_of(), 999.0, 200.0, false)?
+    assert sel3.body == "" && sel3.last_read_line == 998
+
+    let res = try {
+        let _ = select_lines(one_line, 1.5, 2.0, false)?
+        "no error"
+    } catch {
+        e => e.message,
+    }
+    assert res == "Cannot read properties of undefined (reading 'length')"
+}
+
+test "read seeded random pure invariants" (seed: u64) {
+    let st: u64 = seed + 12345u64
+    let state = st
+    for _ in 0..1500 {
+        // Random path strings.
+        let (ns0, n) = rt_rand_mod(state, 24u64)
+        state = ns0
+        let chars = b"aA./x09_-"
+        let (ns, s) = build_rand_ascii(state, chars, n)
+        state = ns
+        let ext = node_extname(s)
+        let base = node_basename(s)
+        if ext != "" {
+            assert ext.byte(0) == 46u8
+            assert base.ends_with(ext)
+        }
+        let dn = node_dirname(s)
+        assert dn != ""
+
+        // Random float64 for js_number_string.
+        let (ns2, bits) = rt_rand_step(state)
+        state = ns2
+        let f = std.f64.from_bits(bits)
+        let ns_text = js_number_string(f)
+        assert ns_text.len() > 0u64
+        assert ns_text.len() < 32u64
+
+        // Random UTF-16 prefix never slices mid-character and stays within n.
+        let (ns_u, utf) = random_utf8_string_advance(state, 40)
+        state = ns_u
+        let (ns3, kval) = rt_rand_mod(state, 90u64)
+        state = ns3
+        let k: i64 = kval.to_i64() - 5
+        let pre = utf16_prefix(utf, k)
+        assert utf16_len(pre) <= (if k > 0 { k } else { 0 })
+        assert utf.starts_with(pre)
+
+        // Random select_lines never traps and hints agree with truncated.
+        let lines: Vec<str> = Vec.new<str>()
+        for _ in 0..10 {
+            let (ns_l, rl) = random_utf8_string_advance(state, 20)
+            state = ns_l
+            lines.push(rl)
+        }
+        let sel_r = try {
+            select_lines(lines.view_of(), rt_rand_mod(state, 15u64).1.to_f64(), 5.0, false)?
+        } catch {
+            ReadError { .. } => SelectResult { body: "", last_read_line: 0, truncated: false },
+        }
+        if sel_r.truncated {
+            assert truncation_hint(sel_r) != ""
+        } else {
+            assert truncation_hint(sel_r) == ""
+        }
+    }
+}
+
+fn build_rand_ascii(state: u64, chars: [u8], n: u64) -> (u64, str) {
+    let cur = state
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n {
+        let (ns, idx) = rt_rand_mod(cur, chars.len())
+        cur = ns
+        out.push_byte(chars[idx])
+    }
+    (cur, std.bytes.to_str(out.view_of()) ?? "")
+}
+
+fn random_utf8_string(state: u64, max_runes: u64) -> str {
+    random_utf8_string_advance(state, max_runes).1
+}
+
+fn random_utf8_string_advance(state: u64, max_runes: u64) -> (u64, str) {
+    let (ns, count) = rt_rand_mod(state, max_runes + 1u64)
+    let cur = ns
+    let out = ""
+    let pool: [u32] = [97u32, 101u32, 0xe9u32, 0x4e16u32, 0x1f642u32, 0x130u32, 0xa0u32]
+    for _ in 0..count {
+        let (n2, idx) = rt_rand_mod(cur, pool.len())
+        cur = n2
+        out.push_scalar(pool[idx])
+    }
+    (cur, out)
+}
+
+test "read handle sequences stubs force diffs and media" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.Snapshots.Live,
+        cave.compression.State.Live,
+        cave.runtime.ReadRegistry.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-read-seq")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", root)
+            std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", std.path.join(root, "data"))
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", std.path.join(root, "claude"))
+            std.sys.Env.Test.set("CAVE_TOOLS_DAEMON", "0")
+            std.sys.Env.Test.set("LC_ALL", "en_US.UTF-8")
+
+            reset_read_state()
+            let empty_env = Map.new<str, str>()
+            let ctx = read_test_ctx(root, empty_env)
+
+            // Force and stub.
+            let force_file = std.path.join(root, "force.txt")
+            std.sys.Fs.write(force_file, std.bytes.of_str("initial content\n"))?
+            let f1 = handle_path(ctx, force_file)?
+            assert !f1.is_error
+            assert text_of(f1).contains("initial content")
+            let f2 = handle_path(ctx, force_file)?
+            assert text_of(f2).contains("unchanged since read #")
+            let f3 = handle_json(ctx, "{\"file_path\":\"${force_file}\",\"force\":true}")?
+            assert text_of(f3).contains("initial content")
+
+            // Validation.
+            let bad_path = handle_json(ctx, "{\"file_path\":\"\"}")?
+            assert bad_path.is_error
+            assert text_of(bad_path) == "file_path must be a non-empty string. Retry cave__read with file_path, not path."
+            let alias_r = handle_json(ctx, "{\"path\":\"${force_file}\",\"force\":true}")?
+            assert !alias_r.is_error
+
+            // Line numbers footer.
+            let meta_file = std.path.join(root, "meta.txt")
+            std.sys.Fs.write(meta_file, std.bytes.of_str("alpha\nbeta\n"))?
+            let numbered = handle_json(ctx, "{\"file_path\":\"${meta_file}\",\"line_numbers\":true,\"force\":true}")?
+            let nt = text_of(numbered)
+            assert nt.contains("00001:")
+            assert nt.contains("--- cave_edit_meta ---")
+            assert nt.contains("lines: 1-3 of 3")
+            let raw_hash = cave.compression.hash_content(b"alpha\nbeta\n")
+            assert nt.contains("file_hash: ${raw_hash[0..16]}")
+            assert nt.contains("range_checksum: ")
+
+            // Diffs against snapshots.
+            let diff_file = std.path.join(root, "notes.txt")
+            let lines = Vec.new<str>()
+            for i in 0..100 {
+                lines.push("line ${i} of original notes")
+            }
+            let base = std.text.join(lines, "\n")
+            std.sys.Fs.write(diff_file, std.bytes.of_str(base))?
+            let d1 = handle_json(ctx, "{\"file_path\":\"${diff_file}\",\"__sessionId\":\"ds\"}")?
+            assert !text_of(d1).starts_with(DIFF_HEADER)
+            lines[50] = "line 50 CHANGED"
+            let v2 = std.text.join(lines, "\n")
+            std.sys.Fs.write(diff_file, std.bytes.of_str(v2))?
+            let d2 = handle_json(ctx, "{\"file_path\":\"${diff_file}\",\"__sessionId\":\"ds\"}")?
+            assert text_of(d2).starts_with(DIFF_HEADER)
+            assert text_of(d2).contains("+line 50 CHANGED")
+            let d3 = handle_json(ctx, "{\"file_path\":\"${diff_file}\",\"__sessionId\":\"ds\"}")?
+            assert text_of(d3).starts_with("<file unchanged")
+
+            // Directory listing.
+            let dirp = std.path.join(root, "dlist")
+            std.sys.Fs.make_dir_all(std.path.join(dirp, "zeta"))?
+            std.sys.Fs.make_dir_all(std.path.join(dirp, "Alpha"))?
+            std.sys.Fs.write(std.path.join(dirp, "b.txt"), std.bytes.of_str("x"))?
+            std.sys.Fs.write(std.path.join(dirp, "a.txt"), std.bytes.of_str("y"))?
+            std.sys.Fs.write(std.path.join(dirp, ".hidden"), std.bytes.of_str("z"))?
+            std.sys.Fs.write(std.path.join(dirp, "B.md"), std.bytes.of_str("w"))?
+            let dl = handle_path(ctx, dirp)?
+            assert text_of(dl) == "Alpha/\nzeta/\n.hidden\na.txt\nB.md\nb.txt"
+            let dl2 = handle_json(ctx, "{\"file_path\":\"${dirp}\",\"limit\":2}")?
+            assert text_of(dl2) == "Alpha/\nzeta/\n\n(Directory has more entries. Use 'offset'=3)"
+
+            // Binary, images, PDF, SVG, BOM, invalid UTF-8.
+            let png_file = std.path.join(root, "p.png")
+            let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+            std.sys.Fs.write(png_file, png_bytes.to_vec())?
+            let pr = handle_path(ctx, png_file)?
+            assert !pr.is_error
+            match pr.content[0] {
+                .Image(im) => {
+                    assert im.mime_type == "image/png"
+                    assert im.data == std.enc.base64_str(png_bytes, std.enc.Base64.Standard)
+                },
+                _ => assert false,
+            }
+            let pdf_file = std.path.join(root, "p.pdf")
+            std.sys.Fs.write(pdf_file, b"%PDF-1.4\n".to_vec())?
+            let pfr = handle_path(ctx, pdf_file)?
+            match pfr.content[0] {
+                .Resource(rc) => {
+                    assert rc.resource.uri == "file://${pdf_file}"
+                    assert rc.resource.mime_type == "application/pdf"
+                },
+                _ => assert false,
+            }
+            let bom_file = std.path.join(root, "bom.txt")
+            std.sys.Fs.write(bom_file, b"\xef\xbb\xbfa\n".to_vec())?
+            assert text_of(handle_json(ctx, "{\"file_path\":\"${bom_file}\",\"force\":true}")?) == "a\n"
+            let bad_utf = std.path.join(root, "bad.txt")
+            std.sys.Fs.write(bad_utf, b"\xc3\x28".to_vec())?
+            let br = handle_path(ctx, bad_utf)?
+            assert br.is_error
+            assert text_of(br) == "Error reading file: File is not valid UTF-8: ${bad_utf}"
+
+            // Missing suggestions.
+            std.sys.Fs.write(std.path.join(root, "linnes"), std.bytes.of_str("x"))?
+            let mr = handle_json(ctx, "{\"file_path\":\"${root}/linnes.txt\"}")?
+            assert mr.is_error
+            assert text_of(mr).contains("Did you mean one of these?")
+
+            reset_read_state()
+        }
+    }
+}

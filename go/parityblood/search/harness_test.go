@@ -21,13 +21,39 @@ import (
 
 	"github.com/groobybugs/cave-tools/go/internal/compression"
 	rt "github.com/groobybugs/cave-tools/go/internal/runtime"
+	"github.com/groobybugs/cave-tools/go/internal/storage"
 	"github.com/groobybugs/cave-tools/go/internal/tools/find"
 	"github.com/groobybugs/cave-tools/go/internal/tools/grep"
 	"github.com/groobybugs/cave-tools/go/internal/tools/ls"
 	"github.com/groobybugs/cave-tools/go/internal/types"
 )
 
-var probeBin string
+var (
+	probeBin       string
+	probeEnv       []string
+	goDataDir      string
+	bloodDataDir   string
+	goHomeDir      string
+	bloodHomeDir   string
+	goConfigDir    string
+	bloodConfigDir string
+)
+
+func withEnv(base []string, kv ...string) []string {
+	out := append([]string(nil), base...)
+	for i := 0; i+1 < len(kv); i += 2 {
+		key, val := kv[i], kv[i+1]
+		prefix := key + "="
+		kept := out[:0]
+		for _, entry := range out {
+			if !strings.HasPrefix(entry, prefix) {
+				kept = append(kept, entry)
+			}
+		}
+		out = append(kept, prefix+val)
+	}
+	return out
+}
 
 func findBlood() (string, error) {
 	if v := os.Getenv("BLOOD"); v != "" {
@@ -65,15 +91,23 @@ func findRepoRoot() (string, error) {
 }
 
 func TestMain(m *testing.M) {
-	dataDir, err := os.MkdirTemp("", "search-parity-data-")
+	dataRoot, err := os.MkdirTemp("", "search-parity-data-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	_ = os.Setenv("CAVE_TOOLS_DATA_DIR", dataDir)
-	_ = os.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(dataDir, "claude"))
-	_ = os.Setenv("CAVE_TOOLS_DAEMON", "0")
-
+	goDataDir = filepath.Join(dataRoot, "go-data")
+	bloodDataDir = filepath.Join(dataRoot, "blood-data")
+	goHomeDir = filepath.Join(dataRoot, "go-home")
+	bloodHomeDir = filepath.Join(dataRoot, "blood-home")
+	goConfigDir = filepath.Join(dataRoot, "go-claude")
+	bloodConfigDir = filepath.Join(dataRoot, "blood-claude")
+	for _, dir := range []string{goDataDir, bloodDataDir, goHomeDir, bloodHomeDir, goConfigDir, bloodConfigDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
 	goBin, err := findBlood()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -95,21 +129,25 @@ func TestMain(m *testing.M) {
 	if out, err := build.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "blood build probe: %v\n%s", err, out)
 		_ = os.RemoveAll(tmp)
-		_ = os.RemoveAll(dataDir)
+		_ = os.RemoveAll(dataRoot)
 		os.Exit(1)
 	}
 	probeBin = bin
 
-	// The Blood port keeps compression.ApplyBudget neutral (owned by the stats
-	// lane), so give Go's budget room to be the identity for compared outputs.
-	ctx := context.Background()
-	for _, tool := range []string{"grep", "find", "ls"} {
-		compression.SetBudget(ctx, tool, 1e9, 5e8, 5e8, nil)
-	}
+	_ = os.Setenv("HOME", goHomeDir)
+	_ = os.Setenv("CAVE_TOOLS_DATA_DIR", goDataDir)
+	_ = os.Setenv("CLAUDE_CONFIG_DIR", goConfigDir)
+	_ = os.Setenv("CAVE_TOOLS_DAEMON", "0")
+	probeEnv = withEnv(os.Environ(),
+		"HOME", bloodHomeDir,
+		"CAVE_TOOLS_DATA_DIR", bloodDataDir,
+		"CLAUDE_CONFIG_DIR", bloodConfigDir,
+		"CAVE_TOOLS_DAEMON", "0",
+	)
 
 	code := m.Run()
 	_ = os.RemoveAll(tmp)
-	_ = os.RemoveAll(dataDir)
+	_ = os.RemoveAll(dataRoot)
 	os.Exit(code)
 }
 
@@ -128,7 +166,7 @@ type probeReply struct {
 func startProbe(t testing.TB) *probe {
 	t.Helper()
 	cmd := exec.Command(probeBin)
-	cmd.Env = os.Environ()
+	cmd.Env = probeEnv
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -206,14 +244,177 @@ func callGoTB(tb testing.TB, cwd string, env map[string]string, tool string, arg
 	return result, handlerErr
 }
 
-// checkHandle runs the same tool call through Go and the Blood probe and
-// compares the whole ToolResult (or the error text).
-func checkHandle(t *testing.T, p *probe, cwd string, tool string, args map[string]any) {
-	t.Helper()
-	checkHandleOpts(t, p, cwd, tool, args, false)
+func normalizeDirsValue(value any) any {
+	switch x := value.(type) {
+	case string:
+		return normalizeDirsText(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = normalizeDirsValue(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, item := range x {
+			out[k] = normalizeDirsValue(item)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
-func checkHandleOpts(t *testing.T, p *probe, cwd string, tool string, args map[string]any, sortLines bool) {
+func normalizeDirsText(s string) string {
+	pairs := [][2]string{
+		{goDataDir, "$DATA"},
+		{bloodDataDir, "$DATA"},
+		{goHomeDir, "$HOME"},
+		{bloodHomeDir, "$HOME"},
+		{goConfigDir, "$CONFIG"},
+		{bloodConfigDir, "$CONFIG"},
+	}
+	for _, pair := range pairs {
+		if pair[0] != "" {
+			s = strings.ReplaceAll(s, pair[0], pair[1])
+		}
+	}
+	return s
+}
+
+func toolSavingsMap(in map[string]storage.ToolSavings) map[string]any {
+	out := map[string]any{}
+	for name, item := range in {
+		out[name] = map[string]any{
+			"calls":           item.Calls,
+			"rawChars":        item.RawChars,
+			"compressedChars": item.CompressedChars,
+			"savedChars":      item.SavedChars,
+		}
+	}
+	return out
+}
+
+func bounceStatsMap(in map[string]storage.BounceStats) map[string]any {
+	out := map[string]any{}
+	for name, item := range in {
+		out[name] = map[string]any{
+			"totalReads":  item.TotalReads,
+			"bounces":     item.Bounces,
+			"wastedChars": item.WastedChars,
+		}
+	}
+	return out
+}
+
+func goStateSnapshot(ctx context.Context) map[string]any {
+	cs := compression.GetCacheStats(ctx)
+	sv := compression.GetSavingsStats(ctx)
+	re := compression.GetRangeEditStats(ctx)
+	rtk := compression.GetRtkStats(ctx)
+	bo := compression.GetBounceStats(ctx)
+	dd := compression.GetDedupDiagnostics(ctx)
+	files, bytes := compression.GetSnapshotStats()
+	return map[string]any{
+		"cache": map[string]any{
+			"hits": cs.Hits, "misses": cs.Misses, "total": cs.Total,
+			"hitRate": cs.HitRate, "filesTracked": cs.FilesTracked,
+		},
+		"savings": map[string]any{
+			"totalCalls": sv.TotalCalls, "rawChars": sv.RawChars,
+			"compressedChars":       sv.CompressedChars,
+			"compressionSavedChars": sv.CompressionSavedChars,
+			"dedupSavedChars":       sv.DedupSavedChars,
+			"savedChars":            sv.SavedChars,
+			"estimatedTokensSaved":  sv.EstimatedTokensSaved,
+			"byTool":                toolSavingsMap(sv.ByTool),
+		},
+		"rangeEdit": map[string]any{
+			"edits":                re.Edits,
+			"echoSavedChars":       re.EchoSavedChars,
+			"estimatedTokensSaved": re.EstimatedTokensSaved,
+		},
+		"rtk": map[string]any{
+			"rewrites":       rtk.Rewrites,
+			"alreadyWrapped": rtk.AlreadyWrapped,
+			"passthrough":    rtk.Passthrough,
+		},
+		"bounces": map[string]any{
+			"totalBounces":     bo.TotalBounces,
+			"totalWastedChars": bo.TotalWastedChars,
+			"byExtension":      bounceStatsMap(bo.ByExtension),
+		},
+		"dedup": map[string]any{
+			"coldFirst":      dd.ColdFirst,
+			"forcedBypassed": dd.ForcedBypassed,
+			"repeatedMiss":   dd.RepeatedMiss,
+			"hit":            dd.Hit,
+		},
+		"snapshots": map[string]any{"files": files, "bytes": bytes},
+	}
+}
+
+func decodeJSON(t *testing.T, raw json.RawMessage) any {
+	t.Helper()
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatalf("decode JSON %s: %v", raw, err)
+	}
+	return value
+}
+
+func bloodStateSnapshot(t *testing.T, p *probe, cwd string, env map[string]string) any {
+	t.Helper()
+	reply := p.call(t, map[string]any{
+		"fn": "state",
+		"args": map[string]any{
+			"ctx": map[string]any{"cwd": cwd, "env": env},
+		},
+	})
+	if !reply.OK {
+		t.Fatalf("blood state: %s", reply.Error)
+	}
+	return decodeJSON(t, reply.Result)
+}
+
+func resetStates(t *testing.T, p *probe, cwd string, env map[string]string) {
+	t.Helper()
+	compression.ResetCache(context.Background())
+	compression.ResetStats(context.Background())
+	reply := p.call(t, map[string]any{
+		"fn": "reset_state",
+		"args": map[string]any{
+			"ctx": map[string]any{"cwd": cwd, "env": env},
+		},
+	})
+	if !reply.OK {
+		t.Fatalf("blood reset_state: %s", reply.Error)
+	}
+}
+
+func checkStateParity(t *testing.T, p *probe, cwd string, env map[string]string) {
+	t.Helper()
+	goState := goStateSnapshot(context.Background())
+	bloodState := bloodStateSnapshot(t, p, cwd, env)
+	goJSON, _ := json.Marshal(goState)
+	var goValue any
+	if err := json.Unmarshal(goJSON, &goValue); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(goValue, bloodState) {
+		bloodJSON, _ := json.Marshal(bloodState)
+		t.Fatalf("stats state differs\ngo:    %s\nblood: %s", goJSON, bloodJSON)
+	}
+}
+
+// checkHandle runs the same tool call through Go and the Blood probe and
+// compares the whole ToolResult (or the error text).
+func checkHandle(t *testing.T, p *probe, cwd string, tool string, args map[string]any) (any, any) {
+	t.Helper()
+	return checkHandleOpts(t, p, cwd, tool, args, false)
+}
+
+func checkHandleOpts(t *testing.T, p *probe, cwd string, tool string, args map[string]any, sortLines bool) (any, any) {
 	t.Helper()
 	env := processEnv()
 	goResult, goErr := callGo(t, cwd, env, tool, args)
@@ -230,29 +431,35 @@ func checkHandleOpts(t *testing.T, p *probe, cwd string, tool string, args map[s
 		if reply.Error != goErr.Error() {
 			t.Fatalf("error text differs\ngo:    %q\nblood: %q", goErr.Error(), reply.Error)
 		}
-		return
+	} else {
+		if !reply.OK {
+			t.Fatalf("go succeeded but blood failed: %s", reply.Error)
+		}
+		goJSON, err := json.Marshal(goResult)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var goValue, bloodValue any
+		if err := json.Unmarshal(goJSON, &goValue); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(reply.Result, &bloodValue); err != nil {
+			t.Fatalf("blood result %s: %v", reply.Result, err)
+		}
+		goValue = normalizeDirsValue(goValue)
+		bloodValue = normalizeDirsValue(bloodValue)
+		if sortLines {
+			goValue = normalizeLineOrder(goValue)
+			bloodValue = normalizeLineOrder(bloodValue)
+		}
+		if !reflect.DeepEqual(goValue, bloodValue) {
+			t.Fatalf("result differs\ngo:    %#v\nblood: %#v", goValue, bloodValue)
+		}
+		checkStateParity(t, p, cwd, env)
+		return goValue, bloodValue
 	}
-	if !reply.OK {
-		t.Fatalf("go succeeded but blood failed: %s", reply.Error)
-	}
-	goJSON, err := json.Marshal(goResult)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var goValue, bloodValue any
-	if err := json.Unmarshal(goJSON, &goValue); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(reply.Result, &bloodValue); err != nil {
-		t.Fatalf("blood result %s: %v", reply.Result, err)
-	}
-	if sortLines {
-		goValue = normalizeLineOrder(goValue)
-		bloodValue = normalizeLineOrder(bloodValue)
-	}
-	if !reflect.DeepEqual(goValue, bloodValue) {
-		t.Fatalf("result differs\ngo:    %#v\nblood: %#v", goValue, bloodValue)
-	}
+	checkStateParity(t, p, cwd, env)
+	return nil, nil
 }
 
 // normalizeLineOrder sorts match lines: ripgrep emits matches from parallel

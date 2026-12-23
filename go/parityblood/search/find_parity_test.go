@@ -10,6 +10,7 @@ func TestFindParity(t *testing.T) {
 	dir := fixture(t)
 	writeFixture(t, dir, "one/only.txt", "only\n")
 	p := startProbe(t)
+	resetStates(t, p, dir, processEnv())
 	cases := []struct {
 		name string
 		args string

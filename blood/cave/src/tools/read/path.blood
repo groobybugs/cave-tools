@@ -1,0 +1,309 @@
+namespace cave.tools.read
+
+// Node path semantics (path.dirname/basename/extname) and Go filepath helpers
+// on unix (Linux and macOS). Port of go/internal/tools/read/path.go.
+
+fn path_is_separator(c: u8) -> bool {
+    c == 47u8
+}
+
+fn last_index_byte(s: str, b: u8) -> i64 {
+    let n = s.len()
+    let i: i64 = n.to_i64() - 1
+    while i >= 0 {
+        if s.byte(i.to_u64()) == b {
+            return i
+        }
+        i -= 1
+    }
+    -1
+}
+
+fn all_dots(segment: str) -> bool {
+    for i in 0..segment.len() {
+        if segment.byte(i) != 46u8 {
+            return false
+        }
+    }
+    true
+}
+
+// node_extname mirrors path.extname: the extension of the last path component.
+pub fn node_extname(path: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = path.len()
+    while end > start && path_is_separator(path.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if end <= start {
+        return ""
+    }
+    let segment_start: u64 = start
+    let mut_i: i64 = end.to_i64() - 1
+    while mut_i >= 0 {
+        let idx = mut_i.to_u64()
+        if path_is_separator(path.byte(idx)) {
+            segment_start = idx + 1u64
+            break
+        }
+        mut_i -= 1
+    }
+    let seg_len = end - segment_start
+    let segment: view str = path[segment_start..end]
+    let dot_rel = last_index_byte(segment, 46u8)
+    if dot_rel < 0 {
+        return ""
+    }
+    let dot = dot_rel.to_u64()
+    if dot == 0u64 {
+        // Dotfile: ".bashrc" has no extension unless another dot follows.
+        let rest: view str = segment[1..seg_len]
+        if !rest.contains(".") {
+            return ""
+        }
+    }
+    if all_dots(segment) {
+        if seg_len <= 2u64 {
+            return ""
+        }
+        return "."
+    }
+    segment[dot..seg_len].clone()
+}
+
+// node_dirname mirrors path.dirname on posix.
+pub fn node_dirname(path: str) -> str {
+    if path == "" {
+        return "."
+    }
+    let start: u64 = 0u64
+    let has_root = start < path.len() && path_is_separator(path.byte(start))
+    let end: i64 = -1
+    let matched_slash = true
+    let mut_i: i64 = path.len().to_i64() - 1
+    while mut_i >= 1 {
+        let idx = mut_i.to_u64()
+        if path_is_separator(path.byte(idx)) {
+            if !matched_slash {
+                end = mut_i
+                break
+            }
+        } else {
+            matched_slash = false
+        }
+        mut_i -= 1
+    }
+    if end == -1 {
+        if has_root {
+            return "/"
+        }
+        return "."
+    }
+    let e = end.to_u64()
+    if has_root && e == 1u64 {
+        return "//"
+    }
+    path[0..e].clone()
+}
+
+// node_basename mirrors path.basename: the last path component without its
+// trailing separators.
+pub fn node_basename(path: str) -> str {
+    if path == "" {
+        return ""
+    }
+    let start: u64 = 0u64
+    let segment_start: u64 = start
+    let end: i64 = -1
+    let matched_slash = true
+    let mut_i: i64 = path.len().to_i64() - 1
+    while mut_i >= 0 {
+        let idx = mut_i.to_u64()
+        if path_is_separator(path.byte(idx)) {
+            if !matched_slash {
+                segment_start = idx + 1u64
+                break
+            }
+        } else {
+            if end == -1 {
+                matched_slash = false
+                end = idx.to_i64() + 1
+            }
+        }
+        mut_i -= 1
+    }
+    if end == -1 {
+        return ""
+    }
+    path[segment_start..end.to_u64()].clone()
+}
+
+// path_clean_posix mirrors Go filepath.Clean on unix.
+pub fn path_clean_posix(p: str) -> str {
+    if p == "" {
+        return "."
+    }
+    let n = p.len()
+    let rooted = path_is_separator(p.byte(0))
+    let parts: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let r: u64 = 0u64
+    while r < n {
+        if path_is_separator(p.byte(r)) {
+            r += 1u64
+            continue
+        }
+        let s = r
+        while r < n && !path_is_separator(p.byte(r)) {
+            r += 1u64
+        }
+        let plen = r - s
+        if plen == 1u64 && p.byte(s) == 46u8 {
+            continue
+        }
+        if plen == 2u64 && p.byte(s) == 46u8 && p.byte(s + 1u64) == 46u8 {
+            if parts.len() > 0u64 {
+                let last = parts[parts.len() - 1u64]
+                let last_len = last.1 - last.0
+                let is_dotdot = last_len == 2u64 && p.byte(last.0) == 46u8 && p.byte(last.0 + 1u64) == 46u8
+                if !is_dotdot {
+                    parts.truncate(parts.len() - 1u64)
+                    continue
+                }
+            }
+            if !rooted {
+                parts.push((s, r))
+            }
+            continue
+        }
+        parts.push((s, r))
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if rooted {
+        out.push_byte(47u8)
+    }
+    let pb: [u8] = p
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if out.len() > 0u64 && out.view_of()[out.len() - 1u64] != 47u8 {
+            out.push_byte(47u8)
+        }
+        out.push_bytes(pb[part.0..part.1])
+    }
+    if out.len() == 0u64 {
+        return "."
+    }
+    std.bytes.to_str(out.view_of()) ?? "."
+}
+
+// filepath_join mirrors Go filepath.Join(dir, name) on unix.
+pub fn filepath_join(dir: str, name: str) -> str {
+    if dir == "" && name == "" {
+        return ""
+    }
+    let combined = if dir == "" {
+        name.clone()
+    } else if name == "" {
+        dir.clone()
+    } else {
+        std.text.concat(std.text.concat(dir, "/"), name)
+    }
+    path_clean_posix(combined)
+}
+
+// eval_symlinks mirrors Go filepath.EvalSymlinks on unix; returns .None on any
+// lstat/readlink failure or when too many symbolic links are encountered.
+pub fn eval_symlinks(path_in: str) -> Option<str> needs { std.sys.Fs } {
+    let path = path_in.clone()
+    let vol_len: u64 = if path.len() > 0u64 && path_is_separator(path.byte(0)) { 1u64 } else { 0u64 }
+    let vol = path[0..vol_len].clone()
+    let dest = vol.clone()
+    let links_walked: u64 = 0u64
+    let start: u64 = vol_len
+    while start < path.len() {
+        while start < path.len() && path_is_separator(path.byte(start)) {
+            start += 1u64
+        }
+        let end = start
+        while end < path.len() && !path_is_separator(path.byte(end)) {
+            end += 1u64
+        }
+        if end == start {
+            break
+        }
+        if (end - start) == 1u64 && path.byte(start) == 46u8 {
+            start = end
+            continue
+        }
+        if (end - start) == 2u64 && path.byte(start) == 46u8 && path.byte(start + 1u64) == 46u8 {
+            let dlen = dest.len()
+            let mut_r: i64 = dlen.to_i64() - 1
+            while mut_r >= vol_len.to_i64() {
+                if path_is_separator(dest.byte(mut_r.to_u64())) {
+                    break
+                }
+                mut_r -= 1
+            }
+            let tail_is_dotdot = mut_r >= 0 && (dlen - (mut_r.to_u64() + 1u64)) == 2u64 && dest.byte(mut_r.to_u64() + 1u64) == 46u8 && dest.byte(mut_r.to_u64() + 2u64) == 46u8
+            if mut_r < vol_len.to_i64() || tail_is_dotdot {
+                if dlen > vol_len {
+                    dest.push("/")
+                }
+                dest.push("..")
+            } else {
+                dest = dest[0..mut_r.to_u64()].clone()
+            }
+            start = end
+            continue
+        }
+        if dest.len() > vol_len && !path_is_separator(dest.byte(dest.len() - 1u64)) {
+            dest.push("/")
+        }
+        dest.push(path[start..end])
+        let info = try {
+            std.sys.Fs.lstat(dest)?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if info.kind != std.sys.FileKind.Symlink {
+            if info.kind != std.sys.FileKind.Dir && end < path.len() {
+                return .None
+            }
+            start = end
+            continue
+        }
+        links_walked += 1u64
+        if links_walked > 255u64 {
+            return .None
+        }
+        let link = try {
+            std.sys.Fs.read_link(dest)?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        let rest = path[end..path.len()].clone()
+        path = std.text.concat(link, rest)
+        let link_abs = link.len() > 0u64 && path_is_separator(link.byte(0))
+        let end_next: u64 = if link_abs {
+            dest = "/"
+            1u64
+        } else {
+            let dlen = dest.len()
+            let mut_r: i64 = dlen.to_i64() - 1
+            while mut_r >= vol_len.to_i64() {
+                if path_is_separator(dest.byte(mut_r.to_u64())) {
+                    break
+                }
+                mut_r -= 1
+            }
+            if mut_r < vol_len.to_i64() {
+                dest = vol.clone()
+            } else {
+                dest = dest[0..mut_r.to_u64()].clone()
+            }
+            0u64
+        }
+        vol_len = if link_abs { 1u64 } else { vol_len }
+        start = end_next
+    }
+    .Some(path_clean_posix(dest))
+}

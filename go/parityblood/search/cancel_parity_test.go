@@ -20,6 +20,7 @@ import (
 func TestGrepCancelledContext(t *testing.T) {
 	dir := fixture(t)
 	p := startProbe(t)
+	resetStates(t, p, dir, processEnv())
 	args := map[string]any{"pattern": "ALPHA", "path": "."}
 	env := processEnv()
 
@@ -59,4 +60,5 @@ func TestGrepCancelledContext(t *testing.T) {
 	if !reflect.DeepEqual(normalizeLineOrder(goValue), normalizeLineOrder(bloodValue)) {
 		t.Fatalf("result differs\ngo:    %#v\nblood: %#v", goValue, bloodValue)
 	}
+	checkStateParity(t, p, dir, env)
 }

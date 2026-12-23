@@ -1,7 +1,7 @@
 namespace cave.tools.grep
 
 test "format_matches empty" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
         let matches = Vec.new<cave.runtime.GrepMatch>()
         let (output, full) = format_matches(matches, "/tmp", "/tmp", 0.0, false, 100.0)
         assert output == ""
@@ -10,7 +10,7 @@ test "format_matches empty" {
 }
 
 test "format_matches per-file cap and notices" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
         let matches = Vec.new<cave.runtime.GrepMatch>()
         for i in 1..=12 {
             matches.push(cave.runtime.GrepMatch { path: "a.ts", line: i.to_i64(), text: "line ${i}" })
@@ -28,7 +28,7 @@ test "format_matches per-file cap and notices" {
 }
 
 test "format_matches truncation notice" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
         let matches = Vec.new<cave.runtime.GrepMatch>()
         matches.push(cave.runtime.GrepMatch { path: "a.ts", line: 1, text: "tail ..." })
         let (output, _) = format_matches(matches, "/tmp/x", "/tmp/x", 0.0, false, 100.0)
@@ -37,7 +37,7 @@ test "format_matches truncation notice" {
 }
 
 test "format_matches context window" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
         let dir = std.r#test.TempDir.with_prefix("grep-ctx")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -51,7 +51,7 @@ test "format_matches context window" {
 }
 
 test "handle rejects empty and missing pattern" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
         let ctx = cave.runtime.CallContext { cwd: "/tmp", has_call: true }
         let missing = std.json.Value.parse("{}") ?? std.json.Value.Null
         let result = handle(ctx, missing)?
@@ -66,7 +66,7 @@ test "handle rejects empty and missing pattern" {
 }
 
 test "handle missing path error text" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
         let ctx = cave.runtime.CallContext { cwd: "/tmp", has_call: true }
         let args = std.json.Value.parse("{\"pattern\":\"x\",\"path\":\"nope\"}") ?? std.json.Value.Null
         let result = handle(ctx, args)?
@@ -76,7 +76,7 @@ test "handle missing path error text" {
 }
 
 test "handle invalid pattern hint" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
         let dir = std.r#test.TempDir.with_prefix("grep-bad")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -93,7 +93,7 @@ test "handle invalid pattern hint" {
 }
 
 test "handle finds matches in a directory" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
         let dir = std.r#test.TempDir.with_prefix("grep-run")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -114,7 +114,7 @@ test "handle finds matches in a directory" {
 }
 
 test "handle single file search" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
         let dir = std.r#test.TempDir.with_prefix("grep-file")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()
@@ -140,7 +140,7 @@ pub fn content_text(result: cave.types.ToolResult) -> str {
 }
 
 test "handle respects gitignore, searches hidden files, skips symlinks" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { cave.runtime.Posix, std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.compression.StatsState.Live, cave.compression.StatsRegex.Live, cave.compression.State.Live } {
         let dir = std.r#test.TempDir.with_prefix("grep-ignore")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()

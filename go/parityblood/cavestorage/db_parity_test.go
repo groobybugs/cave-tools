@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -118,9 +117,8 @@ func pairedCall[T any](t *testing.T, g caller, stGo *testState, b caller, stB *t
 	return callBothOn[T](t, g, mergeArgs(stGo.baseArgs(), extra), b, mergeArgs(stB.baseArgs(), extra), fn)
 }
 
-// Go's SQL ORDER BY uses a single non-unique key (updated_at / created_at / started_at DESC)
-// with no secondary tie-breaker; bsqlite and modernc.org/sqlite may order ties differently.
-// Verify primary sort-key monotonicity on both and compare exact rows by unique primary key.
+// All storage ORDER BY queries carry an explicit tie-breaker matching Go's
+// SQLite result order (rowid/pid), so rows must match exactly including ties.
 func assertSessionsMatch(t *testing.T, got, want []storage.SessionStatsRow) {
 	t.Helper()
 	for name, rows := range map[string][]storage.SessionStatsRow{"Blood": got, "Go": want} {
@@ -130,12 +128,8 @@ func assertSessionsMatch(t *testing.T, got, want []storage.SessionStatsRow) {
 			}
 		}
 	}
-	gc := append([]storage.SessionStatsRow(nil), got...)
-	wc := append([]storage.SessionStatsRow(nil), want...)
-	sort.Slice(gc, func(i, j int) bool { return gc[i].Pid < gc[j].Pid })
-	sort.Slice(wc, func(i, j int) bool { return wc[i].Pid < wc[j].Pid })
-	if !reflect.DeepEqual(gc, wc) {
-		t.Fatalf("session rows differ (ignoring only tie order)")
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("session rows/order differ:\nGo=%+v\nBlood=%+v", want, got)
 	}
 }
 
@@ -154,11 +148,10 @@ func assertArchivesMatch(t *testing.T, got, want []storage.ArchiveEntry, dataG, 
 		for i := range out {
 			out[i].ContentPath = strings.ReplaceAll(out[i].ContentPath, dir, "<DATA>")
 		}
-		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 		return out
 	}
 	if !reflect.DeepEqual(norm(got, dataB), norm(want, dataG)) {
-		t.Fatalf("archive rows differ")
+		t.Fatalf("archive rows/order differ:\nGo=%+v\nBlood=%+v", norm(want, dataG), norm(got, dataB))
 	}
 }
 
@@ -850,7 +843,7 @@ func TestInvalidUTF8LegacyRegistryParity(t *testing.T) {
 	t.Logf("invalid UTF-8 legacy registry parity: input hex=%x -> both Go and Blood path hex=%x", rawLine, []byte(brr[0].Path))
 }
 
-func TestTieOrderDocumentedDifference(t *testing.T) {
+func TestTieOrderArchiveParity(t *testing.T) {
 	stG, stB := newState(t), newState(t)
 	g := startGoClient(t, stG)
 	b := startProbe(t)
@@ -875,6 +868,6 @@ func TestTieOrderDocumentedDifference(t *testing.T) {
 		}
 		return out
 	}
-	t.Logf("TIE ORDER input: two archives createdAt=2000 ids bb2,尾 -> Go ListArchives order=%v, Blood ListArchives order=%v", ids(ga), ids(ba))
+	t.Logf("archive tie order parity: createdAt=2000 ids bb2,尾 -> Go=%v Blood=%v", ids(ga), ids(ba))
 	assertArchivesMatch(t, ba, ga, stB.data, stG.data)
 }
