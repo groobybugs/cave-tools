@@ -1,0 +1,82 @@
+namespace cave.compression
+
+test "snapshot LRU and caps" {
+    provide { Snapshots.Live } {
+        assert MAX_SNAPSHOT_FILE_BYTES == 262144
+        assert MAX_SNAPSHOT_TOTAL_BYTES == 8388608
+        reset_snapshots()
+
+        let chunk = std.text.repeat("y", 204800u64)
+        let count: u64 = 46u64
+        for i in 0..count {
+            remember_snapshot("cap", "/f${i.to_i64()}", "h${i.to_i64()}", chunk)
+        }
+        let (files, bytes) = get_snapshot_stats()
+        assert bytes <= MAX_SNAPSHOT_TOTAL_BYTES
+        assert files < count.to_i64()
+        assert files == 40
+        assert bytes == 8_192_000
+        assert get_snapshot("cap", "/f0") is .None
+        let last = get_snapshot("cap", "/f45")
+        assert last is .Some
+        match last {
+            .Some(s) => {
+                assert s.hash == "h45"
+                assert s.content == chunk
+                assert s.bytes == 204800
+            },
+            .None => assert false,
+        }
+
+        remember_snapshot("cap", "/huge", "h", std.text.repeat("z", 262145u64))
+        assert get_snapshot("cap", "/huge") is .None
+
+        reset_snapshots()
+        let (f2, b2) = get_snapshot_stats()
+        assert f2 == 0 && b2 == 0
+
+        remember_snapshot("s", "/p", "H", "hello")
+        let got = get_snapshot("s", "/p")
+        assert got is .Some
+        match got {
+            .Some(s) => {
+                assert s.hash == "H"
+                assert s.content == "hello"
+                assert s.bytes == 5
+            },
+            .None => assert false,
+        }
+        assert get_snapshot("s", "/nope") is .None
+    }
+}
+
+test "snapshot get marks most recently used and replace drops old" {
+    provide { Snapshots.Live } {
+        reset_snapshots()
+        let big = std.text.repeat("a", 204800u64)
+        // Fill near the cap, touch the oldest so it survives eviction.
+        for i in 0..40u64 {
+            remember_snapshot("s", "/f${i.to_i64()}", "h", big)
+        }
+        let (files, bytes) = get_snapshot_stats()
+        assert files == 40 && bytes == 8_192_000
+        assert get_snapshot("s", "/f0") is .Some
+        remember_snapshot("s", "/new", "n", big)
+        let (files2, bytes2) = get_snapshot_stats()
+        assert files2 == 40 && bytes2 == 8_192_000
+        assert get_snapshot("s", "/f0") is .Some
+        assert get_snapshot("s", "/f1") is .None
+
+        remember_snapshot("s", "/f0", "h2", "short")
+        let (files3, bytes3) = get_snapshot_stats()
+        assert files3 == 40 && bytes3 == 8_192_000 - 204800 + 5
+        match get_snapshot("s", "/f0") {
+            .Some(s) => {
+                assert s.hash == "h2"
+                assert s.content == "short"
+                assert s.bytes == 5
+            },
+            .None => assert false,
+        }
+    }
+}

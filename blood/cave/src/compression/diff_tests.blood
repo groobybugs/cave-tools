@@ -1,0 +1,123 @@
+namespace cave.compression
+
+priv fn dt_lines(base: Vec<str>, index: u64, value: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(base.len())
+    for i in 0..base.len() {
+        if i == index {
+            out.push(value.clone())
+        } else {
+            out.push(base[i].clone())
+        }
+    }
+    out
+}
+
+priv fn dt_join(lines: Vec<str>, sep: str) -> str {
+    std.text.join(lines, sep)
+}
+
+priv fn dt_cat(parts: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    for p in parts {
+        b.push_str(p)
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "unified diff pinned cases" {
+    let base = Vec.with_capacity<str>(100u64)
+    for i in 0..100u64 {
+        base.push("line ${i.to_i64()} of the original notes file")
+    }
+    let old_text = dt_join(base.clone(), "\n")
+
+    let equal = unified_diff(old_text.clone(), old_text.clone())
+    assert equal is .Some
+    match equal {
+        .Some(s) => assert s == "",
+        .None => assert false,
+    }
+
+    let v2 = dt_lines(base.clone(), 50u64, "line 50 CHANGED")
+    let new_text = dt_join(v2, "\n")
+    let want_one = dt_cat([
+        "@@ -48,7 +48,7 @@\n",
+        " line 47 of the original notes file\n",
+        " line 48 of the original notes file\n",
+        " line 49 of the original notes file\n",
+        "-line 50 of the original notes file\n",
+        "+line 50 CHANGED\n",
+        " line 51 of the original notes file\n",
+        " line 52 of the original notes file\n",
+        " line 53 of the original notes file",
+    ])
+    match unified_diff(old_text.clone(), new_text) {
+        .Some(s) => assert s == want_one,
+        .None => assert false,
+    }
+
+    let v3 = dt_lines(base.clone(), 10u64, "line 10 changed")
+    let v3b = dt_lines(v3, 90u64, "line 90 changed")
+    let want_two = dt_cat([
+        "@@ -8,7 +8,7 @@\n",
+        " line 7 of the original notes file\n",
+        " line 8 of the original notes file\n",
+        " line 9 of the original notes file\n",
+        "-line 10 of the original notes file\n",
+        "+line 10 changed\n",
+        " line 11 of the original notes file\n",
+        " line 12 of the original notes file\n",
+        " line 13 of the original notes file\n",
+        "@@ -88,7 +88,7 @@\n",
+        " line 87 of the original notes file\n",
+        " line 88 of the original notes file\n",
+        " line 89 of the original notes file\n",
+        "-line 90 of the original notes file\n",
+        "+line 90 changed\n",
+        " line 91 of the original notes file\n",
+        " line 92 of the original notes file\n",
+        " line 93 of the original notes file",
+    ])
+    match unified_diff(old_text, dt_join(v3b, "\n")) {
+        .Some(s) => assert s == want_two,
+        .None => assert false,
+    }
+
+    match unified_diff("a\nb\nc", "HEAD\na\nb\nc") {
+        .Some(s) => assert s == "@@ -1,3 +1,4 @@\n+HEAD\n a\n b\n c",
+        .None => assert false,
+    }
+    match unified_diff("a\nb\nc", "a\nb") {
+        .Some(s) => assert s == "@@ -1,3 +1,2 @@\n a\n b\n-c",
+        .None => assert false,
+    }
+    match unified_diff("a\nb", "a\nb\nTAIL") {
+        .Some(s) => assert s == "@@ -1,2 +1,3 @@\n a\n b\n+TAIL",
+        .None => assert false,
+    }
+    match unified_diff("", "x") {
+        .Some(s) => assert s == "@@ -1,1 +1,1 @@\n-\n+x",
+        .None => assert false,
+    }
+    match unified_diff("x", "") {
+        .Some(s) => assert s == "@@ -1,1 +1,1 @@\n-x\n+",
+        .None => assert false,
+    }
+
+    let big_a = Vec.with_capacity<str>(3000u64)
+    let big_b = Vec.with_capacity<str>(3000u64)
+    for i in 0..3000u64 {
+        big_a.push("a${i.to_i64()}")
+        big_b.push("b${i.to_i64()}")
+    }
+    assert unified_diff(dt_join(big_a, "\n"), dt_join(big_b, "\n")) is .None
+}
+
+test "unified diff large equal input stays linear" {
+    let chunk = std.text.repeat("same line of text for the large diff fixture\n", 140000u64)
+    assert chunk.len() > 5_000_000u64
+    match unified_diff(chunk.clone(), chunk) {
+        .Some(s) => assert s == "",
+        .None => assert false,
+    }
+}

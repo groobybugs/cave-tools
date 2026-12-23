@@ -1,0 +1,187 @@
+namespace cave.compression
+
+// Port of go/internal/compression/snapshots.go.
+// Last full text content each session received for a file, so a re-read after
+// a change can be answered with a diff instead of the whole file. In-memory,
+// per process, LRU-bounded.
+
+pub const MAX_SNAPSHOT_FILE_BYTES: i64 = 262144
+pub const MAX_SNAPSHOT_TOTAL_BYTES: i64 = 8388608
+
+pub struct Snapshot {
+    pub hash: str = "",
+    pub content: str = "",
+    pub bytes: i64 = 0,
+}
+
+priv struct SnapNode {
+    key: str = "",
+    snapshot: Snapshot = Snapshot {},
+    prev: Option<u64> = .None,
+    next: Option<u64> = .None,
+}
+
+priv struct SnapTable {
+    map: Map<str, u64> = Map.new<str, u64>(),
+    nodes: Vec<SnapNode> = Vec.new<SnapNode>(),
+    free: Vec<u64> = Vec.new<u64>(),
+    head: Option<u64> = .None,
+    tail: Option<u64> = .None,
+    total: i64 = 0,
+}
+
+priv fn snap_detach(mut t: SnapTable, idx: u64) {
+    let prev = t.nodes[idx].prev
+    let next = t.nodes[idx].next
+    match prev {
+        .Some(p) => { t.nodes[p].next = next },
+        .None => { t.head = next },
+    }
+    match next {
+        .Some(n) => { t.nodes[n].prev = prev },
+        .None => { t.tail = prev },
+    }
+    t.nodes[idx].prev = .None
+    t.nodes[idx].next = .None
+}
+
+priv fn snap_attach_tail(mut t: SnapTable, idx: u64) {
+    let old_tail = t.tail
+    t.nodes[idx].prev = old_tail
+    t.nodes[idx].next = .None
+    match old_tail {
+        .Some(p) => { t.nodes[p].next = .Some(idx) },
+        .None => { t.head = .Some(idx) },
+    }
+    t.tail = .Some(idx)
+}
+
+priv fn snap_drop_key(mut t: SnapTable, key: str) {
+    let found = match t.map.get_cloned_str(key) {
+        .Some(v) => v,
+        .None => return,
+    }
+    snap_detach(mut t, found)
+    let _ = t.map.remove(key)
+    t.total -= t.nodes[found].snapshot.bytes
+    t.nodes[found].key = ""
+    t.nodes[found].snapshot = Snapshot {}
+    t.free.push(found)
+}
+
+priv fn snap_push_back(mut t: SnapTable, key: str, hash: str, content: str, bytes: i64) {
+    let idx = match std.Vec.try_pop(mut t.free) {
+        .Some(v) => v,
+        .None => {
+            let n = t.nodes.len()
+            t.nodes.push(SnapNode {})
+            n
+        },
+    }
+    t.nodes[idx].key = key.clone()
+    t.nodes[idx].snapshot = Snapshot { hash: hash.clone(), content: content.clone(), bytes }
+    snap_attach_tail(mut t, idx)
+    t.map.insert(key.clone(), idx)
+    t.total += bytes
+}
+
+priv fn snap_get(mut t: SnapTable, key: str) -> Option<Snapshot> {
+    let idx = match t.map.get_cloned_str(key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let is_tail = match t.tail {
+        .Some(v) => v == idx,
+        .None => false,
+    }
+    if !is_tail {
+        snap_detach(mut t, idx)
+        snap_attach_tail(mut t, idx)
+    }
+    .Some(t.nodes[idx].snapshot.clone())
+}
+
+priv fn snap_remember(mut t: SnapTable, key: str, hash: str, content: str) {
+    snap_drop_key(mut t, key)
+    let bytes = content.len().to_i64()
+    if bytes > MAX_SNAPSHOT_FILE_BYTES {
+        return
+    }
+    snap_push_back(mut t, key, hash, content, bytes)
+    while t.total > MAX_SNAPSHOT_TOTAL_BYTES {
+        let head_idx = match t.head {
+            .Some(v) => v,
+            .None => break,
+        }
+        let head_key = t.nodes[head_idx].key.clone()
+        snap_drop_key(mut t, head_key)
+    }
+}
+
+priv fn snap_reset(mut t: SnapTable) {
+    t.map.clear()
+    t.nodes.clear()
+    t.free.clear()
+    t.head = .None
+    t.tail = .None
+    t.total = 0
+}
+
+priv fn snap_key_for(session_id: str, file_path: str) -> str {
+    "${session_id}\u{0}${file_path}"
+}
+
+pub shareable service Snapshots {
+    fn get(key: str) -> Option<Snapshot>
+    fn remember(key: str, hash: str, content: str)
+    fn reset()
+    fn stats() -> (i64, i64)
+}
+
+pub layer Snapshots.Live(): Snapshots {
+    let cell: std.sync.Shared<std.sync.Mutex<SnapTable>> = std.sync.Shared.new_mutex<SnapTable>(SnapTable {})
+    fn get(key: str) -> Option<Snapshot> {
+        std.sync.Shared.with_mutex<SnapTable, Option<Snapshot>>(cell, |mut t: SnapTable| -> Option<Snapshot> {
+            snap_get(mut t, key)
+        })
+    }
+    fn remember(key: str, hash: str, content: str) {
+        std.sync.Shared.with_mutex<SnapTable, ()>(cell, |mut t: SnapTable| {
+            snap_remember(mut t, key, hash, content)
+        })
+    }
+    fn reset() {
+        std.sync.Shared.with_mutex<SnapTable, ()>(cell, |mut t: SnapTable| {
+            snap_reset(mut t)
+        })
+    }
+    fn stats() -> (i64, i64) {
+        std.sync.Shared.with_mutex<SnapTable, (i64, i64)>(cell, |mut t: SnapTable| -> (i64, i64) {
+            (t.map.len().to_i64(), t.total)
+        })
+    }
+}
+
+// GetSnapshot returns the last content this session saw for filePath and marks
+// it most recently used.
+pub fn get_snapshot(session_id: str, file_path: str) -> Option<Snapshot> needs { Snapshots } {
+    let key = snap_key_for(session_id, file_path)
+    Snapshots.get(key)
+}
+
+// RememberSnapshot stores content for a session/file unless it exceeds the
+// per-file cap, evicting least recently used entries over the total cap.
+pub fn remember_snapshot(session_id: str, file_path: str, hash: str, content: str) needs { Snapshots } {
+    let key = snap_key_for(session_id, file_path)
+    Snapshots.remember(key, hash, content)
+}
+
+// ResetSnapshots forgets every snapshot.
+pub fn reset_snapshots() needs { Snapshots } {
+    Snapshots.reset()
+}
+
+// GetSnapshotStats reports how many snapshots are held and their total bytes.
+pub fn get_snapshot_stats() -> (i64, i64) needs { Snapshots } {
+    Snapshots.stats()
+}
