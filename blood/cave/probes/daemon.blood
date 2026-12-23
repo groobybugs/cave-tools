@@ -1,0 +1,22 @@
+namespace daemon_probe
+
+pub fn main() -> u8 needs { std.os.Libc, std.os.Argv, std.sys.ProcSys, std.sys.FsSys, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, cave.daemon.DaemonClients, cave.daemon.DaemonState, cave.daemon.CallCancels, cave.daemon.ToolHost } {
+    provide { std.sys.SystemEnv } {
+        let em = cave.daemon.probe_snapshot_env_map()
+        provide {
+            std.sys.Env.Fixed(move em),
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            std.sys.SystemProcess,
+            std.sys.Clock.Live,
+            std.sys.SystemFs,
+            std.sys.SystemStdio,
+            std.sys.Signals.Live,
+            cave.daemon.DaemonClients.Live,
+            cave.daemon.DaemonState.Live,
+            cave.daemon.CallCancels.Live,
+            cave.daemon.FixtureToolHost.Live,
+        } {
+            cave.daemon.probe_main()
+        }
+    }
+}

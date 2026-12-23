@@ -1,0 +1,1333 @@
+namespace cave.daemon
+
+// JSON-lines parity probe and cross-process helper modes for go/parityblood/daemon.
+// Protocol: stdin lines {"fn": ..., "args": ...} -> stdout {"ok":true,"result":...} or {"ok":false,"error":"..."}.
+// Special modes (argv/env):
+//   argv contains "daemon" followed by "start" -> runs start_daemon with FixtureToolHost until shutdown/signal.
+//   env CAVE_TOOLS_DAEMON_SCENARIO_FILE -> runs client scenario from JSON file and prints JSON array result.
+
+fn pv_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn pv_bool(v: std.json.Value, key: str, def: bool) -> bool {
+    match v.get_view(key) {
+        .Some(n) => n.as_bool() ?? def,
+        .None => def,
+    }
+}
+
+fn pv_i64(v: std.json.Value, key: str, def: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(n) => {
+            if n.as_i64() is .Some(x) { return x }
+            if n.as_f64() is .Some(f) {
+                if std.f64.is_finite(f) { return f.to_i64() }
+            }
+            if n.as_str() is .Some(s) { return std.num.parse_i64(s) ?? def }
+            def
+        },
+        .None => def,
+    }
+}
+
+fn pv_u64(v: std.json.Value, key: str, def: u64) -> u64 {
+    match v.get_view(key) {
+        .Some(n) => {
+            if n.as_u64() is .Some(x) { return x }
+            match n {
+                .Number { value } => std.num.parse_u64(value.text) ?? def,
+                .Str { value: s } => std.num.parse_u64(s) ?? def,
+                _ => def,
+            }
+        },
+        .None => def,
+    }
+}
+
+fn pv_map_ss(v: std.json.Value, key: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    match v.get_view(key) {
+        .Some(obj) => {
+            match obj {
+                .Object { keys, values } => {
+                    let m = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..m {
+                        out.insert(keys[i].clone(), values[i].as_str() ?? "")
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn pv_str_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match v.get_view(key) {
+        .Some(arr) => {
+            match arr {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        out.push(items[i].as_str() ?? "")
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn pv_ctx(v: std.json.Value, key: str) -> cave.runtime.CallContext {
+    match v.get_view(key) {
+        .Some(n) => {
+            if n.is_object() {
+                let cancel_after: i64 = if v_has(n, "cancel_after_ms") { pv_i64_from_val(n, "cancel_after_ms", -1i64) } else { pv_i64_from_val(n, "cancelAfterMs", -1i64) }
+                return cave.runtime.CallContext {
+                    cancelled: pv_bool_from_val(n, "cancelled", false),
+                    cancel_after_ms: cancel_after,
+                    kill_on_cancel: pv_bool_from_val(n, "kill_on_cancel", false),
+                    has_call: pv_bool_from_val(n, "has_call", true),
+                }
+            }
+            cave.runtime.CallContext { has_call: false }
+        },
+        .None => cave.runtime.CallContext { has_call: false },
+    }
+}
+
+fn v_has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+fn pv_bool_from_val(n: std.json.Value, key: str, def: bool) -> bool {
+    match n.get_view(key) {
+        .Some(x) => x.as_bool() ?? def,
+        .None => def,
+    }
+}
+
+fn pv_i64_from_val(n: std.json.Value, key: str, def: i64) -> i64 {
+    match n.get_view(key) {
+        .Some(x) => x.as_i64() ?? def,
+        .None => def,
+    }
+}
+
+fn pv_call_param(v: std.json.Value, key: str) -> cave.runtime.CallContext {
+    match v.get_view(key) {
+        .Some(n) => {
+            if n.is_null() {
+                return cave.runtime.CallContext { has_call: false }
+            }
+            if !n.is_object() {
+                return cave.runtime.CallContext { has_call: false }
+            }
+            let cpid: Option<i64> = match n.get_view("clientPid") {
+                .Some(p) => if p.is_null() { std.Option<i64>.None } else { .Some(pv_i64_from_val(n, "clientPid", 0i64)) },
+                .None => std.Option<i64>.None,
+            }
+            return cave.runtime.CallContext {
+                session_id: pv_str_from_val(n, "sessionId"),
+                cwd: pv_str_from_val(n, "cwd"),
+                env: pv_map_ss(n, "env"),
+                client_id: pv_str_from_val(n, "clientId"),
+                client_pid: cpid,
+                session_namespace: pv_str_from_val(n, "sessionNamespace"),
+                has_call: true,
+            }
+        },
+        .None => cave.runtime.CallContext { has_call: false },
+    }
+}
+
+fn pv_str_from_val(n: std.json.Value, key: str) -> str {
+    match n.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn pr_ok_raw(raw: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 24u64)
+    b.push_str("{\"ok\":true,\"result\":")
+    b.push_str(raw)
+    b.push_byte(125u8)
+    b.to_str() ?? "{}"
+}
+
+fn pr_ok_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 32u64)
+    b.push_str("{\"ok\":true,\"result\":")
+    cave.types.push_json_str_opts(mut b, s, false)
+    b.push_byte(125u8)
+    b.to_str() ?? "{}"
+}
+
+fn pr_ok_bool(v: bool) -> str {
+    if v { "{\"ok\":true,\"result\":true}" } else { "{\"ok\":true,\"result\":false}" }
+}
+
+fn pr_ok_i64(n: i64) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_str("{\"ok\":true,\"result\":")
+    b.push_i64(n)
+    b.push_byte(125u8)
+    b.to_str() ?? "{}"
+}
+
+fn pr_err(msg: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(msg.len() + 32u64)
+    b.push_str("{\"ok\":false,\"error\":")
+    cave.types.push_json_str_opts(mut b, msg, false)
+    b.push_byte(125u8)
+    b.to_str() ?? "{}"
+}
+
+// encode_canonical_value writes std.json.Value deterministically:
+// objects with sorted keys, numbers as 'g' float text, non-finite floats as tagged strings.
+fn encode_canonical_value(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { .. } => {
+            let f = cave.jsjson.value_as_f64(v) ?? 0.0
+            push_canon_float(f, mut out)
+        },
+        .Str { value: s } => cave.types.push_json_str_opts(mut out, s, false),
+        .List { items } => {
+            out.push_byte(91u8)
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                encode_canonical_value(items[i], mut out)
+            }
+            out.push_byte(93u8)
+        },
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let idxs = Vec.with_capacity<u64>(n)
+            for i in 0..n { idxs.push(i) }
+            idxs.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+                let ka = keys[a]
+                let kb = keys[b]
+                if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+            })
+            out.push_byte(123u8)
+            let wrote = false
+            let i: u64 = 0
+            while i < idxs.len() {
+                let mut_j = i + 1u64
+                while mut_j < idxs.len() && keys[idxs[mut_j]] == keys[idxs[i]] {
+                    mut_j += 1u64
+                }
+                let chosen = idxs[mut_j - 1u64]
+                if wrote { out.push_byte(44u8) }
+                wrote = true
+                cave.types.push_json_str_opts(mut out, keys[chosen], false)
+                out.push_byte(58u8)
+                encode_canonical_value(values[chosen], mut out)
+                i = mut_j
+            }
+            out.push_byte(125u8)
+        },
+    }
+}
+
+fn push_canon_float(f: f64, mut out: std.bytes.Bytes) {
+    if f != f {
+        cave.types.push_json_str_opts(mut out, "<NaN>", false)
+        return
+    }
+    if f - f != 0.0 {
+        if f > 0.0 {
+            cave.types.push_json_str_opts(mut out, "<+Inf>", false)
+        } else {
+            cave.types.push_json_str_opts(mut out, "<-Inf>", false)
+        }
+        return
+    }
+    out.push_str(format_go_g_f64(f))
+}
+
+fn push_tools_json(tools: Vec<cave.types.ToolDefinition>, mut out: std.bytes.Bytes) {
+    out.push_byte(91u8)
+    for i in 0..tools.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let t = tools[i]
+        let clean = cave.types.ToolDefinition {
+            name: t.name.clone(),
+            input_schema: t.input_schema.clone(),
+            description: t.description.clone(),
+            annotations: t.annotations.clone(),
+            meta: std.json.Value.Null,
+        }
+        let _ = cave.types.push_tool_definition(mut out, clean)
+    }
+    out.push_byte(93u8)
+}
+
+fn push_map_ss_json(m: Map<str, str>, mut out: std.bytes.Bytes) {
+    encode_env_json(m, mut out, false)
+}
+
+fn opt_str_json(o: Option<str>, mut out: std.bytes.Bytes) {
+    match o {
+        .Some(s) => cave.types.push_json_str_opts(mut out, s, false),
+        .None => out.push_str("null"),
+    }
+}
+
+fn opt_i64_json(o: Option<i64>, mut out: std.bytes.Bytes) {
+    match o {
+        .Some(n) => out.push_i64(n),
+        .None => out.push_str("null"),
+    }
+}
+
+fn probe_wrap_str_res(r: Result<str, DaemonError>) -> str {
+    match r {
+        .Ok(s) => pr_ok_str(s),
+        .Err(e) => pr_err(e.message),
+    }
+}
+
+fn probe_encode_decode_result(r_opt: Option<cave.types.ToolResult>) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    match r_opt {
+        .None => b.push_str("{\"err\":true,\"value\":null}"),
+        .Some(r) => {
+            b.push_str("{\"err\":false,\"value\":")
+            b.push_str(cave.types.encode_tool_result_opts(r, true))
+            b.push_byte(125u8)
+        },
+    }
+    pr_ok_raw(b.to_str() ?? "{}")
+}
+
+fn probe_dispatch(fn_name: str, args: std.json.Value) -> str needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks } {
+    if fn_name == "daemon_enabled" {
+        if pv_bool(args, "no_arg", false) {
+            return pr_ok_bool(daemon_enabled(.None))
+        }
+        return pr_ok_bool(daemon_enabled(.Some(pv_map_ss(args, "env"))))
+    }
+    if fn_name == "js_len" {
+        return pr_ok_i64(js_utf16_len(pv_str(args, "s")))
+    }
+    if fn_name == "posix_clean" {
+        return pr_ok_str(posix_clean(pv_str(args, "p")))
+    }
+    if fn_name == "posix_dir" {
+        return pr_ok_str(posix_dir(pv_str(args, "p")))
+    }
+    if fn_name == "posix_join" {
+        let parts = pv_str_list(args, "parts")
+        return pr_ok_str(posix_join(parts))
+    }
+    if fn_name == "format_fixed_f64" {
+        let bits = pv_u64(args, "bits", 0u64)
+        return pr_ok_str(format_fixed_f64(std.f64.from_bits(bits)))
+    }
+    if fn_name == "format_go_g_f64" {
+        let bits = pv_u64(args, "bits", 0u64)
+        return pr_ok_str(format_go_g_f64(std.f64.from_bits(bits)))
+    }
+    if fn_name == "format_mtime_ms" {
+        let sec = pv_i64(args, "sec", 0i64)
+        let nsec = pv_i64(args, "nsec", 0i64)
+        return pr_ok_str(format_mtime_ms(std.os.Timespec { sec: sec, nsec: nsec }))
+    }
+    if fn_name == "request_value_string" {
+        return pr_ok_str(request_value_string(pv_str(args, "raw")))
+    }
+    if fn_name == "request_session_id" {
+        return pr_ok_str(request_session_id(pv_str(args, "raw")))
+    }
+    if fn_name == "request_method" {
+        return pr_ok_str(request_method(pv_str(args, "raw")))
+    }
+    if fn_name == "request_string_ok" {
+        let b = std.bytes.Bytes.new()
+        let r = request_string_ok(pv_str(args, "raw"))
+        b.push_str("{\"valid\":")
+        b.push_str(if r.is_some() { "true" } else { "false" })
+        b.push_str(",\"value\":")
+        opt_str_json(r, mut b)
+        b.push_byte(125u8)
+        return pr_ok_raw(b.to_str() ?? "{}")
+    }
+    if fn_name == "request_integer" {
+        let b = std.bytes.Bytes.new()
+        let r = request_integer(pv_str(args, "raw"))
+        b.push_str("{\"valid\":")
+        b.push_str(if r.is_some() { "true" } else { "false" })
+        b.push_str(",\"value\":")
+        opt_i64_json(r, mut b)
+        b.push_byte(125u8)
+        return pr_ok_raw(b.to_str() ?? "{}")
+    }
+    if fn_name == "decode_env" {
+        let m = decode_env(pv_str(args, "raw"))
+        let b = std.bytes.Bytes.new()
+        push_map_ss_json(m, mut b)
+        return pr_ok_raw(b.to_str() ?? "{}")
+    }
+    if fn_name == "decode_args" {
+        let v = decode_args(pv_str(args, "raw"))
+        let b = std.bytes.Bytes.new()
+        encode_canonical_value(v, mut b)
+        return pr_ok_raw(b.to_str() ?? "null")
+    }
+    if fn_name == "set_env" {
+        let out = set_env(pv_str_list(args, "env"), pv_str(args, "key"), pv_str(args, "value"))
+        let b = std.bytes.Bytes.new()
+        b.push_byte(91u8)
+        for i in 0..out.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            cave.types.push_json_str_opts(mut b, out[i], false)
+        }
+        b.push_byte(93u8)
+        return pr_ok_raw(b.to_str() ?? "[]")
+    }
+    if fn_name == "idle_ns" {
+        let v = pv_str(args, "val")
+        if pv_bool(args, "has_val", false) {
+            let em = bench_env_with_payload("CAVE_TOOLS_DAEMON_IDLE_MS", v)
+            return provide { std.sys.Env.Fixed(move em) } {
+                pr_ok_i64(idle_duration_ns())
+            }
+        }
+        return pr_ok_i64(idle_duration_ns())
+    }
+    if fn_name == "decode_tool_result" {
+        return probe_encode_decode_result(decode_tool_result(pv_str(args, "raw")))
+    }
+    if fn_name == "build_id" {
+        return probe_wrap_str_res(try build_id())
+    }
+    if fn_name == "daemon_key" {
+        return probe_wrap_str_res(try daemon_key())
+    }
+    if fn_name == "ts_dist_dir" {
+        return probe_wrap_str_res(try ts_dist_dir())
+    }
+    if fn_name == "claude_config_dir" {
+        return pr_ok_str(claude_config_dir())
+    }
+    if fn_name == "socket_dir" {
+        let k: Option<str> = if pv_bool(args, "has_key", false) { .Some(pv_str(args, "key")) } else { .None }
+        return probe_wrap_str_res(try socket_dir(k))
+    }
+    if fn_name == "ensure_socket_dir" {
+        let k: Option<str> = if pv_bool(args, "has_key", false) { .Some(pv_str(args, "key")) } else { .None }
+        return probe_wrap_str_res(try ensure_socket_dir(k))
+    }
+    if fn_name == "socket_path" {
+        let k: Option<str> = if pv_bool(args, "has_key", false) { .Some(pv_str(args, "key")) } else { .None }
+        return probe_wrap_str_res(try socket_path(k))
+    }
+    if fn_name == "lock_path" {
+        let k: Option<str> = if pv_bool(args, "has_key", false) { .Some(pv_str(args, "key")) } else { .None }
+        return probe_wrap_str_res(try lock_path(k))
+    }
+    if fn_name == "daemon_log_path" {
+        return pr_ok_str(daemon_log_path())
+    }
+    if fn_name == "cli_entry_path" {
+        return probe_wrap_str_res(try cli_entry_path())
+    }
+    if fn_name == "daemon_status" {
+        return match (try daemon_status()) {
+            .Ok(t) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"code\":")
+                b.push_i64(t.0)
+                b.push_str(",\"out\":")
+                cave.types.push_json_str_opts(mut b, t.1, false)
+                b.push_str("}")
+                pr_ok_raw(b.to_str() ?? "{}")
+            },
+            .Err(e) => pr_err(e.message),
+        }
+    }
+    if fn_name == "daemon_stop" {
+        return match (try daemon_stop()) {
+            .Ok(t) => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"code\":")
+                b.push_i64(t.0)
+                b.push_str(",\"out\":")
+                cave.types.push_json_str_opts(mut b, t.1, false)
+                b.push_str("}")
+                pr_ok_raw(b.to_str() ?? "{}")
+            },
+            .Err(e) => pr_err(e.message),
+        }
+    }
+    if fn_name == "rpc" {
+        let method = pv_str(args, "method")
+        return match (try rpc_control(method)) {
+            .Ok(r) => {
+                let b = std.bytes.Bytes.with_capacity(256u64)
+                b.push_str("{\"found\":")
+                b.push_str(if r.found { "true" } else { "false" })
+                b.push_str(",\"id\":")
+                b.push_i64(r.id)
+                b.push_str(",\"resultPresent\":")
+                b.push_str(if r.result_present { "true" } else { "false" })
+                b.push_str(",\"pid\":")
+                opt_i64_json(r.pid, mut b)
+                b.push_str(",\"buildId\":")
+                opt_str_json(r.build_id, mut b)
+                b.push_str(",\"errorPresent\":")
+                b.push_str(if r.error_present { "true" } else { "false" })
+                b.push_str(",\"errText\":")
+                opt_str_json(r.err_text, mut b)
+                b.push_byte(125u8)
+                pr_ok_raw(b.to_str() ?? "{}")
+            },
+            .Err(e) => pr_err(e.message),
+        }
+    }
+    if fn_name == "acquire_lock" {
+        return pr_ok_bool(acquire_lock(pv_str(args, "key")))
+    }
+    if fn_name == "release_lock" {
+        release_lock(pv_str(args, "key"))
+        return pr_ok_bool(true)
+    }
+    if fn_name == "parse_go_float" {
+        let s_in = pv_str(args, "s")
+        let fopt = parse_go_float_str(s_in)
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":")
+        match fopt {
+            .Some(f) => {
+                let is_ok = if f != f {
+                    true
+                } else if f - f != 0.0 {
+                    let low = ascii_lower_str(s_in)
+                    low == "inf" || low == "+inf" || low == "-inf" || low == "infinity" || low == "+infinity" || low == "-infinity"
+                } else {
+                    true
+                }
+                b.push_str(if is_ok { "true" } else { "false" })
+                b.push_str(",\"val\":")
+                push_canon_float(f, mut b)
+            },
+            .None => {
+                b.push_str("false,\"val\":")
+                push_canon_float(0.0, mut b)
+            },
+        }
+        b.push_byte(125u8)
+        return pr_ok_raw(b.to_str() ?? "{}")
+    }
+    if fn_name == "bench_start_cycle" {
+        return run_bench_start_cycle(args)
+    }
+    if fn_name == "bench" {
+        return run_bench_op(args)
+    }
+    if fn_name == "start_daemon_inproc" {
+        let cctx = pv_ctx(args, "ctx")
+        return match (try start_daemon_inproc(cctx)) {
+            .Ok(_) => pr_ok_bool(true),
+            .Err(e) => pr_err(e.message),
+        }
+    }
+    if fn_name == "retry_backoff_case" {
+        return match (try run_retry_backoff_probe(args)) {
+            .Ok(s) => pr_ok_raw(s),
+            .Err(e) => pr_err(e.message),
+        }
+    }
+    if fn_name == "client_scenario" {
+        return pr_ok_raw(run_client_scenario(args))
+    }
+    if fn_name == "is_daemon_alive" {
+        return pr_ok_bool(is_daemon_alive(pv_str(args, "path")))
+    }
+    if fn_name == "maint_snapshot" {
+        let snap = DaemonState.maint_snapshot()
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"startup\":")
+        b.push_i64(snap.0)
+        b.push_str(",\"pids\":[")
+        for i in 0..snap.1.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_i64(snap.1[i])
+        }
+        b.push_str("]}")
+        return pr_ok_raw(b.to_str() ?? "{}")
+    }
+    pr_err("unknown probe fn: ${fn_name}")
+}
+
+fn probe_handle_line(line_b: [u8]) -> str needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks } {
+    let text = std.text.from_utf8_lossy(line_b)
+    match (try std.json.Value.parse(text)) {
+        .Ok(root) => {
+            let fn_name = pv_str(root, "fn")
+            let args = root.get("args") ?? empty_object_value()
+            probe_dispatch(fn_name, args)
+        },
+        .Err(_) => pr_err("invalid probe json"),
+    }
+}
+
+fn has_daemon_start_args(args: [str]) -> bool {
+    if args.len() < 2u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i + 1u64 < args.len() {
+        if args[i] == "daemon" && args[i + 1u64] == "start" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn probe_main() -> u8 needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.os.Argv, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    std.sys.Process.ignore_sigpipe()
+    let args = raw_os_args()
+    if has_daemon_start_args(args) {
+        let bg = cave.runtime.CallContext { has_call: false }
+        return match (try start_daemon(bg)) {
+            .Ok(_) => 0u8,
+            .Err(e) => {
+                std.os.eprint("helper daemon: ${e.message}\n") ?? ()
+                1u8
+            },
+        }
+    }
+    let scen_path = std.sys.Env.var("CAVE_TOOLS_DAEMON_SCENARIO_FILE") ?? ""
+    if scen_path != "" {
+        let buf = std.bytes.Bytes.new()
+        let ok = try {
+            std.os.read_file(scen_path, mut buf)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !ok {
+            std.os.eprint("scenario file read failed: ${scen_path}\n") ?? ()
+            return 2u8
+        }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        let spec = std.json.Value.parse(text) ?? empty_object_value()
+        let out_s = run_client_scenario(spec)
+        let b = std.bytes.Bytes.new()
+        b.push_str(out_s)
+        b.push_byte(10u8)
+        std.sys.Stdio.write_out(b.view_of()) ?? ()
+        return 0u8
+    }
+
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let read_more = true
+    while read_more {
+        chunk.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            if line.len() > 0u64 {
+                let out_s = probe_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_str(out_s)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+            }
+            read_more = false
+            break
+        }
+        let cb: [u8] = chunk.view_of()
+        let at: u64 = 0
+        while at < cb.len() {
+            let nl = std.bytes.find_byte(cb, at, cb.len(), 10u8)
+            line.push_bytes(cb[at..nl])
+            if nl < cb.len() {
+                let out_s = probe_handle_line(line.view_of())
+                let b = std.bytes.Bytes.new()
+                b.push_str(out_s)
+                b.push_byte(10u8)
+                std.sys.Stdio.write_out(b.view_of()) ?? ()
+                line.clear()
+            }
+            at = if nl < cb.len() { nl + 1u64 } else { cb.len() }
+        }
+    }
+    0u8
+}
+
+fn step_out_json(op: str, sent: bool, failed: bool, err: str, result_raw: str, is_nil: bool, tools_raw: str, client_id: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64 + result_raw.len() + tools_raw.len() + err.len())
+    b.push_str("{\"op\":")
+    cave.types.push_json_str_opts(mut b, op, false)
+    b.push_str(",\"sent\":")
+    b.push_str(if sent { "true" } else { "false" })
+    b.push_str(",\"failed\":")
+    b.push_str(if failed { "true" } else { "false" })
+    b.push_str(",\"error\":")
+    cave.types.push_json_str_opts(mut b, err, false)
+    b.push_str(",\"result\":")
+    b.push_str(if result_raw == "" { "null" } else { result_raw })
+    b.push_str(",\"nil\":")
+    b.push_str(if is_nil { "true" } else { "false" })
+    b.push_str(",\"tools\":")
+    b.push_str(if tools_raw == "" { "null" } else { tools_raw })
+    b.push_str(",\"clientId\":")
+    cave.types.push_json_str_opts(mut b, client_id, false)
+    b.push_byte(125u8)
+    b.to_str() ?? "{}"
+}
+
+fn sc_outcome_step(op: str, r: Result<CallOutcome, DaemonError>) -> str {
+    match r {
+        .Ok(o) => {
+            let rj = cave.types.encode_tool_result_opts(o.result, true)
+            step_out_json(op, o.sent, false, "", rj, false, "", "")
+        },
+        .Err(e) => step_out_json(op, e.sent, true, e.message, "", false, "", ""),
+    }
+}
+
+fn sc_client_of(clients: Map<str, str>, name: str) -> DaemonClient {
+    let hk = clients.get_cloned_str(name) ?? ""
+    DaemonClient { key: hk }
+}
+
+fn sc_run_call_step(c: DaemonClient, op: str, tool: str, args: std.json.Value, raw_args: str, has_raw: bool, ctx: cave.runtime.CallContext, call_ctx: cave.runtime.CallContext) -> str needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    let r = if has_raw {
+        try c.call_raw(ctx, tool, args, raw_args, call_ctx)
+    } else {
+        try c.call(ctx, tool, args, call_ctx)
+    }
+    sc_outcome_step(op, r)
+}
+
+fn sc_run_list_step(c: DaemonClient, ctx: cave.runtime.CallContext) -> str needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    match (try c.list(ctx)) {
+        .Ok(opt) => {
+            match opt {
+                .None => step_out_json("list", false, false, "", "", true, "", ""),
+                .Some(tools) => {
+                    let tb = std.bytes.Bytes.new()
+                    push_tools_json(tools, mut tb)
+                    step_out_json("list", false, false, "", "", false, tb.to_str() ?? "[]", "")
+                },
+            }
+        },
+        .Err(e) => step_out_json("list", false, true, e.message, "", false, "", ""),
+    }
+}
+
+fn sc_with_text(args: std.json.Value, new_text: str) -> std.json.Value {
+    let ob = std.json.object()
+    match args {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] != "text" {
+                    ob.push(keys[i], values[i].clone())
+                }
+            }
+        },
+        _ => (),
+    }
+    ob.push("text", std.json.Value.Str { value: new_text.clone() })
+    ob.finish()
+}
+
+fn sc_parallel_one(c: DaemonClient, mode: str, tool: str, base_args: std.json.Value, idx: u64, vary_text: bool, call_ctx: cave.runtime.CallContext) -> str needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    if mode == "list" {
+        return sc_run_list_step(c, cave.runtime.background_context())
+    }
+    let args_v = if vary_text {
+        let base_t = pv_str(base_args, "text")
+        let t = "${base_t}-${idx}"
+        sc_with_text(base_args, t)
+    } else {
+        base_args
+    }
+    sc_run_call_step(c, "call", tool, args_v, "", false, cave.runtime.background_context(), call_ctx)
+}
+
+fn client_id_shape_check(s: str, pid: u32) -> str {
+    // Expect "<pid>-<8 lowercase hex>" matching client.go NewDaemonClient clientID.
+    let prefix = "${pid}-"
+    if !s.starts_with(prefix) {
+        return "bad-prefix"
+    }
+    let hex_part = s[prefix.len()..]
+    if hex_part.len() != 8u64 {
+        return "bad-len"
+    }
+    let b: [u8] = hex_part
+    for i in 0..8u64 {
+        let c = b[i]
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) {
+            return "bad-hex"
+        }
+    }
+    "valid"
+}
+
+fn run_client_scenario(spec: std.json.Value) -> str needs { DaemonClients, DaemonState, CallCancels, ToolHost, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let clients = Map.new<str, str>()
+    let spawn_exe = pv_str(spec, "spawn_exe")
+    let out_raws: Vec<str> = Vec.new()
+    let steps: Vec<std.json.Value> = Vec.new()
+    match spec.get_view("steps") {
+        .Some(arr) => {
+            match arr {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        steps.push(items[i].clone())
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+
+    for si in 0..steps.len() {
+        let st = steps[si]
+        let op = pv_str(st, "op")
+        let name = pv_str(st, "name")
+
+        if op == "new" {
+            let hello = HelloOptions { kind: pv_str(st, "kind"), explicit_session: pv_bool(st, "explicitSession", false) }
+            let c = new_daemon_client(hello)
+            if spawn_exe != "" {
+                set_client_spawn_exe(c, spawn_exe)
+            }
+            clients.insert(name, c.key)
+            out_raws.push(step_out_json(op, false, false, "", "", false, "", ""))
+            continue
+        }
+        if op == "shared" {
+            let hello = HelloOptions { kind: pv_str(st, "kind"), explicit_session: pv_bool(st, "explicitSession", false) }
+            let c = get_daemon_client(hello)
+            if spawn_exe != "" {
+                set_client_spawn_exe(c, spawn_exe)
+            }
+            clients.insert(name, c.key)
+            out_raws.push(step_out_json(op, false, false, "", "", false, "", ""))
+            continue
+        }
+
+        let c = sc_client_of(clients, name)
+        if op == "client_id" {
+            let cid = c.client_id()
+            let shape = client_id_shape_check(cid, std.os.current_pid())
+            out_raws.push(step_out_json(op, false, false, "", "", false, "", shape))
+            continue
+        }
+        if op == "same_client" {
+            let other_name = pv_str(st, "other")
+            let oc = sc_client_of(clients, other_name)
+            let same = c.client_id() == oc.client_id()
+            out_raws.push(step_out_json(op, false, false, "", "", false, "", if same { "same" } else { "different" }))
+            continue
+        }
+        if op == "close" {
+            c.close()
+            out_raws.push(step_out_json(op, false, false, "", "", false, "", ""))
+            continue
+        }
+        if op == "stop_daemon" {
+            let r = daemon_stop() ?? (-1i64, "error")
+            let rb = std.json.object()
+            rb.push("code", std.json.Value.Number { value: std.json.Number { text: "${r.0}" } })
+            rb.push("out", std.json.Value.Str { value: r.1 })
+            out_raws.push(step_out_json(op, false, r.0 < 0i64, "", cave.jsjson.stringify(rb.finish()), false, "", ""))
+            continue
+        }
+        if op == "kill_daemon" {
+            let hr = rpc_control("hello") ?? RpcReplyParsed {}
+            let pid_v: i64 = match hr.pid {
+                .Some(p) => p,
+                .None => -1i64,
+            }
+            let mut_killed = false
+            if pid_v > 0i64 {
+                let kc = std.sys.command("/bin/kill")
+                std.sys.arg(mut kc, "-KILL")
+                std.sys.arg(mut kc, "${pid_v}")
+                let kr = try std.sys.Process.run_status(kc)
+                mut_killed = kr.is_ok()
+            }
+            let kb = std.json.object()
+            kb.push("killed", std.json.Value.Bool { value: mut_killed })
+            kb.push("hadPid", std.json.Value.Bool { value: pid_v > 0i64 })
+            out_raws.push(step_out_json(op, false, false, "", cave.jsjson.stringify(kb.finish()), false, "", ""))
+            continue
+        }
+        if op == "sleep" {
+            let ms = pv_i64(st, "ms", 10i64)
+            let msi: i32 = if ms <= 0i64 { 0i32 } else if ms > 60000i64 { 60000i32 } else { ms.to_i32() }
+            let _ = std.os.term_poll(-1, 0, msi)
+            out_raws.push(step_out_json(op, false, false, "", "", false, "", ""))
+            continue
+        }
+        if op == "call" {
+            let tool = pv_str(st, "tool")
+            let args_v = st.get("args") ?? empty_object_value()
+            let raw_args = pv_str(st, "raw_args")
+            let has_raw = pv_bool(st, "has_raw", false)
+            let ctx_v = pv_ctx(st, "ctx")
+            let call_v = pv_call_param(st, "call")
+            out_raws.push(sc_run_call_step(c, op, tool, args_v, raw_args, has_raw, ctx_v, call_v))
+            continue
+        }
+        if op == "list" {
+            let ctx_v = pv_ctx(st, "ctx")
+            out_raws.push(sc_run_list_step(c, ctx_v))
+            continue
+        }
+        if op == "call_cancel" {
+            let tool = pv_str(st, "tool")
+            let args_v = st.get("args") ?? empty_object_value()
+            let call_v = pv_call_param(st, "call")
+            let mode = pv_str(st, "mode")
+            let delay_ms = pv_i64(st, "delay_ms", 100i64)
+            if mode == "deadline" {
+                let cctx = cave.runtime.CallContext { has_call: true, cancel_after_ms: delay_ms }
+                out_raws.push(sc_run_call_step(c, op, tool, args_v, "", false, cctx, call_v))
+            } else {
+                let bgc = cave.runtime.CallContext { has_call: false }
+                let res_j = scope {
+                    let t = fork {
+                        sc_run_call_step(c, op, tool, args_v, "", false, bgc, call_v)
+                    }
+                    let msi: i32 = if delay_ms <= 0i64 { 0i32 } else if delay_ms > 60000i64 { 60000i32 } else { delay_ms.to_i32() }
+                    let _ = std.os.term_poll(-1, 0, msi)
+                    c.cancel_inflight()
+                    std.tasks.Task.join_ok(move t)
+                }
+                out_raws.push(res_j)
+            }
+            continue
+        }
+        if op == "parallel_calls" {
+            let tool = pv_str(st, "tool")
+            let base_args = st.get("args") ?? empty_object_value()
+            let call_v = pv_call_param(st, "call")
+            let mode = pv_str(st, "mode")
+            let vary_text = pv_bool(st, "vary_text", false)
+            let mut_n: i64 = pv_i64(st, "n", 2i64)
+            if mut_n < 0i64 { mut_n = 0i64 }
+            if mut_n > 64i64 { mut_n = 64i64 }
+            let par_results = scope {
+                let tasks: Vec<std.tasks.Task<str, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+                for i in 0..mut_n.to_u64() {
+                    let idx = i
+                    let t = fork {
+                        sc_parallel_one(c, mode, tool, base_args, idx, vary_text, call_v)
+                    }
+                    tasks.push_linear(t)
+                }
+                let rev_out: Vec<str> = Vec.new()
+                while std.Vec.len_linear(tasks) > 0u64 {
+                    match (try std.Vec.pop_linear(mut tasks)) {
+                        .Ok(tk) => rev_out.push(std.tasks.Task.join_ok(move tk)),
+                        .Err(_) => break,
+                    }
+                }
+                std.Vec.drain_with(move tasks) { move tk =>
+                    let _ = std.tasks.Task.join_ok(move tk)
+                }
+                rev_out.reverse()
+                rev_out
+            }
+            for pi in 0..par_results.len() {
+                out_raws.push(par_results[pi].clone())
+            }
+            continue
+        }
+
+        out_raws.push(step_out_json(op, false, true, "unknown scenario op", "", false, "", ""))
+    }
+
+    let hks = clients.keys_view()
+    for hi in 0..hks.len() {
+        let tmp_c = DaemonClient { key: hks[hi].clone() }
+        tmp_c.release()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    for i in 0..out_raws.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(out_raws[i])
+    }
+    out.push_byte(93u8)
+    out.to_str() ?? "[]"
+}
+
+fn raw_os_args() -> Vec<str> needs { std.os.Argv } {
+    let out = Vec.new<str>()
+    loop (i: u64 = 0u64) {
+        match std.os.Argv.get(i) {
+            .Some(v) => {
+                out.push(v)
+                continue(i + 1u64)
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+pub fn probe_snapshot_env_map() -> std.sys.EnvMap needs { std.sys.Env } {
+    let out = std.sys.EnvMap.empty()
+    let vars = std.sys.Env.vars()
+    let m = out
+    for i in 0..vars.len() {
+        m = env_map_set_pair(m, vars[i].0, vars[i].1)
+    }
+    m
+}
+
+fn env_map_set_pair(move em: std.sys.EnvMap, k: str, v: str) -> std.sys.EnvMap {
+    match (try em.set(k, v)) {
+        .Ok(next) => next,
+        .Err(_) => std.sys.EnvMap.empty(),
+    }
+}
+
+fn env_map_with_str(base: std.sys.EnvMap, key: str, val: str) -> std.sys.EnvMap {
+    match (try base.clone().set(key, val)) {
+        .Ok(n) => n,
+        .Err(_) => std.sys.EnvMap.empty(),
+    }
+}
+
+fn pb_run_probe_call(c: DaemonClient, text: str) -> CallOutcome needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } fails { DaemonError } {
+    let ob = std.json.object()
+    ob.push("text", std.json.Value.Str { value: text.clone() })
+    let cc = cave.runtime.CallContext { session_id: "s", cwd: "/tmp", has_call: true, env: Map.new<str, str>() }
+    c.call(cave.runtime.CallContext { has_call: false }, "cave__fixture_echo", ob.finish(), cc)?
+}
+
+fn pb_outcome_json(o: CallOutcome) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"sent\":")
+    b.push_str(if o.sent { "true" } else { "false" })
+    b.push_str(",\"result\":")
+    b.push_str(cave.types.encode_tool_result_opts(o.result, false))
+    b.push_byte(125u8)
+    b.to_str() ?? "{}"
+}
+
+pub fn run_retry_backoff_probe(args: std.json.Value) -> str needs { DaemonClients, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { DaemonError } {
+    let base_map = std.sys.Env.snapshot()
+    let m1 = env_map_with_str(base_map, "XDG_RUNTIME_DIR", pv_str(args, "blocked_xdg"))
+    let m2 = env_map_with_str(base_map, "XDG_RUNTIME_DIR", pv_str(args, "good_xdg"))
+
+    let c = new_daemon_client(HelloOptions {})
+    let c2 = new_daemon_client(HelloOptions {})
+
+    let o1 = provide { std.sys.Env.Fixed(move m1) } {
+        pb_run_probe_call(c, "first")?
+    }
+    let pair23 = provide { std.sys.Env.Fixed(move m2) } {
+        let a = pb_run_probe_call(c, "second")?
+        let b = pb_run_probe_call(c2, "third")?
+        (a, b)
+    }
+    c.close()
+    c2.close()
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"first\":")
+    out.push_str(pb_outcome_json(o1))
+    out.push_str(",\"second\":")
+    out.push_str(pb_outcome_json(pair23.0))
+    out.push_str(",\"third\":")
+    out.push_str(pb_outcome_json(pair23.1))
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+fn bench_env_with_payload(key: str, payload: str) -> std.sys.EnvMap needs { std.sys.Env } {
+    let base = std.sys.Env.snapshot()
+    match (try base.set(key, payload)) {
+        .Ok(n) => n,
+        .Err(_) => std.sys.EnvMap.empty(),
+    }
+}
+
+pub fn run_bench_start_cycle(args: std.json.Value) -> str needs { ToolHost, DaemonClients, DaemonState, CallCancels, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let iters: i64 = pv_i64(args, "iters", 5i64)
+    let bg = cave.runtime.CallContext { has_call: false }
+    let sp = socket_path() ?? ""
+    // Warm-up cycle (also verifies clean start/stop before timing).
+    run_one_server_cycle(sp, bg)
+    let t0 = std.perf.now_ns()
+    let checksum: u64 = 0
+    for _ in 0..iters.to_u64() {
+        run_one_server_cycle(sp, bg)
+        checksum += 1u64
+    }
+    let t1 = std.perf.now_ns()
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ns\":")
+    b.push_i64((t1 - t0).to_i64())
+    b.push_str(",\"iters\":")
+    b.push_i64(iters)
+    b.push_str(",\"sum\":")
+    b.push_u64(checksum)
+    b.push_byte(125u8)
+    pr_ok_raw(b.to_str() ?? "{}")
+}
+
+fn run_one_server_cycle(sp: str, bg: cave.runtime.CallContext) -> () needs { ToolHost, DaemonState, CallCancels, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let t = fork {
+            start_daemon_inproc(bg) ?? ()
+        }
+        let mut_w: i32 = 0
+        while mut_w < 500 {
+            if is_daemon_alive(sp) {
+                break
+            }
+            let _ = std.os.term_poll(-1, 0, 5i32)
+            mut_w += 1
+        }
+        let _ = try rpc_control("shutdown")
+        std.tasks.Task.join_ok(move t)
+    }
+}
+
+pub fn run_bench_op(args: std.json.Value) -> str needs { DaemonClients, CallCancels, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let op = pv_str(args, "op")
+    let payload = pv_str(args, "payload")
+    let iters: i64 = pv_i64(args, "iters", 10i64)
+    let env_key = pv_str(args, "env_key")
+
+    if env_key != "" {
+        let em = bench_env_with_payload(env_key, payload)
+        let r = provide { std.sys.Env.Fixed(move em) } {
+            run_bench_loop(op, payload, iters)
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"ns\":")
+        b.push_i64(r.0)
+        b.push_str(",\"iters\":")
+        b.push_i64(r.1)
+        b.push_str(",\"sum\":")
+        b.push_u64(r.2)
+        b.push_byte(125u8)
+        return pr_ok_raw(b.to_str() ?? "{}")
+    }
+    let r = run_bench_loop(op, payload, iters)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ns\":")
+    b.push_i64(r.0)
+    b.push_str(",\"iters\":")
+    b.push_i64(r.1)
+    b.push_str(",\"sum\":")
+    b.push_u64(r.2)
+    b.push_byte(125u8)
+    return pr_ok_raw(b.to_str() ?? "{}")
+}
+
+fn run_bench_loop(op: str, payload: str, iters: i64) -> (i64, i64, u64) needs { DaemonClients, CallCancels, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let n = iters.to_u64()
+    let checksum: u64 = 0
+    if op == "run_command" {
+        let sz = payload.len().to_i64()
+        let cmd_s = "head -c ${sz} /dev/zero | tr '\\0' 'x'"
+        let opts = cave.runtime.RunCommandOptions { max_bytes: sz + 65536i64, max_lines: 100000i64 }
+        let bg = cave.runtime.CallContext { has_call: false, env: Map.new<str, str>() }
+        let token = "bench-${random_hex(8u64)}"
+        CallCancels.begin(token.clone())
+        defer CallCancels.end(token.clone())
+        let cz = CallCancel { token: token.clone() }
+        let _warm = try run_cancellable_command(cz, bg, cmd_s, opts)
+        let t0 = std.perf.now_ns()
+        for _ in 0..n {
+            match (try run_cancellable_command(cz, bg, cmd_s, opts)) {
+                .Ok(res) => { checksum += res.output.len() },
+                .Err(_) => (),
+            }
+        }
+        let t1 = std.perf.now_ns()
+        return ((t1 - t0).to_i64(), iters, checksum)
+    }
+    if iters <= 0i64 {
+        return (0i64, 0i64, 0u64)
+    }
+
+
+    if op == "client_call" || op == "client_call_raw" || op == "client_list" {
+        let c = new_daemon_client(HelloOptions {})
+        let args_b = std.json.object()
+        args_b.push("text", std.json.Value.Str { value: payload.clone() })
+        let args_v = args_b.finish()
+        let cc = cave.runtime.CallContext { session_id: "bench", cwd: "/tmp", has_call: true, env: Map.new<str, str>() }
+        let bg = cave.runtime.CallContext { has_call: false }
+        let raw_arg = if payload.starts_with("{") { payload } else { "{\"text\":\"warm\"}" }
+        // Warm up outside timing.
+        if op == "client_call" {
+            let _ = try c.call(bg, "cave__fixture_echo", args_v, cc)
+        } else if op == "client_call_raw" {
+            let _ = try c.call_raw(bg, "cave__fixture_echo", args_v, raw_arg, cc)
+        } else {
+            let _ = try c.list(bg)
+        }
+        let t0 = std.perf.now_ns()
+        for _ in 0..n {
+            if op == "client_call" {
+                if (try c.call(bg, "cave__fixture_echo", args_v, cc)).is_ok() {
+                    checksum += 1u64
+                }
+            } else if op == "client_call_raw" {
+                if (try c.call_raw(bg, "cave__fixture_echo", args_v, raw_arg, cc)).is_ok() {
+                    checksum += 1u64
+                }
+            } else {
+                if (try c.list(bg)).is_ok() {
+                    checksum += 1u64
+                }
+            }
+        }
+        let t1 = std.perf.now_ns()
+        c.close()
+        c.release()
+        return ((t1 - t0).to_i64(), iters, checksum)
+    }
+
+    if op == "new_daemon_client" {
+        let t0 = std.perf.now_ns()
+        for i in 0..n {
+            let c = new_daemon_client(HelloOptions {})
+            checksum += c.key.len()
+            c.release()
+        }
+        let t1 = std.perf.now_ns()
+        return ((t1 - t0).to_i64(), iters, checksum)
+    }
+
+    let key_opt: Option<str> = .Some(payload.clone())
+    let t0 = std.perf.now_ns()
+    if op == "build_id" {
+        for i in 0..n {
+            let s = build_id() ?? ""
+            checksum += s.len()
+        }
+    } else if op == "daemon_key" {
+        for i in 0..n {
+            let s = daemon_key() ?? ""
+            checksum += s.len()
+        }
+    } else if op == "socket_dir" {
+        for i in 0..n {
+            let s = socket_dir(key_opt) ?? ""
+            checksum += s.len()
+        }
+    } else if op == "socket_path" {
+        for i in 0..n {
+            let s = socket_path(key_opt) ?? ""
+            checksum += s.len()
+        }
+    } else if op == "lock_path" {
+        for i in 0..n {
+            let s = lock_path(key_opt) ?? ""
+            checksum += s.len()
+        }
+    } else if op == "ensure_socket_dir" {
+        for i in 0..n {
+            let s = ensure_socket_dir(key_opt) ?? ""
+            checksum += s.len()
+        }
+    } else if op == "daemon_log_path" {
+        for i in 0..n {
+            let s = daemon_log_path()
+            checksum += s.len()
+        }
+    } else if op == "cli_entry_path" {
+        for i in 0..n {
+            let s = cli_entry_path() ?? ""
+            checksum += s.len()
+        }
+    } else if op == "daemon_enabled" {
+        let m = Map.new<str, str>()
+        m.insert("CAVE_TOOLS_DAEMON", payload.clone())
+        let env_arg: Option<Map<str, str>> = .Some(m)
+        for i in 0..n {
+            if daemon_enabled(env_arg) {
+                checksum += 1u64
+            }
+        }
+    } else if op == "daemon_status" {
+        for i in 0..n {
+            let t = daemon_status() ?? (-1i64, "")
+            checksum += t.1.len()
+        }
+    } else if op == "daemon_stop" {
+        for i in 0..n {
+            let t = daemon_stop() ?? (-1i64, "")
+            checksum += t.1.len()
+        }
+    } else if op == "get_daemon_client" {
+        for _ in 0..n {
+            let gc = get_daemon_client(HelloOptions {})
+            checksum += gc.key.len()
+        }
+    } else if op == "fixture_tools" {
+        for i in 0..n {
+            let ts = fixture_tools()
+            checksum += ts.len()
+        }
+    } else if op == "cancel_is_cancelled" {
+        CallCancels.begin("bench-cz")
+        defer CallCancels.end("bench-cz")
+        let cz = CallCancel { token: "bench-cz" }
+        let t0c = std.perf.now_ns()
+        for i in 0..n {
+            if cz.is_cancelled() {
+                checksum += 1u64
+            }
+        }
+        let t1c = std.perf.now_ns()
+        return ((t1c - t0c).to_i64(), iters, checksum)
+    } else if op == "cancel_inflight" {
+        let c = new_daemon_client(HelloOptions {})
+        for i in 0..n {
+            c.cancel_inflight()
+            checksum += 1u64
+        }
+        c.release()
+    } else if op == "client_id" || op == "client_close" {
+        let c = new_daemon_client(HelloOptions {})
+        if op == "client_id" {
+            for i in 0..n {
+                let s = c.client_id()
+                checksum += s.len()
+            }
+        } else {
+            for i in 0..n {
+                c.close()
+                checksum += 1u64
+            }
+        }
+        c.release()
+    }
+    let t1 = std.perf.now_ns()
+    return ((t1 - t0).to_i64(), iters, checksum)
+}

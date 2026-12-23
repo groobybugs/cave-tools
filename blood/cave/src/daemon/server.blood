@@ -1,0 +1,659 @@
+namespace cave.daemon
+
+// Port of go/internal/daemon/server.go (Linux/macOS Unix sockets).
+// StartDaemon receives its tool list and callTool through the pub shareable service ToolHost.
+
+pub fn start_daemon(ctx: cave.runtime.CallContext) -> () needs { ToolHost, DaemonState, CallCancels, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { DaemonError } {
+    let sig_vec: Vec<std.sys.Signal> = Vec.new()
+    sig_vec.push(std.sys.Signal.Int)
+    sig_vec.push(std.sys.Signal.Term)
+    let w_r = try std.sys.Signals.open(sig_vec)
+    let watcher = match w_r {
+        .Ok(w) => w,
+        .Err(e) => fail DaemonError { message: e.kind.message() },
+    }
+    defer close_signal_watcher_quiet(move watcher)
+
+    let open_opt = daemon_open_listening_server()?
+    let pair = match open_opt {
+        .None => return,
+        .Some(pr) => pr,
+    }
+    let server_id = pair.0
+    let listener = pair.1
+    defer std.os.close_quiet(move listener)
+
+    let log_path = daemon_log_path()
+    let ctx_deadline_ns = daemon_ctx_deadline(ctx)
+    let check_ctx_cancel = ctx.cancelled || ctx.cancel_after_ms >= 0i64
+
+    let run_err = scope {
+        let conn_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let conn_slots: Vec<i64> = Vec.new()
+        let err_text = ""
+        let mut_running = true
+
+        while mut_running {
+            // Signal handling runs on start_daemon's calling thread (not a worker).
+            let sr = try std.sys.Signals.try_recv(watcher)
+            match sr {
+                .Ok(sig_opt) => {
+                    if sig_opt is .Some(sig_v) {
+                        let reason = match sig_v {
+                            std.sys.Signal.Int => "SIGINT",
+                            std.sys.Signal.Term => "SIGTERM",
+                            std.sys.Signal.Hup => "SIGHUP",
+                            std.sys.Signal.Quit => "SIGQUIT",
+                            std.sys.Signal.Usr1 => "SIGUSR1",
+                            std.sys.Signal.Usr2 => "SIGUSR2",
+                        }
+                        perform_shutdown_action(DaemonState.trigger_close(server_id, reason, false))
+                        mut_running = false
+                    }
+                },
+                .Err(_) => (),
+            }
+            if !mut_running {
+                break
+            }
+            let step = daemon_loop_step(server_id, listener, log_path, ctx_deadline_ns, check_ctx_cancel, mut conn_tasks, mut conn_slots)
+            if step.0 != 0i32 {
+                err_text = step.2
+                break
+            }
+            let accepted = step.1
+            for ai in 0..accepted.len() {
+                let craw = accepted[ai]
+                let cslot = DaemonState.new_slot_id()
+                let t = fork {
+                    run_server_conn_task(server_id, craw, cslot)
+                }
+                conn_tasks.push_linear(t)
+                conn_slots.push(cslot)
+            }
+        }
+
+        drain_server_tasks_and_clear(move conn_tasks, mut conn_slots)
+        err_text
+    }
+
+    DaemonState.remove_server(server_id)
+    if run_err != "" {
+        fail DaemonError { message: run_err }
+    }
+}
+
+// start_daemon_inproc runs a daemon instance inside a worker for in-process tests/probe
+// scenarios without a process signal watcher (signal handling is tested via spawned
+// `daemon start` subprocesses). Needs only shareable services on its own frame.
+fn start_daemon_inproc(ctx: cave.runtime.CallContext) -> () needs { ToolHost, DaemonState, CallCancels, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { DaemonError } {
+    let open_opt = daemon_open_listening_server()?
+    let pair = match open_opt {
+        .None => return,
+        .Some(pr) => pr,
+    }
+    let server_id = pair.0
+    let listener = pair.1
+    defer std.os.close_quiet(move listener)
+
+    let log_path = daemon_log_path()
+    let ctx_deadline_ns = daemon_ctx_deadline(ctx)
+    let check_ctx_cancel = ctx.cancelled || ctx.cancel_after_ms >= 0i64
+
+    let run_err = scope {
+        let conn_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let conn_slots: Vec<i64> = Vec.new()
+        let err_text = ""
+        let mut_running = true
+
+        while mut_running {
+            let step = daemon_loop_step(server_id, listener, log_path, ctx_deadline_ns, check_ctx_cancel, mut conn_tasks, mut conn_slots)
+            if step.0 != 0i32 {
+                err_text = step.2
+                break
+            }
+            let accepted = step.1
+            for ai in 0..accepted.len() {
+                let craw = accepted[ai]
+                let cslot = DaemonState.new_slot_id()
+                let t = fork {
+                    run_server_conn_task(server_id, craw, cslot)
+                }
+                conn_tasks.push_linear(t)
+                conn_slots.push(cslot)
+            }
+        }
+
+        drain_server_tasks_and_clear(move conn_tasks, mut conn_slots)
+        err_text
+    }
+
+    DaemonState.remove_server(server_id)
+    if run_err != "" {
+        fail DaemonError { message: run_err }
+    }
+}
+
+fn drain_server_tasks_and_clear(move conn_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>, mut conn_slots: Vec<i64>) needs { DaemonState, std.tasks.Tasks } {
+    let mut_j = conn_slots.len()
+    while mut_j > 0u64 {
+        mut_j -= 1u64
+        let sl = conn_slots[mut_j]
+        match std.Vec.try_remove(mut conn_tasks, mut_j) {
+            .Some(t2) => std.tasks.Task.join_ok(move t2),
+            .None => (),
+        }
+        DaemonState.clear_slot_done(sl)
+        let _ = std.Vec.try_remove(mut conn_slots, mut_j)
+    }
+    std.Vec.drain_with(move conn_tasks) { move t =>
+        std.tasks.Task.join_ok(move t)
+    }
+}
+
+fn daemon_ctx_deadline(ctx: cave.runtime.CallContext) -> u64 {
+    let now0 = std.perf.now_ns()
+    if ctx.cancelled {
+        return 0u64
+    }
+    if ctx.cancel_after_ms >= 0i64 {
+        if ctx.cancel_after_ms == 0i64 {
+            return now0
+        }
+        let ms = ctx.cancel_after_ms.to_u64()
+        if ms > 18446744073709551615u64 / 1000000u64 || now0 > 18446744073709551615u64 - ms * 1000000u64 {
+            return 18446744073709551615u64
+        }
+        return now0 + ms * 1000000u64
+    }
+    18446744073709551615u64
+}
+
+fn daemon_open_listening_server() -> Option<(u64, std.os.Fd)> needs { ToolHost, DaemonState, std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Clock } fails { DaemonError } {
+    let key = daemon_key()?
+    let build = build_id()?
+    let path = socket_path(.Some(key.clone()))?
+
+    if PATHS_PLATFORM != "win32" {
+        let _ = ensure_socket_dir(.Some(key.clone()))?
+        let stat_res = try std.os.stat_bytes(path)
+        if stat_res.is_ok() {
+            if is_daemon_alive(path) {
+                log_line("already running at ${path}")
+                return .None
+            }
+            remove_daemon_socket(path)
+        }
+    }
+
+    daemon_compression_integration(0i64, 0i64)
+
+    let tools = ToolHost.tools()
+    let idle_ns = idle_duration_ns()
+    let listener_r = try listen_daemon(path)
+    let listener = match listener_r {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            log_line("server error: ${e.message}")
+            fail e
+        },
+    }
+    std.os.set_nonblocking(listener) ?? ()
+    match (try chmod_daemon_socket(path)) {
+        .Ok(_) => (),
+        .Err(e) => {
+            remove_daemon_socket(path)
+            std.os.close_quiet(move listener)
+            fail e
+        },
+    }
+
+    let idle_ms_val = idle_ns / 1000000i64
+    log_line("listening on ${path} (build ${build}, idle ${idle_ms_val}ms)")
+    let log_path = daemon_log_path()
+    let server_id = DaemonState.create_server(build, path, log_path, idle_ns, tools)
+    .Some((server_id, listener))
+}
+
+// daemon_loop_step runs one non-signal supervisor tick (poll 15ms, reap, accept batch).
+// Returns (code, accepted_raw_fds, err_text): code 0 continue, 1 stop cleanly, 2 fatal error.
+fn daemon_loop_step(
+    server_id: u64,
+    listener: std.os.Fd,
+    log_path: str,
+    ctx_deadline_ns: u64,
+    check_ctx_cancel: bool,
+    mut conn_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>,
+    mut conn_slots: Vec<i64>,
+) -> (i32, Vec<i32>, str) needs { ToolHost, DaemonState, CallCancels, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    reap_server_tasks(mut conn_tasks, mut conn_slots)
+    let out_fds: Vec<i32> = Vec.new()
+    let st = DaemonState.status(server_id)
+    if st.closing || st.done {
+        return (1i32, out_fds, "")
+    }
+    let now = std.perf.now_ns()
+    if check_ctx_cancel && now >= ctx_deadline_ns {
+        perform_shutdown_action(DaemonState.trigger_close(server_id, "context canceled", false))
+        return (1i32, out_fds, "")
+    }
+    if st.idle_armed && now >= st.idle_at_ns {
+        let act = DaemonState.trigger_close(server_id, "idle", true)
+        if act.first {
+            perform_shutdown_action(act)
+            return (1i32, out_fds, "")
+        }
+    }
+
+    let listener_raw = raw_fd_of(listener)
+    let p = std.os.term_poll(listener_raw, std.os.POLLIN, 15)
+    if p > 0 {
+        while true {
+            match (try std.os.unix_accept(listener)) {
+                .Ok(cfd) => {
+                    std.os.set_nonblocking(cfd) ?? ()
+                    let craw = std.os.into_raw(move cfd)
+                    DaemonState.add_conn(server_id, craw)
+                    out_fds.push(craw)
+                },
+                .Err(e) => {
+                    let en = e.name()
+                    if en == "EAGAIN" || en == "EWOULDBLOCK" || en == "EINTR" || en == "ECONNABORTED" {
+                        break
+                    }
+                    let cur_st = DaemonState.status(server_id)
+                    if !cur_st.closing {
+                        let msg = "accept unix: ${errno_lower(e)}"
+                        log_line_at(log_path, "server error: ${msg}")
+                        perform_shutdown_action(DaemonState.trigger_close(server_id, "accept error", false))
+                        return (2i32, out_fds, msg)
+                    }
+                    return (1i32, out_fds, "")
+                },
+            }
+            if out_fds.len() >= 64u64 {
+                break
+            }
+        }
+    }
+    (0i32, out_fds, "")
+}
+
+fn close_signal_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+fn reap_server_tasks(mut tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>, mut slots: Vec<i64>) needs { DaemonState, std.tasks.Tasks } {
+    let i = slots.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        let sl = slots[idx]
+        if DaemonState.take_slot_done(sl) {
+            match std.Vec.try_remove(mut tasks, idx) {
+                .Some(t) => std.tasks.Task.join_ok(move t),
+                .None => (),
+            }
+            let _ = std.Vec.try_remove(mut slots, idx)
+        }
+        i -= 1u64
+    }
+}
+
+fn perform_shutdown_action(act: ShutdownAction) needs { std.os.Libc, std.sys.Clock } {
+    if act.first {
+        let msg = "shutting down: ${act.reason}"
+        log_line_at(act.log_path, msg)
+        remove_daemon_socket(act.path)
+        for i in 0..act.conn_raws.len() {
+            // SHUT_RDWR (2) on POSIX wakes readers/writers without closing fd (owner closes once).
+            let _ = std.os.Libc.shutdown(act.conn_raws[i], 2) ?? 0i32
+        }
+    }
+}
+
+// run_server_conn_task runs inside fork; owns raw fd lifecycle exactly once via linear Fd close.
+fn run_server_conn_task(server_id: u64, raw: i32, slot: i64) -> () needs { ToolHost, DaemonState, CallCancels, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    set_socket_nosigpipe_raw(raw)
+    let fd = std.os.from_raw(raw)
+    run_conn_session(server_id, raw)
+    std.os.close_quiet(move fd)
+    DaemonState.mark_slot_done(slot)
+}
+
+fn server_reply_err(server_id: u64, raw: i32, id_raw: str, text: str) needs { DaemonState, std.os.Libc } {
+    let out = std.bytes.Bytes.with_capacity(id_raw.len() + text.len() + 48u64)
+    out.push_byte(123u8)
+    if id_raw.len() > 0u64 {
+        match cave.types.compact_raw_json(id_raw, true) {
+            .Some(c) => {
+                out.push_str("\"id\":")
+                out.push_str(c)
+                out.push_byte(44u8)
+            },
+            .None => return,
+        }
+    }
+    out.push_str("\"error\":")
+    cave.types.push_json_str_opts(mut out, text, true)
+    out.push_str("}\n")
+    write_server_bytes(server_id, raw, out.view_of())
+}
+
+fn server_reply_result_raw(server_id: u64, raw: i32, id_raw: str, result_json: str) needs { DaemonState, std.os.Libc } {
+    let out = std.bytes.Bytes.with_capacity(id_raw.len() + result_json.len() + 32u64)
+    out.push_byte(123u8)
+    if id_raw.len() > 0u64 {
+        match cave.types.compact_raw_json(id_raw, true) {
+            .Some(c) => {
+                out.push_str("\"id\":")
+                out.push_str(c)
+                out.push_byte(44u8)
+            },
+            .None => return,
+        }
+    }
+    out.push_str("\"result\":")
+    out.push_str(result_json)
+    out.push_str("}\n")
+    write_server_bytes(server_id, raw, out.view_of())
+}
+
+fn write_server_bytes(server_id: u64, raw: i32, bytes: [u8]) needs { DaemonState, std.os.Libc } {
+    let got = false
+    while !got {
+        got = DaemonState.try_lock_write(server_id, raw)
+        if !got {
+            let _ = std.os.term_poll(-1, 0, 1)
+        }
+    }
+    let _ = write_full_nonblocking(raw, bytes)
+    DaemonState.unlock_write(server_id, raw)
+}
+
+fn build_tools_list_json(tools: Vec<cave.types.ToolDefinition>) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(256u64 + tools.len() * 128u64)
+    out.push_str("{\"tools\":[")
+    for i in 0..tools.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let t = tools[i]
+        // Fast path reuses shared encoder; HTML-sensitive strings use exact escape_html=true path below.
+        if tool_def_needs_html_escape(t) {
+            if !push_tool_def_html_escaped(mut out, t) {
+                return .None
+            }
+        } else {
+            let clean = cave.types.ToolDefinition {
+                name: t.name.clone(),
+                input_schema: t.input_schema.clone(),
+                description: t.description.clone(),
+                annotations: t.annotations.clone(),
+                meta: .Null,
+            }
+            if !cave.types.push_tool_definition(mut out, clean) {
+                return .None
+            }
+        }
+    }
+    out.push_str("]}")
+    .Some(out.to_str() ?? "")
+}
+
+fn tool_def_needs_html_escape(t: cave.types.ToolDefinition) -> bool {
+    t.name.contains("<") || t.name.contains(">") || t.name.contains("&") ||
+        t.description.contains("<") || t.description.contains(">") || t.description.contains("&") ||
+        t.input_schema.contains("<") || t.input_schema.contains(">") || t.input_schema.contains("&") ||
+        t.annotations.contains("<") || t.annotations.contains(">") || t.annotations.contains("&") ||
+        t.input_schema.contains("\u{2028}") || t.input_schema.contains("\u{2029}")
+}
+
+fn push_tool_def_html_escaped(mut out: std.bytes.Bytes, t: cave.types.ToolDefinition) -> bool {
+    out.push_str("{\"name\":")
+    cave.types.push_json_str_opts(mut out, t.name, true)
+    if t.annotations != "" {
+        match cave.types.compact_raw_json(t.annotations, true) {
+            .Some(c) => {
+                out.push_str(",\"annotations\":")
+                out.push_str(c)
+            },
+            .None => return false,
+        }
+    }
+    if t.description != "" {
+        out.push_str(",\"description\":")
+        cave.types.push_json_str_opts(mut out, t.description, true)
+    }
+    out.push_str(",\"inputSchema\":")
+    if t.input_schema == "" {
+        out.push_str("null")
+    } else {
+        match cave.types.compact_raw_json(t.input_schema, true) {
+            .Some(c) => out.push_str(c),
+            .None => return false,
+        }
+    }
+    out.push_byte(125u8)
+    true
+}
+
+fn run_conn_session(server_id: u64, raw: i32) -> () needs { ToolHost, DaemonState, CallCancels, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let client_id = "c${random_hex(6u64)}"
+    let client_pid: Option<i64> = .None
+    let session_namespace = ""
+
+    scope {
+        let call_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let call_slots: Vec<i64> = Vec.new()
+        let rd = NLineReader {}
+        let mut_go = true
+
+        while mut_go {
+            reap_server_tasks(mut call_tasks, mut call_slots)
+            let lines: Vec<str> = Vec.new()
+            let step = read_lines_step(raw, 25i32, mut rd, mut lines)
+            if step is .Closed {
+                mut_go = false
+            } else {
+                for li in 0..lines.len() {
+                    let line = lines[li]
+                    if cave.jsre.trim(line) == "" {
+                        continue
+                    }
+                    match parse_daemon_request(line) {
+                        .None => {
+                            server_reply_err(server_id, raw, "", "invalid JSON")
+                        },
+                        .Some(req) => {
+                            match dispatch_server_line(server_id, raw, req, client_id, mut client_pid, mut session_namespace, mut mut_go) {
+                                .Some(payload) => {
+                                    DaemonState.begin_call(server_id, payload)
+                                    let slot = DaemonState.alloc_slot(payload)
+                                    let t = fork {
+                                        run_call_task_main(server_id, slot)
+                                    }
+                                    call_tasks.push_linear(t)
+                                    call_slots.push(slot)
+                                },
+                                .None => (),
+                            }
+                        },
+                    }
+                    if !mut_go {
+                        break
+                    }
+                }
+            }
+        }
+
+        // Connection closed: decrement connection count / release pid stats BEFORE scope joins calls.
+        let rel_pid = DaemonState.remove_conn(server_id, raw, client_pid)
+        if rel_pid is .Some(p_rel) {
+            // server.go handleConn: compression.ReleaseClientStats(context.Background(), releasePid)
+            daemon_compression_integration(1i64, p_rel)
+        }
+
+        // Reap finished call tasks, then join all remaining call tasks in this connection's scope.
+        reap_server_tasks(mut call_tasks, mut call_slots)
+        let mut_j = call_slots.len()
+        while mut_j > 0u64 {
+            mut_j -= 1u64
+            let sl = call_slots[mut_j]
+            match std.Vec.try_remove(mut call_tasks, mut_j) {
+                .Some(t2) => std.tasks.Task.join_ok(move t2),
+                .None => (),
+            }
+            DaemonState.clear_slot_done(sl)
+            let _ = std.Vec.try_remove(mut call_slots, mut_j)
+        }
+        std.Vec.drain_with(move call_tasks) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    DaemonState.drop_conn_lock_entry(server_id, raw)
+}
+
+fn dispatch_server_line(
+    server_id: u64,
+    raw: i32,
+    req: DaemonRequest,
+    client_id: str,
+    mut client_pid: Option<i64>,
+    mut session_namespace: str,
+    mut mut_go: bool,
+) -> Option<CallTaskPayload> needs { DaemonState, CallCancels, std.os.Libc, std.sys.Clock } {
+    let method = request_method(req.method_raw)
+    if method == "hello" {
+        if request_string(req.kind_raw) == "cli" && req.explicit_session_raw == "true" {
+            session_namespace = "cli"
+        }
+        if client_pid.is_none() {
+            match request_integer(req.client_pid_raw) {
+                .Some(p) => {
+                    client_pid = .Some(p)
+                    DaemonState.add_client_pid(server_id, p)
+                },
+                .None => (),
+            }
+        }
+        let build = DaemonState.status(server_id).build
+        let pid = std.os.current_pid()
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        out.push_str("{\"buildId\":")
+        cave.types.push_json_str_opts(mut out, build, true)
+        out.push_str(",\"pid\":")
+        out.push_u64(pid.to_u64())
+        out.push_byte(125u8)
+        server_reply_result_raw(server_id, raw, req.id_raw, out.to_str() ?? "{}")
+        return .None
+    }
+    if method == "list" {
+        let tools = DaemonState.list_tools(server_id)
+        match build_tools_list_json(tools) {
+            .Some(res_json) => server_reply_result_raw(server_id, raw, req.id_raw, res_json),
+            .None => (),
+        }
+        return .None
+    }
+    if method == "shutdown" {
+        server_reply_result_raw(server_id, raw, req.id_raw, "{\"ok\":true}")
+        perform_shutdown_action(DaemonState.trigger_close(server_id, "stop requested", false))
+        mut_go = false
+        return .None
+    }
+    if method == "call" {
+        let tool_opt = request_string_ok(req.tool_raw)
+        if tool_opt.is_none() || !req.ctx_present {
+            server_reply_err(server_id, raw, req.id_raw, "bad call request")
+            return .None
+        }
+        let cwd_opt = request_string_ok(req.ctx_cwd_raw)
+        if cwd_opt.is_none() {
+            server_reply_err(server_id, raw, req.id_raw, "bad call request")
+            return .None
+        }
+        let tool = tool_opt ?? ""
+        let cwd = cwd_opt ?? ""
+        let sess = request_session_id(req.ctx_session_raw)
+        let env_map = decode_env(req.ctx_env_raw)
+        let call_ctx = cave.runtime.CallContext {
+            session_id: sess,
+            cwd,
+            env: env_map,
+            client_id: client_id.clone(),
+            client_pid,
+            session_namespace: session_namespace.clone(),
+            has_call: true,
+            kill_on_cancel: true,
+        }
+        let args = decode_args(req.args_raw)
+        let map_key = "${raw}:${req.id_raw}"
+        let cancel_token = "k${random_hex(12u64)}"
+        CallCancels.begin(cancel_token.clone())
+
+        let payload = CallTaskPayload {
+            conn_raw: raw,
+            tool: tool.clone(),
+            args: args,
+            call_ctx: call_ctx,
+            req_id_raw: req.id_raw.clone(),
+            map_key: map_key.clone(),
+            cancel_token: cancel_token.clone(),
+        }
+        return .Some(payload)
+    }
+    if method == "cancel" {
+        let target_key = "${raw}:${req.target_id_raw}"
+        let tok_opt = DaemonState.lookup_cancel(server_id, target_key)
+        let found = tok_opt.is_some()
+        match tok_opt {
+            .Some(tok) => CallCancels.cancel(tok),
+            .None => (),
+        }
+        if req.id_raw.len() > 0u64 {
+            let res = if found { "{\"ok\":true,\"cancelled\":true}" } else { "{\"ok\":true,\"cancelled\":false}" }
+            server_reply_result_raw(server_id, raw, req.id_raw, res)
+        }
+        return .None
+    }
+    let unknown = "unknown method: ${request_value_string(req.method_raw)}"
+    server_reply_err(server_id, raw, req.id_raw, unknown)
+    return .None
+}
+
+fn run_call_task_main(server_id: u64, slot: i64) -> () needs { ToolHost, DaemonState, CallCancels, std.os.Libc } {
+    let p_opt = DaemonState.take_payload(slot)
+    match p_opt {
+        .None => {
+            DaemonState.mark_slot_done(slot)
+        },
+        .Some(p) => {
+            run_one_tool_call(server_id, slot, p)
+        },
+    }
+}
+
+fn run_one_tool_call(server_id: u64, slot: i64, p: CallTaskPayload) -> () needs { ToolHost, DaemonState, CallCancels, std.os.Libc } {
+    let map_key = p.map_key.clone()
+    let cancel_token = p.cancel_token.clone()
+    defer finish_server_call(server_id, map_key, cancel_token, slot)
+
+    let cc = CallCancel { token: cancel_token.clone() }
+    let res = try ToolHost.call_cancellable(p.call_ctx, p.tool, p.args, cc)
+    match res {
+        .Ok(r) => {
+            let encoded = cave.types.encode_tool_result_opts(r, true)
+            server_reply_result_raw(server_id, p.conn_raw, p.req_id_raw, encoded)
+        },
+        .Err(e) => {
+            server_reply_err(server_id, p.conn_raw, p.req_id_raw, e.message)
+        },
+    }
+}
+
+fn finish_server_call(server_id: u64, map_key: str, cancel_token: str, slot: i64) needs { DaemonState, CallCancels } {
+    CallCancels.end(cancel_token)
+    DaemonState.end_call(server_id, map_key)
+    DaemonState.mark_slot_done(slot)
+}

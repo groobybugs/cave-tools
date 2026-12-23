@@ -1,0 +1,672 @@
+namespace cave.daemon
+
+// Shared helpers for the Blood port of go/internal/daemon.
+// Pure path/float/string helpers mirror POSIX filepath and strconv rules.
+
+pub struct DaemonError {
+    pub message: str,
+    // sent mirrors CallOutcome.Sent when Go Call returns a non-nil error
+    // alongside a CallOutcome (context cancellation before/after sending).
+    pub sent: bool = false,
+}
+
+fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// posix_clean mirrors Go path/filepath.Clean on Unix.
+fn posix_clean(p: str) -> str {
+    let b: [u8] = p
+    let n = b.len()
+    if n == 0u64 {
+        return "."
+    }
+    let rooted = b[0] == 47u8
+    let starts: Vec<u64> = Vec.new()
+    let lens: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        while i < n && b[i] == 47u8 { i += 1 }
+        if i >= n { break }
+        let s = i
+        while i < n && b[i] != 47u8 { i += 1 }
+        let len = i - s
+        if len == 1u64 && b[s] == 46u8 {
+            continue
+        }
+        if len == 2u64 && b[s] == 46u8 && b[s + 1u64] == 46u8 {
+            let m = starts.len()
+            let prev_is_dotdot = m > 0u64 && lens[m - 1u64] == 2u64 && b[starts[m - 1u64]] == 46u8 && b[starts[m - 1u64] + 1u64] == 46u8
+            if m > 0u64 && !prev_is_dotdot {
+                let _ = starts.pop() ?? 0u64
+                let _ = lens.pop() ?? 0u64
+            } else if !rooted {
+                starts.push(s)
+                lens.push(len)
+            }
+            continue
+        }
+        starts.push(s)
+        lens.push(len)
+    }
+    let out = std.text.with_capacity(n + 2u64)
+    if rooted {
+        out.push_byte(47u8)
+    }
+    for j in 0..starts.len() {
+        if j > 0u64 {
+            out.push_byte(47u8)
+        }
+        out.push(p[starts[j]..starts[j] + lens[j]])
+    }
+    if out.len() == 0u64 {
+        return "."
+    }
+    out
+}
+
+// posix_join mirrors Go filepath.Join over a slice of parts.
+fn posix_join(parts: [str]) -> str {
+    let n = parts.len()
+    let first: i64 = -1
+    let k: i64 = 0
+    while k < n.to_i64() {
+        if parts[k.to_u64()].len() > 0u64 {
+            first = k
+            break
+        }
+        k += 1
+    }
+    if first < 0i64 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(n * 8u64)
+    let idx = first.to_u64()
+    while idx < n {
+        if idx > first.to_u64() {
+            buf.push_byte(47u8)
+        }
+        buf.push_str(parts[idx])
+        idx += 1
+    }
+    posix_clean(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+fn posix_join2(a: str, b: str) -> str {
+    if a.len() == 0u64 && b.len() == 0u64 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(a.len() + b.len() + 2u64)
+    if a.len() > 0u64 {
+        buf.push_str(a)
+        buf.push_byte(47u8)
+    }
+    buf.push_str(b)
+    posix_clean(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+// posix_dir mirrors Go filepath.Dir on Unix.
+fn posix_dir(p: str) -> str {
+    let b: [u8] = p
+    let i: i64 = b.len().to_i64() - 1i64
+    while i >= 0i64 && b[i.to_u64()] != 47u8 {
+        i -= 1
+    }
+    posix_clean(p[0..(i + 1i64).to_u64()])
+}
+
+fn ends_with_js(s: str) -> bool {
+    s.ends_with(".js")
+}
+
+fn js_utf16_len(s: str) -> i64 {
+    cave.runtime.utf16_length(s)
+}
+
+fn errno_lower(e: std.os.Errno) -> str {
+    let msg = e.message()
+    if msg.is_empty() {
+        return msg
+    }
+    let b: [u8] = msg
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let c = b[0]
+    if c >= 65u8 && c <= 90u8 {
+        out.push_byte(c + 32u8)
+    } else {
+        out.push_byte(c)
+    }
+    if b.len() > 1u64 {
+        out.push_bytes(b[1..])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn path_err_msg(op: str, path: str, e: std.os.Errno) -> str {
+    "${op} ${path}: ${errno_lower(e)}"
+}
+
+// shortest_digits_parts returns (negative, significant digits without dot/trailing zeros,
+// position of decimal point relative to digits start) from shortest decimal text.
+fn shortest_digits_parts(raw: str) -> (bool, str, i64) {
+    let n = raw.len()
+    let neg = n > 0u64 && raw.byte(0) == 45u8
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    let mut_e = n
+    let mut_dot = n
+    let mut_i = start
+    while mut_i < n {
+        let c = raw.byte(mut_i)
+        if c == 101u8 || c == 69u8 {
+            mut_e = mut_i
+            break
+        }
+        if c == 46u8 {
+            mut_dot = mut_i
+        }
+        mut_i += 1
+    }
+    let int_len: i64 = if mut_dot < mut_e { (mut_dot - start).to_i64() } else { (mut_e - start).to_i64() }
+    let exp10: i64 = if mut_e < n { std.num.parse_i64(raw[mut_e + 1u64..]) ?? 0i64 } else { 0i64 }
+    let db = std.bytes.Bytes.with_capacity(mut_e - start)
+    for j in start..mut_e {
+        let c = raw.byte(j)
+        if c != 46u8 { db.push_byte(c) }
+    }
+    let digits_raw = std.text.from_utf8_lossy(db.view_of())
+    let dbytes: [u8] = digits_raw
+    let mut_first = 0u64
+    while mut_first < dbytes.len() && dbytes[mut_first] == 48u8 {
+        mut_first += 1
+    }
+    let p_unshift = int_len + exp10
+    let p_adj = p_unshift - mut_first.to_i64()
+    let mut_last = dbytes.len()
+    while mut_last > mut_first && dbytes[mut_last - 1u64] == 48u8 {
+        mut_last -= 1
+    }
+    let out_d = std.bytes.Bytes.with_capacity(mut_last - mut_first + 1u64)
+    if mut_last > mut_first {
+        out_d.push_bytes(dbytes[mut_first..mut_last])
+        let clean_d = std.text.from_utf8_lossy(out_d.view_of())
+        return (neg, clean_d, p_adj)
+    }
+    (neg, "0", 1i64)
+}
+
+// format_fixed_f64 mirrors strconv.FormatFloat(x, 'f', -1, 64).
+fn format_fixed_f64(x: f64) -> str {
+    if x != x { return "NaN" }
+    if x - x != 0.0 {
+        if x > 0.0 { return "+Inf" }
+        return "-Inf"
+    }
+    if x == 0.0 {
+        if (std.f64.to_bits(x) >> 63u64) != 0u64 { return "-0" }
+        return "0"
+    }
+    let raw = ""
+    std.text.push_f64_shortest_compact(mut raw, x)
+    let (neg, digits, point) = shortest_digits_parts(raw)
+    let out = std.text.with_capacity(digits.len() + 32u64)
+    if neg { out.push_byte(45u8) }
+    if point <= 0i64 {
+        out.push("0.")
+        let mut_k = 0i64
+        while mut_k < 0i64 - point {
+            out.push_byte(48u8)
+            mut_k += 1
+        }
+        out.push(digits)
+    } else if point >= digits.len().to_i64() {
+        out.push(digits)
+        let mut_k = digits.len().to_i64()
+        while mut_k < point {
+            out.push_byte(48u8)
+            mut_k += 1
+        }
+    } else {
+        let pu = point.to_u64()
+        out.push(digits[0..pu])
+        out.push_byte(46u8)
+        out.push(digits[pu..])
+    }
+    out
+}
+
+// format_go_g_f64 mirrors strconv.FormatFloat(x, 'g', -1, 64).
+fn format_go_g_f64(x: f64) -> str {
+    if x != x { return "NaN" }
+    if x - x != 0.0 {
+        if x > 0.0 { return "+Inf" }
+        return "-Inf"
+    }
+    if x == 0.0 {
+        if (std.f64.to_bits(x) >> 63u64) != 0u64 { return "-0" }
+        return "0"
+    }
+    let raw = ""
+    std.text.push_f64_shortest_compact(mut raw, x)
+    let (neg, digits, point) = shortest_digits_parts(raw)
+    let exp_val = point - 1i64
+    let out = std.text.with_capacity(digits.len() + 16u64)
+    if neg { out.push_byte(45u8) }
+    if exp_val < -4i64 || exp_val >= 6i64 {
+        out.push(digits[0..1])
+        if digits.len() > 1u64 {
+            out.push_byte(46u8)
+            out.push(digits[1..])
+        }
+        out.push_byte(101u8)
+        if exp_val < 0i64 {
+            out.push_byte(45u8)
+            let a = 0i64 - exp_val
+            if a < 10i64 { out.push_byte(48u8) }
+            out.push_i64(a)
+        } else {
+            out.push_byte(43u8)
+            if exp_val < 10i64 { out.push_byte(48u8) }
+            out.push_i64(exp_val)
+        }
+        return out
+    }
+    out.push(format_fixed_f64(if neg { 0.0 - x } else { x }))
+    out
+}
+
+// random_hex returns n random bytes as lowercase hex (2n characters).
+fn random_hex(n_bytes: u64) -> str needs { std.os.Libc } {
+    let opened = try std.os.open("/dev/urandom", std.os.O_RDONLY, 0u32)
+    match opened {
+        .Ok(f) => {
+            defer std.os.close_quiet(move f)
+            let raw = f.borrow().raw_fd()
+            let buf = std.bytes.Bytes.zeroed(n_bytes)
+            let got: u64 = 0
+            while got < n_bytes {
+                let want = n_bytes - got
+                let r = try std.os.Libc.read(raw, mut buf.slice_mut(got, got + want))
+                match r {
+                    .Ok(n) => {
+                        if n <= 0 { break }
+                        got += n.to_u64()
+                    },
+                    .Err(e) => {
+                        if e.name() == "EINTR" {
+                            continue
+                        }
+                        break
+                    },
+                }
+            }
+            if got == n_bytes {
+                return std.enc.hex_str(buf.view_of())
+            }
+        },
+        .Err(_) => (),
+    }
+    let ns = std.perf.now_ns()
+    let pid = std.os.current_pid()
+    let fallback = "${ns}-${pid}"
+    std.enc.hex_str(std.bytes.of_str(fallback))
+}
+
+fn find_lf(b: [u8], from: u64) -> u64 {
+    std.bytes.find_byte(b, from, b.len(), 10u8)
+}
+
+@derive(Copy)
+enum LineStep {
+    Lines,
+    Idle,
+    Closed,
+}
+
+// NLineReader buffers non-blocking socket bytes and yields complete LF-terminated lines.
+// Memory stays proportional to the largest single unterminated line plus one read chunk.
+struct NLineReader {
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+fn drain_complete_lines(mut rd: NLineReader, mut out: Vec<str>) -> bool {
+    let b = rd.buf.view_of()
+    let n = b.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = find_lf(b, pos)
+        if nl >= n {
+            break
+        }
+        if nl > pos {
+            out.push(std.text.from_utf8_lossy(b[pos..nl]))
+        } else {
+            out.push("")
+        }
+        pos = nl + 1u64
+    }
+    if pos > 0u64 {
+        rd.buf.consume(pos)
+    }
+    !out.is_empty()
+}
+
+// read_lines_step returns buffered complete lines first; otherwise polls up to timeout_ms
+// for socket readability and reads nonblocking. .Closed on EOF/fatal error (partial tail dropped
+// like Go bufio.Reader.ReadString('\n') with err != nil).
+fn read_lines_step(raw_fd: i32, timeout_ms: i32, mut rd: NLineReader, mut out: Vec<str>) -> LineStep needs { std.os.Libc } {
+    if drain_complete_lines(mut rd, mut out) {
+        return .Lines
+    }
+    let p = std.os.term_poll(raw_fd, std.os.POLLIN, timeout_ms)
+    if p <= 0 {
+        return .Idle
+    }
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    loop {
+        let rr = try std.os.Libc.read(raw_fd, mut scratch.slice_mut(0, 65536))
+        match rr {
+            .Ok(n) => {
+                if n <= 0 {
+                    return .Closed
+                }
+                rd.buf.push_bytes(scratch.view_of()[0..n.to_u64()])
+                if drain_complete_lines(mut rd, mut out) {
+                    return .Lines
+                }
+            },
+            .Err(e) => {
+                let en = e.name()
+                if en == "EINTR" {
+                    continue
+                }
+                if en == "EAGAIN" || en == "EWOULDBLOCK" {
+                    return .Idle
+                }
+                return .Closed
+            },
+        }
+    }
+}
+
+// socket_send_once performs one socket send(2) via std.os.send without taking ownership of raw_fd.
+// std.os.send passes MSG_NOSIGNAL on Linux (fails EPIPE instead of raising SIGPIPE on closed peers).
+fn socket_send_once(raw_fd: i32, bytes: [u8]) -> std.Result<u64, std.os.Errno> needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw_fd)
+    let r = try std.os.send(fd, bytes)
+    let keep_raw = std.os.into_raw(move fd)
+    let _ = keep_raw
+    r
+}
+
+fn set_socket_nosigpipe_raw(raw_fd: i32) -> () needs { std.os.Libc } {
+    if std.os.SO_NOSIGPIPE != 0 {
+        let fd = std.os.from_raw(raw_fd)
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1) ?? ()
+        let keep_raw = std.os.into_raw(move fd)
+        let _ = keep_raw
+    }
+}
+
+fn write_full_nonblocking(raw_fd: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    let total = bytes.len()
+    let off: u64 = 0
+    while off < total {
+        let w = socket_send_once(raw_fd, bytes[off..total])
+        match w {
+            .Ok(n) => {
+                if n <= 0 {
+                    return false
+                }
+                off += n
+            },
+            .Err(e) => {
+                let en = e.name()
+                if en == "EINTR" {
+                    continue
+                }
+                if en == "EAGAIN" || en == "EWOULDBLOCK" {
+                    let _ = std.os.term_poll(raw_fd, std.os.POLLOUT, 50)
+                    continue
+                }
+                return false
+            },
+        }
+    }
+    true
+}
+
+
+fn is_digit_b(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn is_hex_b(c: u8) -> bool {
+    is_digit_b(c) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+}
+
+fn hex_val_b(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i64() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8).to_i64() + 10i64 }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8).to_i64() + 10i64 }
+    -1i64
+}
+
+// clean_underscores_go strips valid Go numeric underscores (only between digits or after 0x prefix).
+fn clean_underscores_go(s: str) -> Option<str> {
+    if !s.contains("_") {
+        return .Some(s.clone())
+    }
+    // Exact port of Go strconv underscoreOK over bytes, then strip '_'.
+    let b: [u8] = s
+    let n = b.len()
+    let saw: u8 = 94u8 // '^'
+    let mut_saw = saw
+    let mut_i: u64 = 0
+    if n >= 1u64 && (b[0] == 45u8 || b[0] == 43u8) {
+        mut_i = 1u64
+    }
+    let mut_hex = false
+    if n >= mut_i + 2u64 && b[mut_i] == 48u8 {
+        let c1 = b[mut_i + 1u64] | 32u8
+        if c1 == 98u8 || c1 == 111u8 || c1 == 120u8 {
+            mut_hex = c1 == 120u8
+            mut_saw = 48u8
+            mut_i += 2u64
+        }
+    }
+    while mut_i < n {
+        let c = b[mut_i]
+        let lc = c | 32u8
+        let is_dec = c >= 48u8 && c <= 57u8
+        let is_hx = mut_hex && lc >= 97u8 && lc <= 102u8
+        if is_dec || is_hx {
+            mut_saw = 48u8
+        } else if c == 95u8 {
+            if mut_saw != 48u8 {
+                return .None
+            }
+            mut_saw = 95u8
+        } else {
+            if mut_saw == 95u8 {
+                return .None
+            }
+            mut_saw = 33u8
+        }
+        mut_i += 1u64
+    }
+    if mut_saw == 95u8 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        if b[i] != 95u8 {
+            out.push_byte(b[i])
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+fn parse_go_hex_float(clean: str, neg: bool) -> Option<f64> {
+    let b: [u8] = clean
+    let n = b.len()
+    if n < 4u64 {
+        return .None
+    }
+    if !(b[0] == 48u8 && (b[1] == 120u8 || b[1] == 88u8)) {
+        return .None
+    }
+    let mut_i = 2u64
+    let mut_val: f64 = 0.0
+    let mut_any = false
+    let mut_frac_digits = 0i64
+    let mut_in_frac = false
+    while mut_i < n {
+        let c = b[mut_i]
+        if c == 46u8 {
+            if mut_in_frac { return .None }
+            mut_in_frac = true
+            mut_i += 1
+            continue
+        }
+        let hv = hex_val_b(c)
+        if hv < 0i64 { break }
+        mut_any = true
+        mut_val = mut_val * 16.0 + hv.to_f64()
+        if mut_in_frac { mut_frac_digits += 1i64 }
+        mut_i += 1
+    }
+    if !mut_any { return .None }
+    let mut_pow2: i64 = 0i64 - mut_frac_digits * 4i64
+    if mut_i >= n {
+        return .None
+    }
+    if mut_i < n {
+        if b[mut_i] != 112u8 && b[mut_i] != 80u8 { return .None }
+        mut_i += 1
+        if mut_i >= n { return .None }
+        let mut_pneg = false
+        if b[mut_i] == 45u8 {
+            mut_pneg = true
+            mut_i += 1
+        } else if b[mut_i] == 43u8 {
+            mut_i += 1
+        }
+        if mut_i >= n || !is_digit_b(b[mut_i]) { return .None }
+        let mut_ev: i64 = 0i64
+        while mut_i < n {
+            if !is_digit_b(b[mut_i]) { return .None }
+            if mut_ev < 1000000i64 {
+                mut_ev = mut_ev * 10i64 + (b[mut_i] - 48u8).to_i64()
+            }
+            mut_i += 1
+        }
+        if mut_pneg {
+            mut_pow2 -= mut_ev
+        } else {
+            mut_pow2 += mut_ev
+        }
+    }
+    if mut_i != n {
+        return .None
+    }
+    if mut_val == 0.0 {
+        if neg { return .Some(0.0 - 0.0) }
+        return .Some(0.0)
+    }
+    if mut_pow2 > 11000i64 {
+        return .Some(if neg { 0.0 / 0.0 } else { 0.0 })
+    }
+    if mut_pow2 < -11000i64 {
+        return .Some(if neg { -0.0 } else { 0.0 })
+    }
+    let mut_v = mut_val
+    while mut_pow2 > 0i64 {
+        mut_v *= 2.0
+        mut_pow2 -= 1i64
+    }
+    while mut_pow2 < 0i64 {
+        mut_v /= 2.0
+        mut_pow2 += 1i64
+    }
+    if neg { .Some(0.0 - mut_v) } else { .Some(mut_v) }
+}
+
+// parse_go_float_str mirrors Go strconv.ParseFloat(s, 64) acceptance (including +/-Inf, NaN, hex floats, underscores).
+fn parse_go_float_str(s: str) -> Option<f64> {
+    if s.is_empty() { return .None }
+    // Go ParseFloat rejects any leading/trailing whitespace.
+    if s.trim() != s { return .None }
+    let clean_opt = clean_underscores_go(s)
+    let clean = match clean_opt {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let low = ascii_lower_str(clean)
+    if low == "nan" { return .Some(0.0 / 0.0) }
+    if low == "inf" || low == "+inf" || low == "infinity" || low == "+infinity" {
+        return .Some(std.f64.from_bits(0x7ff0000000000000u64))
+    }
+    if low == "-inf" || low == "-infinity" {
+        return .Some(std.f64.from_bits(0xfff0000000000000u64))
+    }
+    let mut_body = clean
+    let mut_neg = false
+    if mut_body.starts_with("-") {
+        mut_neg = true
+        mut_body = mut_body[1..].clone()
+    } else if mut_body.starts_with("+") {
+        mut_body = mut_body[1..].clone()
+    }
+    if mut_body.is_empty() { return .None }
+    if mut_body.starts_with("0x") || mut_body.starts_with("0X") {
+        return parse_go_hex_float(mut_body, mut_neg)
+    }
+    // Decimal syntax validation: digits with optional single '.', optional e/E exponent with digits.
+    let b: [u8] = mut_body
+    let n = b.len()
+    let mut_i: u64 = 0
+    let mut_int_digits: i64 = 0
+    let mut_frac_digits: i64 = 0
+    while mut_i < n && is_digit_b(b[mut_i]) {
+        mut_int_digits += 1
+        mut_i += 1
+    }
+    if mut_i < n && b[mut_i] == 46u8 {
+        mut_i += 1
+        while mut_i < n && is_digit_b(b[mut_i]) {
+            mut_frac_digits += 1
+            mut_i += 1
+        }
+    }
+    if mut_int_digits == 0i64 && mut_frac_digits == 0i64 {
+        return .None
+    }
+    if mut_i < n && (b[mut_i] == 101u8 || b[mut_i] == 69u8) {
+        mut_i += 1
+        if mut_i < n && (b[mut_i] == 43u8 || b[mut_i] == 45u8) { mut_i += 1 }
+        let ds = mut_i
+        while mut_i < n && is_digit_b(b[mut_i]) { mut_i += 1 }
+        if mut_i == ds { return .None }
+    }
+    if mut_i != n { return .None }
+    let with_zero = if mut_body.starts_with(".") {
+        "0${mut_body}"
+    } else if mut_body.ends_with(".") {
+        "${mut_body}0"
+    } else {
+        mut_body
+    }
+    let full = if mut_neg { "-${with_zero}" } else { with_zero }
+    let opt: Option<f64> = try std.num.parse_f64(full)
+    opt
+}
