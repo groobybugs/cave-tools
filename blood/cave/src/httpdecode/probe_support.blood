@@ -1,0 +1,207 @@
+// JSON-lines probe for the httpdecode and locale ports. Each input line is
+// {"fn": "...", "args": {...}}; each output line is
+// {"ok": true, "value": ...} or {"ok": false, "error": "..."}.
+namespace codecs
+
+priv fn result_ok_str(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 32u64)
+    out.push_str("{\"ok\":true,\"value\":")
+    std.json.push_str(mut out, value)
+    out.push_str("}")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn result_ok_null() -> str {
+    "{\"ok\":true,\"value\":null}"
+}
+
+priv fn result_ok_i64(value: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("{\"ok\":true,\"value\":")
+    out.push_i64(value)
+    out.push_str("}")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn result_error(message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 32u64)
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn result_ok_str_array(values: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("{\"ok\":true,\"value\":[")
+    for i in 0..values.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        std.json.push_str(mut out, values[i])
+    }
+    out.push_str("]}")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn parse_hex(text: str) -> Vec<u8> {
+    try {
+        std.enc.hex_decode_vec(text)?
+    } catch {
+        std.Malformed { .. } => Vec.new<u8>(),
+    }
+}
+
+priv fn field_str(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn field_strs(node: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match node.get(key) {
+        .Some(value) => {
+            if value.is_array() {
+                for i in 0..value.len() {
+                    match value.at(i) {
+                        .Some(item) => out.push(item.as_str() ?? ""),
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn handle_content_encodings(args: std.json.DocNode) -> str {
+    let values: Vec<str> = field_strs(args, "values")
+    let res: Option<Vec<str>> = try {
+        cave.httpdecode.content_encodings(values)?
+    } catch {
+        e => return result_error(cave.httpdecode.Error.message(e)),
+    }
+    match res {
+        .Some(codings) => result_ok_str_array(codings.view_of()),
+        .None => result_ok_null(),
+    }
+}
+
+priv fn handle_decoded_body(args: std.json.DocNode) -> str {
+    let body: Vec<u8> = parse_hex(field_str(args, "body_hex"))
+    let codings: Vec<str> = field_strs(args, "codings")
+    let res: Vec<u8> = try {
+        cave.httpdecode.decoded_body(body.view_of(), codings)?
+    } catch {
+        e => return result_error(cave.httpdecode.Error.message(e)),
+    }
+    result_ok_str(std.enc.hex_str(res.view_of()))
+}
+
+priv fn handle_decode_http(args: std.json.DocNode) -> str {
+    let body: Vec<u8> = parse_hex(field_str(args, "body_hex"))
+    let values: Vec<str> = field_strs(args, "values")
+    let codings: Option<Vec<str>> = try {
+        cave.httpdecode.content_encodings(values)?
+    } catch {
+        e => return result_error(cave.httpdecode.Error.message(e)),
+    }
+    let res: Vec<u8> = try {
+        match codings {
+            .Some(list) => cave.httpdecode.decoded_body(body.view_of(), list)?,
+            .None => body,
+        }
+    } catch {
+        e => return result_error(cave.httpdecode.Error.message(e)),
+    }
+    result_ok_str(std.enc.hex_str(res.view_of()))
+}
+
+priv struct Item {
+    name: str,
+    id: u64,
+}
+
+priv fn handle_sort_stable_by_locale(args: std.json.DocNode) -> str needs { std.sys.Env } {
+    let names: Vec<str> = field_strs(args, "names")
+    let items: Vec<Item> = Vec.with_capacity<Item>(names.len())
+    for i in 0..names.len() {
+        items.push(Item { name: names[i].clone(), id: i })
+    }
+    cave.runtime.sort_stable_by_locale(mut items, { x => x.name })
+    let out: Vec<str> = Vec.with_capacity<str>(items.len())
+    for item in items {
+        let label = "${item.id}:${item.name}"
+        out.push(label)
+    }
+    result_ok_str_array(out.view_of())
+}
+
+priv fn handle_line(line: str) -> str needs { std.sys.Env } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(line)?
+    } catch {
+        std.json.Bad { .. } => return result_error("invalid json"),
+    }
+    let root: std.json.DocNode = doc.root()
+    let fn_name: str = field_str(root, "fn")
+    let args: std.json.DocNode = match root.get("args") {
+        .Some(value) => value,
+        .None => root,
+    }
+    if fn_name == "content_encodings" {
+        return handle_content_encodings(args)
+    }
+    if fn_name == "decoded_body" {
+        return handle_decoded_body(args)
+    }
+    if fn_name == "decode_http" {
+        return handle_decode_http(args)
+    }
+    if fn_name == "locale_tag" {
+        return result_ok_str(cave.runtime.locale_tag())
+    }
+    if fn_name == "canonical_locale" {
+        return result_ok_str(cave.runtime.canonical_locale(field_str(args, "posix")))
+    }
+    if fn_name == "locale_compare" {
+        return result_ok_i64(cave.runtime.locale_compare(field_str(args, "a"), field_str(args, "b")))
+    }
+    if fn_name == "locale_compare_in" {
+        return result_ok_i64(cave.runtime.locale_compare_in(field_str(args, "tag"), field_str(args, "a"), field_str(args, "b")))
+    }
+    if fn_name == "collation_key" {
+        let key: Vec<u8> = cave.runtime.collation_key(field_str(args, "tag"), field_str(args, "text"))
+        return result_ok_str(std.enc.hex_str(key.view_of()))
+    }
+    if fn_name == "sort_strings_locale" {
+        let items: Vec<str> = field_strs(args, "items")
+        cave.runtime.sort_strings_locale(mut items)
+        return result_ok_str_array(items.view_of())
+    }
+    if fn_name == "sort_stable_by_locale" {
+        return handle_sort_stable_by_locale(args)
+    }
+    result_error("unknown fn")
+}
+
+pub fn run_probe() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let input = try {
+        std.sys.Stdio.read_all_bytes(100_000_000)?
+    } catch {
+        std.sys.IoError { .. } => std.bytes.Bytes.new(),
+    }
+    let text: str = std.bytes.to_str(input.view_of()) ?? ""
+    for line in text.split("\n") {
+        if line.is_empty() {
+            continue
+        }
+        let out_line: str = handle_line(line)
+        std.sys.Stdio.write_out(std.bytes.of_str(out_line)) ?? ()
+        std.sys.Stdio.write_out(b"\n") ?? ()
+    }
+    0
+}

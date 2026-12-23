@@ -32,6 +32,49 @@ One package, `cave`. Namespaces and folders mirror `go/internal`:
   set `HOME`, `CAVE_TOOLS_DATA_DIR`, `CLAUDE_CONFIG_DIR` to temp dirs and
   `CAVE_TOOLS_DAEMON=0`.
 
+## Shared state
+
+Blood has no mutable globals. State that Go keeps in package variables lives in a
+`pub shareable service` in the same package, whose `Live` layer owns one
+`Shared<Mutex<T>>`. `main` provides every layer once; functions that touch the state
+declare it in `needs`. The service must be `shareable` or it cannot be used from
+`fork` and `par_for`. This compiles on 0.0.19 and counts correctly from 8 parallel tasks:
+
+    pub shareable service State { fn bump(key: str) -> i64 }
+
+    pub layer State.Live(): State {
+        let cell: std.sync.Shared<std.sync.Mutex<Counters>> = std.sync.Shared.new_mutex<Counters>(Counters {});
+        fn bump(key: str) -> i64 {
+            std.sync.Shared.with_mutex<Counters, i64>(cell, |mut c: Counters| { c.total += 1; c.total })
+        }
+    }
+
+A `fork` result is linear: consume it with `std.tasks.Task.join` or `join_ok`.
+
+Compiled regexes are shared state too. `cave.jsre.compile` costs about 170 us per
+pattern (Go: 5 us) while matching is fast, so never compile inside a function that
+runs per call: compile each pattern once, on first use, inside the package's service.
+
+A probe file may hold only `main`; put the probe's other code in
+`src/<pkg>/<name>_probe.blood`.
+
+## Tool modules
+
+Each tool lives in `src/tools/<tool>/`, namespace `cave.tools.<tool>`, with `<tool>`
+spelled as its Go package directory. It exposes exactly two entry points, which the
+server, daemon and CLI call through a `match` on the tool name:
+
+    pub fn definition() -> cave.types.ToolDefinition
+    pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
+        needs { ... } fails { cave.runtime.RuntimeError }
+
+`handle` fails where the Go handler returns an error, and returns a result with
+`is_error` where Go does. `definition` holds the same name, description, annotations
+and schema JSON as Go. Shared result types are in `src/types`.
+
+Never start a child task that takes a file lock while its parent holds one: held locks
+are tracked per task, so the child would wait for the parent forever.
+
 ## Proving parity
 
 Each lane has a probe, `blood/cave/probes/<lane>.blood`: a small program that reads

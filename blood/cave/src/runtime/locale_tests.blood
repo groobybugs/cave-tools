@@ -1,0 +1,118 @@
+namespace cave.runtime
+
+test "canonical_locale fixtures" {
+    assert canonical_locale("") == "und"
+    assert canonical_locale("C") == "en-US"
+    assert canonical_locale("POSIX") == "en-US"
+    assert canonical_locale("C.UTF-8") == "en-US"
+    assert canonical_locale("en_US.UTF-8") == "en-US"
+    assert canonical_locale("es_ES.UTF-8") == "es-ES"
+    assert canonical_locale("de_DE.UTF-8") == "de-DE"
+    assert canonical_locale("sv_SE.UTF-8") == "sv-SE"
+    assert canonical_locale("tr_TR.UTF-8") == "tr-TR"
+    assert canonical_locale("ja_JP.UTF-8") == "ja-JP"
+    assert canonical_locale("invalid") == "invalid"
+    assert canonical_locale("bogus_XX.UTF-8") == "bogus-XX"
+    assert canonical_locale("en_US_POSIX") == "en-US"
+    assert canonical_locale("tr_TR.UTF-8@euro") == "tr-TR-x-lvariant-euro"
+    assert canonical_locale("tr_TR.UTF-8@nynorsk") == "tr-TR-x-lvariant-NY"
+    assert canonical_locale("zh_TW.UTF-8") == "zh-TW"
+    assert canonical_locale("xy_123") == "xy-123"
+    assert canonical_locale("toolonglang_US") == "und"
+    assert canonical_locale("en_US.UTF-8@euro.UTF-8") == "en-US-x-lvariant-euro"
+}
+
+test "locale_compare_in sample signs" {
+    let pairs: [[str; 2]; 15] = [
+        ["A.txt", "a.txt"], ["éclair", "eclair"], ["e", "é"], ["a", "a\u{00AD}"],
+        ["a\u{00AD}", "a"], ["a\u{0301}\u{0323}", "a\u{0323}\u{0301}"], ["中村", "中文"],
+        [" Straße", "strasse"], ["ı", "i"], ["İ", "I"], ["10", "2"], ["a-b", "a_b"],
+        ["😀", "😁"], ["ｆｕｌｌ", "full"], ["Ţ\u{0303}", "\u{0162}\u{0303}"],
+    ]
+    let tags: [str; 13] = ["und", "en-US", "es-ES", "sv-SE", "tr-TR", "de-u-co-phonebk", "en-US-u-va-posix", "zh", "zh-Hant", "ja", "ko", "pt-BR", "en-US-x-lvariant-euro"]
+    let expected: [str; 13] = [
+        "1 1 -1 0 0 0 1 -1 1 1 -1 1 -1 1 0",
+        "1 1 -1 0 0 0 1 -1 1 1 -1 1 -1 1 0",
+        "1 1 -1 0 0 0 1 -1 1 1 -1 1 -1 1 0",
+        "1 1 -1 0 0 0 1 -1 1 1 -1 1 -1 1 0",
+        "1 1 -1 0 0 0 1 -1 -1 1 -1 1 -1 1 0",
+        "1 1 -1 0 0 0 1 -1 1 1 -1 1 -1 1 0",
+        "-1 1 -1 0 0 0 1 -1 1 1 -1 -1 -1 1 0",
+        "1 -1 1 0 0 0 -1 -1 1 1 -1 1 -1 1 0",
+        "1 -1 1 0 0 0 1 -1 1 1 -1 1 -1 1 0",
+        "1 1 -1 0 0 0 -1 -1 1 1 -1 1 -1 0 0",
+        "1 1 -1 0 0 0 1 -1 1 1 -1 1 -1 1 0",
+        "1 1 -1 0 0 0 1 -1 1 1 -1 1 -1 1 0",
+        "1 1 -1 0 0 0 1 -1 1 1 -1 1 -1 1 0",
+    ]
+    for ti in 0..tags.len() {
+        let got = std.text.Builder.new()
+        for pi in 0..pairs.len() {
+            if pi > 0 { got.push_str(" ") }
+            got.push_i64(locale_compare_in(tags[ti], pairs[pi][0], pairs[pi][1]))
+        }
+        assert got.to_str() == expected[ti]
+    }
+}
+
+test "locale_compare_in tricky classes" {
+    assert locale_compare_in("en-US", "a", "a\u{00AD}") == 0i64
+    assert locale_compare_in("en-US", "a\u{0301}\u{0323}", "a\u{0323}\u{0301}") == 0i64
+    assert locale_compare_in("en-US", "A.txt", "a.txt") == 1i64
+    assert locale_compare_in("en-US", "10", "2") == -1i64
+    assert locale_compare_in("en-US", "😀", "😁") == -1i64
+    assert locale_compare_in("sv-SE", "ä", "z") == 1i64
+    assert locale_compare_in("sv-SE", "å", "ä") == -1i64
+    assert locale_compare_in("tr-TR", "ı", "i") == -1i64
+    assert locale_compare_in("zh", "a\u{0301}\u{0323}", "a\u{0323}\u{0301}") == 0i64
+    assert locale_compare_in("de-u-co-phonebk", "ä", "ae") == 1i64
+}
+
+test "collation keys normalize combining marks and contractions" {
+    assert collation_key("und", "e\u{0301}") == collation_key("und", "é")
+    assert collation_key("und", "a\u{00AD}") == collation_key("und", "a")
+    assert collation_key("zh", "a\u{0301}\u{0323}") == collation_key("zh", "a\u{0323}\u{0301}")
+    assert collation_key("und", "") == collation_key("und", "\u{0000}")
+}
+
+priv struct SortItem {
+    name: str,
+    id: u64,
+}
+
+test "sort_stable_by_locale_in is stable" {
+    let names: Vec<str> = Vec.new<str>()
+    names.push("a\u{00AD}")
+    names.push("a")
+    names.push("A\u{00AD}")
+    names.push("A")
+    names.push("a\u{00AD}b")
+    sort_stable_by_locale_in("en-US", mut names, { value => value })
+    assert names[0] == "a\u{00AD}"
+    assert names[1] == "a"
+    assert names[2] == "A\u{00AD}"
+    assert names[3] == "A"
+    assert names[4] == "a\u{00AD}b"
+
+    let items: Vec<SortItem> = Vec.new<SortItem>()
+    items.push(SortItem { name: "b", id: 1u64 })
+    items.push(SortItem { name: "a", id: 2u64 })
+    items.push(SortItem { name: "b", id: 3u64 })
+    sort_stable_by_locale_in("en-US", mut items, { item => item.name })
+    assert items[0].id == 2u64
+    assert items[1].id == 1u64
+    assert items[2].id == 3u64
+}
+
+test "resolve locale environment precedence" {
+    let unset = resolve_locale_lookup { _key => .None }
+    assert unset == "en-US"
+    let empty_lc_all = resolve_locale_lookup { key => if key == "LC_ALL" { .Some("") } else { .Some("sv_SE.UTF-8") } }
+    assert empty_lc_all == "und"
+    let lc_all_wins = resolve_locale_lookup { key => if key == "LC_ALL" { .Some("tr_TR.UTF-8") } else { .Some("sv_SE.UTF-8") } }
+    assert lc_all_wins == "tr-TR"
+    let messages_wins = resolve_locale_lookup { key => if key == "LC_MESSAGES" { .Some("sv_SE.UTF-8") } else if key == "LANG" { .Some("tr_TR.UTF-8") } else { .None } }
+    assert messages_wins == "sv-SE"
+    let lang_only = resolve_locale_lookup { key => if key == "LANG" { .Some("C") } else { .None } }
+    assert lang_only == "en-US"
+}

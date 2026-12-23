@@ -1,0 +1,358 @@
+namespace cave.runtime
+
+// CallContext is the per-call context carried explicitly through ctx parameters.
+// Mirrors go/internal/runtime/context.go CallContext; the extra fields model the
+// non-CallContext values Go attaches to context.Context (cancellation, kill-on-cancel,
+// progress reporter presence) plus seams needed because Blood has no mutable globals.
+pub struct CallContext {
+    pub session_id: str = "",
+    pub cwd: str = "",
+    pub env: Map<str, str> = Map.new<str, str>(),
+    pub client_id: str = "",
+    pub client_pid: Option<i64> = .None,
+    pub session_namespace: str = "",
+    // has_call is false for a bare/background context carrying no CallContext.
+    pub has_call: bool = true,
+    pub kill_on_cancel: bool = false,
+    pub cancelled: bool = false,
+    pub cancel_after_ms: i64 = -1,
+    pub progress_enabled: bool = false,
+    // Replaces Go's package-level installTool test seam (Blood has no mutable globals).
+    pub disable_bin_download: bool = false,
+}
+
+// BackgroundContext returns an empty context with no CallContext attached
+// (Go context.Background()).
+priv fn rt_background_context_impl() -> CallContext {
+    CallContext { has_call: false }
+}
+
+// RunWithContext derives a context carrying call and runs body with it.
+priv fn rt_run_with_context_impl<T>(ctx: CallContext, call: CallContext, body: (CallContext) -> T from { body }) -> T {
+    let derived = CallContext {
+        session_id: call.session_id.clone(),
+        cwd: call.cwd.clone(),
+        env: call.env.clone(),
+        client_id: call.client_id.clone(),
+        client_pid: call.client_pid,
+        session_namespace: call.session_namespace.clone(),
+        has_call: true,
+        kill_on_cancel: ctx.kill_on_cancel,
+        cancelled: ctx.cancelled,
+        cancel_after_ms: ctx.cancel_after_ms,
+        progress_enabled: ctx.progress_enabled,
+        disable_bin_download: ctx.disable_bin_download,
+    }
+    body(derived)
+}
+
+// GetContext returns the CallContext carried by ctx, or None when none is attached.
+priv fn rt_get_context_impl(ctx: CallContext) -> Option<CallContext> {
+    if ctx.has_call {
+        .Some(ctx.clone())
+    } else {
+        .None
+    }
+}
+
+// GetCwd returns the call's cwd when a CallContext is present, else process cwd.
+priv fn rt_get_cwd_impl(ctx: CallContext) -> str needs { std.sys.FsSys } {
+    if ctx.has_call {
+        return ctx.cwd.clone()
+    }
+    std.sys.cwd() ?? ""
+}
+
+// GetEnv returns the call's env when a CallContext is present, else process env.
+priv fn rt_get_env_impl(ctx: CallContext) -> Map<str, str> needs { std.sys.Env } {
+    if ctx.has_call {
+        return ctx.env.clone()
+    }
+    let env = Map.new<str, str>()
+    let vars = std.sys.Env.vars()
+    for i in 0..vars.len() {
+        env.insert(vars[i].0.clone(), vars[i].1.clone())
+    }
+    env
+}
+
+// EnvVar reads one environment variable from the effective call environment.
+priv fn rt_get_env_var_impl(ctx: CallContext, name: str) -> Option<str> needs { std.sys.Env } {
+    if ctx.has_call {
+        return ctx.env.get_cloned_str(name)
+    }
+    std.sys.Env.var(name)
+}
+
+// GetClientID returns the caller id, defaulting to "local".
+priv fn rt_get_client_id_impl(ctx: CallContext) -> str {
+    if ctx.has_call {
+        return ctx.client_id.clone()
+    }
+    "local"
+}
+
+// LocalContext builds the in-process call context for a session.
+priv fn rt_local_context_impl(session_id: str) -> CallContext needs { std.sys.FsSys, std.sys.Env } {
+    CallContext {
+        session_id: session_id.clone(),
+        cwd: std.sys.cwd() ?? "",
+        env: rt_get_env_impl(rt_background_context_impl()),
+        client_id: "local",
+        has_call: true,
+    }
+}
+
+// EnvFromEnviron converts KEY=VALUE entries into a map (first "=" splits, entries
+// without "=" skipped).
+priv fn rt_env_from_environ_impl(environ: [str]) -> Map<str, str> {
+    let env = Map.new<str, str>()
+    for i in 0..environ.len() {
+        let entry = environ[i]
+        let eb: [u8] = entry
+        let eq = std.bytes.find_byte(eb, 0, eb.len(), 61u8)
+        if eq < eb.len() {
+            env.insert(entry[0..eq].clone(), entry[eq + 1..entry.len()].clone())
+        }
+    }
+    env
+}
+
+priv fn rt_with_kill_on_cancel_impl(ctx: CallContext) -> CallContext {
+    let out = ctx.clone()
+    out.kill_on_cancel = true
+    out
+}
+
+// WithProgressReporter marks progress reporting as attached on the context.
+// Because Blood closures are second-class, callbacks themselves are passed inline
+// to the operation that emits them; this carries the reporter presence Go stores.
+priv fn rt_with_progress_reporter_impl(ctx: CallContext, enabled: bool = true) -> CallContext {
+    let out = ctx.clone()
+    out.progress_enabled = enabled
+    out
+}
+
+// ProgressReporterFrom reports whether a progress reporter is attached (reporter != nil).
+priv fn rt_progress_reporter_from_impl(ctx: CallContext) -> bool {
+    ctx.progress_enabled
+}
+
+// CachedEnvFromEnviron (process.go): returns the map for environ. Without mutable
+// globals the shared map identity is not cached, only the mapping itself.
+priv fn rt_cached_env_from_environ_impl(environ: [str]) -> Map<str, str> {
+    rt_env_from_environ_impl(environ)
+}
+
+pub fn background_context() -> CallContext {
+    rt_background_context_impl()
+}
+
+pub fn run_with_context<T>(ctx: CallContext, call: CallContext, body: (CallContext) -> T from { body }) -> T {
+    rt_run_with_context_impl(ctx, call, body)
+}
+
+pub fn get_context(ctx: CallContext) -> Option<CallContext> {
+    rt_get_context_impl(ctx)
+}
+
+pub fn get_cwd(ctx: CallContext) -> str needs { std.sys.FsSys } {
+    rt_get_cwd_impl(ctx)
+}
+
+pub fn get_env(ctx: CallContext) -> Map<str, str> needs { std.sys.Env } {
+    rt_get_env_impl(ctx)
+}
+
+pub fn get_env_var(ctx: CallContext, name: str) -> Option<str> needs { std.sys.Env } {
+    rt_get_env_var_impl(ctx, name)
+}
+
+pub fn get_client_id(ctx: CallContext) -> str {
+    rt_get_client_id_impl(ctx)
+}
+
+pub fn local_context(session_id: str) -> CallContext needs { std.sys.FsSys, std.sys.Env } {
+    rt_local_context_impl(session_id)
+}
+
+pub fn with_kill_on_cancel(ctx: CallContext) -> CallContext {
+    rt_with_kill_on_cancel_impl(ctx)
+}
+
+pub fn with_progress_reporter(ctx: CallContext, enabled: bool = true) -> CallContext {
+    rt_with_progress_reporter_impl(ctx, enabled)
+}
+
+pub fn progress_reporter_from(ctx: CallContext) -> bool {
+    rt_progress_reporter_from_impl(ctx)
+}
+
+pub fn cached_env_from_environ(environ: [str]) -> Map<str, str> {
+    rt_cached_env_from_environ_impl(environ)
+}
+
+priv fn rt_cancel_context_impl(ctx: CallContext) -> CallContext {
+    let out = ctx.clone()
+    out.cancelled = true
+    out
+}
+
+priv fn rt_is_cancelled_impl(ctx: CallContext) -> bool {
+    ctx.cancelled
+}
+
+pub fn cancel_context(ctx: CallContext) -> CallContext {
+    rt_cancel_context_impl(ctx)
+}
+
+pub fn is_cancelled(ctx: CallContext) -> bool {
+    rt_is_cancelled_impl(ctx)
+}
+
+pub const PROGRESS_INTERVAL_MS: i64 = 15000
+pub const PROGRESS_INTERVAL_NS: u64 = 15000000000
+
+pub fn env_from_environ(environ: [str]) -> Map<str, str> {
+    rt_env_from_environ_impl(environ)
+}
+
+priv fn rt_linux_errno_text(code: i32) -> str {
+    match code {
+        1 => "operation not permitted",
+        2 => "no such file or directory",
+        3 => "no such process",
+        4 => "interrupted system call",
+        5 => "input/output error",
+        6 => "no such device or address",
+        7 => "argument list too long",
+        8 => "exec format error",
+        9 => "bad file descriptor",
+        10 => "no child processes",
+        11 => "resource temporarily unavailable",
+        12 => "cannot allocate memory",
+        13 => "permission denied",
+        14 => "bad address",
+        15 => "block device required",
+        16 => "device or resource busy",
+        17 => "file exists",
+        18 => "invalid cross-device link",
+        19 => "no such device",
+        20 => "not a directory",
+        21 => "is a directory",
+        22 => "invalid argument",
+        23 => "too many open files in system",
+        24 => "too many open files",
+        25 => "inappropriate ioctl for device",
+        26 => "text file busy",
+        27 => "file too large",
+        28 => "no space left on device",
+        29 => "illegal seek",
+        30 => "read-only file system",
+        31 => "too many links",
+        32 => "broken pipe",
+        33 => "numerical argument out of domain",
+        34 => "numerical result out of range",
+        35 => "resource deadlock avoided",
+        36 => "file name too long",
+        37 => "no locks available",
+        38 => "function not implemented",
+        39 => "directory not empty",
+        40 => "too many levels of symbolic links",
+        42 => "no message of desired type",
+        43 => "identifier removed",
+        44 => "channel number out of range",
+        45 => "level 2 not synchronized",
+        46 => "level 3 halted",
+        47 => "level 3 reset",
+        48 => "link number out of range",
+        49 => "protocol driver not attached",
+        50 => "no CSI structure available",
+        51 => "level 2 halted",
+        52 => "invalid exchange",
+        53 => "invalid request descriptor",
+        54 => "exchange full",
+        55 => "no anode",
+        56 => "invalid request code",
+        57 => "invalid slot",
+        59 => "bad font file format",
+        60 => "device not a stream",
+        61 => "no data available",
+        62 => "timer expired",
+        63 => "out of streams resources",
+        64 => "machine is not on the network",
+        65 => "package not installed",
+        66 => "object is remote",
+        67 => "link has been severed",
+        68 => "advertise error",
+        69 => "srmount error",
+        70 => "communication error on send",
+        71 => "protocol error",
+        72 => "multihop attempted",
+        73 => "RFS specific error",
+        74 => "bad message",
+        75 => "value too large for defined data type",
+        76 => "name not unique on network",
+        77 => "file descriptor in bad state",
+        78 => "remote address changed",
+        79 => "can not access a needed shared library",
+        80 => "accessing a corrupted shared library",
+        81 => ".lib section in a.out corrupted",
+        82 => "attempting to link in too many shared libraries",
+        83 => "cannot exec a shared library directly",
+        84 => "invalid or incomplete multibyte or wide character",
+        85 => "interrupted system call should be restarted",
+        86 => "streams pipe error",
+        87 => "too many users",
+        88 => "socket operation on non-socket",
+        89 => "destination address required",
+        90 => "message too long",
+        91 => "protocol wrong type for socket",
+        92 => "protocol not available",
+        93 => "protocol not supported",
+        94 => "socket type not supported",
+        95 => "operation not supported",
+        96 => "protocol family not supported",
+        97 => "address family not supported by protocol",
+        98 => "address already in use",
+        99 => "cannot assign requested address",
+        100 => "network is down",
+        101 => "network is unreachable",
+        102 => "network dropped connection on reset",
+        103 => "software caused connection abort",
+        104 => "connection reset by peer",
+        105 => "no buffer space available",
+        106 => "transport endpoint is already connected",
+        107 => "transport endpoint is not connected",
+        108 => "cannot send after transport endpoint shutdown",
+        109 => "too many references: cannot splice",
+        110 => "connection timed out",
+        111 => "connection refused",
+        112 => "host is down",
+        113 => "no route to host",
+        114 => "operation already in progress",
+        115 => "operation now in progress",
+        116 => "stale file handle",
+        117 => "structure needs cleaning",
+        118 => "not a XENIX named type file",
+        119 => "no XENIX semaphores available",
+        120 => "is a named type file",
+        121 => "remote I/O error",
+        122 => "disk quota exceeded",
+        123 => "no medium found",
+        124 => "wrong medium type",
+        125 => "operation canceled",
+        126 => "required key not available",
+        127 => "key has expired",
+        128 => "key has been revoked",
+        129 => "key was rejected by service",
+        130 => "owner died",
+        131 => "state not recoverable",
+        132 => "operation not possible due to RF-kill",
+        _ => {
+            let out = "errno "
+            out.push_i64(code.to_i64())
+            out
+        },
+    }
+}

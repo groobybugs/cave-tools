@@ -1,0 +1,878 @@
+namespace cave.jsre
+
+// Normalizer from Go RE2 syntax (jsre.Translate output) to Blood's linear-time Pike
+// dialect. Validates the Go regexp/syntax grammar rules and emits explicit scalar
+// classes and anchors so matching semantics match Go's regexp package exactly.
+
+const FLAG_FOLD: u64 = 1
+const FLAG_DOTNL: u64 = 2
+const FLAG_ONELINE: u64 = 4
+const FLAG_NONGREEDY: u64 = 8
+
+priv const PERL_DIGIT: [u32; 2] = [0x30u32, 0x39u32]
+priv const PERL_SPACE: [u32; 6] = [0x9u32, 0xAu32, 0xCu32, 0xDu32, 0x20u32, 0x20u32]
+priv const PERL_WORD: [u32; 8] = [0x30u32, 0x39u32, 0x41u32, 0x5Au32, 0x5Fu32, 0x5Fu32, 0x61u32, 0x7Au32]
+
+priv const POS_ALNUM: [u32; 6] = [0x30u32, 0x39u32, 0x41u32, 0x5Au32, 0x61u32, 0x7Au32]
+priv const POS_ALPHA: [u32; 4] = [0x41u32, 0x5Au32, 0x61u32, 0x7Au32]
+priv const POS_ASCII: [u32; 2] = [0x0u32, 0x7Fu32]
+priv const POS_BLANK: [u32; 4] = [0x9u32, 0x9u32, 0x20u32, 0x20u32]
+priv const POS_CNTRL: [u32; 4] = [0x0u32, 0x1Fu32, 0x7Fu32, 0x7Fu32]
+priv const POS_DIGIT: [u32; 2] = [0x30u32, 0x39u32]
+priv const POS_GRAPH: [u32; 2] = [0x21u32, 0x7Eu32]
+priv const POS_LOWER: [u32; 2] = [0x61u32, 0x7Au32]
+priv const POS_PRINT: [u32; 2] = [0x20u32, 0x7Eu32]
+priv const POS_PUNCT: [u32; 8] = [0x21u32, 0x2Fu32, 0x3Au32, 0x40u32, 0x5Bu32, 0x60u32, 0x7Bu32, 0x7Eu32]
+priv const POS_SPACE: [u32; 4] = [0x9u32, 0xDu32, 0x20u32, 0x20u32]
+priv const POS_UPPER: [u32; 2] = [0x41u32, 0x5Au32]
+priv const POS_WORD: [u32; 8] = [0x30u32, 0x39u32, 0x41u32, 0x5Au32, 0x5Fu32, 0x5Fu32, 0x61u32, 0x7Au32]
+priv const POS_XDIGIT: [u32; 6] = [0x30u32, 0x39u32, 0x41u32, 0x46u32, 0x61u32, 0x66u32]
+
+@derive(Copy, Eq)
+priv struct RSRange {
+    lo: u32,
+    hi: u32,
+}
+
+fn rs_clean_mut(mut v: Vec<RSRange>) {
+    if v.len() <= 1 { return }
+    v.sort_by({ (a: RSRange, b: RSRange) -> Ordering =>
+        if a.lo < b.lo { .Less } else if a.lo > b.lo { .Greater } else if a.hi > b.hi { .Less } else if a.hi < b.hi { .Greater } else { .Equal }
+    })
+    let w: u64 = 1
+    for i in 1..v.len() {
+        let r: RSRange = v[i]
+        let prev_hi: u32 = v[w - 1].hi
+        if r.lo <= prev_hi + 1 {
+            if r.hi > prev_hi { v[w - 1].hi = r.hi }
+        } else {
+            v[w].lo = r.lo
+            v[w].hi = r.hi
+            w += 1
+        }
+    }
+    v.truncate(w)
+}
+
+fn rs_contains(rs: [RSRange], cp: u32) -> bool {
+    let count: u64 = rs.len()
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if cp < rs[mid].lo {
+            hi = mid
+        } else if cp > rs[mid].hi {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+// rs_negate returns complement over 0..=0x10FFFF of clean sorted disjoint input.
+fn rs_negate(rs: [RSRange]) -> Vec<RSRange> {
+    let out: Vec<RSRange> = Vec.new<RSRange>()
+    let next_lo: u64 = 0
+    for i in 0..rs.len() {
+        let lo: u64 = rs[i].lo.to_u64()
+        let hi: u64 = rs[i].hi.to_u64()
+        if next_lo < lo {
+            out.push(RSRange { lo: next_lo.to_u32(), hi: (lo - 1).to_u32() })
+        }
+        next_lo = hi + 1
+    }
+    if next_lo <= 0x10FFFF {
+        out.push(RSRange { lo: next_lo.to_u32(), hi: 0x10FFFFu32 })
+    }
+    out
+}
+
+// rs_fold returns SimpleFold orbit closure of clean sorted disjoint input ranges.
+fn rs_fold(input_clean: [RSRange]) -> Vec<RSRange> {
+    let out: Vec<RSRange> = Vec.new<RSRange>()
+    if input_clean.len() == 0 { return out }
+    for i in 0..input_clean.len() {
+        out.push(input_clean[i])
+    }
+    let i: u64 = 0
+    let n: u64 = FOLD_ORBITS.len()
+    while i < n {
+        let start: u64 = i
+        let hit: bool = false
+        let j: u64 = i
+        while j < n && FOLD_ORBITS[j] != 0xFFFFFFFFu32 {
+            if !hit {
+                if rs_contains(input_clean, FOLD_ORBITS[j]) { hit = true }
+            }
+            j += 1
+        }
+        if hit {
+            let k: u64 = start
+            while k < j {
+                out.push(RSRange { lo: FOLD_ORBITS[k], hi: FOLD_ORBITS[k] })
+                k += 1
+            }
+        }
+        i = j + 1
+    }
+    rs_clean_mut(mut out)
+    out
+}
+
+fn rs_single(lo: u32, hi: u32) -> Vec<RSRange> {
+    let v: Vec<RSRange> = Vec.new<RSRange>()
+    v.push(RSRange { lo: lo, hi: hi })
+    v
+}
+
+fn rs_clean_owned(move src: Vec<RSRange>) -> Vec<RSRange> {
+    let v: Vec<RSRange> = move src
+    rs_clean_mut(mut v)
+    v
+}
+
+fn append_clean_signed(mut acc: Vec<RSRange>, sign: i64, clean_rs: [RSRange]) {
+    if sign > 0 {
+        for i in 0..clean_rs.len() {
+            acc.push(clean_rs[i])
+        }
+    } else {
+        let neg = rs_negate(clean_rs)
+        for i in 0..neg.len() {
+            acc.push(neg[i])
+        }
+    }
+}
+
+// append_group_pairs mirrors Go's appendGroup over a clean positive pair table.
+fn append_group_pairs(mut acc: Vec<RSRange>, sign: i64, pairs: [u32], fold: bool) {
+    let base: Vec<RSRange> = Vec.new<RSRange>()
+    let i: u64 = 0
+    while i + 1 < pairs.len() {
+        base.push(RSRange { lo: pairs[i], hi: pairs[i + 1] })
+        i += 2
+    }
+    if fold {
+        let folded = rs_fold(base.view_of())
+        append_clean_signed(mut acc, sign, folded.view_of())
+    } else {
+        append_clean_signed(mut acc, sign, base.view_of())
+    }
+}
+
+fn append_posix_named(mut acc: Vec<RSRange>, name: str, fold: bool) -> i64 {
+    let mut_sign: i64 = 1
+    if name.starts_with("[:^") { mut_sign = -1 }
+    if name == "[:alnum:]" || name == "[:^alnum:]" { append_group_pairs(mut acc, mut_sign, POS_ALNUM, fold); return 1 }
+    if name == "[:alpha:]" || name == "[:^alpha:]" { append_group_pairs(mut acc, mut_sign, POS_ALPHA, fold); return 1 }
+    if name == "[:ascii:]" || name == "[:^ascii:]" { append_group_pairs(mut acc, mut_sign, POS_ASCII, fold); return 1 }
+    if name == "[:blank:]" || name == "[:^blank:]" { append_group_pairs(mut acc, mut_sign, POS_BLANK, fold); return 1 }
+    if name == "[:cntrl:]" || name == "[:^cntrl:]" { append_group_pairs(mut acc, mut_sign, POS_CNTRL, fold); return 1 }
+    if name == "[:digit:]" || name == "[:^digit:]" { append_group_pairs(mut acc, mut_sign, POS_DIGIT, fold); return 1 }
+    if name == "[:graph:]" || name == "[:^graph:]" { append_group_pairs(mut acc, mut_sign, POS_GRAPH, fold); return 1 }
+    if name == "[:lower:]" || name == "[:^lower:]" { append_group_pairs(mut acc, mut_sign, POS_LOWER, fold); return 1 }
+    if name == "[:print:]" || name == "[:^print:]" { append_group_pairs(mut acc, mut_sign, POS_PRINT, fold); return 1 }
+    if name == "[:punct:]" || name == "[:^punct:]" { append_group_pairs(mut acc, mut_sign, POS_PUNCT, fold); return 1 }
+    if name == "[:space:]" || name == "[:^space:]" { append_group_pairs(mut acc, mut_sign, POS_SPACE, fold); return 1 }
+    if name == "[:upper:]" || name == "[:^upper:]" { append_group_pairs(mut acc, mut_sign, POS_UPPER, fold); return 1 }
+    if name == "[:word:]" || name == "[:^word:]" { append_group_pairs(mut acc, mut_sign, POS_WORD, fold); return 1 }
+    if name == "[:xdigit:]" || name == "[:^xdigit:]" { append_group_pairs(mut acc, mut_sign, POS_XDIGIT, fold); return 1 }
+    0
+}
+
+fn append_perl_escape(mut acc: Vec<RSRange>, letter: u8, fold: bool) -> bool {
+    let mut_sign: i64 = if letter >= 'a' { 1 } else { -1 }
+    let lower: u8 = if letter >= 'a' { letter } else { letter + 32u8 }
+    if lower == 'd' {
+        append_group_pairs(mut acc, mut_sign, PERL_DIGIT, fold)
+        return true
+    }
+    if lower == 's' {
+        append_group_pairs(mut acc, mut_sign, PERL_SPACE, fold)
+        return true
+    }
+    if lower == 'w' {
+        append_group_pairs(mut acc, mut_sign, PERL_WORD, fold)
+        return true
+    }
+    false
+}
+
+fn norm_hex_digit(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i64() + 10 }
+    -1
+}
+
+fn norm_is_alnum(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+fn norm_fail(msg: str) -> Error {
+    Error { message: msg.clone() }
+}
+
+// parse_re2_escape ports Go regexp/syntax parseEscape for one character escape at '\'.
+// Perl classes, \b, \B, \p are handled by callers; rejects them here like parseEscape does.
+fn parse_re2_escape(text: str, slash_pos: u64) -> (u32, u64) fails { Error } {
+    let n: u64 = text.len()
+    let p: u64 = slash_pos + 1
+    if p >= n { fail norm_fail("jsre: trailing backslash in pattern") }
+    let c: u8 = text.byte(p)
+    if c >= 128u8 { fail norm_fail("jsre: invalid escape in pattern") }
+    let after: u64 = p + 1
+    if c >= '1' && c <= '7' {
+        if after >= n || text.byte(after) < '0' || text.byte(after) > '7' {
+            fail norm_fail("jsre: invalid escape in pattern")
+        }
+        // fall through octal
+        let val: u32 = (c - '0').to_u32()
+        let q: u64 = after
+        let k: u64 = 0
+        while k < 2 && q < n && text.byte(q) >= '0' && text.byte(q) <= '7' {
+            val = val * 8 + (text.byte(q) - '0').to_u32()
+            q += 1
+            k += 1
+        }
+        return (val, q)
+    }
+    if c == '0' {
+        let val: u32 = 0
+        let q: u64 = after
+        let k: u64 = 0
+        while k < 2 && q < n && text.byte(q) >= '0' && text.byte(q) <= '7' {
+            val = val * 8 + (text.byte(q) - '0').to_u32()
+            q += 1
+            k += 1
+        }
+        return (val, q)
+    }
+    match c {
+        120 => { // x
+            if after >= n { fail norm_fail("jsre: invalid hex escape") }
+            if text.byte(after) == '{' {
+                let q: u64 = after + 1
+                let val: u64 = 0
+                let nhex: u64 = 0
+                loop {
+                    if q >= n { fail norm_fail("jsre: unterminated hex escape") }
+                    let hc: u8 = text.byte(q)
+                    if hc == '}' { break }
+                    let v: i64 = norm_hex_digit(hc)
+                    if v < 0 { fail norm_fail("jsre: invalid hex escape") }
+                    val = val * 16 + v.to_u64()
+                    if val > 0x10FFFF { fail norm_fail("jsre: hex escape out of range") }
+                    nhex += 1
+                    q += 1
+                }
+                if nhex == 0 { fail norm_fail("jsre: empty hex escape") }
+                return (val.to_u32(), q + 1)
+            }
+            if after + 1 >= n { fail norm_fail("jsre: short hex escape") }
+            let x = norm_hex_digit(text.byte(after))
+            let y = norm_hex_digit(text.byte(after + 1))
+            if x < 0 || y < 0 { fail norm_fail("jsre: invalid hex escape") }
+            return ((x * 16 + y).to_u32(), after + 2)
+        },
+        97 => return (7u32, after),
+        102 => return (12u32, after),
+        110 => return (10u32, after),
+        114 => return (13u32, after),
+        116 => return (9u32, after),
+        118 => return (11u32, after),
+        _ => {
+            if c < 128u8 && !norm_is_alnum(c) {
+                return (c.to_u32(), after)
+            }
+            fail norm_fail("jsre: invalid escape in pattern")
+        },
+    }
+}
+
+fn parse_class_char_re2(text: str, pos: u64) -> (u32, u64) fails { Error } {
+    if pos >= text.len() { fail norm_fail("jsre: missing closing bracket") }
+    if text.byte(pos) == 92u8 {
+        return parse_re2_escape(text, pos)?
+    }
+    let (r, w) = decode_scalar_at(text, pos)
+    (r, pos + w)
+}
+
+// parse_re2_class ports Go parseClass over translated RE2 at start '['.
+fn parse_re2_class(text: str, fold: bool, start_pos: u64) -> (Vec<RSRange>, u64) fails { Error } {
+    let n: u64 = text.len()
+    let p: u64 = start_pos + 1
+    let sign: i64 = 1
+    if p < n && text.byte(p) == '^' {
+        sign = -1
+        p += 1
+    }
+    let first: bool = true
+    let acc: Vec<RSRange> = Vec.new<RSRange>()
+    loop {
+        if p >= n { fail norm_fail("jsre: missing closing bracket") }
+        if text.byte(p) == ']' && !first { break }
+        first = false
+
+        // POSIX named class [:name:] (needs >2 bytes left).
+        if p + 2 < n && text.byte(p) == '[' && text.byte(p + 1) == ':' {
+            // Find ":]" starting at p+2.
+            let j: u64 = p + 2
+            let found_end: u64 = n
+            while j + 1 < n {
+                if text.byte(j) == ':' && text.byte(j + 1) == ']' {
+                    found_end = j
+                    break
+                }
+                j += 1
+            }
+            if found_end < n {
+                let name: str = text[p..found_end + 2].clone()
+                let ok = append_posix_named(mut acc, name, fold)
+                if ok == 0 { fail norm_fail("jsre: invalid POSIX named class") }
+                p = found_end + 2
+                continue
+            }
+        }
+
+        // Perl class escapes (\d, \D, \w, \W, \s, \S).
+        if text.byte(p) == 92u8 && p + 1 < n {
+            let e: u8 = text.byte(p + 1)
+            if e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S' {
+                append_perl_escape(mut acc, e, fold)
+                p += 2
+                continue
+            }
+        }
+
+        // Single character or simple range.
+        let (lo, p1) = parse_class_char_re2(text, p)?
+        p = p1
+        let hi: u32 = lo
+        if p + 1 < n && text.byte(p) == '-' && text.byte(p + 1) != ']' {
+            p += 1
+            let (h2, p2) = parse_class_char_re2(text, p)?
+            hi = h2
+            p = p2
+            if hi < lo { fail norm_fail("jsre: invalid character class range") }
+        }
+        if fold {
+            let fr = rs_fold(rs_single(lo, hi).view_of())
+            for i in 0..fr.len() { acc.push(fr[i]) }
+        } else {
+            acc.push(RSRange { lo: lo, hi: hi })
+        }
+        continue
+    }
+    p += 1 // chop closing ']'
+    let clean = rs_clean_owned(move acc)
+    if sign < 0 {
+        return (rs_negate(clean.view_of()), p)
+    }
+    (clean, p)
+}
+
+pub fn push_hex_digits_u32(mut out: std.bytes.Bytes, v: u32, width: u64, pad: bool) {
+    // Fixed power-of-16 divisors, no arrays needed.
+    let divs: [u32; 8] = [268435456u32, 16777216u32, 1048576u32, 65536u32, 4096u32, 256u32, 16u32, 1u32]
+    let start_idx: u64 = 8 - width
+    let hex = "0123456789abcdef"
+    let started: bool = pad
+    for i in start_idx..8 {
+        let d: u32 = divs[i]
+        let nib: u32 = (v / d) % 16u32
+        if started || nib != 0 || i == 7 {
+            out.push_byte(hex.byte(nib.to_u64()))
+            started = true
+        }
+    }
+}
+
+// emit_blood_class writes a Blood-parser-safe class over non-surrogate scalar ranges.
+fn emit_blood_class(mut out: std.bytes.Bytes, clean_rs: [RSRange]) {
+    let pieces: Vec<RSRange> = Vec.new<RSRange>()
+    for i in 0..clean_rs.len() {
+        let lo: u32 = clean_rs[i].lo
+        let hi: u32 = clean_rs[i].hi
+        if hi < 0xD800 || lo > 0xDFFF {
+            pieces.push(RSRange { lo: lo, hi: hi })
+        } else {
+            if lo < 0xD800 { pieces.push(RSRange { lo: lo, hi: 0xD7FFu32 }) }
+            if hi > 0xDFFF { pieces.push(RSRange { lo: 0xE000u32, hi: hi }) }
+        }
+    }
+    if pieces.is_empty() {
+        out.push_str("[^\\x{0}-\\x{10ffff}]")
+        return
+    }
+    out.push_byte('[')
+    for p in pieces {
+        out.push_str("\\x{")
+        push_hex_digits_u32(mut out, p.lo, 8, false)
+        out.push_byte('}')
+        if p.lo != p.hi {
+            out.push_byte('-')
+            out.push_str("\\x{")
+            push_hex_digits_u32(mut out, p.hi, 8, false)
+            out.push_byte('}')
+        }
+    }
+    out.push_byte(']')
+}
+
+fn emit_hex_escape_u32(mut out: std.bytes.Bytes, r: u32) {
+    out.push_str("\\x{")
+    push_hex_digits_u32(mut out, r, 8, false)
+    out.push_byte('}')
+}
+
+fn emit_literal_rune(mut out: std.bytes.Bytes, r: u32, fold: bool) {
+    if r >= 0xD800u32 && r <= 0xDFFFu32 {
+        // Surrogate codepoints never match any valid UTF-8 scalar in input strings.
+        emit_blood_class(mut out, rs_single(r, r).view_of())
+        return
+    }
+    if !fold {
+        // Plain ASCII alphanumerics and '_' are inert single-scalar literals.
+        if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == 95u32 {
+            out.push_byte(r.to_u8())
+        } else {
+            emit_hex_escape_u32(mut out, r)
+        }
+        return
+    }
+    let base = rs_single(r, r)
+    let folded = rs_fold(base.view_of())
+    if folded.len() == 1 && folded[0].lo == folded[0].hi {
+        emit_hex_escape_u32(mut out, folded[0].lo)
+    } else {
+        emit_blood_class(mut out, folded.view_of())
+    }
+}
+
+priv struct GroupHeader {
+    capture: bool,
+    flag_only: bool,
+    end_pos: u64,
+    flags: u64,
+    name: str,
+}
+
+fn clear_flag(f: u64, mask: u64) -> u64 {
+    f & (0xFFFF_FFFF_FFFF_FFFF ^ mask)
+}
+
+// parse_group_header ports Go parsePerlFlags over re2 at '('.
+fn parse_group_header(text: str, start: u64, cur_flags: u64) -> GroupHeader fails { Error } {
+    let n: u64 = text.len()
+    if start + 1 >= n || text.byte(start + 1) != '?' {
+        return GroupHeader { capture: true, flag_only: false, end_pos: start + 1, flags: cur_flags, name: "" }
+    }
+    let rem: u64 = n - start
+    let starts_p: bool = rem > 4 && text.byte(start + 2) == 'P' && text.byte(start + 3) == '<'
+    let starts_name: bool = rem > 3 && text.byte(start + 2) == '<'
+    if starts_p || starts_name {
+        let name_start: u64 = if starts_p { start + 4 } else { start + 3 }
+        let gt: u64 = name_start
+        while gt < n && text.byte(gt) != '>' {
+            gt += 1
+        }
+        if gt >= n { fail norm_fail("jsre: invalid named capture") }
+        if gt == name_start { fail norm_fail("jsre: empty capture name") }
+        let k: u64 = name_start
+        while k < gt {
+            let b: u8 = text.byte(k)
+            if b != '_' && !norm_is_alnum(b) { fail norm_fail("jsre: invalid capture name") }
+            k += 1
+        }
+        return GroupHeader { capture: true, flag_only: false, end_pos: gt + 1, flags: cur_flags, name: text[name_start..gt].clone() }
+    }
+
+    let p: u64 = start + 2
+    let local_flags: u64 = cur_flags
+    let negating: bool = false
+    let saw_flag: bool = false
+    loop {
+        if p >= n { fail norm_fail("jsre: invalid perl group syntax") }
+        let c: u8 = text.byte(p)
+        p += 1
+        if c == 'i' {
+            local_flags = if negating { clear_flag(local_flags, FLAG_FOLD) } else { local_flags | FLAG_FOLD }
+            saw_flag = true
+        } else if c == 'm' {
+            local_flags = if negating { local_flags | FLAG_ONELINE } else { clear_flag(local_flags, FLAG_ONELINE) }
+            saw_flag = true
+        } else if c == 's' {
+            local_flags = if negating { clear_flag(local_flags, FLAG_DOTNL) } else { local_flags | FLAG_DOTNL }
+            saw_flag = true
+        } else if c == 'U' {
+            local_flags = if negating { clear_flag(local_flags, FLAG_NONGREEDY) } else { local_flags | FLAG_NONGREEDY }
+            saw_flag = true
+        } else if c == '-' {
+            if negating { fail norm_fail("jsre: invalid perl flags") }
+            negating = true
+            saw_flag = false
+        } else if c == ':' || c == ')' {
+            if negating && !saw_flag { fail norm_fail("jsre: invalid perl flags") }
+            if c == ':' {
+                return GroupHeader { capture: false, flag_only: false, end_pos: p, flags: local_flags, name: "" }
+            }
+            return GroupHeader { capture: false, flag_only: true, end_pos: p, flags: local_flags, name: "" }
+        } else {
+            fail norm_fail("jsre: unsupported perl flag or group")
+        }
+        continue
+    }
+}
+
+@derive(Copy)
+priv struct RepeatSpec {
+    is_repeat: bool,
+    kind: u8, // 0 star, 1 plus, 2 quest, 3 counted
+    min: i64,
+    max: i64,
+    after_pos: u64,
+}
+
+fn parse_repeat_int(text: str, pos: u64) -> (i64, u64, bool) {
+    let n: u64 = text.len()
+    if pos >= n { return (0, pos, false) }
+    let b0: u8 = text.byte(pos)
+    if b0 < '0' || b0 > '9' { return (0, pos, false) }
+    if pos + 1 < n && b0 == '0' && text.byte(pos + 1) >= '0' && text.byte(pos + 1) <= '9' {
+        return (0, pos, false)
+    }
+    let q: u64 = pos
+    while q < n && text.byte(q) >= '0' && text.byte(q) <= '9' { q += 1 }
+    let val: i64 = 0
+    for i in pos..q {
+        if val >= 100000000 {
+            val = -1
+            break
+        }
+        val = val * 10 + (text.byte(i) - '0').to_i64()
+    }
+    (val, q, true)
+}
+
+fn parse_repeat_spec(text: str, pos: u64) -> RepeatSpec {
+    let n: u64 = text.len()
+    if pos >= n || text.byte(pos) != '{' {
+        return RepeatSpec { is_repeat: false, kind: 3, min: 0, max: 0, after_pos: pos }
+    }
+    let (min, p1, ok1) = parse_repeat_int(text, pos + 1)
+    if !ok1 || p1 >= n {
+        return RepeatSpec { is_repeat: false, kind: 3, min: 0, max: 0, after_pos: pos }
+    }
+    let max: i64 = min
+    let p2: u64 = p1
+    if text.byte(p2) != ',' {
+        max = min
+    } else {
+        p2 += 1
+        if p2 >= n {
+            return RepeatSpec { is_repeat: false, kind: 3, min: 0, max: 0, after_pos: pos }
+        }
+        if text.byte(p2) == '}' {
+            max = -1
+        } else {
+            let (mx, p3, okm) = parse_repeat_int(text, p2)
+            if !okm {
+                return RepeatSpec { is_repeat: false, kind: 3, min: 0, max: 0, after_pos: pos }
+            }
+            max = mx
+            p2 = p3
+        }
+    }
+    if p2 >= n || text.byte(p2) != '}' {
+        return RepeatSpec { is_repeat: false, kind: 3, min: 0, max: 0, after_pos: pos }
+    }
+    RepeatSpec { is_repeat: true, kind: 3, min: min, max: max, after_pos: p2 + 1 }
+}
+
+priv struct NormState {
+    pos: u64,
+    flags: u64,
+    out: std.bytes.Bytes,
+    num_subexp: u64,
+    names: Vec<str>,
+    saved_flags: Vec<u64>,
+}
+
+fn parse_expr_re2(text: str, mut st: NormState, depth: u64) -> u64 fails { Error } {
+    let best_branch: u64 = 1
+    loop {
+        let bp = parse_branch_re2(text, mut st, depth)?
+        if bp > best_branch { best_branch = bp }
+        if st.pos < text.len() && text.byte(st.pos) == '|' {
+            st.out.push_byte('|')
+            st.pos += 1
+            continue
+        }
+        break
+    }
+    best_branch
+}
+
+fn parse_branch_re2(text: str, mut st: NormState, depth: u64) -> u64 fails { Error } {
+    let n: u64 = text.len()
+    let branch_prod: u64 = 1
+    let last_item_prod: u64 = 1
+    let can_repeat: bool = false
+    let prev_was_quant: bool = false
+
+    while st.pos < n {
+        let c: u8 = text.byte(st.pos)
+        if c == '|' || c == ')' { break }
+
+        if c == '(' {
+            let hdr = parse_group_header(text, st.pos, st.flags)?
+            if hdr.flag_only {
+                st.flags = hdr.flags
+                st.pos = hdr.end_pos
+                prev_was_quant = false
+                continue
+            }
+            if depth + 1 > 1000 { fail norm_fail("jsre: expression nests too deeply") }
+            let saved: u64 = st.flags
+            st.saved_flags.push(saved)
+            if hdr.capture {
+                st.num_subexp += 1
+                st.names.push(move hdr.name)
+                st.out.push_byte('(')
+            } else {
+                st.out.push_str("(?:")
+            }
+            st.flags = hdr.flags
+            st.pos = hdr.end_pos
+            let inner_prod = parse_expr_re2(text, mut st, depth + 1)?
+            if st.pos >= n || text.byte(st.pos) != ')' {
+                fail norm_fail("jsre: missing closing parenthesis")
+            }
+            st.pos += 1
+            st.out.push_byte(')')
+            let restored = st.saved_flags.pop() ?? saved
+            st.flags = restored
+            last_item_prod = inner_prod
+            branch_prod = if inner_prod > branch_prod { inner_prod } else { branch_prod }
+            can_repeat = true
+            prev_was_quant = false
+            continue
+        }
+
+        if c == '[' {
+            let (cls, next_p) = parse_re2_class(text, (st.flags & FLAG_FOLD) != 0, st.pos)?
+            emit_blood_class(mut st.out, cls.view_of())
+            st.pos = next_p
+            last_item_prod = 1
+            can_repeat = true
+            prev_was_quant = false
+            continue
+        }
+
+        if c == '^' {
+            if (st.flags & FLAG_ONELINE) != 0 { st.out.push_byte('^') } else { st.out.push_str("(?m:^)") }
+            st.pos += 1
+            can_repeat = true
+            last_item_prod = 1
+            prev_was_quant = false
+            continue
+        }
+        if c == '$' {
+            if (st.flags & FLAG_ONELINE) != 0 { st.out.push_str("\\z") } else { st.out.push_str("(?m:$)") }
+            st.pos += 1
+            can_repeat = true
+            last_item_prod = 1
+            prev_was_quant = false
+            continue
+        }
+        if c == '.' {
+            if (st.flags & FLAG_DOTNL) != 0 {
+                st.out.push_str("[\\x{0}-\\x{10ffff}]")
+            } else {
+                st.out.push_str("[^\\n]")
+            }
+            st.pos += 1
+            last_item_prod = 1
+            can_repeat = true
+            prev_was_quant = false
+            continue
+        }
+
+        if c == 92u8 {
+            if st.pos + 1 >= n { fail norm_fail("jsre: trailing backslash in pattern") }
+            let e: u8 = text.byte(st.pos + 1)
+            if e == 'b' {
+                st.out.push_str("(?-u:\\b)")
+                st.pos += 2
+                can_repeat = true
+                last_item_prod = 1
+                prev_was_quant = false
+                continue
+            }
+            if e == 'B' {
+                st.out.push_str("(?-u:\\B)")
+                st.pos += 2
+                can_repeat = true
+                last_item_prod = 1
+                prev_was_quant = false
+                continue
+            }
+            if e == 'A' {
+                st.out.push_str("\\A")
+                st.pos += 2
+                can_repeat = true
+                last_item_prod = 1
+                prev_was_quant = false
+                continue
+            }
+            if e == 'z' {
+                st.out.push_str("\\z")
+                st.pos += 2
+                can_repeat = true
+                last_item_prod = 1
+                prev_was_quant = false
+                continue
+            }
+            if e == 'C' || e == 'p' || e == 'P' || e == 'Q' {
+                fail norm_fail("jsre: unsupported escape in pattern")
+            }
+            if e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S' {
+                let acc: Vec<RSRange> = Vec.new<RSRange>()
+                append_perl_escape(mut acc, e, (st.flags & FLAG_FOLD) != 0)
+                let clean = rs_clean_owned(move acc)
+                emit_blood_class(mut st.out, clean.view_of())
+                st.pos += 2
+                last_item_prod = 1
+                can_repeat = true
+                prev_was_quant = false
+                continue
+            }
+            let (r, next_p) = parse_re2_escape(text, st.pos)?
+            emit_literal_rune(mut st.out, r, (st.flags & FLAG_FOLD) != 0)
+            st.pos = next_p
+            last_item_prod = 1
+            can_repeat = true
+            prev_was_quant = false
+            continue
+        }
+
+        // Quantifiers (*, +, ? or valid {...}).
+        let is_simple_q: bool = c == '*' || c == '+' || c == '?'
+        if is_simple_q || c == '{' {
+            let qs_kind: u8 = 3
+            let qmin: i64 = 0
+            let qmax: i64 = 0
+            let after_base: u64 = st.pos + 1
+            if is_simple_q {
+                if c == '*' { qs_kind = 0; qmin = 0; qmax = -1 }
+                if c == '+' { qs_kind = 1; qmin = 1; qmax = -1 }
+                if c == '?' { qs_kind = 2; qmin = 0; qmax = 1 }
+            } else {
+                let rs = parse_repeat_spec(text, st.pos)
+                if rs.is_repeat {
+                    if rs.min < 0 || rs.min > 1000 || rs.max > 1000 || (rs.max >= 0 && rs.min > rs.max) {
+                        fail norm_fail("jsre: invalid repeat count")
+                    }
+                    qs_kind = 3
+                    qmin = rs.min
+                    qmax = rs.max
+                    after_base = rs.after_pos
+                } else {
+                    // '{' is literal when not a valid repeat spec.
+                    emit_literal_rune(mut st.out, 0x7B, (st.flags & FLAG_FOLD) != 0)
+                    st.pos += 1
+                    last_item_prod = 1
+                    can_repeat = true
+                    prev_was_quant = false
+                    continue
+                }
+            }
+            if prev_was_quant {
+                fail norm_fail("jsre: invalid nested repetition operator")
+            }
+            if !can_repeat {
+                fail norm_fail("jsre: missing argument to repetition operator")
+            }
+            let lazy: bool = (st.flags & FLAG_NONGREEDY) != 0
+            if after_base < n && text.byte(after_base) == '?' {
+                lazy = !lazy
+                st.pos = after_base + 1
+            } else {
+                st.pos = after_base
+            }
+            match qs_kind {
+                0 => st.out.push_str(if lazy { "*?" } else { "*" }),
+                1 => st.out.push_str(if lazy { "+?" } else { "+" }),
+                2 => st.out.push_str(if lazy { "??" } else { "?" }),
+                _ => {
+                    st.out.push_byte('{')
+                    st.out.push_u64(qmin.to_u64())
+                    if qmax == qmin {
+                        st.out.push_byte('}')
+                    } else {
+                        st.out.push_byte(',')
+                        if qmax >= 0 { st.out.push_u64(qmax.to_u64()) }
+                        st.out.push_byte('}')
+                    }
+                    if lazy { st.out.push_byte('?') }
+                },
+            }
+            if qs_kind == 3 {
+                let meff: u64 = if qmax == 0 { 0 } else if qmax < 0 { qmin.to_u64() } else { qmax.to_u64() }
+                if meff == 0 {
+                    last_item_prod = 0
+                } else {
+                    if meff * last_item_prod > 1000 { fail norm_fail("jsre: invalid repeat count") }
+                    last_item_prod = meff * last_item_prod
+                }
+                if last_item_prod > branch_prod { branch_prod = last_item_prod }
+            }
+            prev_was_quant = true
+            can_repeat = true
+            continue
+        }
+
+        // Plain literal rune (including ']' and '}' outside class).
+        let (r, width) = decode_scalar_at(text, st.pos)
+        emit_literal_rune(mut st.out, r, (st.flags & FLAG_FOLD) != 0)
+        st.pos += width
+        last_item_prod = 1
+        can_repeat = true
+        prev_was_quant = false
+        continue
+    }
+    branch_prod
+}
+
+pub struct NormalizedPattern {
+    pub pattern: str,
+    pub num_subexp: u64,
+    pub names: Vec<str>,
+}
+
+// normalize_re2_for_blood validates translated RE2 with Go regexp/syntax rules and
+// produces a canonical flag-free Blood pattern plus capture metadata.
+pub fn normalize_re2_for_blood(translated: str) -> NormalizedPattern fails { Error } {
+    let st = NormState {
+        pos: 0,
+        flags: FLAG_ONELINE,
+        out: std.bytes.Bytes.with_capacity(translated.len() + 64),
+        num_subexp: 0,
+        names: Vec.new<str>(),
+        saved_flags: Vec.new<u64>(),
+    }
+    st.names.push("")
+    let _root_prod = parse_expr_re2(translated, mut st, 0)?
+    if st.pos < translated.len() {
+        fail Error { message: "jsre: unexpected closing parenthesis" }
+    }
+    NormalizedPattern {
+        pattern: st.out.to_str() ?? "",
+        num_subexp: st.num_subexp,
+        names: move st.names,
+    }
+}

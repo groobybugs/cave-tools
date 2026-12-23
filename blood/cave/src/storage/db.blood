@@ -1,0 +1,761 @@
+namespace cave.storage
+
+pub const SCHEMA_SQL: str = r#"
+    CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS lifetime_baseline (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      banked_sessions INTEGER NOT NULL DEFAULT 0,
+      calls INTEGER NOT NULL DEFAULT 0,
+      raw_chars INTEGER NOT NULL DEFAULT 0,
+      compressed_chars INTEGER NOT NULL DEFAULT 0,
+      compression_saved_chars INTEGER NOT NULL DEFAULT 0,
+      dedup_saved_chars INTEGER NOT NULL DEFAULT 0,
+      saved_chars INTEGER NOT NULL DEFAULT 0,
+      hits INTEGER NOT NULL DEFAULT 0,
+      misses INTEGER NOT NULL DEFAULT 0,
+      rtk_rewrites INTEGER NOT NULL DEFAULT 0,
+      rtk_already_wrapped INTEGER NOT NULL DEFAULT 0,
+      rtk_passthrough INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      total_bounces INTEGER NOT NULL DEFAULT 0,
+      total_wasted_chars INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      pid INTEGER PRIMARY KEY,
+      session_start INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      cache_hits INTEGER NOT NULL DEFAULT 0,
+      cache_misses INTEGER NOT NULL DEFAULT 0,
+      files_tracked INTEGER NOT NULL DEFAULT 0,
+      total_calls INTEGER NOT NULL DEFAULT 0,
+      raw_chars INTEGER NOT NULL DEFAULT 0,
+      compressed_chars INTEGER NOT NULL DEFAULT 0,
+      compression_saved_chars INTEGER NOT NULL DEFAULT 0,
+      dedup_saved_chars INTEGER NOT NULL DEFAULT 0,
+      saved_chars INTEGER NOT NULL DEFAULT 0,
+      rtk_rewrites INTEGER NOT NULL DEFAULT 0,
+      rtk_already_wrapped INTEGER NOT NULL DEFAULT 0,
+      rtk_passthrough INTEGER NOT NULL DEFAULT 0,
+      total_bounces INTEGER NOT NULL DEFAULT 0,
+      total_wasted_chars INTEGER NOT NULL DEFAULT 0,
+      budgets_json TEXT NOT NULL DEFAULT '{}'
+    );
+
+    CREATE TABLE IF NOT EXISTS tool_stats (
+      pid INTEGER NOT NULL,
+      tool_name TEXT NOT NULL,
+      calls INTEGER NOT NULL DEFAULT 0,
+      raw_chars INTEGER NOT NULL DEFAULT 0,
+      compressed_chars INTEGER NOT NULL DEFAULT 0,
+      saved_chars INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (pid, tool_name)
+    );
+
+    CREATE TABLE IF NOT EXISTS bounce_stats (
+      pid INTEGER NOT NULL,
+      extension TEXT NOT NULL,
+      total_reads INTEGER NOT NULL DEFAULT 0,
+      bounces INTEGER NOT NULL DEFAULT 0,
+      wasted_chars INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (pid, extension)
+    );
+
+    CREATE TABLE IF NOT EXISTS read_registry (
+      path TEXT PRIMARY KEY,
+      hash TEXT,
+      last_read_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS archive_meta (
+      id TEXT PRIMARY KEY,
+      command TEXT NOT NULL,
+      size_chars INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      content_path TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_sessions_ended_at ON sessions(ended_at);
+    CREATE INDEX IF NOT EXISTS idx_archive_created_at ON archive_meta(created_at);
+
+    CREATE TABLE IF NOT EXISTS jobs (
+      job_id TEXT PRIMARY KEY,
+      pid INTEGER NOT NULL,
+      session_id TEXT NOT NULL DEFAULT 'default',
+      command TEXT NOT NULL,
+      workdir TEXT,
+      started_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      exit_code INTEGER,
+      signal TEXT,
+      state TEXT NOT NULL DEFAULT 'running',
+      log_path TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_jobs_started_at ON jobs(started_at);
+  "#
+
+pub const SESSION_COLUMNS: str = "pid, session_start, updated_at, ended_at, cache_hits, cache_misses, files_tracked, total_calls, raw_chars, compressed_chars, compression_saved_chars, dedup_saved_chars, saved_chars, rtk_rewrites, rtk_already_wrapped, rtk_passthrough, total_bounces, total_wasted_chars, budgets_json"
+
+pub const JOB_COLUMNS: str = "job_id, pid, session_id, command, workdir, started_at, ended_at, exit_code, signal, state, log_path"
+
+pub const LIFETIME_COLUMNS: str = "banked_sessions, calls, raw_chars, compressed_chars, compression_saved_chars, dedup_saved_chars, saved_chars, hits, misses, rtk_rewrites, rtk_already_wrapped, rtk_passthrough, updated_at, total_bounces, total_wasted_chars"
+
+pub const JOB_RUNNING: str = "running"
+pub const JOB_EXITED: str = "exited"
+pub const JOB_KILLED: str = "killed"
+pub const JOB_LOST: str = "lost"
+
+pub const JobRunning: str = "running"
+pub const JobExited: str = "exited"
+pub const JobKilled: str = "killed"
+pub const JobLost: str = "lost"
+
+@derive(Copy, Eq)
+pub struct ToolSavings {
+    pub calls: i64 = 0,
+    pub raw_chars: i64 = 0,
+    pub compressed_chars: i64 = 0,
+    pub saved_chars: i64 = 0,
+}
+
+@derive(Copy, Eq)
+pub struct RtkStats {
+    pub rewrites: i64 = 0,
+    pub already_wrapped: i64 = 0,
+    pub passthrough: i64 = 0,
+}
+
+@derive(Copy)
+pub struct BudgetConfig {
+    pub max_lines: f64 = 0.0,
+    pub head_lines: f64 = 0.0,
+    pub tail_lines: f64 = 0.0,
+    pub max_chars: Option<f64> = .None,
+}
+
+@derive(Copy, Eq)
+pub struct BounceStats {
+    pub total_reads: i64 = 0,
+    pub bounces: i64 = 0,
+    pub wasted_chars: i64 = 0,
+}
+
+@derive(Copy)
+pub struct CacheStats {
+    pub hits: i64 = 0,
+    pub misses: i64 = 0,
+    pub total: i64 = 0,
+    pub hit_rate: f64 = 0.0,
+    pub files_tracked: i64 = 0,
+}
+
+pub struct SavingsStats {
+    pub total_calls: i64 = 0,
+    pub raw_chars: i64 = 0,
+    pub compressed_chars: i64 = 0,
+    pub compression_saved_chars: i64 = 0,
+    pub dedup_saved_chars: i64 = 0,
+    pub saved_chars: i64 = 0,
+    pub estimated_tokens_saved: i64 = 0,
+    pub by_tool: Map<str, ToolSavings> = Map.new<str, ToolSavings>(),
+}
+
+pub struct BounceSummary {
+    pub total_bounces: i64 = 0,
+    pub total_wasted_chars: i64 = 0,
+    pub by_extension: Map<str, BounceStats> = Map.new<str, BounceStats>(),
+}
+
+pub struct PersistedStats {
+    pub pid: i64 = 0,
+    pub session_start: i64 = 0,
+    pub updated_at: i64 = 0,
+    pub cache: CacheStats = CacheStats {},
+    pub savings: SavingsStats = SavingsStats {},
+    pub rtk: RtkStats = RtkStats {},
+    pub budgets: Map<str, BudgetConfig> = Map.new<str, BudgetConfig>(),
+    pub bounces: BounceSummary = BounceSummary {},
+}
+
+@derive(Eq)
+pub struct LifetimeStats {
+    pub banked_sessions: i64 = 0,
+    pub calls: i64 = 0,
+    pub raw_chars: i64 = 0,
+    pub compressed_chars: i64 = 0,
+    pub compression_saved_chars: i64 = 0,
+    pub dedup_saved_chars: i64 = 0,
+    pub saved_chars: i64 = 0,
+    pub hits: i64 = 0,
+    pub misses: i64 = 0,
+    pub rtk_rewrites: i64 = 0,
+    pub rtk_already_wrapped: i64 = 0,
+    pub rtk_passthrough: i64 = 0,
+    pub updated_at: i64 = 0,
+    pub total_bounces: i64 = 0,
+    pub total_wasted_chars: i64 = 0,
+}
+
+pub struct ArchiveEntry {
+    pub id: str = "",
+    pub command: str = "",
+    pub size_chars: i64 = 0,
+    pub created_at: i64 = 0,
+    pub content_path: str = "",
+}
+
+pub struct SessionStatsRow {
+    pub stats: PersistedStats = PersistedStats {},
+    pub ended_at: Option<i64> = .None,
+}
+
+@derive(Copy, Eq)
+pub struct ArchiveTotals {
+    pub count: i64 = 0,
+    pub total_chars: i64 = 0,
+}
+
+pub struct JobRecord {
+    pub job_id: str = "",
+    pub pid: i64 = 0,
+    pub session_id: str = "",
+    pub command: str = "",
+    pub workdir: Option<str> = .None,
+    pub started_at: i64 = 0,
+    pub ended_at: Option<i64> = .None,
+    pub exit_code: Option<i64> = .None,
+    pub signal: Option<str> = .None,
+    pub state: str = "",
+    pub log_path: str = "",
+}
+
+@derive(Copy)
+pub struct OptionalI64 {
+    pub set: bool = false,
+    pub value: Option<i64> = .None,
+}
+
+pub struct OptionalStr {
+    pub set: bool = false,
+    pub value: Option<str> = .None,
+}
+
+pub struct JobUpdate {
+    pub state: str = "",
+    pub ended_at: OptionalI64 = OptionalI64 {},
+    pub exit_code: OptionalI64 = OptionalI64 {},
+    pub signal: OptionalStr = OptionalStr {},
+}
+
+pub fn some_i64(value: i64) -> OptionalI64 {
+    OptionalI64 { set: true, value: .Some(value) }
+}
+
+pub fn null_i64() -> OptionalI64 {
+    OptionalI64 { set: true, value: .None }
+}
+
+pub fn unset_i64() -> OptionalI64 {
+    OptionalI64 { set: false, value: .None }
+}
+
+pub fn some_str(value: str) -> OptionalStr {
+    OptionalStr { set: true, value: .Some(value.clone()) }
+}
+
+pub fn null_str() -> OptionalStr {
+    OptionalStr { set: true, value: .None }
+}
+
+pub fn unset_str() -> OptionalStr {
+    OptionalStr { set: false, value: .None }
+}
+
+pub fn empty_lifetime() -> LifetimeStats {
+    LifetimeStats {}
+}
+
+/// Go float64 -> int64 conversion: truncates toward zero and produces MinInt64
+/// for out-of-range or non-finite values (Blood's f64.to_i64 saturates instead).
+pub fn go_f64_to_i64(v: f64) -> i64 {
+    if !std.f64.is_finite(v) { return -9223372036854775808 }
+    if v >= 9223372036854775808.0 || v <= -9223372036854775808.0 {
+        return -9223372036854775808
+    }
+    v.to_i64()
+}
+
+/// Formats a float like Go encoding/json's float64 encoder (JSON.stringify finite
+/// numbers except -0, which Go writes as "-0"): fixed notation for 1e-6 <= |v| < 1e21,
+/// scientific notation otherwise, shortest round-trip digits.
+pub fn go_json_float(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "null" }
+    if v == 0.0 {
+        let zs = std.text.show(v)
+        if zs.starts_with("-") { return "-0" }
+        return "0"
+    }
+    let s = std.text.show(v)
+    let neg = s.starts_with("-")
+    let body: str = if neg { s[1..s.len()].clone() } else { s }
+    let bbytes: [u8] = body
+    let bn = bbytes.len
+    let epos: u64 = bn
+    for i in 0..bn {
+        if bbytes[i] == 101u8 {
+            epos = i
+            break
+        }
+    }
+    let exp: i64 = if epos < bn {
+        let ep: view str = body[epos + 1..bn]
+        if ep.starts_with("+") {
+            std.num.parse_i64(ep[1..ep.len()]) ?? 0
+        } else {
+            std.num.parse_i64(ep) ?? 0
+        }
+    } else {
+        0
+    }
+    let mant: view str = body[0..epos]
+    let mbytes: [u8] = mant
+    let digits = std.bytes.Bytes.new()
+    let dot_index: i64 = -1
+    for i in 0..mbytes.len {
+        if mbytes[i] == 46u8 {
+            dot_index = i.to_i64()
+        } else {
+            digits.push_byte(mbytes[i])
+        }
+    }
+    let actual_dot = if dot_index < 0 { mbytes.len.to_i64() } else { dot_index }
+    let raw_len = digits.len()
+    let dview: [u8] = digits.view_of()
+    let lead: u64 = 0
+    while lead < raw_len && dview[lead] == 48u8 {
+        lead += 1
+    }
+    let point: i64 = actual_dot + exp - lead.to_i64()
+    let nd: u64 = raw_len - lead
+    while nd > 1u64 && dview[lead + nd - 1u64] == 48u8 {
+        nd -= 1
+    }
+    let k = point - 1
+    let out = std.bytes.Bytes.new()
+    if neg { out.push_str("-") }
+    if k < -6 || k >= 21 {
+        out.push_byte(dview[lead])
+        if nd > 1u64 {
+            out.push_byte(46u8)
+            for j in 1..nd {
+                out.push_byte(dview[lead + j])
+            }
+        }
+        out.push_byte(101u8)
+        if k >= 0 {
+            out.push_byte(43u8)
+            out.push_i64(k)
+        } else {
+            out.push_byte(45u8)
+            out.push_i64(-k)
+        }
+    } else if point <= 0 {
+        out.push_str("0.")
+        for _i in 0..(-point).to_u64() {
+            out.push_byte(48u8)
+        }
+        for j in 0..nd {
+            out.push_byte(dview[lead + j])
+        }
+    } else if point >= nd.to_i64() {
+        for j in 0..nd {
+            out.push_byte(dview[lead + j])
+        }
+        for _i in 0..(point - nd.to_i64()).to_u64() {
+            out.push_byte(48u8)
+        }
+    } else {
+        let p = point.to_u64()
+        for j in 0..p {
+            out.push_byte(dview[lead + j])
+        }
+        out.push_byte(46u8)
+        for j in p..nd {
+            out.push_byte(dview[lead + j])
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_digit_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Appends a JSON string literal using Go encoding/json's default escaping
+/// (including HTML escapes <, >, & and U+2028/U+2029, plus \b and \f).
+pub fn json_quote_into(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    let n = bytes.len
+    out.push_byte(34u8)
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == 0xe2u8 && i + 2u64 < n && bytes[i + 1u64] == 0x80u8 {
+            if bytes[i + 2u64] == 0xa8u8 {
+                out.push_str("\\u2028")
+                i += 3u64
+                continue
+            }
+            if bytes[i + 2u64] == 0xa9u8 {
+                out.push_str("\\u2029")
+                i += 3u64
+                continue
+            }
+        }
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b / 16u8))
+            out.push_byte(hex_digit_lower(b % 16u8))
+        } else if b == 60u8 {
+            out.push_str("\\u003c")
+        } else if b == 62u8 {
+            out.push_str("\\u003e")
+        } else if b == 38u8 {
+            out.push_str("\\u0026")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34u8)
+}
+
+pub fn push_json_budget_number(mut out: std.bytes.Bytes, v: f64) {
+    out.push_str(go_json_float(v))
+}
+
+pub fn budget_config_json(b: BudgetConfig) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"maxLines\":")
+    push_json_budget_number(mut out, b.max_lines)
+    out.push_str(",\"headLines\":")
+    push_json_budget_number(mut out, b.head_lines)
+    out.push_str(",\"tailLines\":")
+    push_json_budget_number(mut out, b.tail_lines)
+    if b.max_chars is .Some(mc) {
+        out.push_str(",\"maxChars\":")
+        push_json_budget_number(mut out, mc)
+    }
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn BudgetConfig.marshal_json(b: BudgetConfig) -> str {
+    budget_config_json(b)
+}
+
+pub fn marshal_budgets(budgets: Map<str, BudgetConfig>) -> str {
+    let out = std.bytes.Bytes.new()
+    let keys: Vec<str> = []
+    for k in budgets.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    out.push_byte(123u8)
+    let first = true
+    for key in keys {
+        if !first { out.push_byte(44u8) }
+        first = false
+        json_quote_into(mut out, key)
+        out.push_str(":{\"maxLines\":")
+        let .Some(cfg) = budgets.lookup(key) else { continue }
+        push_json_budget_number(mut out, cfg.max_lines)
+        out.push_str(",\"headLines\":")
+        push_json_budget_number(mut out, cfg.head_lines)
+        out.push_str(",\"tailLines\":")
+        push_json_budget_number(mut out, cfg.tail_lines)
+        if cfg.max_chars is .Some(mc) {
+            out.push_str(",\"maxChars\":")
+            push_json_budget_number(mut out, mc)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn cell_value(r: bsqlite.RowSet, row: u64, col: u64) -> view bsqlite.OwnedVal fails { bsqlite.Error } {
+    let .Some(cell) = r.cell(row, col) else { fail bsqlite.Error.Mismatch }
+    cell
+}
+
+priv fn val_i64(v: view bsqlite.OwnedVal) -> i64 fails { bsqlite.Error } {
+    match v {
+        bsqlite.OwnedVal.Int(x) => x,
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn val_opt_i64(v: view bsqlite.OwnedVal) -> Option<i64> fails { bsqlite.Error } {
+    match v {
+        bsqlite.OwnedVal.Null => .None,
+        bsqlite.OwnedVal.Int(x) => .Some(x),
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn val_str(v: view bsqlite.OwnedVal) -> str fails { bsqlite.Error } {
+    match v {
+        bsqlite.OwnedVal.Text(b) => std.text.from_utf8_lossy(b),
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn val_opt_str(v: view bsqlite.OwnedVal) -> Option<str> fails { bsqlite.Error } {
+    match v {
+        bsqlite.OwnedVal.Null => .None,
+        bsqlite.OwnedVal.Text(b) => .Some(std.text.from_utf8_lossy(b)),
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn row_i64(r: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { bsqlite.Error } {
+    val_i64(cell_value(r, row, col)?)?
+}
+
+priv fn row_opt_i64(r: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> fails { bsqlite.Error } {
+    val_opt_i64(cell_value(r, row, col)?)?
+}
+
+priv fn row_str(r: bsqlite.RowSet, row: u64, col: u64) -> str fails { bsqlite.Error } {
+    val_str(cell_value(r, row, col)?)?
+}
+
+priv fn row_opt_str(r: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { bsqlite.Error } {
+    val_opt_str(cell_value(r, row, col)?)?
+}
+
+priv fn finish_statement(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(e) => fail e,
+        .WrongOwner(back) => {
+            match bsqlite.Statement.release_closed(move back) {
+                .None => fail bsqlite.Error.Usage,
+                .Some(still) => {
+                    finish_statement(move still, mut db)?
+                    fail bsqlite.Error.Usage
+                }
+            }
+        }
+    }
+}
+
+/// Reads the first column of a PRAGMA query via prepare/step (query_params rejects PRAGMAs).
+pub fn pragma_text(mut db: bsqlite.Database, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare(sql)?
+    let out = ""
+    let ran = try {
+        match st.step(mut db)? {
+            .Row => {
+                let v = st.column(0)?
+                match v {
+                    bsqlite.OwnedVal.Text(b) => { out.push(std.text.from_utf8_lossy(b)) }
+                    bsqlite.OwnedVal.Int(x) => { std.text.push_i64(mut out, x) }
+                    bsqlite.OwnedVal.Null => { out.push("NULL") }
+                    _ => {},
+                }
+            }
+            .Done => (),
+        }
+        true
+    }
+    finish_statement(move st, mut db)?
+    if ran is .Err(e) { fail e }
+    out
+}
+
+pub fn pragma_i64(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare(sql)?
+    let out = 0
+    let ran = try {
+        match st.step(mut db)? {
+            .Row => {
+                let v = st.column(0)?
+                out = val_i64(v)?
+            }
+            .Done => (),
+        }
+        true
+    }
+    finish_statement(move st, mut db)?
+    if ran is .Err(e) { fail e }
+    out
+}
+
+priv fn set_mode_if_exists(path: str, mode: u32) needs { std.sys.Fs } {
+    let exists_res = try { std.sys.Fs.exists(path)? }
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !exists { return }
+    let opened = try { std.sys.Fs.open(path, .Read)? }
+    match opened {
+        .Ok(fd) => {
+            let set_ok = try { std.sys.set_file_mode(fd, mode)?; true }
+            let close_ok = try { std.sys.Fs.close(fd)?; true }
+            let _ = set_ok
+            let _ = close_ok
+        }
+        .Err(_) => (),
+    }
+}
+
+priv fn ensure_private_file(path: str, mode: u32, zero_len: u64) needs { std.sys.Fs } {
+    let exists_res = try { std.sys.Fs.exists(path)? }
+    let exists = match exists_res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !exists {
+        let created = try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, mode)?
+            let trunc_ok = try {
+                if zero_len > 0u64 {
+                    std.sys.Fs.truncate(fd, zero_len)?
+                }
+                true
+            }
+            let close_ok = try { std.sys.Fs.close(fd)?; true }
+            let _ = trunc_ok
+            let _ = close_ok
+            true
+        }
+        let _ = created
+    }
+    set_mode_if_exists(path, mode)
+}
+
+// Gate-proven sidecar setup: bsqlite's shared-WAL pin path requires an existing
+// -shm at open to coordinate with peer WAL connections instead of taking the
+// standalone/unowned WAL recovery path. Precreating sidecars at 0600 also gives
+// exact Go file-mode parity under umask 0002/0022 after clean close.
+priv fn tighten_sidecars(path: str) needs { std.sys.Fs } {
+    ensure_private_file(path, 0o600, 0)
+    ensure_private_file("${path}-wal", 0o600, 0)
+    ensure_private_file("${path}-shm", 0o600, 32768)
+}
+
+priv fn is_busy_err(e: bsqlite.Error) -> bool {
+    e == bsqlite.Error.Busy
+}
+
+/// Opens `path` read-write with WAL, synchronous=NORMAL, busy_timeout=5000 and the
+/// cave-tools schema. Retries immediate SQLITE_BUSY from open/setup with a 5s bound.
+pub fn open_db_at(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0u64 {
+        let made = try { std.sys.Fs.make_dir_all(dir)?; true }
+        if made is .Err(_) { fail bsqlite.Error.Io }
+    }
+    tighten_sidecars(path)
+    let timer = std.time.Timer.start()
+    loop {
+        let opened = try { bsqlite.Database.open_rw(path)? }
+        let db = match opened {
+            .Ok(d) => d,
+            .Err(e) => {
+                if is_busy_err(e) && timer.elapsed_ns() < 5000000000u64 {
+                    std.time.sleep(std.time.millis(5))
+                    continue
+                }
+                fail e
+            }
+        }
+        bsqlite.Database.set_busy_timeout(mut db, std.time.millis(5000))
+        let setup = try {
+            let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000")?
+            let _ = db.exec(SCHEMA_SQL)?
+            true
+        }
+        match setup {
+            .Ok(_) => {
+                tighten_sidecars(path)
+                break db
+            }
+            .Err(e) => {
+                bsqlite.Database.close(move db)
+                if is_busy_err(e) && timer.elapsed_ns() < 5000000000u64 {
+                    std.time.sleep(std.time.millis(5))
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+}
+
+/// Opens the shared cave-tools DB from CAVE_TOOLS_DATA_DIR, tightens permissions,
+/// ensures schema, runs legacy migration once, and applies the required pragmas.
+pub fn open_db() -> bsqlite.Database needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let data = data_dir()
+    let jobs = jobs_dir()
+    let archives = archive_dir()
+    let prep = try {
+        std.sys.Fs.make_dir_all(data)?
+        true
+    }
+    if prep is .Err(_) { fail bsqlite.Error.Io }
+    set_mode_if_exists(data, 0o700)
+    set_mode_if_exists(jobs, 0o700)
+    set_mode_if_exists(archives, 0o700)
+    let path = db_path()
+    let timer = std.time.Timer.start()
+    loop {
+        let db = open_db_at(path)?
+        let migrated = try {
+            migrate_legacy_data(mut db)?
+            true
+        }
+        match migrated {
+            .Ok(_) => {
+                tighten_sidecars(path)
+                break db
+            }
+            .Err(e) => {
+                bsqlite.Database.close(move db)
+                if is_busy_err(e) && timer.elapsed_ns() < 5000000000u64 {
+                    std.time.sleep(std.time.millis(5))
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+}
+
+pub fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.exec(SCHEMA_SQL)?
+    migrate_legacy_data(mut db)?
+}

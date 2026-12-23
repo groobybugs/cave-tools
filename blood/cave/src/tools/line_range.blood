@@ -1,0 +1,500 @@
+namespace cave.tools
+
+// Port of go/internal/tools/line_range.go.
+
+pub const EOL_CRLF: str = "\r\n"
+pub const EOL_LF: str = "\n"
+
+pub struct RangeEditResult {
+    pub ok: bool = false
+    pub content: str = ""
+    pub line_count: i64 = 0
+    pub replaced_chars: i64 = 0
+    pub error: str = ""
+}
+
+pub struct MoveLinesResult {
+    pub ok: bool = false
+    pub content: str = ""
+    pub moved_chars: i64 = 0
+    pub error: str = ""
+}
+
+pub struct VerifyRangeChecksumResult {
+    pub ok: bool = false
+    pub actual: str = ""
+    pub window: str = ""
+    pub error: str = ""
+}
+
+// utf16_len mirrors JS String.prototype.length (UTF-16 code units) without heap allocation.
+priv fn utf16_len(s: str) -> i64 {
+    let src: [u8] = s
+    let n = src.len()
+    let i: u64 = 0
+    let count: i64 = 0
+    while i < n {
+        let b = src[i]
+        if b < 0x80 {
+            i += 1
+            count += 1
+        } else if b < 0xe0 {
+            i += 2
+            count += 1
+        } else if b < 0xf0 {
+            i += 3
+            count += 1
+        } else {
+            i += 4
+            count += 2
+        }
+    }
+    count
+}
+
+priv struct LineSeg {
+    text: str
+    eol: str
+}
+
+pub fn detect_eol(content: str) -> str {
+    if content.contains("\r\n") {
+        return EOL_CRLF
+    }
+    EOL_LF
+}
+
+pub fn to_lf_lines(content: str) -> Vec<str> {
+    let normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    normalized.split("\n")
+}
+
+pub fn from_lf_lines(lines: [str], eol: str) -> str {
+    let body = std.text.with_capacity(64)
+    for i in 0..lines.len() {
+        if i > 0 {
+            body.push("\n")
+        }
+        body.push(lines[i])
+    }
+    if eol == EOL_CRLF {
+        return body.replace("\n", "\r\n")
+    }
+    body
+}
+
+priv fn parse_line_segs(content: str) -> Vec<LineSeg> {
+    let segs = Vec.new<LineSeg>()
+    let src: [u8] = content
+    let n = src.len()
+    let i: u64 = 0
+    loop {
+        let mut_e = i
+        while mut_e < n && src[mut_e] != '\r' && src[mut_e] != '\n' {
+            mut_e += 1
+        }
+        if mut_e >= n {
+            if mut_e > i {
+                segs.push(LineSeg { text: content[i..mut_e].clone(), eol: "" })
+            }
+            if segs.is_empty() || segs[segs.len() - 1].eol != "" {
+                segs.push(LineSeg { text: "", eol: "" })
+            }
+            break
+        }
+        if src[mut_e] == '\r' && mut_e + 1 < n && src[mut_e + 1] == '\n' {
+            segs.push(LineSeg { text: content[i..mut_e].clone(), eol: EOL_CRLF })
+            i = mut_e + 2
+            continue
+        }
+        segs.push(LineSeg { text: content[i..mut_e].clone(), eol: EOL_LF })
+        i = mut_e + 1
+    }
+    segs
+}
+
+priv fn dominant_eol(segs: [LineSeg]) -> str {
+    let crlf: i64 = 0
+    let lf: i64 = 0
+    for s in segs {
+        if s.eol == EOL_CRLF {
+            crlf += 1
+        } else if s.eol == EOL_LF {
+            lf += 1
+        }
+    }
+    if crlf > lf {
+        return EOL_CRLF
+    }
+    EOL_LF
+}
+
+priv fn render_segs(segs: [LineSeg]) -> str {
+    let out = std.text.with_capacity(128)
+    for s in segs {
+        out.push(s.text)
+        out.push(s.eol)
+    }
+    out
+}
+
+priv fn split_replacement_lines(replacement: str) -> Vec<str> {
+    let adapted = replacement.replace("\r\n", "\n").replace("\r", "\n")
+    if adapted.is_empty() {
+        return Vec.new<str>()
+    }
+    adapted.split("\n")
+}
+
+pub fn line_tag(line: str) -> str {
+    let h = std.crypto.Sha1.new()
+    h.update(std.bytes.of_str(line))
+    let d = h.finish()
+    std.enc.hex_str(d[0..1])
+}
+
+@overflow(wrap)
+priv fn lr_js_slice_bounds(n: i64, begin_in: i64, end_in: i64) -> (i64, i64) {
+    let begin = begin_in
+    let end = end_in
+    if begin < 0 {
+        begin += n
+        if begin < 0 {
+            begin = 0
+        }
+    } else if begin > n {
+        begin = n
+    }
+    if end < 0 {
+        end += n
+        if end < 0 {
+            end = 0
+        }
+    } else if end > n {
+        end = n
+    }
+    if end < begin {
+        end = begin
+    }
+    (begin, end)
+}
+
+@overflow(wrap)
+pub fn range_checksum(lines: [str], start_line: i64, end_line: i64) -> str {
+    let is_insert = end_line == start_line - 1
+    let payload = std.text.with_capacity(128)
+    std.text.push_i64(mut payload, start_line)
+    payload.push(":")
+    std.text.push_i64(mut payload, end_line)
+    payload.push("\n")
+    if !is_insert {
+        let (b, e) = lr_js_slice_bounds(lines.len().to_i64(), start_line - 1, end_line)
+        if b < e {
+            for k in b.to_u64()..e.to_u64() {
+                if k > b.to_u64() {
+                    payload.push("\n")
+                }
+                payload.push(lines[k])
+            }
+        }
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(payload))
+    let d = h.finish()
+    std.enc.hex_str(d[0..4])
+}
+
+@overflow(wrap)
+pub fn format_numbered_line(line_no: i64, line: str, with_tags: bool = true) -> str {
+    let num = "${line_no}"
+    let out = std.text.with_capacity(num.len() + line.len() + 16)
+    if num.len() < 5 {
+        for _ in 0..(5 - num.len()) {
+            out.push_byte('0')
+        }
+    }
+    out.push(num)
+    if with_tags {
+        out.push(":")
+        out.push(line_tag(line))
+    }
+    out.push("| ")
+    out.push(line)
+    out
+}
+
+@overflow(wrap)
+pub fn format_numbered_window(lines: [str], start_line: i64, end_line: i64, with_tags: bool = true) -> str {
+    let out = std.text.with_capacity(128)
+    let lo = if start_line > 1 { start_line } else { 1 }
+    let n_lines = lines.len().to_i64()
+    let hi = if n_lines < end_line { n_lines } else { end_line }
+    if lo <= hi {
+        let written = false
+        for n in lo.to_u64()..=hi.to_u64() {
+            if written {
+                out.push("\n")
+            }
+            written = true
+            if n >= 1 && n - 1 < lines.len() {
+                out.push(format_numbered_line(n.to_i64(), lines[n - 1], with_tags))
+            } else {
+                out.push(format_numbered_line(n.to_i64(), "", with_tags))
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn apply_range_edit(content: str, start_line: i64, end_line: i64, replacement: str) -> RangeEditResult {
+    if start_line < 1 {
+        return RangeEditResult { error: "start_line must be >= 1 (got ${start_line})" }
+    }
+    let segs = parse_line_segs(content)
+    let line_count = segs.len().to_i64()
+    let is_insert = end_line == start_line - 1
+
+    if is_insert {
+        if start_line > line_count + 1 {
+            return RangeEditResult {
+                error: "insert start_line ${start_line} out of range (file has ${line_count} lines; max insert is ${line_count + 1})",
+            }
+        }
+    } else {
+        if end_line < start_line {
+            return RangeEditResult {
+                error: "end_line (${end_line}) must be >= start_line-1 (${start_line - 1}); use end_line=start_line-1 to insert",
+            }
+        }
+        if start_line > line_count {
+            return RangeEditResult {
+                error: "start_line ${start_line} out of range (file has ${line_count} lines)",
+            }
+        }
+        if end_line > line_count {
+            return RangeEditResult {
+                error: "end_line ${end_line} out of range (file has ${line_count} lines)",
+            }
+        }
+    }
+
+    let s = start_line
+    let e = end_line
+    if is_insert && s == line_count + 1 && line_count >= 1 {
+        let last_idx = (line_count - 1).to_u64()
+        if segs[last_idx].text == "" && segs[last_idx].eol == "" {
+            s = line_count
+            e = line_count - 1
+        }
+    }
+    let ins = e == s - 1
+    let new_texts = split_replacement_lines(replacement)
+    let s_idx = (s - 1).to_u64()
+    let e_idx = e.to_u64()
+    let region_len = if ins { 0 } else { e_idx - s_idx }
+
+    let replaced_chars: i64 = 0
+    if !ins {
+        for k in s_idx..e_idx {
+            if k > s_idx {
+                replaced_chars += 1
+            }
+            replaced_chars += utf16_len(segs[k].text)
+        }
+    }
+
+    let fallback = dominant_eol(segs)
+    let new_segs = Vec.new<LineSeg>()
+    let idx: u64 = 0
+    for t in move new_texts {
+        let le = if ins {
+            if s_idx < segs.len() && segs[s_idx].eol != "" { segs[s_idx].eol.clone() } else { fallback.clone() }
+        } else if idx < region_len {
+            if segs[s_idx + idx].eol != "" { segs[s_idx + idx].eol.clone() } else { fallback.clone() }
+        } else {
+            let last_idx = e_idx - 1
+            if segs[last_idx].eol != "" { segs[last_idx].eol.clone() } else { fallback.clone() }
+        }
+        new_segs.push(LineSeg { text: t, eol: le })
+        idx += 1
+    }
+
+    let after_start = if ins { s_idx } else { e_idx }
+    let after_empty = after_start == segs.len()
+    let next = Vec.new<LineSeg>()
+    for k in 0..s_idx {
+        next.push(segs[k].clone())
+    }
+    for ns in move new_segs {
+        next.push(ns)
+    }
+    for k in after_start..segs.len() {
+        next.push(segs[k].clone())
+    }
+    if after_empty && !next.is_empty() {
+        let last_eol = segs[segs.len() - 1].eol.clone()
+        next[next.len() - 1].eol = last_eol
+    }
+    if next.len() > 1 {
+        for i in 0..(next.len() - 1) {
+            if next[i].eol == "" {
+                next[i].eol = fallback.clone()
+            }
+        }
+    }
+    RangeEditResult {
+        ok: true,
+        content: render_segs(next),
+        line_count: line_count,
+        replaced_chars: replaced_chars,
+    }
+}
+
+@overflow(wrap)
+pub fn apply_move_lines(content: str, start_line: i64, end_line: i64, insert_before: i64) -> MoveLinesResult {
+    if start_line < 1 || end_line < start_line {
+        return MoveLinesResult { error: "move requires end_line >= start_line >= 1" }
+    }
+    let segs = parse_line_segs(content)
+    let line_count = segs.len().to_i64()
+    let block_len = end_line - start_line + 1
+    if end_line > line_count {
+        return MoveLinesResult {
+            error: "end_line ${end_line} out of range (file has ${line_count} lines)",
+        }
+    }
+    if insert_before < 1 || insert_before > line_count + 1 {
+        return MoveLinesResult {
+            error: "insert_before ${insert_before} out of range (valid 1..${line_count + 1})",
+        }
+    }
+    if insert_before > start_line && insert_before <= end_line {
+        return MoveLinesResult {
+            error: "insert_before ${insert_before} lies inside moved block ${start_line}-${end_line}",
+        }
+    }
+
+    let last_idx = (line_count - 1).to_u64()
+    let has_sentinel = line_count >= 1 && segs[last_idx].text == "" && segs[last_idx].eol == ""
+    if has_sentinel && end_line == line_count {
+        return MoveLinesResult {
+            error: "cannot move line ${line_count}: it is the trailing newline, not content (move lines 1..${line_count - 1})",
+        }
+    }
+
+    let w_len = segs.len() - (if has_sentinel { 1 } else { 0 })
+    let s0 = (start_line - 1).to_u64()
+    let e0 = end_line.to_u64()
+    let moved_chars: i64 = 0
+    for k in s0..e0 {
+        if k > s0 {
+            moved_chars += 1
+        }
+        moved_chars += utf16_len(segs[k].text)
+    }
+
+    let without = Vec.new<LineSeg>()
+    for k in 0..s0 {
+        without.push(segs[k].clone())
+    }
+    for k in e0..w_len {
+        without.push(segs[k].clone())
+    }
+
+    let dest0 = if has_sentinel && insert_before > w_len.to_i64() + 1 { w_len.to_i64() + 1 } else { insert_before }
+    let dest = if insert_before > end_line { dest0 - block_len } else { dest0 }
+    let d_idx = (dest - 1).to_u64()
+
+    let next = Vec.new<LineSeg>()
+    for k in 0..d_idx {
+        next.push(without[k].clone())
+    }
+    for k in s0..e0 {
+        next.push(segs[k].clone())
+    }
+    for k in d_idx..without.len() {
+        next.push(without[k].clone())
+    }
+    if has_sentinel {
+        next.push(LineSeg { text: "", eol: "" })
+    }
+
+    let fallback = dominant_eol(segs)
+    if next.len() > 1 {
+        for i in 0..(next.len() - 1) {
+            if next[i].eol == "" {
+                next[i].eol = fallback.clone()
+            }
+        }
+    }
+    if !has_sentinel && !next.is_empty() {
+        next[next.len() - 1].eol = ""
+    }
+    MoveLinesResult {
+        ok: true,
+        content: render_segs(next),
+        moved_chars: moved_chars,
+    }
+}
+
+priv fn lr_is_hex_byte(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+}
+
+@overflow(wrap)
+pub fn verify_range_checksum(content: str, start_line: i64, end_line: i64, expected: str) -> VerifyRangeChecksumResult {
+    let trimmed = ws_trim(expected)
+    // ToLowerJS only changes UTF-16 length for U+0130 (-> "i" + U+0307, one extra unit).
+    let tb: [u8] = trimmed
+    let extra: i64 = 0
+    let ti: u64 = 0
+    while ti + 1 < tb.len() {
+        if tb[ti] == 0xc4 && tb[ti + 1] == 0xb0 {
+            extra += 1
+            ti += 2
+        } else {
+            ti += 1
+        }
+    }
+    let want_u16 = utf16_len(trimmed) + extra
+    if want_u16 < 4 {
+        return VerifyRangeChecksumResult { error: "expected_range_checksum must be at least 4 hex characters" }
+    }
+
+    let lines = to_lf_lines(content)
+    let actual = range_checksum(lines, start_line, end_line)
+    let all_hex = for byte in tb {
+        if !lr_is_hex_byte(byte) {
+            break false
+        }
+    } else { true }
+    let want_ascii = std.text.ascii_lower_str(trimmed)
+    if all_hex && actual.starts_with(want_ascii) {
+        return VerifyRangeChecksumResult { ok: true }
+    }
+
+    let is_insert = end_line == start_line - 1
+    let win_start = if is_insert { if start_line - 2 > 1 { start_line - 2 } else { 1 } } else { start_line }
+    let n_lines = lines.len().to_i64()
+    let win_end = if is_insert { if n_lines < start_line + 1 { n_lines } else { start_line + 1 } } else { end_line }
+    let window = format_numbered_window(lines, win_start, win_end, true)
+    let span_limit = end_line - start_line + 1
+    let limit = if is_insert { 5 } else if span_limit > 1 { span_limit } else { 1 }
+    VerifyRangeChecksumResult {
+        ok: false,
+        actual: actual,
+        window: window,
+        error: "expected_range_checksum mismatch for lines ${start_line}-${end_line}. Re-read with cave__read offset=${start_line} limit=${limit} line_numbers=true.",
+    }
+}
+
+pub fn active_edit_mode(env: std.Map<str, str>) -> str {
+    let raw = env.get("CAVE_TOOLS_MODE") ?? ""
+    let effective = if raw.is_empty() { "enforce" } else { raw }
+    let normalized = ws_trim(std.text.lower(effective))
+    if normalized == "off" || normalized == "hint" || normalized == "enforce" || normalized == "strict" {
+        return normalized
+    }
+    "enforce"
+}

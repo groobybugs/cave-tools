@@ -1,0 +1,493 @@
+namespace cave.jsjson
+
+@derive(Copy, Eq)
+priv enum V8Token {
+    EOS,
+    Number,
+    Str,
+    True,
+    False,
+    Null,
+    LBrace,
+    RBrace,
+    LBrack,
+    RBrack,
+    Colon,
+    Comma,
+    Whitespace,
+    Illegal,
+}
+
+@derive(Copy, Eq)
+priv enum V8EscapeKind {
+    Illegal,
+    EscSelf,
+    Backspace,
+    Tab,
+    NewLine,
+    FormFeed,
+    CarriageReturn,
+    Unicode,
+}
+
+priv const V8_MAX_CONTEXT: u64 = 10
+priv const V8_MIN_SOURCE_CONTEXT: u64 = 21
+
+fn v8_token_for_unit(c: u32) -> V8Token {
+    match c {
+        34 => V8Token.Str,
+        48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 45 => V8Token.Number,
+        116 => V8Token.True,
+        102 => V8Token.False,
+        110 => V8Token.Null,
+        123 => V8Token.LBrace,
+        125 => V8Token.RBrace,
+        91 => V8Token.LBrack,
+        93 => V8Token.RBrack,
+        58 => V8Token.Colon,
+        44 => V8Token.Comma,
+        32 | 9 | 13 | 10 => V8Token.Whitespace,
+        _ => V8Token.Illegal,
+    }
+}
+
+fn v8_escape_kind(c: u32) -> V8EscapeKind {
+    match c {
+        34 | 92 | 47 => V8EscapeKind.EscSelf,
+        98 => V8EscapeKind.Backspace,
+        116 => V8EscapeKind.Tab,
+        110 => V8EscapeKind.NewLine,
+        102 => V8EscapeKind.FormFeed,
+        114 => V8EscapeKind.CarriageReturn,
+        117 => V8EscapeKind.Unicode,
+        _ => V8EscapeKind.Illegal,
+    }
+}
+
+fn v8_hex_value(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 97 + 10 }
+    if c >= 65 && c <= 70 { return c - 65 + 10 }
+    -1
+}
+
+fn v8_to_utf16(s: str) -> Vec<u32> {
+    let units: Vec<u32> = Vec.with_capacity<u32>(s.len())
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b0: u32 = s.byte(i).to_u32()
+        if b0 < 0x80 {
+            units.push(b0)
+            i += 1
+            continue
+        }
+        let mut_cp: u32 = b0
+        let size: u64 = if b0 < 0xE0 { 2 } else if b0 < 0xF0 { 3 } else { 4 }
+        if size == 2 {
+            mut_cp = ((b0 & 0x1F) << 6) | (s.byte(i + 1).to_u32() & 0x3F)
+        } else if size == 3 {
+            mut_cp = ((b0 & 0x0F) << 12) | ((s.byte(i + 1).to_u32() & 0x3F) << 6) | (s.byte(i + 2).to_u32() & 0x3F)
+        } else {
+            mut_cp = ((b0 & 0x07) << 18) | ((s.byte(i + 1).to_u32() & 0x3F) << 12) | ((s.byte(i + 2).to_u32() & 0x3F) << 6) | (s.byte(i + 3).to_u32() & 0x3F)
+        }
+        if mut_cp > 0xFFFF {
+            let r: u32 = mut_cp - 0x10000
+            units.push(0xD800 + (r >> 10))
+            units.push(0xDC00 + (r & 0x3FF))
+        } else {
+            units.push(mut_cp)
+        }
+        i += size
+    }
+    units
+}
+
+// v8_utf16_slice mirrors string(utf16.Decode(units[start:end])).
+fn v8_utf16_slice(units: [u32], start: u64, end: u64) -> str {
+    let out = ""
+    let i: u64 = start
+    while i < end {
+        let u: u32 = units[i]
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < end {
+            let lo: u32 = units[i + 1]
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                let cp: u32 = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                std.text.push_scalar(mut out, cp)
+                i += 2
+                continue
+            }
+        }
+        if u >= 0xD800 && u <= 0xDFFF {
+            std.text.push_scalar(mut out, 0xFFFD)
+        } else {
+            std.text.push_scalar(mut out, u)
+        }
+        i += 1
+    }
+    out
+}
+
+priv struct V8Parser {
+    src: Vec<u32>,
+    pos: u64,
+    next: V8Token,
+}
+
+fn v8_current(p: V8Parser) -> i64 {
+    if p.pos < p.src.len() {
+        return p.src[p.pos].to_i64()
+    }
+    -1
+}
+
+fn v8_next_character(mut p: V8Parser) -> i64 {
+    p.pos += 1
+    v8_current(p)
+}
+
+fn v8_skip_whitespace(mut p: V8Parser) {
+    p.next = V8Token.EOS
+    while p.pos < p.src.len() {
+        let t = v8_token_for_unit(p.src[p.pos])
+        if t != V8Token.Whitespace {
+            p.next = t
+            return
+        }
+        p.pos += 1
+    }
+}
+
+fn v8_check(mut p: V8Parser, t: V8Token) -> bool {
+    v8_skip_whitespace(mut p)
+    if p.next != t { return false }
+    p.pos += 1
+    true
+}
+
+fn v8_line_column(p: V8Parser, pos: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let last_break: u64 = 0
+    let n: u64 = p.src.len()
+    loop (i: u64 = 0) {
+        if i >= pos { break(line, 1 + pos - last_break) }
+        let c: u32 = if i < n { p.src[i] } else { 0 }
+        let ni: u64 = i
+        if c == 13 && ni < pos - 1 {
+            let next: u32 = if ni + 1 < n { p.src[ni + 1] } else { 0 }
+            if next == 10 { ni = ni + 1 }
+        }
+        if c == 13 || c == 10 {
+            line += 1
+            last_break = ni + 1
+        }
+        continue(ni + 1)
+    }
+}
+
+fn v8_pos_message(tmpl_prefix: str, pos: u64, line: u64, column: u64) -> str {
+    "${tmpl_prefix}at position ${pos} (line ${line} column ${column})"
+}
+
+fn v8_is_special(units: [u32]) -> bool {
+    let s = v8_utf16_slice(units, 0, units.len())
+    s == "[object Object]" || s == "undefined" || s == "Infinity" || s == "NaN"
+}
+
+fn v8_unexpected_token_message(p: V8Parser, pos: u64) -> str {
+    let sv: [u32] = p.src.view_of()
+    if v8_is_special(sv) {
+        return "\"${v8_utf16_slice(sv, 0, sv.len())}\" is not valid JSON"
+    }
+    let unit = if pos < p.src.len() { v8_utf16_slice(sv, pos, pos + 1) } else { "" }
+    let length: u64 = p.src.len()
+    if length >= V8_MIN_SOURCE_CONTEXT {
+        if pos < V8_MAX_CONTEXT {
+            return "Unexpected token '${unit}', \"${v8_utf16_slice(sv, 0, pos + V8_MAX_CONTEXT)}\"... is not valid JSON"
+        }
+        if pos < length - V8_MAX_CONTEXT {
+            return "Unexpected token '${unit}', ...\"${v8_utf16_slice(sv, pos - V8_MAX_CONTEXT, pos + V8_MAX_CONTEXT)}\"... is not valid JSON"
+        }
+        return "Unexpected token '${unit}', ...\"${v8_utf16_slice(sv, pos - V8_MAX_CONTEXT, length)}\" is not valid JSON"
+    }
+    "Unexpected token '${unit}', \"${v8_utf16_slice(sv, 0, length)}\" is not valid JSON"
+}
+
+fn v8_report(mut p: V8Parser, t: V8Token, tmpl: str, pos: u64) -> Option<str> {
+    if !tmpl.is_empty() {
+        let (line, col) = v8_line_column(p, pos)
+        return .Some(v8_pos_message(tmpl, pos, line, col))
+    }
+    match t {
+        V8Token.EOS => .Some("Unexpected end of JSON input"),
+        V8Token.Number | V8Token.Str => {
+            let prefix = if t == V8Token.Str { "Unexpected string in JSON " } else { "Unexpected number in JSON " }
+            let (line, col) = v8_line_column(p, pos)
+            .Some(v8_pos_message(prefix, pos, line, col))
+        },
+        _ => .Some(v8_unexpected_token_message(p, pos)),
+    }
+}
+
+fn v8_report_here(mut p: V8Parser, t: V8Token, tmpl: str) -> Option<str> {
+    let at_pos = p.pos
+    v8_report(mut p, t, tmpl, at_pos)
+}
+
+fn v8_report_unexpected_character(mut p: V8Parser, c: i64) -> Option<str> {
+    let t: V8Token = if c < 0 {
+        V8Token.EOS
+    } else if c <= 0xFF {
+        v8_token_for_unit(c.to_u32())
+    } else {
+        V8Token.Illegal
+    }
+    v8_report_here(mut p, t, "")
+}
+
+fn v8_report_cur(mut p: V8Parser) -> Option<str> {
+    let c = v8_current(p)
+    v8_report_unexpected_character(mut p, c)
+}
+
+fn v8_expect(mut p: V8Parser, t: V8Token, tmpl: str) -> Option<str> {
+    if p.next == t {
+        p.pos += 1
+        return .None
+    }
+    v8_report(mut p, t, tmpl, p.pos)
+}
+
+fn v8_expect_next(mut p: V8Parser, t: V8Token, tmpl: str) -> Option<str> {
+    v8_skip_whitespace(mut p)
+    v8_expect(mut p, t, tmpl)
+}
+
+fn v8_is_decimal_digit(c: i64) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn v8_is_number_part(c: u32) -> bool {
+    match c {
+        48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 46 | 101 | 69 | 43 | 45 => true,
+        _ => false,
+    }
+}
+
+fn v8_advance_to_non_decimal(mut p: V8Parser) {
+    while p.pos < p.src.len() && v8_is_decimal_digit(p.src[p.pos].to_i64()) {
+        p.pos += 1
+    }
+}
+
+fn v8_parse_number(mut p: V8Parser) -> Option<str> {
+    let sign: i64 = 1
+    let c: i64 = v8_current(p)
+    if c == 45 {
+        sign = -1
+        c = v8_next_character(mut p)
+    }
+    if c == 48 {
+        c = v8_next_character(mut p)
+        if c >= 0 && c <= 0xFF && v8_is_number_part(c.to_u32()) {
+            if v8_is_decimal_digit(c) {
+                return v8_report_here(mut p, V8Token.Number, "")
+            }
+        } else if sign > 0 {
+            return .None
+        }
+    } else {
+        let start: u64 = p.pos
+        let limit: u64 = if p.pos + 9 > p.src.len() { p.src.len() } else { p.pos + 9 }
+        while p.pos < limit && v8_is_decimal_digit(p.src[p.pos].to_i64()) {
+            p.pos += 1
+        }
+        if p.pos == start {
+            return v8_report_here(mut p, V8Token.Illegal, "No number after minus sign in JSON ")
+        }
+        c = v8_current(p)
+        if !(c >= 0 && c <= 0xFF && v8_is_number_part(c.to_u32())) {
+            return .None
+        }
+        v8_advance_to_non_decimal(mut p)
+    }
+    if v8_current(p) == 46 {
+        c = v8_next_character(mut p)
+        if !v8_is_decimal_digit(c) {
+            return v8_report_here(mut p, V8Token.Illegal, "Unterminated fractional number in JSON ")
+        }
+        v8_advance_to_non_decimal(mut p)
+    }
+    let ce: i64 = v8_current(p)
+    if ce == 101 || ce == 69 {
+        c = v8_next_character(mut p)
+        if c == 45 || c == 43 {
+            c = v8_next_character(mut p)
+        }
+        if !v8_is_decimal_digit(c) {
+            return v8_report_here(mut p, V8Token.Illegal, "Exponent part is missing a number in JSON ")
+        }
+        v8_advance_to_non_decimal(mut p)
+    }
+    .None
+}
+
+fn v8_scan_literal(mut p: V8Parser, lit: str) -> Option<str> {
+    let n: i64 = lit.len().to_i64()
+    let remaining: i64 = p.src.len().to_i64() - p.pos.to_i64()
+    let matches_lit: bool = remaining >= n
+    if matches_lit {
+        let k: i64 = 1
+        while k < n {
+            if p.src[p.pos + k.to_u64()] != lit.byte(k.to_u64()).to_u32() {
+                matches_lit = false
+                break
+            }
+            k += 1
+        }
+    }
+    if matches_lit {
+        p.pos += n.to_u64()
+        return .None
+    }
+    p.pos += 1
+    let limit: i64 = if remaining - 1 < n - 1 { remaining - 1 } else { n - 1 }
+    let k: i64 = 0
+    while k < limit {
+        if p.src[p.pos] != lit.byte((k + 1).to_u64()).to_u32() {
+            let cc = v8_current(p)
+            return v8_report_unexpected_character(mut p, cc)
+        }
+        p.pos += 1
+        k += 1
+    }
+    let pos_now = p.pos
+    v8_report(mut p, V8Token.EOS, "", pos_now)
+}
+
+fn v8_may_terminate_string(c: u32) -> bool {
+    c == 34 || c == 92 || c < 0x20
+}
+
+fn v8_scan_unicode_character(mut p: V8Parser) -> i64 {
+    let value: i64 = 0
+    loop (i: u64 = 0) {
+        if i >= 4 { break value }
+        let digit: i64 = v8_hex_value(v8_next_character(mut p))
+        if digit < 0 { break -1 }
+        value = value * 16 + digit
+        continue(i + 1)
+    }
+}
+
+fn v8_scan_string(mut p: V8Parser) -> Option<str> {
+    loop {
+        while p.pos < p.src.len() {
+            let c: u32 = p.src[p.pos]
+            if c <= 0xFF && v8_may_terminate_string(c) { break }
+            p.pos += 1
+        }
+        if p.pos >= p.src.len() {
+            return v8_report_here(mut p, V8Token.Illegal, "Unterminated string in JSON ")
+        }
+        match p.src[p.pos] {
+            34 => {
+                p.pos += 1
+                return .None
+            },
+            92 => {
+                let c: i64 = v8_next_character(mut p)
+                if c < 0 || c > 0xFF {
+                    return v8_report_unexpected_character(mut p, c)
+                }
+                match v8_escape_kind(c.to_u32()) {
+                    V8EscapeKind.EscSelf | V8EscapeKind.Backspace | V8EscapeKind.Tab | V8EscapeKind.NewLine | V8EscapeKind.FormFeed | V8EscapeKind.CarriageReturn => (),
+                    V8EscapeKind.Unicode => {
+                        if v8_scan_unicode_character(mut p) < 0 {
+                            return v8_report_here(mut p, V8Token.Illegal, "Bad Unicode escape in JSON ")
+                        }
+                    },
+                    V8EscapeKind.Illegal => {
+                        return v8_report_here(mut p, V8Token.Illegal, "Bad escaped character in JSON ")
+                    },
+                }
+                p.pos += 1
+            },
+            _ => {
+                return v8_report_here(mut p, V8Token.Illegal, "Bad control character in string literal in JSON ")
+            },
+        }
+        continue
+    }
+}
+
+fn v8_parse_object(mut p: V8Parser) -> Option<str> {
+    p.pos += 1
+    if v8_check(mut p, V8Token.RBrace) { return .None }
+    let first: bool = true
+    loop {
+        let tmpl = if first { "Expected property name or '}' in JSON " } else { "Expected double-quoted property name in JSON " }
+        if v8_expect_next(mut p, V8Token.Str, tmpl) is .Some(msg) { return .Some(msg) }
+        if v8_scan_string(mut p) is .Some(msg) { return .Some(msg) }
+        if v8_expect_next(mut p, V8Token.Colon, "Expected ':' after property name in JSON ") is .Some(msg) { return .Some(msg) }
+        if v8_parse_value(mut p) is .Some(msg) { return .Some(msg) }
+        first = false
+        if !v8_check(mut p, V8Token.Comma) { break }
+        continue
+    }
+    v8_expect(mut p, V8Token.RBrace, "Expected ',' or '}' after property value in JSON ")
+}
+
+fn v8_parse_array(mut p: V8Parser) -> Option<str> {
+    p.pos += 1
+    if v8_check(mut p, V8Token.RBrack) { return .None }
+    v8_skip_whitespace(mut p)
+    if p.next == V8Token.Number {
+        loop {
+            if p.next != V8Token.Number { break }
+            if v8_parse_number(mut p) is .Some(msg) { return .Some(msg) }
+            if v8_check(mut p, V8Token.Comma) {
+                v8_skip_whitespace(mut p)
+                continue
+            }
+            return v8_expect(mut p, V8Token.RBrack, "Expected ',' or ']' after array element in JSON ")
+        }
+    }
+    if v8_parse_value(mut p) is .Some(msg) { return .Some(msg) }
+    while v8_check(mut p, V8Token.Comma) {
+        if v8_parse_value(mut p) is .Some(msg) { return .Some(msg) }
+    }
+    v8_expect(mut p, V8Token.RBrack, "Expected ',' or ']' after array element in JSON ")
+}
+
+fn v8_parse_value(mut p: V8Parser) -> Option<str> {
+    v8_skip_whitespace(mut p)
+    match p.next {
+        V8Token.Number => v8_parse_number(mut p),
+        V8Token.Str => {
+            p.pos += 1
+            v8_scan_string(mut p)
+        },
+        V8Token.True => v8_scan_literal(mut p, "true"),
+        V8Token.False => v8_scan_literal(mut p, "false"),
+        V8Token.Null => v8_scan_literal(mut p, "null"),
+        V8Token.LBrace => v8_parse_object(mut p),
+        V8Token.LBrack => v8_parse_array(mut p),
+        _ => v8_report_cur(mut p),
+    }
+}
+
+// syntax_error_message returns the message V8 attaches to the SyntaxError thrown
+// by JSON.parse(input), or "" when input is valid JSON.
+pub fn syntax_error_message(input: str) -> str {
+    let mut_p = V8Parser { src: v8_to_utf16(input), pos: 0, next: V8Token.EOS }
+    if v8_parse_value(mut mut_p) is .Some(msg) { return msg }
+    if !v8_check(mut mut_p, V8Token.EOS) {
+        let nxt_tok = mut_p.next
+        if v8_report_here(mut mut_p, nxt_tok, "Unexpected non-whitespace character after JSON ") is .Some(msg2) {
+            return msg2
+        }
+        return ""
+    }
+    ""
+}

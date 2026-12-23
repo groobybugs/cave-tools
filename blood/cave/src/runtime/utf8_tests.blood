@@ -1,0 +1,33 @@
+namespace cave.runtime
+
+test "utf8 decode_utf8_replace cases" {
+    assert rt_decode_utf8_replace_impl(std.bytes.of_str("hello")) == "hello"
+    assert rt_decode_utf8_replace_impl(std.bytes.of_str("café")) == "café"
+    assert rt_decode_utf8_replace_impl(std.bytes.of_str("€")) == "€"
+    assert rt_decode_utf8_replace_impl(std.bytes.of_str("😀")) == "😀"
+    assert rt_decode_utf8_replace_impl([0xe2u8, 0x82u8]) == "\u{fffd}"
+    assert rt_decode_utf8_replace_impl([0x80u8, 0x80u8]) == "\u{fffd}\u{fffd}"
+    assert rt_decode_utf8_replace_impl([0xffu8, 'a']) == "\u{fffd}a"
+    assert rt_decode_utf8_replace_impl([0xc0u8, 0x80u8]) == "\u{fffd}\u{fffd}"
+    assert rt_decode_utf8_replace_impl([0xedu8, 0xa0u8, 0x80u8]) == "\u{fffd}\u{fffd}\u{fffd}"
+    assert rt_decode_utf8_replace_impl([]) == ""
+}
+
+test "utf8 length and truncate" {
+    assert rt_utf16_length_impl("a😀b") == 4
+    assert rt_utf16_length_impl("") == 0
+    assert rt_truncate_utf16_impl("a😀b", 0) == ""
+    assert rt_truncate_utf16_impl("a😀b", 2) == "a\u{fffd}"
+    assert rt_truncate_utf16_impl("a😀b", 3) == "a😀"
+    assert rt_truncate_utf16_impl("abc", 5) == "abc"
+    let aprefix = std.text.repeat("a", 499)
+    let long = "${aprefix}😀b"
+    assert rt_truncate_utf16_impl(long, 500) == "${aprefix}\u{fffd}"
+}
+
+test "js trim matches ECMAScript whitespace and keeps U+0085" {
+    assert rt_js_trim(" \t\n\u{00a0}\u{feff}x\u{2028}\u{3000} ") == "x"
+    assert rt_js_trim("\u{0085}b\u{0085}") == "\u{0085}b\u{0085}"
+    assert rt_js_trim("\u{feff}") == ""
+    assert rt_js_trim("") == ""
+}

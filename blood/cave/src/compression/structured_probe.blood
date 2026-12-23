@@ -1,0 +1,168 @@
+namespace cave.compression
+
+priv fn sp_arg_str(args: std.json.DocNode, key: str) -> str {
+    match args.get(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn sp_arg_bool(args: std.json.DocNode, key: str, fallback: bool) -> bool {
+    match args.get(key) {
+        .Some(v) => v.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn sp_arg_u64(args: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    match args.get(key) {
+        .Some(v) => v.as_u64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn sp_arg_env(args: std.json.DocNode) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    match args.get("env") {
+        .Some(obj) => {
+            if obj.is_object() {
+                let it = obj.fields()
+                loop {
+                    match it.next(obj) {
+                        .None => break,
+                        .Some(f) => out.insert(f.key_str(), f.value.as_str() ?? ""),
+                    }
+                }
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+priv fn sp_arg_ctx(args: std.json.DocNode) -> cave.runtime.CallContext {
+    if sp_arg_bool(args, "background", false) {
+        return cave.runtime.background_context()
+    }
+    cave.runtime.CallContext {
+        session_id: "structured-probe",
+        cwd: "/tmp",
+        env: sp_arg_env(args),
+        has_call: true,
+    }
+}
+
+priv fn sp_dispatch(fn_name: str, args: std.json.DocNode) -> str needs { StructuredState, std.sys.Env, std.sys.Clock } {
+    if fn_name == "is_enabled" {
+        let ctx = sp_arg_ctx(args)
+        let v = is_structured_compression_enabled(ctx)
+        return if v { "{\"ok\":true,\"value\":true}" } else { "{\"ok\":true,\"value\":false}" }
+    }
+    if fn_name == "set_override" {
+        let enabled = sp_arg_bool(args, "enabled", false)
+        set_structured_compression(enabled)
+        return "{\"ok\":true,\"value\":null}"
+    }
+    if fn_name == "compress" {
+        let ctx = sp_arg_ctx(args)
+        let text = sp_arg_str(args, "text")
+        let hint = sp_arg_str(args, "hint")
+        let (value, hit) = compress_structured_semantic(ctx, text, hint)
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":true,\"value\":")
+        json_quote_into(mut out, value)
+        out.push_str(",\"hit\":")
+        out.push_str(if hit { "true" } else { "false" })
+        out.push_str("}")
+        return out.to_str() ?? ""
+    }
+    if fn_name == "bench" {
+        let op = sp_arg_str(args, "op")
+        let ctx = sp_arg_ctx(args)
+        let text = sp_arg_str(args, "text")
+        let hint = sp_arg_str(args, "hint")
+        let iters = sp_arg_u64(args, "iters", 1)
+        let checksum: u64 = 0
+        if op == "compress" {
+            let (warm, _hit) = compress_structured_semantic(ctx, text, hint)
+            checksum += warm.len()
+        } else if op == "is_enabled" {
+            if is_structured_compression_enabled(ctx) {
+                checksum += 1
+            }
+        } else if op == "set_override" {
+            set_structured_compression(true)
+        }
+        let timer = std.time.Timer.start()
+        let i: u64 = 0
+        if op == "compress" {
+            while i < iters {
+                let (value, hit) = compress_structured_semantic(ctx, text, hint)
+                checksum += value.len()
+                if hit {
+                    checksum += 1
+                }
+                i += 1
+            }
+        } else if op == "is_enabled" {
+            while i < iters {
+                if is_structured_compression_enabled(ctx) {
+                    checksum += 1
+                }
+                i += 1
+            }
+        } else if op == "set_override" {
+            while i < iters {
+                let flag = (i % 2u64) == 0u64
+                set_structured_compression(flag)
+                checksum += 1
+                i += 1
+            }
+        }
+        let ns = timer.elapsed_ns()
+        return "{\"ok\":true,\"ns\":${ns},\"iters\":${iters},\"checksum\":${checksum}}"
+    }
+    "{\"ok\":false,\"error\":\"unknown fn\"}"
+}
+
+pub fn structured_probe_main() -> u8 needs { StructuredState, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? return 1u8
+    let d: [u8] = input.view_of()
+    let n = d.len()
+    let start: u64 = 0
+    while start < n {
+        let pos: u64 = start
+        while pos < n && d[pos] != 10u8 {
+            pos += 1
+        }
+        if pos > start {
+            let doc = try {
+                std.json.Doc.parse_bytes(d[start..pos])?
+            } catch {
+                std.json.Bad { .. } => {
+                    let bad = "{\"ok\":false,\"error\":\"invalid request json\"}\n"
+                    std.sys.Stdio.write_out(std.bytes.of_str(bad)) ?? return 1u8
+                    if pos >= n { break }
+                    start = pos + 1
+                    continue
+                },
+            }
+            let root = doc.root()
+            let fn_name = sp_arg_str(root, "fn")
+            let args = match root.get("args") {
+                .Some(a) => a,
+                .None => root,
+            }
+            let resp = sp_dispatch(fn_name, args)
+            let rb = std.bytes.Bytes.with_capacity(resp.len() + 1)
+            rb.push_str(resp)
+            rb.push_byte(10u8)
+            std.sys.Stdio.write_out(rb.view_of()) ?? return 1u8
+        }
+        if pos >= n {
+            break
+        }
+        start = pos + 1
+    }
+    0u8
+}

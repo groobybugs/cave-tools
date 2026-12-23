@@ -1,0 +1,589 @@
+namespace jsprobe
+
+fn arg_str(root: std.json.DocNode, key: str) -> str {
+    match root.get(key) {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn arg_strings(root: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match root.get(key) {
+        .Some(arr) => {
+            for i in 0..arr.len() {
+                match arr.at(i) {
+                    .Some(n) => out.push(n.as_str() ?? ""),
+                    .None => out.push(""),
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn arg_i64s(root: std.json.DocNode, key: str) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new<i64>()
+    match root.get(key) {
+        .Some(arr) => {
+            for i in 0..arr.len() {
+                match arr.at(i) {
+                    .Some(n) => out.push(n.as_i64() ?? 0),
+                    .None => out.push(0),
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn arg_bool(root: std.json.DocNode, key: str, fallback: bool) -> bool {
+    match root.get(key) {
+        .Some(n) => n.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+fn push_strings_json(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, xs[i])
+    }
+    out.push_byte(']')
+}
+
+fn push_bool_array(mut out: std.bytes.Bytes, xs: Vec<bool>) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(if xs[i] { "true" } else { "false" })
+    }
+    out.push_byte(']')
+}
+
+fn push_i64_slice(mut out: std.bytes.Bytes, xs: [i64]) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_i64(xs[i])
+    }
+    out.push_byte(']')
+}
+
+fn push_opt_i64s(mut out: std.bytes.Bytes, v: Option<Vec<i64>>) {
+    match v {
+        .Some(xs) => push_i64_slice(mut out, xs.view_of()),
+        .None => out.push_str("[]"),
+    }
+}
+
+fn push_2d_i64(mut out: std.bytes.Bytes, xs: Vec<Vec<i64>>) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        push_i64_slice(mut out, xs[i].view_of())
+    }
+    out.push_byte(']')
+}
+
+fn push_3d_i64(mut out: std.bytes.Bytes, xs: Vec<Vec<Vec<i64>>>) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        push_2d_i64(mut out, xs[i])
+    }
+    out.push_byte(']')
+}
+
+fn push_2d_str(mut out: std.bytes.Bytes, xs: Vec<Vec<str>>) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        push_strings_json(mut out, xs[i])
+    }
+    out.push_byte(']')
+}
+
+fn push_3d_str(mut out: std.bytes.Bytes, xs: Vec<Vec<Vec<str>>>) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        push_2d_str(mut out, xs[i])
+    }
+    out.push_byte(']')
+}
+
+fn handle_is_space(root: std.json.DocNode) -> str {
+    let inputs = arg_strings(root, "inputs")
+    let bs: Vec<bool> = Vec.new<bool>()
+    for s in inputs {
+        let n: u64 = std.num.parse_u64(s) ?? 0
+        bs.push(cave.jsre.is_space(n.to_u32()))
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"values\":")
+    push_bool_array(mut out, bs)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+fn handle_lower(root: std.json.DocNode) -> str {
+    let inputs = arg_strings(root, "inputs")
+    let outs: Vec<str> = Vec.new<str>()
+    for s in inputs {
+        outs.push(cave.jsre.to_lower_js(s))
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"values\":")
+    push_strings_json(mut out, outs)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+fn handle_ws(root: std.json.DocNode, op: str) -> str {
+    let inputs = arg_strings(root, "inputs")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"values\":")
+    if op == "split_ws" {
+        out.push_byte('[')
+        for i in 0..inputs.len() {
+            if i > 0 { out.push_byte(',') }
+            push_strings_json(mut out, cave.jsre.split_ws(inputs[i]))
+        }
+        out.push_byte(']')
+    } else {
+        let outs: Vec<str> = Vec.new<str>()
+        for s in inputs {
+            if op == "trim" {
+                outs.push(cave.jsre.trim(s))
+            } else if op == "trim_start" {
+                outs.push(cave.jsre.trim_start(s))
+            } else {
+                outs.push(cave.jsre.trim_end(s))
+            }
+        }
+        push_strings_json(mut out, outs)
+    }
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+fn handle_syntax_error(root: std.json.DocNode) -> str {
+    let inputs = arg_strings(root, "inputs")
+    let outs: Vec<str> = Vec.new<str>()
+    for s in inputs {
+        outs.push(cave.jsjson.syntax_error_message(s))
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"values\":")
+    push_strings_json(mut out, outs)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+fn handle_jsjson_parse(root: std.json.DocNode) -> str {
+    let skip_value = arg_bool(root, "skip_value", false)
+    let inputs = arg_strings(root, "inputs")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"results\":[")
+    for i in 0..inputs.len() {
+        if i > 0 { out.push_byte(',') }
+        try {
+            let v = cave.jsjson.parse(inputs[i])?
+            out.push_str("{\"ok\":true,\"value\":")
+            if skip_value {
+                out.push_str("null")
+            } else {
+                out.push_str(v.encode())
+            }
+            out.push_str(",\"stringify\":")
+            std.json.push_str(mut out, cave.jsjson.stringify(v))
+            out.push_byte('}')
+        } catch {
+            cave.jsjson.Error { message } => {
+                out.push_str("{\"ok\":false,\"error\":")
+                std.json.push_str(mut out, message)
+                out.push_str("}")
+            },
+        }
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+fn handle_stringify_numbers(root: std.json.DocNode) -> str {
+    let inputs = arg_strings(root, "inputs")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"values\":[")
+    for i in 0..inputs.len() {
+        if i > 0 { out.push_byte(',') }
+        let v = std.json.Value.Number { value: std.json.Number { text: inputs[i].clone() } }
+        std.json.push_str(mut out, cave.jsjson.stringify(v))
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+fn handle_translate_cases(root: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"results\":[")
+    let cases = match root.get("cases") {
+        .Some(c) => c,
+        .None => return "{\"ok\":false,\"error\":\"missing cases\"}",
+    }
+    for i in 0..cases.len() {
+        if i > 0 { out.push_byte(',') }
+        let item = cases.at(i) ?? root
+        let src = arg_str(item, "src")
+        let flags = arg_str(item, "flags")
+        try {
+            let t = cave.jsre.translate(src, flags)?
+            out.push_str("{\"ok\":true,\"translated\":")
+            std.json.push_str(mut out, t)
+            out.push_byte('}')
+        } catch {
+            cave.jsre.Error { message } => {
+                out.push_str("{\"ok\":false,\"error\":")
+                std.json.push_str(mut out, message)
+                out.push_str("}")
+            },
+        }
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+fn handle_compile_cases(root: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"results\":[")
+    let cases = match root.get("cases") {
+        .Some(c) => c,
+        .None => return "{\"ok\":false,\"error\":\"missing cases\"}",
+    }
+    for i in 0..cases.len() {
+        if i > 0 { out.push_byte(',') }
+        let item = cases.at(i) ?? root
+        let src = arg_str(item, "src")
+        let flags = arg_str(item, "flags")
+        try {
+            let re = cave.jsre.compile(src, flags)?
+            out.push_str("{\"ok\":true,\"num_subexp\":")
+            out.push_u64(re.num_subexp())
+            out.push_str(",\"string\":")
+            std.json.push_str(mut out, re.string())
+            out.push_byte('}')
+        } catch {
+            cave.jsre.Error { message } => {
+                out.push_str("{\"ok\":false,\"error\":")
+                std.json.push_str(mut out, message)
+                out.push_str("}")
+            },
+        }
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+fn re_input_json(mut out: std.bytes.Bytes, re: cave.jsre.Regexp, s: str, repls: Vec<str>, ns: Vec<i64>) {
+    out.push_byte('{')
+    out.push_str("\"is_match\":")
+    out.push_str(if cave.jsre.is_match(re, s) { "true" } else { "false" })
+    out.push_str(",\"match_string\":")
+    out.push_str(if re.match_string(s) { "true" } else { "false" })
+    out.push_str(",\"find_index\":")
+    push_opt_i64s(mut out, cave.jsre.find_index(re, s))
+    out.push_str(",\"find_all_index\":[")
+    for i in 0..ns.len() {
+        if i > 0 { out.push_byte(',') }
+        push_2d_i64(mut out, cave.jsre.find_all_index(re, s, ns[i]))
+    }
+    out.push_str("],\"find_submatch_index\":")
+    push_opt_i64s(mut out, cave.jsre.find_submatch_index(re, s))
+    out.push_str(",\"find_all_submatch_index\":[")
+    for i in 0..ns.len() {
+        if i > 0 { out.push_byte(',') }
+        push_2d_i64(mut out, cave.jsre.find_all_submatch_index(re, s, ns[i]))
+    }
+    out.push_str("],\"replace_all\":[")
+    for i in 0..repls.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, cave.jsre.replace_all(re, s, repls[i]))
+    }
+    out.push_str("],\"replace_all_string\":")
+    std.json.push_str(mut out, re.replace_all_string(s, r#"${1}"#))
+    out.push_str(",\"replace_all_literal\":")
+    std.json.push_str(mut out, cave.jsre.replace_all_literal_string(re, s, repls_literal()))
+    out.push_str(",\"replace_all_func\":")
+    std.json.push_str(mut out, cave.jsre.replace_all_func(re, s, { m: str => "<${m}>" }))
+    out.push_str(",\"replace_all_func_dup\":")
+    std.json.push_str(mut out, re.replace_all_func(s, { m: str => "${m}${m}" }))
+    out.push_str(",\"split\":[")
+    for i in 0..ns.len() {
+        if i > 0 { out.push_byte(',') }
+        push_strings_json(mut out, cave.jsre.split(re, s, ns[i]))
+    }
+    out.push_str("],\"find_string\":")
+    std.json.push_str(mut out, cave.jsre.find_string(re, s))
+    out.push_str(",\"find_all_string\":[")
+    for i in 0..ns.len() {
+        if i > 0 { out.push_byte(',') }
+        push_strings_json(mut out, cave.jsre.find_all_string(re, s, ns[i]))
+    }
+    out.push_str("],\"find_string_submatch\":")
+    push_strings_json(mut out, cave.jsre.find_string_submatch(re, s))
+    out.push_str(",\"find_all_string_submatch\":[")
+    for i in 0..ns.len() {
+        if i > 0 { out.push_byte(',') }
+        push_2d_str(mut out, cave.jsre.find_all_string_submatch(re, s, ns[i]))
+    }
+    out.push_str("]}")
+}
+
+fn repls_literal() -> str { r#"L$1${2}"# }
+
+fn re_suite_pattern_json(src: str, flags: str, inputs: Vec<str>, repls: Vec<str>, ns: Vec<i64>) -> str {
+    let out = std.bytes.Bytes.new()
+    try {
+        let re = cave.jsre.compile(src, flags)?
+        out.push_str("{\"ok\":true,\"num_subexp\":")
+        out.push_u64(cave.jsre.num_subexp(re))
+        out.push_str(",\"string\":")
+        std.json.push_str(mut out, cave.jsre.string(re))
+        out.push_str(",\"must_compile_ok\":")
+        // Also exercise must_compile success path once per compiled pattern.
+        let mc = cave.jsre.must_compile(src, flags)
+        out.push_str(if mc.is_match("probe-sentinel-check") { "true" } else { "false" })
+        out.push_str(",\"mc_match0\":")
+        out.push_str(if mc.is_match("" ) { "true" } else { "false" })
+        out.push_str(",\"results\":[")
+        for i in 0..inputs.len() {
+            if i > 0 { out.push_byte(',') }
+            re_input_json(mut out, re, inputs[i], repls, ns)
+        }
+        out.push_str("]}")
+    } catch {
+        cave.jsre.Error { message } => {
+            out.push_str("{\"ok\":false,\"error\":")
+            std.json.push_str(mut out, message)
+            out.push_str("}")
+        },
+    }
+    out.to_str() ?? ""
+}
+
+fn handle_re_suite(root: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"results\":[")
+    let cases = match root.get("cases") {
+        .Some(c) => c,
+        .None => return "{\"ok\":false,\"error\":\"missing cases\"}",
+    }
+    for i in 0..cases.len() {
+        if i > 0 { out.push_byte(',') }
+        let item = cases.at(i) ?? root
+        let src = arg_str(item, "src")
+        let flags = arg_str(item, "flags")
+        let inputs = arg_strings(item, "inputs")
+        let repls = arg_strings(item, "repls")
+        let ns = arg_i64s(item, "ns")
+        out.push_str(re_suite_pattern_json(src, flags, inputs, repls, ns))
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+
+@overflow(wrap)
+fn fnv_push_bytes(mut h: u64, b: [u8]) -> u64 {
+    for x in b {
+        h ^= x.to_u64()
+        h *= 1099511628211u64
+    }
+    h
+}
+
+fn handle_re_large(root: std.json.DocNode) -> str {
+    let src = arg_str(root, "src")
+    let flags = arg_str(root, "flags")
+    let input = arg_str(root, "input")
+    let repl = arg_str(root, "repl")
+    let out = std.bytes.Bytes.new()
+    try {
+        let re = cave.jsre.compile(src, flags)?
+        out.push_str("{\"ok\":true,\"is_match\":")
+        out.push_str(if cave.jsre.is_match(re, input) { "true" } else { "false" })
+        out.push_str(",\"find_index\":")
+        push_opt_i64s(mut out, cave.jsre.find_index(re, input))
+        out.push_str(",\"sub\":")
+        push_opt_i64s(mut out, cave.jsre.find_submatch_index(re, input))
+        let rows = cave.jsre.find_all_submatch_index(re, input, -1)
+        out.push_str(",\"match_count\":")
+        out.push_u64(rows.len())
+        out.push_str(",\"first_idx\":")
+        if rows.len() > 0 { push_i64_slice(mut out, rows[0].view_of()) } else { out.push_str("[]") }
+        out.push_str(",\"last_idx\":")
+        if rows.len() > 0 { push_i64_slice(mut out, rows[rows.len() - 1].view_of()) } else { out.push_str("[]") }
+        let replaced = cave.jsre.replace_all(re, input, repl)
+        var_hash_start(replaced, mut out)
+        let parts = cave.jsre.split(re, input, -1)
+        out.push_str(",\"split_count\":")
+        out.push_u64(parts.len())
+        let h: u64 = 14695981039346656037u64
+        for p in parts {
+            let pb: [u8] = p
+            h = fnv_push_bytes(mut h, pb)
+            h = fnv_push_bytes(mut h, [0u8])
+        }
+        out.push_str(",\"split_hash\":\"${h}\"")
+        out.push_byte('}')
+    } catch {
+        cave.jsre.Error { message } => {
+            out.push_str("{\"ok\":false,\"error\":")
+            std.json.push_str(mut out, message)
+            out.push_str("}")
+        },
+    }
+    out.to_str() ?? ""
+}
+
+fn var_hash_start(s: str, mut out: std.bytes.Bytes) {
+    let h: u64 = 14695981039346656037u64
+    let b: [u8] = s
+    h = fnv_push_bytes(mut h, b)
+    out.push_str(",\"repl_len\":")
+    out.push_u64(s.len())
+    out.push_str(",\"repl_hash\":\"${h}\"")
+}
+
+
+fn handle_norm_only(root: std.json.DocNode) -> str {
+    let src = arg_str(root, "src")
+    let flags = arg_str(root, "flags")
+    try {
+        let t = cave.jsre.translate(src, flags)?
+        let n = cave.jsre.normalize_re2_for_blood(t)?
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":true,\"pattern\":")
+        std.json.push_str(mut out, n.pattern)
+        out.push_str("}")
+        return out.to_str() ?? ""
+    } catch {
+        cave.jsre.Error { message } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"ok\":false,\"error\":")
+            std.json.push_str(mut out, message)
+            out.push_str("}")
+            return out.to_str() ?? ""
+        },
+    }
+}
+
+
+fn handle_must_compile_bad(root: std.json.DocNode) -> str {
+    let src = arg_str(root, "src")
+    let flags = arg_str(root, "flags")
+    let re = cave.jsre.must_compile(src, flags)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"is_match_empty\":")
+    out.push_str(if re.is_match("") { "true" } else { "false" })
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+
+fn kind_of_f64(x: f64) -> str {
+    if x != x { return "nan" }
+    if !std.f64.is_finite(x) {
+        if x > 0.0 { return "+inf" }
+        return "-inf"
+    }
+    if x == 0.0 && (std.f64.to_bits(x) >> 63) != 0 { return "-0" }
+    if x == 0.0 { return "+0" }
+    return "finite"
+}
+
+fn handle_parse_num_detail(root: std.json.DocNode) -> str {
+    let inputs = arg_strings(root, "inputs")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"values\":[")
+    for i in 0..inputs.len() {
+        if i > 0 { out.push_byte(',') }
+        try {
+            let v = cave.jsjson.parse(inputs[i])?
+            let std_f = v.as_f64()
+            out.push_str("{\"ok\":true,\"std_as_f64_none\":")
+            out.push_str(if std_f is .None { "true" } else { "false" })
+            let vaf = cave.jsjson.value_as_f64(v)
+            out.push_str(",\"vaf_kind\":")
+            match vaf {
+                .Some(x) => std.json.push_str(mut out, kind_of_f64(x)),
+                .None => std.json.push_str(mut out, "none"),
+            }
+            out.push_str(",\"stringify\":")
+            std.json.push_str(mut out, cave.jsjson.stringify(v))
+            out.push_byte('}')
+        } catch {
+            cave.jsjson.Error { .. } => {
+                out.push_str("{\"ok\":false}")
+            },
+        }
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+fn dispatch(line: [u8]) -> str {
+    let doc = std.json.Doc.parse_bytes(line) ?? return "{\"ok\":false,\"error\":\"bad request json\"}"
+    let root = doc.root()
+    let fn_name = arg_str(root, "fn")
+    let args = match root.get("args") {
+        .Some(a) => a,
+        .None => root,
+    }
+    if fn_name == "is_space" { return handle_is_space(args) }
+    if fn_name == "to_lower_js" { return handle_lower(args) }
+    if fn_name == "trim" || fn_name == "trim_start" || fn_name == "trim_end" || fn_name == "split_ws" {
+        return handle_ws(args, fn_name)
+    }
+    if fn_name == "syntax_error_message" { return handle_syntax_error(args) }
+    if fn_name == "jsjson_parse" { return handle_jsjson_parse(args) }
+    if fn_name == "stringify_numbers" { return handle_stringify_numbers(args) }
+    if fn_name == "translate_cases" { return handle_translate_cases(args) }
+    if fn_name == "compile_cases" { return handle_compile_cases(args) }
+    if fn_name == "re_suite" { return handle_re_suite(args) }
+    if fn_name == "re_large" { return handle_re_large(args) }
+    if fn_name == "norm_only" { return handle_norm_only(args) }
+    if fn_name == "must_compile_bad" { return handle_must_compile_bad(args) }
+    if fn_name == "parse_num_detail" { return handle_parse_num_detail(args) }
+    "{\"ok\":false,\"error\":\"unknown fn\"}"
+}
+
+fn run_probe() -> u8 needs { std.sys.Stdio } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? return 1u8
+    let d: [u8] = input.view_of()
+    let n: u64 = d.len()
+    let start: u64 = 0
+    while start < n {
+        let pos: u64 = start
+        while pos < n && d[pos] != 10u8 {
+            pos += 1
+        }
+        if pos > start {
+            let resp = dispatch(d[start..pos])
+            let rb = std.bytes.Bytes.with_capacity(resp.len() + 1)
+            rb.push_str(resp)
+            rb.push_byte(10u8)
+            std.sys.Stdio.write_out(rb.view_of()) ?? return 1u8
+        }
+        if pos >= n { break }
+        start = pos + 1
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    run_probe()
+}

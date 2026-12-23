@@ -1,0 +1,126 @@
+namespace cave.jsre
+
+fn must_ix(o: Option<Vec<i64>>) -> Vec<i64> {
+    match o {
+        .Some(v) => v.clone(),
+        .None => Vec.new<i64>(),
+    }
+}
+
+fn translate_fails_bad(src: str, fl: str) -> bool {
+    try {
+        let _t = translate(src, fl)?
+        false
+    } catch {
+        Error { .. } => true,
+    }
+}
+
+test "jsre is_space matches ECMAScript set" {
+    assert is_space(0x20)
+    assert is_space(0x9)
+    assert is_space(0xFEFF)
+    assert is_space(0x200A)
+    assert is_space(0xA0)
+    assert !is_space(0x85)
+    assert !is_space(0x200B)
+    assert !is_space(97u32)
+}
+
+test "jsre trim and split_ws" {
+    assert trim("\u{00A0}abc\u{00A0}") == "abc"
+    assert trim_start("  abc  ") == "abc  "
+    assert trim_end("  abc  ") == "  abc"
+    assert trim("\u{85}abc\u{FEFF}") == "\u{85}abc"
+    let parts = split_ws(" a\u{00A0}b ")
+    assert parts.len() == 4
+    assert parts[0] == ""
+    assert parts[1] == "a"
+    assert parts[2] == "b"
+    assert parts[3] == ""
+    assert split_ws("").len() == 1
+}
+
+test "jsre to_lower_js special casing and Final Sigma" {
+    assert to_lower_js("CAVE_Tools-Read") == "cave_tools-read"
+    assert to_lower_js("\u{130}") == "i\u{307}"
+    assert to_lower_js("ΟΣ") == "ος"
+    assert to_lower_js("ΟΣΑ") == "οσα"
+    assert to_lower_js("AΣB") == "aσb"
+    assert to_lower_js("Σ") == "σ"
+    assert to_lower_js(std.text.from_scalar(0x1C89)) == std.text.from_scalar(0x1C8A)
+}
+
+test "jsre translate exact and rejects unsupported" {
+    let t = translate(r#"^auth\s+login\b"#, "i")?
+    assert t.starts_with("(?i)^auth[")
+    assert translate(".", "")? == r#"[^\n\r\x{2028}\x{2029}]"#
+    assert translate(".", "s")? == "(?s)(?s:.)"
+    assert translate("[]", "")? == JS_NEVER_CLASS
+    assert translate("[^]", "")? == JS_ANY_CLASS
+    assert translate(r#"\/"#, "")? == "/"
+    assert translate_fails_bad(r#"ab"#, "y")
+    assert translate_fails_bad("(?<=a)b", "")
+}
+
+test "jsre compile and match helpers" {
+    let re = compile(r"^auth\s+login\b", "i")?
+    assert is_match(re, "AUTH\u{00A0}LOGIN ok")
+    assert !is_match(re, "no auth login")
+    let fi = must_ix(find_index(re, "AUTH LOGIN"))
+    assert fi.len() == 2 && fi[0] == 0
+    assert fi[1] == 10
+
+    let ab = compile("a|ab", "")?
+    assert find_string(ab, "ab") == "a"
+
+    let space = compile(r"\s+", "g")?
+    let all = find_all_index(space, "a b\u{00A0}c", -1)
+    assert all.len() == 2
+    assert all[0][0] == 1 && all[0][1] == 2
+    assert all[1][0] == 3 && all[1][1] == 5
+
+    let grp = compile("(bearer\\s+)([a-zA-Z0-9]{8,})", "gi")?
+    let si = must_ix(find_submatch_index(grp, "Authorization: Bea\u{72}er abcdef123456"))
+    assert si.len() == 6
+    assert si[0] == 15
+    assert cave.jsre.split(compile(",", "")?, "a,b,c", -1).len() == 3
+}
+
+test "jsre replace and split templates and empty iteration" {
+    let re = must_compile("(bearer\\s+)([a-zA-Z0-9]{8,})", "gi")
+    let inp = "Bea\u{72}er ab\u{63}def123"
+    let prefix = inp[0..7]
+    let e1 = prefix.clone()
+    e1.push("[REDACTED]")
+    assert re.replace_all(inp, r#"${1}[REDACTED]"#) == e1
+    assert re.replace_all(inp, "$1") == prefix
+    assert re.replace_all(inp, r#"$$1-$10"#) == "$1-"
+
+    let wrapped2 = re.replace_all_func(inp, { m: str => "<${m}>" })
+    let expw2 = "<"
+    expw2.push(inp)
+    expw2.push(">")
+    assert wrapped2 == expw2
+
+    let sp = compile(r"\s+", "")?
+    let parts = sp.split(" a  b ", -1)
+    assert parts.len() == 4
+    assert parts[0] == "" && parts[3] == ""
+
+    let emptyRe = compile(r"\s*", "g")?
+    let fa = emptyRe.find_all_string("a b", -1)
+    assert fa.len() == 3
+    assert fa[0] == "" && fa[1] == " " && fa[2] == ""
+}
+
+test "jsre ASCII perl classes and boundaries match Go" {
+    let w = compile(r"\w+", "")?
+    assert find_string(w, "éabc١") == "abc"
+    let d = compile(r"\d+", "")?
+    assert find_string(d, "١23") == "23"
+    let b = compile(r"\bcat\b", "")?
+    assert is_match(b, "écaté")
+    let nb = compile(r"\Bcat\B", "")?
+    assert is_match(nb, "scats")
+}

@@ -1,0 +1,107 @@
+namespace cave.tools
+
+priv fn lr_env(pairs: Vec<(str, str)>) -> std.Map<str, str> {
+    let m = std.Map<str, str>.new()
+    for p in pairs {
+        m.insert(p.0.clone(), p.1.clone())
+    }
+    m
+}
+
+test "line_range eol and lf lines" {
+    assert detect_eol("") == EOL_LF
+    assert detect_eol("a\nb\n") == EOL_LF
+    assert detect_eol("a\rb") == EOL_LF
+    assert detect_eol("a\r\nb") == EOL_CRLF
+    assert detect_eol("a\nb\r\nc\n") == EOL_CRLF
+    let lines = to_lf_lines("a\r\nb\rc\n")
+    assert lines.len() == 4 && lines[0] == "a" && lines[1] == "b" && lines[2] == "c" && lines[3] == ""
+    let empty_lines = to_lf_lines("")
+    assert empty_lines.len() == 1 && empty_lines[0] == ""
+    assert from_lf_lines(["a", "b"], EOL_CRLF) == "a\r\nb"
+    assert from_lf_lines(["a", "b"], EOL_LF) == "a\nb"
+}
+
+test "line_range tags checksums formatting" {
+    assert line_tag("alpha") == "be"
+    let cs = range_checksum(["a", "b", "c"], 1, 2)
+    assert cs.len() == 8
+    assert range_checksum(["a", "b", "c", ""], 2, 2) != range_checksum(["a", "b", "c", ""], 2, 1)
+    assert format_numbered_line(1, "alpha") == "00001:be| alpha"
+    assert format_numbered_line(1, "alpha", false) == "00001| alpha"
+    assert format_numbered_line(123456, "x", false) == "123456| x"
+    assert format_numbered_window(["a", "b", "c"], 2, 3, false) == "00002| b\n00003| c"
+    assert format_numbered_window(["a", "b", "c"], 0, 9, false) == "00001| a\n00002| b\n00003| c"
+    let empty: Vec<str> = []
+    assert format_numbered_window(empty, 1, 3, false) == ""
+    assert verify_range_checksum("a\nb\nc", 1, 2, cs).ok
+    assert verify_range_checksum("a\nb\nc", 1, 2, cs[0..4]).ok
+    assert verify_range_checksum("a\nb\nc", 1, 2, "  ${std.text.upper(cs)} ").ok
+    assert !verify_range_checksum("a\nb\nc", 1, 2, "abc").ok
+    let bad = verify_range_checksum("a\nb\nc", 1, 2, "ffffffff")
+    assert !bad.ok && bad.actual.len() == 8 && bad.window.len() > 0 && bad.error.contains("cave__read offset=1 limit=2")
+}
+
+test "line_range apply range edit cases" {
+    let b1 = apply_range_edit("a\nb\nc\n", 2, 2, "B")
+    assert b1.ok && b1.content == "a\nB\nc\n" && b1.replaced_chars == 1
+    assert apply_range_edit("a\nb\n", 2, 1, "x").content == "a\nx\nb\n"
+    assert apply_range_edit("a\nb\nc\n", 2, 3, "").content == "a\n"
+    assert !apply_range_edit("a\nb\n", 5, 5, "z").ok
+    assert apply_range_edit("a\r\nb\r\nc\r\n", 2, 2, "B").content == "a\r\nB\r\nc\r\n"
+    assert apply_range_edit("a\nb\n", 4, 3, "c").content == "a\nb\nc\n"
+    assert apply_range_edit("a\nb\n", 3, 2, "c").content == "a\nb\nc\n"
+    assert apply_range_edit("a\nb", 3, 2, "c").content == "a\nb\nc"
+    assert apply_range_edit("", 2, 1, "c").content == "c\n"
+    assert apply_range_edit("", 1, 0, "c").content == "c\n"
+    assert apply_range_edit("\n", 3, 2, "c").content == "\nc\n"
+    assert apply_range_edit("1\r\n2\n3\r\n4\n", 2, 2, "TWO").content == "1\r\nTWO\n3\r\n4\n"
+    assert apply_range_edit("1\r\n2\n3\r\n4\n", 3, 2, "x").content == "1\r\n2\nx\r\n3\r\n4\n"
+    assert apply_range_edit("1\r\n2\n3\r\n", 2, 3, "A\nB\nC").content == "1\r\nA\nB\r\nC\r\n"
+    assert apply_range_edit("1\r\n2\n3\r\n", 2, 2, "").content == "1\r\n3\r\n"
+    assert apply_range_edit("1\r\n2", 1, 1, "A\nB").content == "A\r\nB\r\n2"
+    assert apply_range_edit("a\nb\nc\n", 2, 4, "").content == "a"
+    assert apply_range_edit("a\nb\nc\n", 1, 3, "").content == ""
+    assert !apply_range_edit("a\nb\n", 3, 1, "x").ok
+}
+
+test "line_range apply move lines cases" {
+    assert apply_move_lines("a\nb\nc\nd\n", 2, 3, 5).content == "a\nd\nb\nc\n"
+    assert apply_move_lines("a\nb\nc\n", 1, 1, 5).content == "b\nc\na\n"
+    assert apply_move_lines("a\nb\nc\n", 3, 3, 1).content == "c\na\nb\n"
+    assert apply_move_lines("a\nb\nc", 1, 1, 4).content == "b\nc\na"
+    assert apply_move_lines("a\r\nb\r\nc\r\n", 1, 1, 5).content == "b\r\nc\r\na\r\n"
+    assert !apply_move_lines("a\nb\n", 3, 3, 1).ok
+    assert !apply_move_lines("", 1, 1, 1).ok
+    assert apply_move_lines("a\nb\nc\n", 2, 2, 2).content == "a\nb\nc\n"
+    assert apply_move_lines("a\nb\nc\n", 2, 2, 3).content == "a\nb\nc\n"
+    assert apply_move_lines("1\r\n2\n3\r\n4\n", 2, 2, 4).content == "1\r\n3\r\n2\n4\n"
+    assert apply_move_lines("1\r\n2\n3\r\n", 1, 1, 5).content == "2\n3\r\n1\r\n"
+    assert !apply_move_lines("a\nb\n", 2, 1, 1).ok
+    assert !apply_move_lines("a\nb\n", 1, 4, 1).ok
+    assert !apply_move_lines("a\nb\n", 1, 1, 0).ok
+    assert !apply_move_lines("a\nb\nc\nd\n", 2, 3, 3).ok
+}
+
+test "line_range active edit mode" {
+    assert active_edit_mode(lr_env([])) == "enforce"
+    assert active_edit_mode(lr_env([("CAVE_TOOLS_MODE", "")])) == "enforce"
+    assert active_edit_mode(lr_env([("CAVE_TOOLS_MODE", "OFF")])) == "off"
+    assert active_edit_mode(lr_env([("CAVE_TOOLS_MODE", "  Hint ")])) == "hint"
+    assert active_edit_mode(lr_env([("CAVE_TOOLS_MODE", "Strict")])) == "strict"
+    assert active_edit_mode(lr_env([("CAVE_TOOLS_MODE", "banana")])) == "enforce"
+    assert active_edit_mode(lr_env([("CAVE_TOOLS_MODE", "h\u{130}nt")])) == "hint"
+}
+
+test "parse line segs model parity" {
+    let fixtures: Vec<str> = [
+        "", "a", "a\n", "a\nb", "a\nb\n", "\n", "\n\n", "a\r\nb",
+        "a\rb", "a\r", "a\r\n", "a\n\nb", "1\r\n2\n3\r\n4", "1\r\n2\n3\r\n4\n",
+    ]
+    for f in fixtures {
+        let segs = parse_line_segs(f)
+        assert segs.len() == to_lf_lines(f).len()
+        let expected_render = f.replace("\r\n", "\u{0}").replace("\r", "\n").replace("\u{0}", "\r\n")
+        assert render_segs(segs) == expected_render
+    }
+}

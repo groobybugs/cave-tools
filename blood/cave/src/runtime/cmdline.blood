@@ -1,0 +1,16 @@
+namespace cave.runtime
+
+// cmdExeCommandLine (cmdline.go): raw command line Node builds for
+// spawn(command, { shell: cmd.exe }) on win32. Kept verbatim for parity.
+priv fn rt_cmd_exe_command_line_impl(shell: str, command: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(shell.len() + command.len() + 16)
+    out.push_bytes(shell)
+    out.push_str(" /d /s /c \"")
+    out.push_bytes(command)
+    out.push_str("\"")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn cmd_exe_command_line(shell: str, command: str) -> str {
+    rt_cmd_exe_command_line_impl(shell, command)
+}

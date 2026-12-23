@@ -1,0 +1,331 @@
+namespace cave.runtime
+
+priv fn rr_test_cat(parts: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    for p in parts {
+        b.push_str(p)
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn rr_test_chmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn rr_test_ctx(base: str, config: str) -> CallContext {
+    let env = Map.new<str, str>()
+    env.insert("CLAUDE_CONFIG_DIR", config.clone())
+    env.insert("HOME", base.clone())
+    CallContext { cwd: base.clone(), env, has_call: true }
+}
+
+priv fn rr_test_registry(config: str) -> str {
+    rt_path_join2(rt_path_join2(config, "cave-tools"), "read-registry.txt")
+}
+
+priv fn rr_test_register(file_path: str, registry: str) -> i64 needs { ReadRegistry, std.sys.Fs, std.sys.Clock } {
+    register_read_path_compat_at(registry, file_path)
+    1i64
+}
+
+priv fn rr_test_count_line(text: str, wanted: str) -> i64 {
+    let n: i64 = 0
+    for line in text.split("\n") {
+        if line == wanted {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn rr_test_count_lines(text: str) -> i64 {
+    let n: i64 = 0
+    for line in text.split("\n") {
+        if line != "" {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn rr_test_mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    st.mode & 0o777u16
+}
+
+test "read registry registers once with private modes" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, ReadRegistry.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("rr-once")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let config = rt_path_join2(base, "config")
+        std.sys.Fs.make_dir_all(config)?
+        let ctx = rr_test_ctx(base, config)
+        let registry = rr_test_registry(config)
+        let target = rt_path_join2(base, "target.txt")
+
+        register_read_path_compat(ctx, target)
+        let body = std.sys.Fs.read_text(registry)?
+        assert body == "${target}\n"
+        assert rr_test_mode(registry)? == 0o600u16
+        assert rr_test_mode(rt_path_join2(config, "cave-tools"))? == 0o700u16
+
+        register_read_path_compat(ctx, target)
+        let body2 = std.sys.Fs.read_text(registry)?
+        assert rr_test_count_line(body2, target) == 1
+    }
+}
+
+test "read registry rejects invalid paths" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, ReadRegistry.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("rr-invalid")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let config = rt_path_join2(base, "config")
+        std.sys.Fs.make_dir_all(config)?
+        let ctx = rr_test_ctx(base, config)
+        let registry = rr_test_registry(config)
+        let root = rt_path_join2(base, "files")
+        std.sys.Fs.make_dir_all(root)?
+        let vals = [
+            "${root}/safe\n${root}/injected",
+            "${root}/safe\rx",
+            "${root}/safe\u{0}x",
+            "relative/path.txt",
+            "",
+            " ${root}/padded ",
+        ]
+        for i in 0..vals.len() {
+            register_read_path_compat(ctx, vals[i])
+        }
+        let too_long = rr_test_cat(["/", std.text.repeat("a", 4096u64)])
+        register_read_path_compat(ctx, too_long)
+        assert !(std.sys.Fs.exists(registry)?)
+    }
+}
+
+test "read registry is registrable path rules" {
+    let base = "/tmp/rr-rules"
+    assert is_registrable_path("${base}/a.txt")
+    assert is_registrable_path("/")
+    assert !is_registrable_path("")
+    assert !is_registrable_path("relative/path")
+    assert !is_registrable_path("${base}/a\nb")
+    assert !is_registrable_path("${base}/a\rb")
+    assert !is_registrable_path("${base}/a\u{0}b")
+    assert !is_registrable_path(" ${base}/a")
+    assert !is_registrable_path("${base}/a ")
+    assert !is_registrable_path("\u{feff}${base}/a")
+    assert is_registrable_path("${base}/a\u{0085}")
+    assert !is_registrable_path("\u{00a0}${base}/a")
+    assert !is_registrable_path(rr_test_cat(["/", std.text.repeat("a", 4096u64)]))
+    assert is_registrable_path(rr_test_cat(["/", std.text.repeat("a", 4095u64)]))
+}
+
+test "read registry preserves existing lines" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, ReadRegistry.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("rr-lines")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let config = rt_path_join2(base, "config")
+        let regdir = rt_path_join2(config, "cave-tools")
+        std.sys.Fs.make_dir_all(regdir)?
+        let registry = rr_test_registry(config)
+        let legacy_a = rt_path_join2(base, "legacy-a.txt")
+        let legacy_b = rt_path_join2(base, "legacy-b.txt")
+        std.sys.Fs.write(registry, std.bytes.of_str("${legacy_a}\n${legacy_b}"))?
+        let ctx = rr_test_ctx(base, config)
+        let fresh = rt_path_join2(base, "new-file.txt")
+        register_read_path_compat(ctx, fresh)
+        let body = std.sys.Fs.read_text(registry)?
+        assert rr_test_count_lines(body) == 3
+        assert rr_test_count_line(body, legacy_a) == 1
+        assert rr_test_count_line(body, legacy_b) == 1
+        assert rr_test_count_line(body, fresh) == 1
+    }
+}
+
+test "read registry seed tightens modes and avoids duplicates" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, ReadRegistry.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("rr-seed-modes")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let config = rt_path_join2(base, "config")
+        let regdir = rt_path_join2(config, "cave-tools")
+        std.sys.Fs.make_dir_all(regdir)?
+        let registry = rr_test_registry(config)
+        let known = rt_path_join2(base, "already-known.txt")
+        std.sys.Fs.write(registry, std.bytes.of_str("${known}\n"))?
+        rr_test_chmod(regdir, 0o755u32)?
+        rr_test_chmod(registry, 0o644u32)?
+        let ctx = rr_test_ctx(base, config)
+        register_read_path_compat(ctx, known)
+        let body = std.sys.Fs.read_text(registry)?
+        assert rr_test_count_lines(body) == 1
+        assert rr_test_count_line(body, known) == 1
+        assert rr_test_mode(registry)? == 0o600u16
+        assert rr_test_mode(regdir)? == 0o700u16
+    }
+}
+
+test "read registry refuses symlinked dir and symlinked file" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, ReadRegistry.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("rr-symlink")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let config = rt_path_join2(base, "config")
+        std.sys.Fs.make_dir_all(config)?
+        let root = rt_path_join2(base, "root")
+        std.sys.Fs.make_dir_all(root)?
+        let real_dir = rt_path_join2(root, "real-cave-tools")
+        std.sys.Fs.make_dir_all(real_dir)?
+        rr_test_chmod(real_dir, 0o755u32)?
+        let known = rt_path_join2(root, "known-in-symlink-dir.txt")
+        let real_registry = rt_path_join2(real_dir, "read-registry.txt")
+        std.sys.Fs.write(real_registry, std.bytes.of_str("${known}\n"))?
+        rr_test_chmod(real_registry, 0o644u32)?
+        std.sys.Fs.symlink(real_dir, rt_path_join2(config, "cave-tools"))?
+        let ctx = rr_test_ctx(base, config)
+        register_read_path_compat(ctx, known)
+        let body = std.sys.Fs.read_text(real_registry)?
+        assert body == "${known}\n"
+        let link_info = std.sys.Fs.lstat(rt_path_join2(config, "cave-tools"))?
+        assert link_info.kind is std.sys.FileKind.Symlink
+        assert rr_test_mode(real_registry)? == 0o644u16
+
+        let config2 = rt_path_join2(base, "config2")
+        let regdir2 = rt_path_join2(config2, "cave-tools")
+        std.sys.Fs.make_dir_all(regdir2)?
+        let sentinel = rt_path_join2(root, "sentinel.txt")
+        std.sys.Fs.write(sentinel, std.bytes.of_str("SENTINEL\n"))?
+        let registry2 = rr_test_registry(config2)
+        std.sys.Fs.symlink(sentinel, registry2)?
+        let ctx2 = rr_test_ctx(base, config2)
+        register_read_path_compat(ctx2, rt_path_join2(root, "must-not-leak.txt"))
+        let sentinel_body = std.sys.Fs.read_text(sentinel)?
+        assert sentinel_body == "SENTINEL\n"
+        let info = std.sys.Fs.lstat(registry2)?
+        assert info.kind is std.sys.FileKind.Symlink
+    }
+}
+
+test "read registry seed is bounded" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, ReadRegistry.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("rr-bounded")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let config = rt_path_join2(base, "config")
+        let regdir = rt_path_join2(config, "cave-tools")
+        std.sys.Fs.make_dir_all(regdir)?
+        let registry = rr_test_registry(config)
+        let known = rt_path_join2(base, "known-before-cap.txt")
+        let body = rr_test_cat(["${known}\n", std.text.repeat("p", 1_048_576u64 + 4096u64)])
+        std.sys.Fs.write(registry, std.bytes.of_str(body))?
+        let ctx = rr_test_ctx(base, config)
+        register_read_path_compat(ctx, known)
+        let after = std.sys.Fs.read_text(registry)?
+        assert after.len() == body.len()
+        assert std.text.starts_with(after, "${known}\n")
+    }
+}
+
+test "read registry swallows IO errors" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, ReadRegistry.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("rr-swallow")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let config = rt_path_join2(base, "config")
+        std.sys.Fs.make_dir_all(config)?
+        let blocker = rt_path_join2(config, "cave-tools")
+        std.sys.Fs.write(blocker, std.bytes.of_str("not a directory\n"))?
+        let ctx = rr_test_ctx(base, config)
+        register_read_path_compat(ctx, rt_path_join2(base, "still-readable.txt"))
+        let body = std.sys.Fs.read_text(blocker)?
+        assert body == "not a directory\n"
+    }
+}
+
+test "read registry concurrent unique and same paths" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, ReadRegistry.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("rr-par")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let config = rt_path_join2(base, "config")
+        std.sys.Fs.make_dir_all(config)?
+        let registry = rr_test_registry(config)
+        let root = rt_path_join2(base, "files")
+        std.sys.Fs.make_dir_all(root)?
+
+        let items = Vec.new<(str, str)>()
+        for i in 0..8u64 {
+            items.push((rt_path_join2(root, "concurrent-${i.to_i64()}.txt"), registry.clone()))
+        }
+        let results = std.tasks.par_map<(str, str), i64>(items, { pair: (str, str) => rr_test_register(pair.0, pair.1) })
+        for i in 0..results.len() {
+            assert results[i] == 1
+        }
+        let body = std.sys.Fs.read_text(registry)?
+        let lines = rr_test_count_lines(body)
+        assert lines == 8
+        for i in 0..8u64 {
+            let p = rt_path_join2(root, "concurrent-${i.to_i64()}.txt")
+            assert rr_test_count_line(body, p) == 1
+        }
+
+        let same = rt_path_join2(root, "same.txt")
+        let same_items = Vec.new<(str, str)>()
+        for i in 0..8u64 {
+            same_items.push((same.clone(), registry.clone()))
+        }
+        let same_results = std.tasks.par_map<(str, str), i64>(same_items, { pair: (str, str) => rr_test_register(pair.0, pair.1) })
+        for i in 0..same_results.len() {
+            assert same_results[i] == 1
+        }
+        let body2 = std.sys.Fs.read_text(registry)?
+        assert rr_test_count_line(body2, same) == 1
+    }
+}
+
+test "read registry state table caps at sixteen" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, ReadRegistry.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("rr-states")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let file = rt_path_join2(base, "one.txt")
+        let first_reg = rr_test_registry(rt_path_join2(base, "c0"))
+        let last_reg = rr_test_registry(rt_path_join2(base, "c16"))
+        for i in 0..17u64 {
+            let cfg = rt_path_join2(base, "c${i.to_i64()}")
+            let reg = rr_test_registry(cfg)
+            register_read_path_compat_at(reg, file)
+        }
+        assert ReadRegistry.state_count() == 16
+        assert ReadRegistry.known_count(first_reg) == 0
+        assert ReadRegistry.known_count(last_reg) == 1
+    }
+}
+
+test "read registry ordered set eviction and re-add order" {
+    provide { ReadRegistry.Live } {
+        let reg = "set-evict"
+        for i in 0..20001u64 {
+            let _ = ReadRegistry.remember(reg, "path-${i.to_i64()}")
+        }
+        assert ReadRegistry.known_count(reg) == 20000
+        assert !ReadRegistry.known_has(reg, "path-0")
+        assert ReadRegistry.known_has(reg, "path-20000")
+
+        let reg2 = "set-readd"
+        for i in 0..20000u64 {
+            let _ = ReadRegistry.remember(reg2, "p-${i.to_i64()}")
+        }
+        ReadRegistry.forget(reg2, "p-0")
+        let _ = ReadRegistry.remember(reg2, "p-0")
+        let _ = ReadRegistry.remember(reg2, "p-20000")
+        assert ReadRegistry.known_count(reg2) == 20000
+        assert ReadRegistry.known_has(reg2, "p-0")
+        assert !ReadRegistry.known_has(reg2, "p-1")
+    }
+}
