@@ -1,0 +1,41 @@
+namespace cave.types
+
+test "text image resource constructors and json" {
+    assert text("hello").r#type == "text"
+    let r1 = ToolResult { content: [Content.Text(text("hello"))] }
+    assert encode_tool_result(r1) == "{\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}"
+    let r2 = ToolResult { content: [Content.Text(text("boom"))], is_error: true }
+    assert encode_tool_result(r2) == "{\"content\":[{\"type\":\"text\",\"text\":\"boom\"}],\"isError\":true}"
+    let r3 = ToolResult { content: [] }
+    assert encode_tool_result(r3) == "{\"content\":[]}"
+}
+
+test "tool definition field order and raw compaction" {
+    let t = ToolDefinition {
+        name: "demo",
+        input_schema: " { \"b\": 1e2, \"a\": \"\\u0041\" } ",
+        description: "",
+        annotations: "",
+    }
+    assert tool_definition_json(t) is .Some
+    let s = tool_definition_json(t) ?? ""
+    assert s == "{\"name\":\"demo\",\"inputSchema\":{\"b\":1e2,\"a\":\"\\u0041\"}}"
+}
+
+test "go float formatting basics" {
+    assert format_go_float(0.0) == "0"
+    assert format_go_float(100.0) == "100"
+    assert format_go_float(1e20) == "100000000000000000000"
+    assert format_go_float(1e21) == "1e+21"
+    assert format_go_float(1e-6) == "0.000001"
+    assert format_go_float(1e-7) == "1e-7"
+}
+
+test "nonfinite json value errors match go marshal order" {
+    let v = std.json.Value.parse("{\"b\":-1e400,\"a\":1e400}") ?? std.json.Value.Null
+    assert nonfinite_go_json_error(v) == "json: unsupported value: +Inf"
+    let a = std.json.Value.parse("[1,-1e400]") ?? std.json.Value.Null
+    assert nonfinite_go_json_error(a) == "json: unsupported value: -Inf"
+    let ok = std.json.Value.parse("{\"x\":1.5e308,\"y\":null}") ?? std.json.Value.Null
+    assert nonfinite_go_json_error(ok) == ""
+}

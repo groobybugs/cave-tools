@@ -1,0 +1,370 @@
+namespace cave.mcp
+
+// Incremental JSON scanner ported from Go stdlib encoding/json/scanner.go so
+// framing and fatal syntax error strings match the go-sdk IOTransport decoder.
+
+pub const SCAN_CONTINUE: u8 = 0u8
+pub const SCAN_BEGIN_LITERAL: u8 = 1u8
+pub const SCAN_BEGIN_OBJECT: u8 = 2u8
+pub const SCAN_OBJECT_KEY: u8 = 3u8
+pub const SCAN_OBJECT_VALUE: u8 = 4u8
+pub const SCAN_END_OBJECT: u8 = 5u8
+pub const SCAN_BEGIN_ARRAY: u8 = 6u8
+pub const SCAN_ARRAY_VALUE: u8 = 7u8
+pub const SCAN_END_ARRAY: u8 = 8u8
+pub const SCAN_SKIP_SPACE: u8 = 9u8
+pub const SCAN_END: u8 = 10u8
+pub const SCAN_ERROR: u8 = 11u8
+
+const ST_BEGIN_VALUE: u8 = 0u8
+const ST_BEGIN_VALUE_OR_EMPTY: u8 = 1u8
+const ST_BEGIN_STRING_OR_EMPTY: u8 = 2u8
+const ST_BEGIN_STRING: u8 = 3u8
+const ST_END_VALUE: u8 = 4u8
+const ST_END_TOP: u8 = 5u8
+const ST_IN_STRING: u8 = 6u8
+const ST_IN_STRING_ESC: u8 = 7u8
+const ST_IN_STRING_ESC_U: u8 = 8u8
+const ST_IN_STRING_ESC_U1: u8 = 9u8
+const ST_IN_STRING_ESC_U12: u8 = 10u8
+const ST_IN_STRING_ESC_U123: u8 = 11u8
+const ST_NEG: u8 = 12u8
+const ST_1: u8 = 13u8
+const ST_0: u8 = 14u8
+const ST_DOT: u8 = 15u8
+const ST_DOT0: u8 = 16u8
+const ST_E: u8 = 17u8
+const ST_ESIGN: u8 = 18u8
+const ST_E0: u8 = 19u8
+const ST_T: u8 = 20u8
+const ST_TR: u8 = 21u8
+const ST_TRU: u8 = 22u8
+const ST_F: u8 = 23u8
+const ST_FA: u8 = 24u8
+const ST_FAL: u8 = 25u8
+const ST_FALS: u8 = 26u8
+const ST_N: u8 = 27u8
+const ST_NU: u8 = 28u8
+const ST_NUL: u8 = 29u8
+const ST_ERROR: u8 = 30u8
+
+const PS_OBJECT_KEY: u8 = 0u8
+const PS_OBJECT_VALUE: u8 = 1u8
+const PS_ARRAY_VALUE: u8 = 2u8
+
+pub struct JsonScanner {
+    pub step_id: u8,
+    pub parse_state: Vec<u8>,
+    pub end_top: bool,
+    pub has_err: bool,
+    pub err_msg: str,
+}
+
+pub fn new_json_scanner() -> JsonScanner {
+    JsonScanner { step_id: ST_BEGIN_VALUE, parse_state: Vec.new<u8>(), end_top: false, has_err: false, err_msg: "" }
+}
+
+pub fn JsonScanner.reset(mut s: JsonScanner) {
+    s.step_id = ST_BEGIN_VALUE
+    s.parse_state.clear()
+    s.end_top = false
+    s.has_err = false
+    s.err_msg = ""
+}
+
+pub fn is_json_space(c: u8) -> bool {
+    c == 0x20u8 || c == 0x09u8 || c == 0x0au8 || c == 0x0du8
+}
+
+pub fn scan_err(mut s: JsonScanner, c: u8, context: str) -> u8 {
+    s.step_id = ST_ERROR
+    s.has_err = true
+    let out = std.bytes.Bytes.with_capacity(context.len() + 32u64)
+    out.push_str("invalid character ")
+    out.push_str(quote_char_byte(c))
+    out.push_byte(0x20u8)
+    out.push_str(context)
+    s.err_msg = std.bytes.to_str(out.view_of()) ?? "invalid character"
+    SCAN_ERROR
+}
+
+pub fn push_parse_state(mut s: JsonScanner, c: u8, new_ps: u8, success: u8) -> u8 {
+    s.parse_state.push(new_ps)
+    if s.parse_state.len() <= 10000u64 { return success }
+    scan_err(mut s, c, "exceeded max depth")
+}
+
+pub fn pop_parse_state(mut s: JsonScanner) {
+    let n = s.parse_state.len()
+    if n == 0u64 { return }
+    s.parse_state.truncate(n - 1u64)
+    if n == 1u64 {
+        s.step_id = ST_END_TOP
+        s.end_top = true
+    } else {
+        s.step_id = ST_END_VALUE
+    }
+}
+
+pub fn quote_char_byte(c: u8) -> str {
+    if c == 0x27u8 { return r#"'\''"# }
+    if c == 0x22u8 { return r#"'"'"# }
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_byte(0x27u8)
+    // strconv.Quote(string(c)) inner for a single byte/rune.
+    if c < 0x80u8 {
+        push_go_quoted_rune_ascii(mut out, c.to_u32())
+    } else {
+        // Go converts byte c to rune c before quoting.
+        let tmp = std.text.from_scalar(c.to_u32())
+        out.push_str(tmp)
+    }
+    out.push_byte(0x27u8)
+    std.bytes.to_str(out.view_of()) ?? "'?'"
+}
+
+pub fn push_hex2(mut out: std.bytes.Bytes, v: u32) {
+    let hd = "0123456789abcdef"
+    out.push_byte(hd.byte(((v >> 4u32) & 15u32).to_u64()))
+    out.push_byte(hd.byte((v & 15u32).to_u64()))
+}
+
+pub fn push_go_quoted_rune_ascii(mut out: std.bytes.Bytes, r: u32) {
+    if r == 0x61u32 { out.push_str("\\a"); return }
+    if r == 0x08u32 { out.push_str("\\b"); return }
+    if r == 0x0cu32 { out.push_str("\\f"); return }
+    if r == 0x0au32 { out.push_str("\\n"); return }
+    if r == 0x0du32 { out.push_str("\\r"); return }
+    if r == 0x09u32 { out.push_str("\\t"); return }
+    if r == 0x0bu32 { out.push_str("\\v"); return }
+    if r == 0x5cu32 { out.push_str("\\\\"); return }
+    if r == 0x22u32 { out.push_str("\\\""); return }
+    if r >= 0x20u32 && r < 0x7fu32 {
+        out.push_byte(r.to_u8())
+        return
+    }
+    out.push_str("\\x")
+    push_hex2(mut out, r)
+}
+
+pub fn state_end_value(mut s: JsonScanner, c: u8) -> u8 {
+    let n = s.parse_state.len()
+    if n == 0u64 {
+        s.step_id = ST_END_TOP
+        s.end_top = true
+        return state_end_top(mut s, c)
+    }
+    if is_json_space(c) {
+        s.step_id = ST_END_VALUE
+        return SCAN_SKIP_SPACE
+    }
+    let ps = s.parse_state[n - 1u64]
+    if ps == PS_OBJECT_KEY {
+        if c == 0x3au8 {
+            s.parse_state[n - 1u64] = PS_OBJECT_VALUE
+            s.step_id = ST_BEGIN_VALUE
+            return SCAN_OBJECT_KEY
+        }
+        return scan_err(mut s, c, "after object key")
+    } else if ps == PS_OBJECT_VALUE {
+        if c == 0x2cu8 {
+            s.parse_state[n - 1u64] = PS_OBJECT_KEY
+            s.step_id = ST_BEGIN_STRING
+            return SCAN_OBJECT_VALUE
+        }
+        if c == 0x7du8 {
+            pop_parse_state(mut s)
+            return SCAN_END_OBJECT
+        }
+        return scan_err(mut s, c, "after object key:value pair")
+    } else {
+        if c == 0x2cu8 {
+            s.step_id = ST_BEGIN_VALUE
+            return SCAN_ARRAY_VALUE
+        }
+        if c == 0x5du8 {
+            pop_parse_state(mut s)
+            return SCAN_END_ARRAY
+        }
+        return scan_err(mut s, c, "after array element")
+    }
+}
+
+pub fn state_end_top(mut s: JsonScanner, c: u8) -> u8 {
+    if !is_json_space(c) {
+        let _ = scan_err(mut s, c, "after top-level value")
+    }
+    SCAN_END
+}
+
+pub fn state_0(mut s: JsonScanner, c: u8) -> u8 {
+    if c == 0x2eu8 { s.step_id = ST_DOT; return SCAN_CONTINUE }
+    if c == 0x65u8 || c == 0x45u8 { s.step_id = ST_E; return SCAN_CONTINUE }
+    return state_end_value(mut s, c)
+}
+
+pub fn state_begin_value(mut s: JsonScanner, c: u8) -> u8 {
+    if is_json_space(c) { return SCAN_SKIP_SPACE }
+    match c {
+        0x7bu8 => {
+            s.step_id = ST_BEGIN_STRING_OR_EMPTY
+            return push_parse_state(mut s, c, PS_OBJECT_KEY, SCAN_BEGIN_OBJECT)
+        },
+        0x5bu8 => {
+            s.step_id = ST_BEGIN_VALUE_OR_EMPTY
+            return push_parse_state(mut s, c, PS_ARRAY_VALUE, SCAN_BEGIN_ARRAY)
+        },
+        0x22u8 => {
+            s.step_id = ST_IN_STRING
+            return SCAN_BEGIN_LITERAL
+        },
+        0x2du8 => {
+            s.step_id = ST_NEG
+            return SCAN_BEGIN_LITERAL
+        },
+        0x30u8 => {
+            s.step_id = ST_0
+            return SCAN_BEGIN_LITERAL
+        },
+        0x74u8 => {
+            s.step_id = ST_T
+            return SCAN_BEGIN_LITERAL
+        },
+        0x66u8 => {
+            s.step_id = ST_F
+            return SCAN_BEGIN_LITERAL
+        },
+        0x6eu8 => {
+            s.step_id = ST_N
+            return SCAN_BEGIN_LITERAL
+        },
+        _ => (),
+    }
+    if c >= 0x31u8 && c <= 0x39u8 {
+        s.step_id = ST_1
+        return SCAN_BEGIN_LITERAL
+    }
+    scan_err(mut s, c, "looking for beginning of value")
+}
+
+pub fn JsonScanner.step(mut s: JsonScanner, c: u8) -> u8 {
+    let st = s.step_id
+    if st == ST_BEGIN_VALUE { return state_begin_value(mut s, c) }
+    if st == ST_BEGIN_VALUE_OR_EMPTY {
+        if is_json_space(c) { return SCAN_SKIP_SPACE }
+        if c == 0x5du8 { return state_end_value(mut s, c) }
+        return state_begin_value(mut s, c)
+    }
+    if st == ST_BEGIN_STRING_OR_EMPTY {
+        if is_json_space(c) { return SCAN_SKIP_SPACE }
+        if c == 0x7du8 {
+            let n = s.parse_state.len()
+            s.parse_state[n - 1u64] = PS_OBJECT_VALUE
+            return state_end_value(mut s, c)
+        }
+        if c == 0x22u8 { s.step_id = ST_IN_STRING; return SCAN_BEGIN_LITERAL }
+        return scan_err(mut s, c, "looking for beginning of object key string")
+    }
+    if st == ST_BEGIN_STRING {
+        if is_json_space(c) { return SCAN_SKIP_SPACE }
+        if c == 0x22u8 { s.step_id = ST_IN_STRING; return SCAN_BEGIN_LITERAL }
+        return scan_err(mut s, c, "looking for beginning of object key string")
+    }
+    if st == ST_END_VALUE { return state_end_value(mut s, c) }
+    if st == ST_END_TOP { return state_end_top(mut s, c) }
+    if st == ST_IN_STRING {
+        if c == 0x22u8 { s.step_id = ST_END_VALUE; return SCAN_CONTINUE }
+        if c == 0x5cu8 { s.step_id = ST_IN_STRING_ESC; return SCAN_CONTINUE }
+        if c < 0x20u8 { return scan_err(mut s, c, "in string literal") }
+        return SCAN_CONTINUE
+    }
+    if st == ST_IN_STRING_ESC {
+        if c == 0x62u8 || c == 0x66u8 || c == 0x6eu8 || c == 0x72u8 || c == 0x74u8 || c == 0x5cu8 || c == 0x2fu8 || c == 0x22u8 {
+            s.step_id = ST_IN_STRING
+            return SCAN_CONTINUE
+        }
+        if c == 0x75u8 { s.step_id = ST_IN_STRING_ESC_U; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in string escape code")
+    }
+    if st >= ST_IN_STRING_ESC_U && st <= ST_IN_STRING_ESC_U123 {
+        if (c >= 0x30u8 && c <= 0x39u8) || (c >= 0x61u8 && c <= 0x66u8) || (c >= 0x41u8 && c <= 0x46u8) {
+            if st == ST_IN_STRING_ESC_U { s.step_id = ST_IN_STRING_ESC_U1 } else if st == ST_IN_STRING_ESC_U1 { s.step_id = ST_IN_STRING_ESC_U12 } else if st == ST_IN_STRING_ESC_U12 { s.step_id = ST_IN_STRING_ESC_U123 } else { s.step_id = ST_IN_STRING }
+            return SCAN_CONTINUE
+        }
+        return scan_err(mut s, c, "in \\u hexadecimal character escape")
+    }
+    if st == ST_NEG {
+        if c == 0x30u8 { s.step_id = ST_0; return SCAN_CONTINUE }
+        if c >= 0x31u8 && c <= 0x39u8 { s.step_id = ST_1; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in numeric literal")
+    }
+    if st == ST_1 {
+        if c >= 0x30u8 && c <= 0x39u8 { return SCAN_CONTINUE }
+        return state_0(mut s, c)
+    }
+    if st == ST_0 { return state_0(mut s, c) }
+    if st == ST_DOT {
+        if c >= 0x30u8 && c <= 0x39u8 { s.step_id = ST_DOT0; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "after decimal point in numeric literal")
+    }
+    if st == ST_DOT0 {
+        if c >= 0x30u8 && c <= 0x39u8 { return SCAN_CONTINUE }
+        if c == 0x65u8 || c == 0x45u8 { s.step_id = ST_E; return SCAN_CONTINUE }
+        return state_end_value(mut s, c)
+    }
+    if st == ST_E {
+        if c == 0x2bu8 || c == 0x2du8 { s.step_id = ST_ESIGN; return SCAN_CONTINUE }
+        s.step_id = ST_ESIGN
+        if c >= 0x30u8 && c <= 0x39u8 { s.step_id = ST_E0; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in exponent of numeric literal")
+    }
+    if st == ST_ESIGN {
+        if c >= 0x30u8 && c <= 0x39u8 { s.step_id = ST_E0; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in exponent of numeric literal")
+    }
+    if st == ST_E0 {
+        if c >= 0x30u8 && c <= 0x39u8 { return SCAN_CONTINUE }
+        return state_end_value(mut s, c)
+    }
+    if st == ST_T {
+        if c == 0x72u8 { s.step_id = ST_TR; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in literal true (expecting 'r')")
+    }
+    if st == ST_TR {
+        if c == 0x75u8 { s.step_id = ST_TRU; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in literal true (expecting 'u')")
+    }
+    if st == ST_TRU {
+        if c == 0x65u8 { s.step_id = ST_END_VALUE; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in literal true (expecting 'e')")
+    }
+    if st == ST_F {
+        if c == 0x61u8 { s.step_id = ST_FA; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in literal false (expecting 'a')")
+    }
+    if st == ST_FA {
+        if c == 0x6cu8 { s.step_id = ST_FAL; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in literal false (expecting 'l')")
+    }
+    if st == ST_FAL {
+        if c == 0x73u8 { s.step_id = ST_FALS; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in literal false (expecting 'l')")
+    }
+    if st == ST_FALS {
+        if c == 0x65u8 { s.step_id = ST_END_VALUE; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in literal false (expecting 'e')")
+    }
+    if st == ST_N {
+        if c == 0x75u8 { s.step_id = ST_NU; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in literal null (expecting 'u')")
+    }
+    if st == ST_NU {
+        if c == 0x6cu8 { s.step_id = ST_NUL; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in literal null (expecting 'l')")
+    }
+    if st == ST_NUL {
+        if c == 0x6cu8 { s.step_id = ST_END_VALUE; return SCAN_CONTINUE }
+        return scan_err(mut s, c, "in literal null (expecting 'l')")
+    }
+    SCAN_ERROR
+}

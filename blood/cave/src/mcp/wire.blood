@@ -1,0 +1,309 @@
+namespace cave.mcp
+
+// JSON-RPC wire decoding matching go-sdk internal/jsonrpc2.DecodeMessage and
+// mcp transport readBatch.
+
+pub const WM_REQUEST: u8 = 0u8
+pub const WM_RESPONSE: u8 = 1u8
+
+pub const ID_NONE: u8 = 0u8
+pub const ID_NUM: u8 = 1u8
+pub const ID_STR: u8 = 2u8
+
+pub struct WireMsg {
+    pub kind: u8,
+    pub id_kind: u8,
+    pub id_num: i64,
+    pub id_str: str,
+    pub method: str,
+    pub params_raw: str,
+    pub has_params: bool,
+}
+
+pub fn WireMsg.is_call(m: WireMsg) -> bool {
+    m.kind == WM_REQUEST && m.id_kind != ID_NONE
+}
+
+pub fn WireMsg.id_key(m: WireMsg) -> str {
+    if m.id_kind == ID_NUM {
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_str("i:")
+        out.push_i64(m.id_num)
+        return std.bytes.to_str(out.view_of()) ?? ""
+    }
+    if m.id_kind == ID_STR {
+        return "s:${m.id_str}"
+    }
+    "n:none"
+}
+
+pub fn WireMsg.id_valid(m: WireMsg) -> bool {
+    m.id_kind != ID_NONE
+}
+
+pub fn push_wire_id(mut out: std.bytes.Bytes, id_kind: u8, id_num: i64, id_str: str) {
+    if id_kind == ID_NUM {
+        out.push_i64(id_num)
+    } else if id_kind == ID_STR {
+        cave.types.push_go_json_str(mut out, id_str)
+    } else {
+        out.push_str("null")
+    }
+}
+
+pub fn f64_to_i64_go(v: f64) -> i64 {
+    if v != v { return -9223372036854775808i64 }
+    if v >= 9223372036854775808.0 || v < -9223372036854775808.0 {
+        return -9223372036854775808i64
+    }
+    v.to_i64()
+}
+
+pub fn number_to_f64_go(text: str) -> f64 {
+    try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => {
+            let neg = text.starts_with("-")
+            let big = 1.0e308
+            let inf = big * big
+            if neg { 0.0 - inf } else { inf }
+        },
+    }
+}
+
+pub fn parse_json_number_f64(text: str) -> f64 {
+    number_to_f64_go(text)
+}
+
+pub fn str_bytes_w(s: str) -> [u8] {
+    s
+}
+
+pub fn make_id_from_node(t: JTree, idx: u64) -> (bool, u8, i64, str, str) {
+    // returns (ok, id_kind, id_num, id_str, err_text)
+    if idx == J_NONE {
+        return (true, ID_NONE, 0i64, "", "")
+    }
+    let n = t.nodes[idx]
+    match n.kind {
+        J_NULL => (true, ID_NONE, 0i64, "", ""),
+        J_NUM => {
+            let raw = j_raw_str(t, idx)
+            let f = number_to_f64_go(raw)
+            let iv = f64_to_i64_go(f)
+            (true, ID_NUM, iv, "", "")
+        },
+        J_STR => (true, ID_STR, 0i64, decode_json_string(t.src.view_of()[n.start..n.end]), ""),
+        J_BOOL => (false, ID_NONE, 0i64, "", "parse error: invalid ID type bool"),
+        J_ARR => (false, ID_NONE, 0i64, "", "parse error: invalid ID type []interface {}"),
+        _ => (false, ID_NONE, 0i64, "", "parse error: invalid ID type map[string]interface {}"),
+    }
+}
+
+pub fn decode_method_string(t: JTree, idx: u64) -> (bool, str, str) {
+    let n = t.nodes[idx]
+    if n.kind == J_NULL { return (true, "", "") }
+    if n.kind == J_STR { return (true, j_str_value(t, idx), "") }
+    let mraw = std.bytes.of_str(j_raw_str(t, idx))
+    let pre = seg_prefix_bytes(mraw.view_of())
+    (false, "", "unmarshaling jsonrpc message: json: cannot unmarshal $pre into Go value of type string")
+}
+
+pub fn seg_prefix_bytes(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(48)
+    out.push_byte(0x22u8)
+    let take = if b.len() < 32u64 { b.len() } else { 32u64 }
+    for i in 0..take {
+        let c = b[i]
+        if c == 0x22u8 { out.push_str("\\\"") } else if c == 0x5cu8 { out.push_str("\\\\") } else if c == 0x07u8 { out.push_str("\\a") } else if c == 0x08u8 { out.push_str("\\b") } else if c == 0x0cu8 { out.push_str("\\f") } else if c == 0x0au8 { out.push_str("\\n") } else if c == 0x0du8 { out.push_str("\\r") } else if c == 0x09u8 { out.push_str("\\t") } else if c == 0x0bu8 { out.push_str("\\v") } else if c < 0x20u8 || c == 0x7fu8 {
+            out.push_str("\\x")
+            out.push_byte(pub_hex_digit(c >> 4u8))
+            out.push_byte(pub_hex_digit(c & 15u8))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    if b.len() >= 32u64 { out.push_str("...") }
+    out.push_byte(0x22u8)
+    std.bytes.to_str(out.view_of()) ?? "\"\""
+}
+
+pub fn wire_field_type_err(t: JTree, vidx: u64, struct_path: str, field_path: str, go_type: str, top_level: bool) -> str {
+    let b = t.src.view_of()
+    let n = t.nodes[vidx]
+    let pre = seg_prefix_bytes(b[n.start..])
+    let inner: str = if top_level || (struct_path == "" && field_path == "") {
+        "json: cannot unmarshal $pre into Go value of type ${go_type}"
+    } else {
+        "json: cannot unmarshal $pre into Go struct field ${struct_path}.${field_path} of type ${go_type}"
+    }
+    "unmarshaling jsonrpc message: $inner"
+}
+
+// decode_wire_message implements jsonrpc2.DecodeMessage (with internal/json depth limit 1000).
+pub fn decode_wire_message(raw: [u8]) -> std.Result<WireMsg, str> {
+    if exceeds_max_depth(raw, 1000u64) {
+        return .Err("unmarshaling jsonrpc message: json: exceeded maximum nesting depth of 1000")
+    }
+    let tree_opt = parse_jtree(raw, 1000u64)
+    if tree_opt.is_none() {
+        return .Err("unmarshaling jsonrpc message: json: exceeded maximum nesting depth of 1000")
+    }
+    let t = tree_opt ?? unreachable_tree(raw)
+    let root = jtree_root(t)
+    let rn = t.nodes[root]
+    if rn.kind == J_NULL {
+        return .Err("invalid message version tag \"\"; expected \"2.0\"")
+    }
+    if rn.kind != J_OBJ {
+        let msg = wire_field_type_err(t, root, "", "", "jsonrpc2.wireDecode", true)
+        return .Err(msg)
+    }
+    let version_tag = ""
+    let id_idx: u64 = J_NONE
+    let method_idx: u64 = J_NONE
+    let has_method = false
+    let params_raw = ""
+    let has_params = false
+    let err_idx: u64 = J_NONE
+    let err_is_set = false
+
+    let k = rn.first_child
+    while k != J_NONE {
+        let kn = t.nodes[k]
+        let vidx = kn.val_node
+        let vn = t.nodes[vidx]
+        let fname = decode_json_string(t.src.view_of()[kn.start..kn.end])
+        if fname == "jsonrpc" {
+            if vn.kind == J_STR {
+                version_tag = j_str_value(t, vidx)
+            } else if vn.kind != J_NULL {
+                return .Err(wire_field_type_err(t, vidx, "wireDecode", "jsonrpc", "string", false))
+            }
+        } else if fname == "id" {
+            id_idx = vidx
+        } else if fname == "method" {
+            method_idx = vidx
+            has_method = true
+        } else if fname == "params" {
+            params_raw = j_raw_str(t, vidx)
+            has_params = true
+        } else if fname == "error" {
+            err_idx = vidx
+            err_is_set = vn.kind != J_NULL
+        }
+        k = kn.next_sibling
+    }
+    let _ = err_is_set
+    if err_idx != J_NONE {
+        let en = t.nodes[err_idx]
+        if en.kind != J_NULL && en.kind != J_OBJ {
+            return .Err(wire_field_type_err(t, err_idx, "wireDecode", "error", "jsonrpc2.WireError", false))
+        }
+        if en.kind == J_OBJ {
+            let code_n = j_find_key(t, err_idx, "code")
+            if code_n != J_NONE {
+                let cn = t.nodes[code_n]
+                if cn.kind == J_NUM {
+                    let f = number_to_f64_go(j_raw_str(t, code_n))
+                    if f != f || f - f != 0.0 {
+                        // non-integer or overflow -> segmentio error
+                        let rawc = j_raw_str(t, code_n)
+                        if rawc.contains(".") || rawc.contains("e") || rawc.contains("E") {
+                            let b = t.src.view_of()[cn.start..]
+                            let pre = seg_prefix_bytes(b)
+                            return .Err("unmarshaling jsonrpc message: json: cannot unmarshal $pre into Go struct field wireDecodejsonrpc2.WireError.code of type int64")
+                        }
+                    }
+                } else if cn.kind != J_NULL {
+                    return .Err(wire_field_type_err(t, code_n, "wireDecodejsonrpc2.WireError", "error.code", "int64", false))
+                }
+            }
+        }
+    }
+    if version_tag != "2.0" {
+        return .Err("invalid message version tag ${go_quote(version_tag)}; expected \"2.0\"")
+    }
+    let (ok, id_kind, id_num, id_str, id_err) = make_id_from_node(t, id_idx)
+    if !ok {
+        return .Err(id_err)
+    }
+    if has_method {
+        let (mok, method, merr) = decode_method_string(t, method_idx)
+        if !mok { return .Err(merr) }
+        return .Ok(WireMsg {
+            kind: WM_REQUEST,
+            id_kind,
+            id_num,
+            id_str,
+            method,
+            params_raw,
+            has_params,
+        })
+    }
+    if id_kind == ID_NONE {
+        return .Err("invalid request")
+    }
+    .Ok(WireMsg { kind: WM_RESPONSE, id_kind, id_num, id_str, method: "", params_raw: "", has_params: false })
+}
+
+pub fn unreachable_tree(raw: [u8]) -> JTree {
+    let b = std.bytes.Bytes.with_capacity(2)
+    b.push_byte(0x7bu8)
+    b.push_byte(0x7du8)
+    parse_jtree(b.view_of(), 1000u64) ?? JTree { src: b, nodes: Vec.new<JNode>() }
+}
+
+pub struct ReadBatchResult {
+    pub ok: bool,
+    pub is_batch: bool,
+    pub err: str,
+    pub msgs: Vec<WireMsg>,
+}
+
+// read_batch_wire implements ioConn readBatch. Note stdlib framing has already validated syntax.
+pub fn read_batch_wire(raw: [u8]) -> ReadBatchResult {
+    if exceeds_max_depth(raw, 1000u64) {
+        return ReadBatchResult { ok: false, is_batch: false, err: "unmarshaling jsonrpc message: json: exceeded maximum nesting depth of 1000", msgs: Vec.new<WireMsg>() }
+    }
+    let p = 0u64
+    let n = raw.len()
+    while p < n && is_json_space(raw[p]) { p = p + 1u64 }
+    if p < n && raw[p] == 0x6eu8 {
+        // null -> rawBatch nil slice -> empty batch
+        return ReadBatchResult { ok: false, is_batch: true, err: "empty batch", msgs: Vec.new<WireMsg>() }
+    }
+    if p >= n || raw[p] != 0x5bu8 {
+        let single = decode_wire_message(raw)
+        match single {
+            .Ok(m) => {
+                let v = Vec.new<WireMsg>()
+                v.push(m)
+                return ReadBatchResult { ok: true, is_batch: false, err: "", msgs: v }
+            },
+            .Err(e) => return ReadBatchResult { ok: false, is_batch: false, err: e, msgs: Vec.new<WireMsg>() },
+        }
+    }
+    let tree_opt = parse_jtree(raw, 1000u64)
+    if tree_opt.is_none() {
+        return ReadBatchResult { ok: false, is_batch: true, err: "unmarshaling jsonrpc message: json: exceeded maximum nesting depth of 1000", msgs: Vec.new<WireMsg>() }
+    }
+    let t = tree_opt ?? unreachable_tree(raw)
+    let root = jtree_root(t)
+    let count = j_arr_len(t, root)
+    if count == 0u64 {
+        return ReadBatchResult { ok: false, is_batch: true, err: "empty batch", msgs: Vec.new<WireMsg>() }
+    }
+    let out = Vec.new<WireMsg>()
+    for i in 0..count {
+        let eidx = j_elem_at(t, root, i)
+        let en = t.nodes[eidx]
+        let sub = decode_wire_message(t.src.view_of()[en.start..en.end])
+        match sub {
+            .Ok(m) => out.push(m),
+            .Err(e) => return ReadBatchResult { ok: false, is_batch: true, err: e, msgs: Vec.new<WireMsg>() },
+        }
+    }
+    ReadBatchResult { ok: true, is_batch: true, err: "", msgs: out }
+}

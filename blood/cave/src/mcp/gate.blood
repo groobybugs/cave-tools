@@ -1,0 +1,387 @@
+namespace cave.mcp
+
+// Pure protocol gate pipeline matching mcp ServerSession.handle + handleReceive
+// (checkRequest + unmarshalParams) and the jsonrpc2 Preempt hook for cancellation.
+
+pub const GATE_EXEC: u8 = 0u8
+pub const GATE_RESPOND: u8 = 1u8
+pub const GATE_IGNORE: u8 = 2u8
+pub const GATE_CRASH: u8 = 3u8
+
+pub const MIN_MODERN_PROTOCOL: str = "2026-07-28"
+pub const LATEST_HANDSHAKE_PROTOCOL: str = "2025-11-25"
+pub const TASKS_EXTENSION: str = "io.modelcontextprotocol/tasks"
+pub const META_KEY_PROTOCOL_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+pub const META_KEY_CLIENT_INFO: str = "io.modelcontextprotocol/clientInfo"
+pub const META_KEY_SERVER_INFO: str = "io.modelcontextprotocol/serverInfo"
+pub const META_KEY_CLIENT_CAPS: str = "io.modelcontextprotocol/clientCapabilities"
+
+pub const SUPPORTED_VERSIONS_JSON: str = "[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\",\"2024-11-05\"]"
+
+pub struct GateResult {
+    pub action: u8,
+    pub uses_new: bool,
+    pub is_modern_meta: bool,
+    pub code: i64,
+    pub message: str,
+    pub data_json: str,
+    pub preempt_cancel: bool,
+    pub cancel_id_kind: u8,
+    pub cancel_id_num: i64,
+    pub cancel_id_str: str,
+    pub mark_init_state: bool,
+    pub meta_protocol_version: str,
+}
+
+pub fn base_gate(action: u8) -> GateResult {
+    GateResult {
+        action,
+        uses_new: false,
+        is_modern_meta: false,
+        code: 0i64,
+        message: "",
+        data_json: "",
+        preempt_cancel: false,
+        cancel_id_kind: ID_NONE,
+        cancel_id_num: 0i64,
+        cancel_id_str: "",
+        mark_init_state: false,
+        meta_protocol_version: "",
+    }
+}
+
+pub fn error_gate(code: i64, msg: str, data_json: str, method: str) -> GateResult {
+    let final_msg = if code == -32601 { "method not found: ${go_quote(method)}" } else { msg.clone() }
+    GateResult {
+        action: GATE_RESPOND,
+        uses_new: false,
+        is_modern_meta: false,
+        code,
+        message: final_msg,
+        data_json: data_json.clone(),
+        preempt_cancel: false,
+        cancel_id_kind: ID_NONE,
+        cancel_id_num: 0i64,
+        cancel_id_str: "",
+        mark_init_state: false,
+        meta_protocol_version: "",
+    }
+}
+
+pub fn supported_protocol_version(v: str) -> bool {
+    v == "2026-07-28" || v == "2025-11-25" || v == "2025-06-18" || v == "2025-03-26" || v == "2024-11-05"
+}
+
+pub fn negotiated_version(client_version: str) -> str {
+    if supported_protocol_version(client_version) && client_version < MIN_MODERN_PROTOCOL {
+        return client_version.clone()
+    }
+    LATEST_HANDSHAKE_PROTOCOL
+}
+
+pub fn normalize_method_error_message(code: i64, method: str, message: str) -> str {
+    if code == -32601 {
+        return "method not found: ${go_quote(method)}"
+    }
+    message.clone()
+}
+
+pub struct PreemptInfo {
+    pub valid: bool,
+    pub has_preempt_effect: bool,
+    pub is_err: bool,
+    pub err_code: i64,
+    pub err_msg: str,
+    pub do_cancel: bool,
+    pub cancel_id_kind: u8,
+    pub cancel_id_num: i64,
+    pub cancel_id_str: str,
+}
+
+pub fn compute_preempt(msg: WireMsg) -> PreemptInfo {
+    let empty = PreemptInfo { valid: true, has_preempt_effect: true, is_err: false, err_code: 0i64, err_msg: "", do_cancel: false, cancel_id_kind: ID_NONE, cancel_id_num: 0i64, cancel_id_str: "" }
+    if msg.method != "notifications/cancelled" {
+        return PreemptInfo { valid: true, has_preempt_effect: false, is_err: false, err_code: 0i64, err_msg: "", do_cancel: false, cancel_id_kind: ID_NONE, cancel_id_num: 0i64, cancel_id_str: "" }
+    }
+    if !msg.has_params || msg.params_raw == "" {
+        return PreemptInfo { valid: true, has_preempt_effect: true, is_err: true, err_code: 0i64, err_msg: "EOF", do_cancel: false, cancel_id_kind: ID_NONE, cancel_id_num: 0i64, cancel_id_str: "" }
+    }
+    let pb = str_bytes_pub(msg.params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() {
+        return PreemptInfo { valid: true, has_preempt_effect: true, is_err: true, err_code: 0i64, err_msg: "unexpected end of JSON input", do_cancel: false, cancel_id_kind: ID_NONE, cancel_id_num: 0i64, cancel_id_str: "" }
+    }
+    let t = topt ?? unreachable_tree(pb)
+    let root = jtree_root(t)
+    let rn = t.nodes[root]
+    if rn.kind != J_OBJ && rn.kind != J_NULL {
+        let b = t.src.view_of()
+        let pre = seg_prefix_bytes(b[rn.start..])
+        return PreemptInfo { valid: true, has_preempt_effect: true, is_err: true, err_code: 0i64, err_msg: "json: cannot unmarshal $pre into Go value of type mcp.CancelledParams", do_cancel: false, cancel_id_kind: ID_NONE, cancel_id_num: 0i64, cancel_id_str: "" }
+    }
+    if rn.kind == J_OBJ {
+        // Validate fields in wire order: reason string, _meta map, requestId any.
+        let count = j_obj_len(t, root)
+        for i in 0..count {
+            let kidx = j_key_at(t, root, i)
+            let kn = t.nodes[kidx]
+            let key = decode_json_string(t.src.view_of()[kn.start..kn.end])
+            let vidx = kn.val_node
+            let vn = t.nodes[vidx]
+            if key == "reason" && vn.kind != J_STR && vn.kind != J_NULL {
+                let b = t.src.view_of()
+                let pre = seg_prefix_bytes(b[vn.start..])
+                return PreemptInfo { valid: true, has_preempt_effect: true, is_err: true, err_code: 0i64, err_msg: "json: cannot unmarshal $pre into Go struct field mcp.CancelledParams.reason of type string", do_cancel: false, cancel_id_kind: ID_NONE, cancel_id_num: 0i64, cancel_id_str: "" }
+            }
+            if key == "_meta" && vn.kind != J_OBJ && vn.kind != J_NULL {
+                let b = t.src.view_of()
+                let pre = seg_prefix_bytes(b[vn.start..])
+                return PreemptInfo { valid: true, has_preempt_effect: true, is_err: true, err_code: 0i64, err_msg: "json: cannot unmarshal $pre into Go struct field mcp.CancelledParams._meta of type map[string]interface {}", do_cancel: false, cancel_id_kind: ID_NONE, cancel_id_num: 0i64, cancel_id_str: "" }
+            }
+        }
+    }
+    let ridx = if rn.kind == J_OBJ { j_find_key(t, root, "requestId") } else { J_NONE }
+    if ridx == J_NONE {
+        return empty
+    }
+    let rv = t.nodes[ridx]
+    if rv.kind == J_NULL { return empty }
+    if rv.kind == J_STR {
+        let s = decode_json_string(t.src.view_of()[rv.start..rv.end])
+        return PreemptInfo { valid: true, has_preempt_effect: true, is_err: false, err_code: 0i64, err_msg: "", do_cancel: true, cancel_id_kind: ID_STR, cancel_id_num: 0i64, cancel_id_str: s }
+    }
+    if rv.kind == J_NUM {
+        let f = parse_json_number_f64(j_raw_str(t, ridx))
+        let iv = if f != f || f >= 9223372036854775808.0 || f < -9223372036854775808.0 { -9223372036854775808i64 } else { f.to_i64() }
+        return PreemptInfo { valid: true, has_preempt_effect: true, is_err: false, err_code: 0i64, err_msg: "", do_cancel: true, cancel_id_kind: ID_NUM, cancel_id_num: iv, cancel_id_str: "" }
+    }
+    let tname = if rv.kind == J_BOOL { "bool" } else if rv.kind == J_ARR { "[]interface {}" } else { "map[string]interface {}" }
+    PreemptInfo { valid: true, has_preempt_effect: true, is_err: true, err_code: -32700i64, err_msg: "parse error: invalid ID type $tname", do_cancel: false, cancel_id_kind: ID_NONE, cancel_id_num: 0i64, cancel_id_str: "" }
+}
+
+pub fn attach_preempt(g: GateResult, p: PreemptInfo) -> GateResult {
+    GateResult {
+        action: g.action,
+        uses_new: g.uses_new,
+        is_modern_meta: g.is_modern_meta,
+        code: g.code,
+        message: g.message.clone(),
+        data_json: g.data_json.clone(),
+        preempt_cancel: p.do_cancel,
+        cancel_id_kind: p.cancel_id_kind,
+        cancel_id_num: p.cancel_id_num,
+        cancel_id_str: p.cancel_id_str.clone(),
+        mark_init_state: g.mark_init_state,
+        meta_protocol_version: g.meta_protocol_version.clone(),
+    }
+}
+
+pub fn extract_meta_obj(params_raw: str) -> std.Option<JTree> {
+    if params_raw == "" { return .None }
+    let pb = str_bytes_pub(params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return .None }
+    topt
+}
+
+// computes validatedMeta.usesNewProtocol and returns (uses_new, pv, err_code, err_msg)
+pub fn validate_request_meta_pure(msg: WireMsg) -> (bool, str, i64, str) {
+    if !msg.is_call() || msg.params_raw == "" {
+        return (false, "", 0i64, "")
+    }
+    let pb = str_bytes_pub(msg.params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return (false, "", 0i64, "") }
+    let t = topt ?? unreachable_tree(pb)
+    let proot = jtree_root(t)
+    if t.nodes[proot].kind != J_OBJ { return (false, "", 0i64, "") }
+    let midx = j_find_key(t, proot, "_meta")
+    if midx == J_NONE || t.nodes[midx].kind != J_OBJ { return (false, "", 0i64, "") }
+    let pvidx = j_find_key(t, midx, META_KEY_PROTOCOL_VERSION)
+    if pvidx == J_NONE || t.nodes[pvidx].kind != J_STR {
+        return (false, "", 0i64, "")
+    }
+    let pv = j_str_value(t, pvidx)
+    if pv < MIN_MODERN_PROTOCOL { return (false, "", 0i64, "") }
+    let ci_present = j_find_key(t, midx, META_KEY_CLIENT_INFO) != J_NONE
+    if ci_present {
+        let ci = j_find_key(t, midx, META_KEY_CLIENT_INFO)
+        let ok_ci = t.nodes[ci].kind == J_OBJ && !validate_sub_struct(t, ci, SUB_IMPLEMENTATION).is_err
+        if !ok_ci {
+            return (false, "", -32602i64, "invalid _meta field \"io.modelcontextprotocol/clientInfo\"")
+        }
+    }
+    let cc = j_find_key(t, midx, META_KEY_CLIENT_CAPS)
+    let ok_cc = cc != J_NONE && t.nodes[cc].kind == J_OBJ && !validate_sub_struct(t, cc, SUB_CAPS_V2).is_err
+    if !ok_cc {
+        return (false, "", -32602i64, "missing or invalid _meta field \"io.modelcontextprotocol/clientCapabilities\"")
+    }
+    (true, pv, 0i64, "")
+}
+
+pub fn compute_uses_modern_protocol(msg: WireMsg) -> bool {
+    if msg.params_raw == "" { return false }
+    let pb = str_bytes_pub(msg.params_raw)
+    let topt = parse_jtree(pb, 1000u64)
+    if topt.is_none() { return false }
+    let t = topt ?? unreachable_tree(pb)
+    let proot = jtree_root(t)
+    if t.nodes[proot].kind != J_OBJ { return false }
+    let midx = j_find_key(t, proot, "_meta")
+    if midx == J_NONE || t.nodes[midx].kind != J_OBJ { return false }
+    let pvidx = j_find_key(t, midx, META_KEY_PROTOCOL_VERSION)
+    if pvidx == J_NONE || t.nodes[pvidx].kind != J_STR { return false }
+    let pv = j_str_value(t, pvidx)
+    pv >= MIN_MODERN_PROTOCOL
+}
+
+pub fn method_in_removed_modern_set(method: str) -> bool {
+    method == "initialize" || method == "ping" || method == "notifications/initialized" || method == "notifications/roots/list_changed" || method == "logging/setLevel" || method == "resources/subscribe" || method == "resources/unsubscribe"
+}
+
+pub fn gate_request_inner(msg: WireMsg, session_initialized: bool, tasks_enabled: bool) -> GateResult {
+    let preempt = compute_preempt(msg)
+    if preempt.has_preempt_effect && preempt.is_err {
+        if !msg.is_call() {
+            return base_gate(GATE_IGNORE)
+        }
+        return attach_preempt(error_gate(preempt.err_code, preempt.err_msg, "", msg.method), preempt)
+    }
+
+            let (uses_new, new_pv, mcode, mmsg) = validate_request_meta_pure(msg)
+    if mcode != 0i64 {
+        let r = error_gate(mcode, mmsg, "", msg.method)
+        return attach_preempt(r, preempt)
+    }
+
+    if uses_new && !supported_protocol_version(new_pv) {
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_str("{\"supported\":")
+        out.push_str(SUPPORTED_VERSIONS_JSON)
+        out.push_str(",\"requested\":")
+        cave.types.push_go_json_str(mut out, new_pv)
+        out.push_byte(0x7du8)
+        let dj = std.bytes.to_str(out.view_of()) ?? "{}"
+        let r = error_gate(-32022i64, "unsupported protocol version", dj, msg.method)
+        return attach_preempt(r, preempt)
+    }
+
+    if uses_new && method_in_removed_modern_set(msg.method) {
+        let r = error_gate(-32601i64, "", "", msg.method)
+        return attach_preempt(r, preempt)
+    }
+    if msg.method == "server/discover" && !uses_new {
+        let r = error_gate(-32601i64, "", "", msg.method)
+        return attach_preempt(r, preempt)
+    }
+
+    let mark_init = false
+    if msg.method == "server/discover" && uses_new {
+        mark_init = true
+    }
+    let in_switch_bypass = method_in_removed_modern_set(msg.method) || msg.method == "server/discover"
+    if !in_switch_bypass {
+        if !session_initialized && !uses_new && msg.is_call() {
+            let m = "method ${go_quote(msg.method)} is invalid during session initialization"
+            let r = error_gate(0i64, m, "", msg.method)
+            return attach_preempt(r, preempt)
+        }
+        if !session_initialized && uses_new {
+            mark_init = true
+        }
+    }
+
+    let info = method_info_for(msg.method, tasks_enabled)
+    if !info.known {
+        if !msg.is_call() {
+            let g = base_gate(GATE_IGNORE)
+            return attach_preempt(g, preempt)
+        }
+        let r = error_gate(-32601i64, "", "", msg.method)
+        r.mark_init_state = mark_init
+        return attach_preempt(r, preempt)
+    }
+    if info.is_notif && msg.is_call() {
+        let r = error_gate(-32600i64, "invalid request: unexpected id for ${go_quote(msg.method)}", "", msg.method)
+        r.mark_init_state = mark_init
+        return attach_preempt(r, preempt)
+    }
+    if !info.is_notif && !msg.is_call() {
+        let g = base_gate(GATE_IGNORE)
+        g.mark_init_state = mark_init
+        return attach_preempt(g, preempt)
+    }
+    if !info.missing_ok && !msg.has_params {
+        if msg.is_call() {
+            let r = error_gate(-32600i64, "invalid request: missing required \"params\"", "", msg.method)
+            r.mark_init_state = mark_init
+            return attach_preempt(r, preempt)
+        }
+        let g = base_gate(GATE_IGNORE)
+        g.mark_init_state = mark_init
+        return attach_preempt(g, preempt)
+    }
+
+    // unmarshalParams
+    if !msg.has_params || msg.params_raw == "" || msg.params_raw == "null" {
+        if info.spec == SPEC_TASK_ID {
+            let g = base_gate(GATE_CRASH)
+            g.mark_init_state = mark_init
+            return attach_preempt(g, preempt)
+        }
+        if msg.has_params && !info.missing_ok {
+            if !msg.is_call() {
+                let g = base_gate(GATE_IGNORE)
+                return attach_preempt(g, preempt)
+            }
+            if info.spec == SPEC_INIT {
+                let r = error_gate(0i64, "handling 'initialize': missing required \"params\"", "", msg.method)
+                r.mark_init_state = mark_init
+                return attach_preempt(r, preempt)
+            }
+            let r = error_gate(-32600i64, "handling '${msg.method}': invalid request: missing required \"params\"", "", msg.method)
+            r.mark_init_state = mark_init
+            return attach_preempt(r, preempt)
+        }
+        let g = base_gate(GATE_EXEC)
+        g.uses_new = uses_new
+        g.is_modern_meta = compute_uses_modern_protocol(msg)
+        g.mark_init_state = mark_init
+        return attach_preempt(g, preempt)
+    }
+
+    let inner = validate_params_body(info.spec, msg.params_raw)
+    if inner != "" {
+        if !msg.is_call() {
+            let g = base_gate(GATE_IGNORE)
+            g.mark_init_state = mark_init
+            return attach_preempt(g, preempt)
+        }
+        let quoted = go_quote(msg.params_raw)
+        let ptype = spec_ptr_type(info.spec)
+        if info.spec == SPEC_INIT {
+            let r = error_gate(0i64, "handling 'initialize': unmarshaling $quoted into a $ptype: $inner", "", msg.method)
+            r.mark_init_state = mark_init
+            return attach_preempt(r, preempt)
+        }
+        let m = "handling '${msg.method}': invalid params: unmarshaling $quoted into a $ptype: $inner"
+        let r = error_gate(-32602i64, m, "", msg.method)
+        r.mark_init_state = mark_init
+        return attach_preempt(r, preempt)
+    }
+
+    let g = base_gate(GATE_EXEC)
+    g.uses_new = uses_new
+    g.is_modern_meta = compute_uses_modern_protocol(msg)
+    g.mark_init_state = mark_init
+    attach_preempt(g, preempt)
+}
+
+pub fn gate_request(msg: WireMsg, session_initialized: bool, tasks_enabled: bool) -> GateResult {
+    let g_wrap = gate_request_inner(msg, session_initialized, tasks_enabled)
+    if g_wrap.uses_new {
+        let (_, pv, _, _) = validate_request_meta_pure(msg)
+        g_wrap.meta_protocol_version = pv
+    }
+    g_wrap
+}
