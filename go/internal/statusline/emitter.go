@@ -107,9 +107,7 @@ func (e *Emitter) emitLocked() {
 	}
 	e.dirty = false
 	defer func() { _ = recover() }()
-	if suffix := e.build(); suffix != "" {
-		e.write(suffix)
-	}
+	e.write(e.build())
 }
 
 var defaultEmitter = NewEmitter()

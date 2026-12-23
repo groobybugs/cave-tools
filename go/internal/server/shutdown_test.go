@@ -228,6 +228,10 @@ func readSessionRows(t *testing.T, db *sql.DB) []sessionRow {
 	t.Helper()
 	rows, err := db.Query("SELECT files_tracked, total_bounces, total_calls FROM sessions")
 	if err != nil {
+		// The server may still be creating the schema: no rows yet.
+		if strings.Contains(err.Error(), "no such table") {
+			return nil
+		}
 		t.Fatalf("query sessions: %v", err)
 	}
 	defer rows.Close()
