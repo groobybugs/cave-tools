@@ -145,8 +145,8 @@ pub fn start_job(ctx: CallContext, input: StartJobInput) -> cave.storage.JobReco
     JobPids.register(record.pid.to_i32())
     let outcome = cave.storage.with_shared_db { mut db =>
         try {
-            cave.storage.insert_job_with_db(mut db, record.clone())?
-            settle_job_from_result_with_db(mut db, record.job_id.clone(), result_path_for(record.job_id.clone()))?
+            insert_job_with_retry(mut db, record.clone())?
+            settle_job_from_result_best_effort(mut db, record.job_id.clone(), result_path_for(record.job_id.clone()))
             std.Result<(), bsqlite.Error>.Ok(())
         } catch {
             e => std.Result<(), bsqlite.Error>.Err(e),
@@ -238,13 +238,13 @@ pub fn prune_jobs(max_age_ms: Option<i64>) -> i64 needs { cave.storage.StorageSt
 /// StartJob launches a detached worker for command and records the job row.
 pub fn start_job_with_db(mut db: bsqlite.Database, ctx: CallContext, input: StartJobInput) -> cave.storage.JobRecord needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno } {
     let record = prepare_job(ctx, input)?
-    let _ = try { cave.storage.insert_job_with_db(mut db, record)?; true } catch {
+    let _ = try { insert_job_with_retry(mut db, record.clone())?; true } catch {
         e => {
             remove_job_identity(record.job_id)
             fail e
         },
     }
-    settle_job_from_result_with_db(mut db, record.job_id.clone(), result_path_for(record.job_id.clone()))?
+    settle_job_from_result_best_effort(mut db, record.job_id.clone(), result_path_for(record.job_id.clone()))
     record
 }
 
@@ -322,6 +322,28 @@ priv fn job_settled_state(mut db: bsqlite.Database, job_id: str) -> str needs { 
     }
 }
 
+priv fn job_busy_retry_budget_left(timer: std.time.Timer) -> bool needs { std.sys.Clock } {
+    if timer.elapsed_ns() >= 5000000000u64 { return false }
+    std.time.sleep(std.time.nanos(200000))
+    true
+}
+
+priv fn insert_job_with_retry(mut db: bsqlite.Database, record: cave.storage.JobRecord) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let timer = std.time.Timer.start()
+    loop {
+        let attempt = try { cave.storage.insert_job_with_db(mut db, record)?; true }
+        match attempt {
+            .Ok(_) => return (),
+            .Err(e) => {
+                if e == bsqlite.Error.Busy && job_busy_retry_budget_left(timer) {
+                    continue
+                }
+                fail e
+            },
+        }
+    }
+}
+
 /// Settles a job row from a completion sidecar if the worker already finished
 /// before start_job committed its row.
 pub fn settle_job_from_result_with_db(mut db: bsqlite.Database, job_id: str, result_path: str) -> () needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
@@ -337,6 +359,22 @@ pub fn settle_job_from_result_with_db(mut db: bsqlite.Database, job_id: str, res
             remove_job_identity(job_id)
         },
         .None => (),
+    }
+}
+
+priv fn settle_job_from_result_best_effort(mut db: bsqlite.Database, job_id: str, result_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    loop {
+        let attempt = try { settle_job_from_result_with_db(mut db, job_id, result_path)?; true }
+        match attempt {
+            .Ok(_) => return (),
+            .Err(e) => {
+                if e == bsqlite.Error.Busy && job_busy_retry_budget_left(timer) {
+                    continue
+                }
+                return ()
+            },
+        }
     }
 }
 
@@ -372,18 +410,27 @@ pub fn settle_job_completion(job_id: str, ended_at: i64, exit_code: Option<i64>,
     }
     match opened {
         .Ok(db) => {
-            let settled: std.Result<(), bsqlite.Error> = try {
-                settle_job_completion_with_db(mut db, job_id, ended_at, exit_code, signal)?
-                std.Result<(), bsqlite.Error>.Ok(())
-            } catch {
-                e => std.Result<(), bsqlite.Error>.Err(e),
-            }
-            match settled {
-                .Ok(_) => (),
-                .Err(_) => (),
+            let timer = std.time.Timer.start()
+            let settled_ok = false
+            loop {
+                let attempt = try { settle_job_completion_with_db(mut db, job_id, ended_at, exit_code, signal)?; true }
+                match attempt {
+                    .Ok(_) => {
+                        settled_ok = true
+                        break
+                    },
+                    .Err(e) => {
+                        if e == bsqlite.Error.Busy && job_busy_retry_budget_left(timer) {
+                            continue
+                        }
+                        break
+                    },
+                }
             }
             bsqlite.Database.close(move db)
-            remove_job_identity(job_id)
+            if settled_ok {
+                remove_job_identity(job_id)
+            }
         },
         .Err(_) => (),
     }
