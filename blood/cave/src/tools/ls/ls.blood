@@ -1,0 +1,254 @@
+namespace cave.tools.ls
+
+// Port of go/internal/tools/ls: the cave__ls tool.
+
+pub const DEFAULT_LIMIT: f64 = 500.0
+
+// entry is one listed directory member.
+pub struct Entry {
+    pub name: str,
+    pub is_directory: bool,
+    pub order: u64,
+}
+
+// pending_entry is a symlink awaiting its realpath check.
+pub struct PendingEntry {
+    name: str,
+    full_path: str,
+}
+
+// definition is the cave__ls MCP definition.
+pub fn definition() -> cave.types.ToolDefinition {
+    cave.types.ToolDefinition {
+        name: "cave__ls",
+        annotations: "{\"readOnlyHint\":true}",
+        description: "Use instead of shell ls. Sorted entries, '/' suffix on dirs, dotfiles included, trimmed to a budget.",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\",\"description\":\"Max entries (default 500)\"},\"offset\":{\"type\":\"number\",\"description\":\"1-based entry offset\",\"default\":1}}}",
+    }
+}
+
+// handle is the cave__ls handler.
+pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs { std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { cave.runtime.RuntimeError } {
+    let path_arg = match arg(args, "path") {
+        .Some(raw) => if js_truthy(raw) { js_string(raw) } else { "." },
+        .None => ".",
+    }
+    let requested = cave.runtime.resolve_path(cave.runtime.get_cwd(ctx), path_arg)
+    let limit = DEFAULT_LIMIT
+    match arg(args, "limit") {
+        .Some(raw) => {
+            let number = js_number(raw)
+            if !std.f64.is_nan(number) && number != 0.0 {
+                limit = number
+            }
+        },
+        .None => (),
+    }
+    limit = js_max1(limit)
+    let offset = 1.0
+    match arg(args, "offset") {
+        .Some(raw) => {
+            let number = js_number(raw)
+            if !std.f64.is_nan(number) && number != 0.0 {
+                offset = number
+            }
+        },
+        .None => (),
+    }
+    offset = js_max1(offset)
+
+    let dir_path = try {
+        cave.runtime.resolve_existing_directory(ctx, requested)?
+    } catch {
+        cave.runtime.RuntimeError { .. } => return error_result("Path not found or not a directory: ${requested}"),
+    }
+
+    let listing = try {
+        std.sys.Fs.list_lossless(dir_path)?
+    } catch {
+        e => return error_result("Cannot read directory: ${readdir_error_message(e, dir_path)}"),
+    }
+    let results = Vec.new<Entry>()
+    let pending = Vec.new<PendingEntry>()
+    let sorted = listing.entries
+    sorted.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    for i in 0..sorted.len() {
+        let name = sorted[i].name.clone()
+        let kind = sorted[i].kind
+        if kind != std.sys.FileKind.Symlink {
+            if kind == std.sys.FileKind.Dir {
+                results.push(Entry { name: std.text.concat(name, "/"), is_directory: true, order: results.len() })
+            } else if kind == std.sys.FileKind.File {
+                results.push(Entry { name, is_directory: false, order: results.len() })
+            }
+            continue()
+        }
+        pending.push(PendingEntry { name, full_path: std.path.join(dir_path, name) })
+    }
+    // Names that are not UTF-8 have no kind in the listing and cannot be a str path.
+    for raw in listing.invalid {
+        let full = std.bytes.Bytes.with_capacity(dir_path.len() + raw.len() + 1u64)
+        full.push_str(dir_path)
+        full.push_byte(0x2fu8)
+        full.push_bytes(raw)
+        let st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat_os(std.path.OsPath.from_owned_bytes(move full))?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let kind = match st {
+            .Some(info) => info.kind,
+            .None => continue(),
+        }
+        let name = lossy_name(raw)
+        if kind == std.sys.FileKind.Dir {
+            results.push(Entry { name: std.text.concat(name, "/"), is_directory: true, order: results.len() })
+        } else if kind == std.sys.FileKind.File {
+            results.push(Entry { name, is_directory: false, order: results.len() })
+        }
+    }
+    for i in 0..pending.len() {
+        let item = pending[i]
+        let target: Option<str> = try {
+            .Some(cave.runtime.real_path_safe(ctx, item.full_path)?)
+        } catch {
+            cave.runtime.RuntimeError { .. } => .None,
+        }
+        let resolved = match target {
+            .Some(value) => value,
+            .None => continue(),
+        }
+        if !cave.runtime.contains_path(dir_path, resolved) {
+            continue()
+        }
+        let st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(item.full_path))?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match st {
+            .Some(info) => {
+                if info.kind == std.sys.FileKind.Dir {
+                    results.push(Entry { name: std.text.concat(item.name, "/"), is_directory: true, order: results.len() })
+                } else if info.kind == std.sys.FileKind.File {
+                    results.push(Entry { name: item.name.clone(), is_directory: false, order: results.len() })
+                }
+            },
+            .None => (), // entries that disappeared or cannot be statted are skipped
+        }
+    }
+    sort_entries(mut results)
+
+    // results.slice(offset - 1, offset - 1 + limit): JS slice clamps to the array.
+    let start_f = offset - 1.0
+    if start_f < 0.0 {
+        start_f = 0.0
+    }
+    let count_f = results.len().to_f64()
+    if start_f > count_f {
+        start_f = count_f
+    }
+    let end_f = start_f + limit
+    let mut_end = end_f
+    if mut_end < start_f {
+        mut_end = start_f
+    }
+    if mut_end > count_f {
+        mut_end = count_f
+    }
+    let start = start_f.to_u64()
+    let end = mut_end.to_u64()
+    let selected = Vec.new<str>()
+    for i in start..end {
+        selected.push(results[i].name.clone())
+    }
+    let limit_reached = offset - 1.0 + selected.len().to_f64() < count_f
+
+    if selected.len() == 0 {
+        return text_result("(empty directory)")
+    }
+
+    let mut_output = std.text.join(selected, "\n")
+    if limit_reached {
+        mut_output = std.text.concat(mut_output, "\n\n[Directory listing truncated. Use offset=${cave.runtime.js_number_string(offset + selected.len().to_f64())} to continue]")
+    }
+    text_result(apply_budget(ctx, mut_output, "ls"))
+}
+
+// entry_order is the sortEntries comparator: directories first, then
+// localeCompare on the name, then original order for collator ties.
+priv fn entry_order(left: Entry, right: Entry) -> Ordering needs { std.sys.Env } {
+    if left.is_directory != right.is_directory {
+        return if left.is_directory { Ordering.Less } else { Ordering.Greater }
+    }
+    let c = cave.runtime.locale_compare(left.name, right.name)
+    if c < 0 {
+        return Ordering.Less
+    }
+    if c > 0 {
+        return Ordering.Greater
+    }
+    if left.order < right.order { Ordering.Less } else if left.order > right.order { Ordering.Greater } else { Ordering.Equal }
+}
+
+// lossy_name replaces each invalid byte with one U+FFFD, like Go's encoding/json.
+priv fn lossy_name(raw: [u8]) -> str {
+    let out = ""
+    let i = 0u64
+    while i < raw.len() {
+        let width = 0u64
+        for n in 1u64..5u64 {
+            if width == 0u64 && i + n <= raw.len() {
+                let valid = try {
+                    let _ = std.text.from_utf8_slice(raw[i..i + n])?
+                    true
+                } catch {
+                    std.Malformed { .. } => false,
+                }
+                if valid { width = n }
+            }
+        }
+        if width == 0u64 {
+            out.push("\u{fffd}")
+            i += 1u64
+        } else {
+            out.push(std.bytes.to_str(raw[i..i + width]) ?? "")
+            i += width
+        }
+    }
+    out
+}
+
+// sort_entries orders entries like Go's sortEntries (stable sort by type then name).
+pub fn sort_entries(mut entries: Vec<Entry>) needs { std.sys.Env } {
+    entries.sort_by({ a, b => entry_order(a, b) })
+}
+
+// readdir_error_message renders the Node fs error message for a failed readdir.
+pub fn readdir_error_message(err: std.sys.IoError, dir_path: str) -> str {
+    match err {
+        std.sys.IoError { kind: k, path: _ } => match k {
+            std.sys.IoKind.Denied => "EACCES: permission denied, scandir '${dir_path}'",
+            std.sys.IoKind.NotFound => "ENOENT: no such file or directory, scandir '${dir_path}'",
+            std.sys.IoKind.NotDir => "ENOTDIR: not a directory, scandir '${dir_path}'",
+            std.sys.IoKind.Other { code } => if code == 40i32 || code == 62i32 {
+                "ELOOP: too many symbolic links encountered, scandir '${dir_path}'"
+            } else {
+                "${k.message()}, scandir '${dir_path}'"
+            },
+            _ => "${k.message()}, scandir '${dir_path}'",
+        },
+    }
+}
+
+pub fn text_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content }
+}
+
+pub fn error_result(text: str) -> cave.types.ToolResult {
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(text)))
+    cave.types.ToolResult { content, is_error: true }
+}

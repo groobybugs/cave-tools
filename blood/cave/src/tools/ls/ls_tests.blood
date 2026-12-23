@@ -1,0 +1,132 @@
+namespace cave.tools.ls
+
+test "sort_entries locale order and directories first" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let names = ["Zebra", "apple", "a1", "A1", "b", "B", "_x", "-y", ".hidden", "10", "2", "file-a.txt", "dir/", "Dir2", "zz", "ZZ"]
+        let entries = Vec.new<Entry>()
+        for i in 0..names.len() {
+            entries.push(Entry { name: names[i].clone(), is_directory: false, order: i })
+        }
+        sort_entries(mut entries)
+        let got = Vec.new<str>()
+        for i in 0..entries.len() {
+            got.push(entries[i].name.clone())
+        }
+        assert std.text.join(got, "|") == "_x|-y|.hidden|10|2|a1|A1|apple|b|B|dir/|Dir2|file-a.txt|Zebra|zz|ZZ"
+    }
+}
+
+test "handle listing sorts dirs first" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("ls-list")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "file-a.txt"), "a\n")?
+        std.sys.write_text(std.path.join(base, "file-b.md"), "b\n")?
+        std.sys.write_text(std.path.join(base, ".hidden"), "h\n")?
+        std.sys.Fs.make_dir_all(std.path.join(base, "dir"))?
+        let ctx = cave.runtime.CallContext { cwd: base, has_call: true }
+        let args = std.json.Value.parse("{\"path\":\".\",\"limit\":50}") ?? std.json.Value.Null
+        let text = cave.tools.ls.content_text(handle(ctx, args)?)
+        assert text == "dir/\n.hidden\nfile-a.txt\nfile-b.md"
+    }
+}
+
+test "handle pagination and truncation notice" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("ls-page")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        for i in 0..5 {
+            std.sys.write_text(std.path.join(base, "f${i}.txt"), "x\n")?
+        }
+        let ctx = cave.runtime.CallContext { cwd: base, has_call: true }
+        let args = std.json.Value.parse("{\"path\":\".\",\"limit\":2,\"offset\":2}") ?? std.json.Value.Null
+        let text = cave.tools.ls.content_text(handle(ctx, args)?)
+        assert std.text.contains(text, "Directory listing truncated. Use offset=4 to continue")
+    }
+}
+
+test "handle offset coercion and beyond" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("ls-offset")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "a.txt"), "x\n")?
+        std.sys.write_text(std.path.join(base, "b.txt"), "x\n")?
+        let ctx = cave.runtime.CallContext { cwd: base, has_call: true }
+        let args = std.json.Value.parse("{\"path\":\".\",\"offset\":\"2\",\"limit\":\"1\"}") ?? std.json.Value.Null
+        assert cave.tools.ls.content_text(handle(ctx, args)?) == "b.txt"
+        let beyond = std.json.Value.parse("{\"path\":\".\",\"offset\":50}") ?? std.json.Value.Null
+        assert cave.tools.ls.content_text(handle(ctx, beyond)?) == "(empty directory)"
+    }
+}
+
+test "handle empty directory" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("ls-empty")?
+        defer std.r#test.TempDir.close(move dir)?
+        let ctx = cave.runtime.CallContext { cwd: dir.path(), has_call: true }
+        let args = std.json.Value.parse("{}") ?? std.json.Value.Null
+        assert cave.tools.ls.content_text(handle(ctx, args)?) == "(empty directory)"
+    }
+}
+
+test "handle missing and non-directory paths" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("ls-missing")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        std.sys.write_text(std.path.join(base, "a.txt"), "x\n")?
+        let ctx = cave.runtime.CallContext { cwd: base, has_call: true }
+        let missing = std.json.Value.parse("{\"path\":\"nope\"}") ?? std.json.Value.Null
+        let result = handle(ctx, missing)?
+        assert result.is_error
+        assert std.text.contains(cave.tools.ls.content_text(result), "Path not found or not a directory: ")
+        let file = std.json.Value.parse("{\"path\":\"a.txt\"}") ?? std.json.Value.Null
+        assert handle(ctx, file)?.is_error
+    }
+}
+
+test "handle symlink escape is filtered" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("ls-link")?
+        defer std.r#test.TempDir.close(move dir)?
+        let outside = std.r#test.TempDir.with_prefix("ls-outside")?
+        defer std.r#test.TempDir.close(move outside)?
+        let base = dir.path()
+        let outside_file = std.path.join(outside.path(), "outside.txt")
+        std.sys.write_text(outside_file, "outside\n")?
+        std.sys.write_text(std.path.join(base, "inside.txt"), "inside\n")?
+        std.sys.Fs.symlink(outside_file, std.path.join(base, "escape-link"))?
+        std.sys.Fs.symlink(std.path.join(base, "inside.txt"), std.path.join(base, "inside-link"))?
+        let ctx = cave.runtime.CallContext { cwd: base, has_call: true }
+        let args = std.json.Value.parse("{\"path\":\".\",\"limit\":50}") ?? std.json.Value.Null
+        let text = cave.tools.ls.content_text(handle(ctx, args)?)
+        assert !std.text.contains(text, "escape-link")
+        assert std.text.contains(text, "inside-link")
+    }
+}
+
+test "readdir error message enoent" {
+    let err = std.sys.IoError { kind: std.sys.IoKind.NotFound, path: "/tmp/cave" }
+    assert readdir_error_message(err, "/tmp/cave") == "ENOENT: no such file or directory, scandir '/tmp/cave'"
+}
+
+test "readdir error message eacces" {
+    let err = std.sys.IoError { kind: std.sys.IoKind.Denied, path: "/tmp/cave" }
+    assert readdir_error_message(err, "/tmp/cave") == "EACCES: permission denied, scandir '/tmp/cave'"
+}
+
+test "readdir error message enotdir" {
+    let err = std.sys.IoError { kind: std.sys.IoKind.NotDir, path: "/tmp/cave" }
+    assert readdir_error_message(err, "/tmp/cave") == "ENOTDIR: not a directory, scandir '/tmp/cave'"
+}
+
+// content_text returns the first text block of a result.
+pub fn content_text(result: cave.types.ToolResult) -> str {
+    match result.content[0] {
+        cave.types.Content.Text(block) => block.text.clone(),
+        _ => "",
+    }
+}

@@ -1,0 +1,7 @@
+namespace cave.tools.find
+
+// Integration point: go/internal/compression/utils.go:ApplyBudget (stats lane).
+
+priv fn apply_budget(_ctx: cave.runtime.CallContext, text: str, _tool_name: str) -> str {
+    text.clone()
+}
