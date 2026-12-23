@@ -1,0 +1,817 @@
+namespace cave.tools
+
+// Port of go/internal/tools/replacers.go.
+
+@derive(Eq)
+pub struct MatchResult {
+    pub search: Option<str> = .None
+    pub index: Option<i64> = .None
+    pub error: str = ""
+    pub non_unique: bool = false
+}
+
+@derive(Eq)
+pub struct FuzzyEditResult {
+    pub ok: bool = false
+    pub matches: Vec<EditSpan> = []
+    pub applied: Vec<EditApplied> = []
+    pub replacements: i64 = 0
+    pub updated: str = ""
+    pub endings_only: bool = false
+    pub error: str = ""
+    pub non_unique: bool = false
+    pub fuzzy: bool = false
+}
+
+priv const RP_SINGLE_THRESHOLD: f64 = 0.65
+priv const RP_MULTI_THRESHOLD: f64 = 0.65
+
+priv fn rp_abs(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn levenshtein(a: str, b: str) -> i64 {
+    if a == b {
+        return 0
+    }
+    let a_units = std.utf16.utf8_to_utf16(a)
+    let b_units = std.utf16.utf8_to_utf16(b)
+    let al = a_units.len()
+    let bl = b_units.len()
+    if al == 0 {
+        return bl.to_i64()
+    }
+    if bl == 0 {
+        return al.to_i64()
+    }
+    let prev = Vec.filled<i64>(bl + 1, 0)
+    let curr = Vec.filled<i64>(bl + 1, 0)
+    for j in 0..=bl {
+        prev[j] = j.to_i64()
+    }
+    for i in 1..=al {
+        curr[0] = i.to_i64()
+        for j in 1..=bl {
+            let cost: i64 = if a_units[i - 1] == b_units[j - 1] { 0 } else { 1 }
+            let d1 = prev[j] + 1
+            let d2 = curr[j - 1] + 1
+            let d3 = prev[j - 1] + cost
+            let m1 = if d1 < d2 { d1 } else { d2 }
+            curr[j] = if m1 < d3 { m1 } else { d3 }
+        }
+        std.mem.swap(mut prev, mut curr)
+    }
+    prev[bl]
+}
+
+priv fn rp_simple_replacer(find: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(find.clone())
+    if find.contains("\n") && !find.contains("\r") {
+        out.push(find.replace("\n", "\r\n"))
+    } else if find.contains("\r\n") {
+        out.push(find.replace("\r\n", "\n"))
+    }
+    out
+}
+
+priv fn rp_trimmed_all(lines: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for l in lines {
+        out.push(ws_trim(l))
+    }
+    out
+}
+
+priv fn rp_line_offsets(lines: [str]) -> Vec<u64> {
+    let offs = Vec.new<u64>()
+    let pos: u64 = 0
+    for l in lines {
+        offs.push(pos)
+        pos += l.len() + 1
+    }
+    offs.push(pos)
+    offs
+}
+
+priv fn rp_js_slice(s: str, start_in: i64, end_in: i64) -> str {
+    let n = s.len().to_i64()
+    let start = start_in
+    let end = end_in
+    if start < 0 {
+        start += n
+        if start < 0 {
+            start = 0
+        }
+    } else if start > n {
+        start = n
+    }
+    if end < 0 {
+        end += n
+        if end < 0 {
+            end = 0
+        }
+    } else if end > n {
+        end = n
+    }
+    if end < start {
+        end = start
+    }
+    s[start.to_u64()..end.to_u64()].clone()
+}
+
+priv fn rp_js_substring(s: str, start_in: i64, end_in: i64) -> str {
+    let n = s.len().to_i64()
+    let start = if start_in < 0 { 0 } else if start_in > n { n } else { start_in }
+    let end = if end_in < 0 { 0 } else if end_in > n { n } else { end_in }
+    if start > end {
+        return s[end.to_u64()..start.to_u64()].clone()
+    }
+    s[start.to_u64()..end.to_u64()].clone()
+}
+
+priv fn rp_line_trimmed_replacer(content: str, find: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let original_lines = content.split("\n")
+    let search_lines = find.split("\n")
+    if search_lines[search_lines.len() - 1] == "" {
+        search_lines.truncate(search_lines.len() - 1)
+    }
+    if search_lines.is_empty() || search_lines.len() > original_lines.len() {
+        return out
+    }
+    let trimmed_orig = rp_trimmed_all(original_lines)
+    let trimmed_search = rp_trimmed_all(search_lines)
+    let offs = rp_line_offsets(original_lines)
+    let n = original_lines.len()
+    let k = search_lines.len()
+    for i in 0..=(n - k) {
+        let matches = for j in 0..k {
+            if trimmed_orig[i + j] != trimmed_search[j] {
+                break false
+            }
+        } else { true }
+        if !matches {
+            continue
+        }
+        let match_start = offs[i].to_i64()
+        let match_end = offs[i + k].to_i64()
+        out.push(rp_js_slice(content, match_start, match_end - 1))
+    }
+    out
+}
+
+@derive(Copy)
+priv struct RpCandidate {
+    start_line: i64
+    end_line: i64
+}
+
+priv fn rp_block_similarity(
+    trimmed_orig: [str],
+    trimmed_search: [str],
+    start_line: u64,
+    end_line: u64,
+    search_block_size: i64,
+    divide_each: bool,
+) -> f64 {
+    let actual_block_size = end_line.to_i64() - start_line.to_i64() + 1
+    let a = search_block_size - 2
+    let b = actual_block_size - 2
+    let lines_to_check = if a < b { a } else { b }
+    if lines_to_check > 0 {
+        let sim = 0.0
+        let j: u64 = 1
+        let s_lim = (search_block_size - 1).to_u64()
+        let a_lim = (actual_block_size - 1).to_u64()
+        let ltc_f = lines_to_check.to_f64()
+        while j < s_lim && j < a_lim {
+            let ol = trimmed_orig[start_line + j]
+            let sl = trimmed_search[j]
+            let o16 = utf16_len(ol)
+            let s16 = utf16_len(sl)
+            let max_len = if o16 > s16 { o16 } else { s16 }
+            if max_len != 0 {
+                let distance = levenshtein(ol, sl)
+                let term = 1.0 - distance.to_f64() / max_len.to_f64()
+                if divide_each {
+                    sim += term / ltc_f
+                } else {
+                    sim += term
+                }
+            }
+            j += 1
+        }
+        if !divide_each {
+            return sim / ltc_f
+        }
+        return sim
+    }
+    1.0
+}
+
+priv fn rp_block_span(content: str, offs: [u64], start_line: i64, end_line: i64) -> str {
+    let match_start = offs[start_line.to_u64()].to_i64()
+    let match_end = offs[end_line.to_u64() + 1].to_i64() - 1
+    rp_js_substring(content, match_start, match_end)
+}
+
+priv fn rp_block_anchor_replacer(content: str, find: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let original_lines = content.split("\n")
+    let search_lines = find.split("\n")
+    if search_lines.len() < 3 {
+        return out
+    }
+    if search_lines[search_lines.len() - 1] == "" {
+        search_lines.truncate(search_lines.len() - 1)
+    }
+    let trimmed_orig = rp_trimmed_all(original_lines)
+    let trimmed_search = rp_trimmed_all(search_lines)
+    let first_line_search = trimmed_search[0]
+    let last_line_search = trimmed_search[search_lines.len() - 1]
+    let search_block_size = search_lines.len().to_i64()
+    let quarter = search_block_size / 4
+    let max_line_delta = if quarter > 1 { quarter } else { 1 }
+
+    let candidates = Vec.new<RpCandidate>()
+    let o_len = original_lines.len().to_i64()
+    let i: i64 = 0
+    while i < o_len {
+        if trimmed_orig[i.to_u64()] != first_line_search {
+            i += 1
+            continue
+        }
+        let j = i + 2
+        while j < o_len {
+            if trimmed_orig[j.to_u64()] == last_line_search {
+                let actual_block_size = j - i + 1
+                if rp_abs(actual_block_size - search_block_size) <= max_line_delta {
+                    candidates.push(RpCandidate { start_line: i, end_line: j })
+                }
+                break
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    if candidates.is_empty() {
+        return out
+    }
+    let offs = rp_line_offsets(original_lines)
+
+    if candidates.len() == 1 {
+        let c = candidates[0]
+        if rp_block_similarity(trimmed_orig, trimmed_search, c.start_line.to_u64(), c.end_line.to_u64(), search_block_size, true) >= RP_SINGLE_THRESHOLD {
+            out.push(rp_block_span(content, offs, c.start_line, c.end_line))
+        }
+        return out
+    }
+
+    let best_start: i64 = -1
+    let best_end: i64 = -1
+    let max_similarity = -1.0
+    for c in candidates {
+        let similarity = rp_block_similarity(trimmed_orig, trimmed_search, c.start_line.to_u64(), c.end_line.to_u64(), search_block_size, false)
+        if similarity > max_similarity {
+            max_similarity = similarity
+            best_start = c.start_line
+            best_end = c.end_line
+        }
+    }
+    if max_similarity >= RP_MULTI_THRESHOLD && best_start >= 0 {
+        out.push(rp_block_span(content, offs, best_start, best_end))
+    }
+    out
+}
+
+priv fn rp_normalize_ws(s: str) -> str {
+    let n = s.len()
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0
+    let in_ws = false
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if ws_is_space(d.c) {
+            if !in_ws {
+                out.push(" ")
+                in_ws = true
+            }
+        } else {
+            out.push(std.text.from_scalar(d.c))
+            in_ws = false
+        }
+        i += d.len
+    }
+    ws_trim(out)
+}
+
+priv fn rp_match_words_end(line: str, words: [str], start: u64) -> Option<u64> {
+    let w0 = words[0]
+    if start + w0.len() > line.len() || line[start..start + w0.len()] != w0 {
+        return .None
+    }
+    let pos = start + w0.len()
+    let n = line.len()
+    for wi in 1..words.len() {
+        let w = words[wi]
+        let ws_begin = pos
+        let q = pos
+        while q < n {
+            let d = std.text.decode_char(line, q)
+            if !ws_is_space(d.c) {
+                break
+            }
+            q += d.len
+        }
+        if q == ws_begin || q + w.len() > n {
+            return .None
+        }
+        if line[q..q + w.len()] != w {
+            return .None
+        }
+        pos = q + w.len()
+    }
+    .Some(pos)
+}
+
+priv fn rp_find_words_span(line: str, words: [str]) -> Option<str> {
+    if words.is_empty() {
+        return .None
+    }
+    let w0 = words[0]
+    let from: u64 = 0
+    loop {
+        let p = em_index_from(line, w0, from)
+        if p < 0 {
+            return .None
+        }
+        let start = p.to_u64()
+        match rp_match_words_end(line, words, start) {
+            .Some(end) => return .Some(line[start..end].clone()),
+            .None => from = start + 1,
+        }
+    }
+}
+
+priv fn rp_join_lines(lines: [str], a: u64, b: u64) -> str {
+    let out = std.text.with_capacity(64)
+    for k in a..b {
+        if k > a {
+            out.push("\n")
+        }
+        out.push(lines[k])
+    }
+    out
+}
+
+priv fn rp_whitespace_normalized_replacer(content: str, find: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let norm_find = rp_normalize_ws(find)
+    if norm_find.is_empty() {
+        return out
+    }
+    let lines = content.split("\n")
+    let words = ws_split_ws(ws_trim(find))
+    for line in lines {
+        let norm_line = rp_normalize_ws(line)
+        if norm_line == norm_find {
+            out.push(line.clone())
+            continue
+        }
+        if em_index_from(norm_line, norm_find, 0) >= 0 {
+            if words.is_empty() {
+                continue
+            }
+            match rp_find_words_span(line, words) {
+                .Some(span_text) => out.push(span_text),
+                .None => {},
+            }
+        }
+    }
+
+    let find_lines = find.split("\n")
+    let flen = find_lines.len()
+    if flen > 1 && flen <= lines.len() {
+        for i in 0..=(lines.len() - flen) {
+            let block = rp_join_lines(lines, i, i + flen)
+            if rp_normalize_ws(block) == norm_find {
+                out.push(block)
+            }
+        }
+    }
+    out
+}
+
+priv fn rp_remove_indent(text: str) -> str {
+    let lines = text.split("\n")
+    let n = lines.len()
+    let min_indent: i64 = -1
+    let any_non_empty = false
+    for i in 0..n {
+        let l = lines[i]
+        let trimmed = ws_trim(l)
+        if trimmed.len() == 0 {
+            continue
+        }
+        any_non_empty = true
+        let ln = l.len()
+        let p: u64 = 0
+        let indent: u64 = 0
+        while p < ln {
+            let d = std.text.decode_char(l, p)
+            if !ws_is_space(d.c) {
+                break
+            }
+            indent += 1
+            p += d.len
+        }
+        let ind_i = indent.to_i64()
+        if min_indent < 0 || ind_i < min_indent {
+            min_indent = ind_i
+        }
+    }
+    if !any_non_empty {
+        return text.clone()
+    }
+    let count = if min_indent < 0 { 0 } else { min_indent.to_u64() }
+    let out = std.text.with_capacity(text.len())
+    for i in 0..n {
+        if i > 0 {
+            out.push("\n")
+        }
+        let l = lines[i]
+        // jsSliceRunes drops up to `count` runes from l.
+        let ln = l.len()
+        let p: u64 = 0
+        let removed: u64 = 0
+        while p < ln && removed < count {
+            let d = std.text.decode_char(l, p)
+            p += d.len
+            removed += 1
+        }
+        out.push(l[p..ln].clone())
+    }
+    out
+}
+
+priv fn rp_indentation_flexible_replacer(content: str, find: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let norm_find = rp_remove_indent(find)
+    let content_lines = content.split("\n")
+    let find_lines = find.split("\n")
+    let flen = find_lines.len()
+    if flen > content_lines.len() {
+        return out
+    }
+    for i in 0..=(content_lines.len() - flen) {
+        let block = rp_join_lines(content_lines, i, i + flen)
+        if rp_remove_indent(block) == norm_find {
+            out.push(block)
+        }
+    }
+    out
+}
+
+priv fn rp_unescape_find(s: str) -> str {
+    let out = s.replace("\\n", "\n")
+    let out = out.replace("\\t", "\t")
+    let out = out.replace("\\r", "\r")
+    let out = out.replace("\\'", "'")
+    let out = out.replace("\\\"", "\"")
+    let out = out.replace("\\`", "`")
+    let out = out.replace("\\$", "$")
+    out.replace("\\\\", "\\")
+}
+
+priv fn rp_escape_normalized_replacer(content: str, find: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let unescaped_find = rp_unescape_find(find)
+    if unescaped_find == find {
+        return out
+    }
+    if em_index_from(content, unescaped_find, 0) >= 0 {
+        out.push(unescaped_find.clone())
+    }
+    let lines = content.split("\n")
+    let find_lines = unescaped_find.split("\n")
+    let flen = find_lines.len()
+    if flen <= lines.len() {
+        for i in 0..=(lines.len() - flen) {
+            let block = rp_join_lines(lines, i, i + flen)
+            if rp_unescape_find(block) == unescaped_find {
+                out.push(block)
+            }
+        }
+    }
+    out
+}
+
+priv fn rp_trimmed_boundary_replacer(content: str, find: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let trimmed_find = ws_trim(find)
+    if trimmed_find == find {
+        return out
+    }
+    if em_index_from(content, trimmed_find, 0) >= 0 {
+        out.push(trimmed_find.clone())
+    }
+    let lines = content.split("\n")
+    let find_lines = find.split("\n")
+    let flen = find_lines.len()
+    if flen <= lines.len() {
+        for i in 0..=(lines.len() - flen) {
+            let block = rp_join_lines(lines, i, i + flen)
+            if ws_trim(block) == trimmed_find {
+                out.push(block)
+            }
+        }
+    }
+    out
+}
+
+priv fn rp_context_aware_replacer(content: str, find: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let find_lines = find.split("\n")
+    if find_lines[find_lines.len() - 1] == "" {
+        find_lines.truncate(find_lines.len() - 1)
+    }
+    if find_lines.len() < 3 {
+        return out
+    }
+    let content_lines = content.split("\n")
+    let trimmed_content = rp_trimmed_all(content_lines)
+    let first = ws_trim(find_lines[0])
+    let last = ws_trim(find_lines[find_lines.len() - 1])
+    let middle_trimmed = Vec.new<str>()
+    for idx in 1..(find_lines.len() - 1) {
+        let t = ws_trim(find_lines[idx])
+        if t.len() > 0 {
+            middle_trimmed.push(t)
+        }
+    }
+
+    let clen = content_lines.len().to_i64()
+    let i: i64 = 0
+    while i < clen {
+        if trimmed_content[i.to_u64()] != first {
+            i += 1
+            continue
+        }
+        let j = i + 2
+        while j < clen {
+            if trimmed_content[j.to_u64()] != last {
+                j += 1
+                continue
+            }
+            let matches: i64 = 0
+            for fl in middle_trimmed {
+                for k in i.to_u64()..=(j.to_u64()) {
+                    if trimmed_content[k] == fl {
+                        matches += 1
+                        break
+                    }
+                }
+            }
+            let ratio = matches.to_f64() / middle_trimmed.len().to_f64()
+            if middle_trimmed.is_empty() || ratio >= 0.5 {
+                out.push(rp_join_lines(content_lines, i.to_u64(), j.to_u64() + 1))
+            }
+            break
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn rp_multi_occurrence_replacer(content: str, find: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if find.is_empty() {
+        return out
+    }
+    let hay: [u8] = content
+    let nd: [u8] = find
+    let m = nd.len()
+    let pi = em_kmp_table(nd)
+    let start_index: u64 = 0
+    loop {
+        let at = em_kmp_find(hay, nd, start_index, pi)
+        if at < 0 {
+            break
+        }
+        out.push(find.clone())
+        start_index = at.to_u64() + m
+    }
+    out
+}
+
+priv fn rp_run_replacer(index: u64, content: str, find: str) -> Vec<str> {
+    match index {
+        0 => rp_simple_replacer(find),
+        1 => rp_line_trimmed_replacer(content, find),
+        2 => rp_block_anchor_replacer(content, find),
+        3 => rp_whitespace_normalized_replacer(content, find),
+        4 => rp_indentation_flexible_replacer(content, find),
+        5 => rp_escape_normalized_replacer(content, find),
+        6 => rp_trimmed_boundary_replacer(content, find),
+        7 => rp_context_aware_replacer(content, find),
+        8 => rp_multi_occurrence_replacer(content, find),
+        _ => Vec.new<str>(),
+    }
+}
+
+priv fn rp_count_newlines(s: str) -> i64 {
+    let src: [u8] = s
+    let c: i64 = 0
+    for b in src {
+        if b == '\n' {
+            c += 1
+        }
+    }
+    c
+}
+
+priv fn rp_is_disproportionate_match(search: str, old_string: str) -> bool {
+    let old_lines = rp_count_newlines(old_string) + 1
+    let search_lines = rp_count_newlines(search) + 1
+    let t1 = old_lines + 3
+    let t2 = old_lines * 2
+    let lim_lines = if t1 > t2 { t1 } else { t2 }
+    if search_lines >= lim_lines {
+        return true
+    }
+    if old_lines == 1 {
+        return false
+    }
+    let old_trim = utf16_len(ws_trim(old_string))
+    let lim_trim = if old_trim + 500 > old_trim * 4 { old_trim + 500 } else { old_trim * 4 }
+    utf16_len(ws_trim(search)) > lim_trim
+}
+
+priv fn rp_match_found(search: str, index: i64) -> MatchResult {
+    MatchResult { search: .Some(search.clone()), index: .Some(index) }
+}
+
+priv fn rp_find_fuzzy_candidate(env: std.Map<str, str>, content: str, find: str, replace_all: bool) -> MatchResult {
+    if (env.get("CAVE_TOOLS_FUZZY_EDIT") ?? "") == "0" {
+        return MatchResult {
+            error: "not-found: Could not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings. Re-read the file and provide the full exact oldString.",
+        }
+    }
+
+    let non_unique_seen = false
+    let seen_candidates = Set.new<str>()
+    for r in 0..9u64 {
+        let candidates = rp_run_replacer(r, content, find)
+        for candidate in candidates {
+            if candidate.is_empty() {
+                continue
+            }
+            if seen_candidates.contains(candidate) {
+                continue
+            }
+            seen_candidates.insert(candidate.clone())
+            let index = em_index_from(content, candidate, 0)
+            if index < 0 {
+                continue
+            }
+            if rp_is_disproportionate_match(candidate, find) {
+                continue
+            }
+            if replace_all {
+                return rp_match_found(candidate, index)
+            }
+            if em_index_from(content, candidate, index.to_u64() + 1) < 0 {
+                return rp_match_found(candidate, index)
+            }
+            non_unique_seen = true
+        }
+    }
+
+    if non_unique_seen {
+        return MatchResult { error: "non-unique", non_unique: true }
+    }
+    MatchResult {
+        error: "not-found: Could not find oldString in the file. It must match exactly (or via fuzzy match), including whitespace, indentation, and line endings. Re-read the file and provide the full exact oldString.",
+    }
+}
+
+pub fn find_replacement(env: std.Map<str, str>, content: str, find: str, replace_all: bool) -> MatchResult {
+    if find.is_empty() {
+        return MatchResult { error: "not-found: old_string cannot be empty." }
+    }
+    let mv = match_view(content, find, find)
+    if !mv.matches.is_empty() {
+        if replace_all || mv.matches.len() == 1 {
+            let m = mv.matches[0]
+            return rp_match_found(content[m.start.to_u64()..m.end.to_u64()].clone(), m.start)
+        }
+        return MatchResult { error: "non-unique", non_unique: true }
+    }
+    rp_find_fuzzy_candidate(env, content, find, replace_all)
+}
+
+priv fn rp_wrap_fuzzy(e: EditResult, fuzzy: bool) -> FuzzyEditResult {
+    FuzzyEditResult {
+        ok: e.ok,
+        matches: e.matches.clone(),
+        applied: e.applied.clone(),
+        replacements: e.replacements,
+        updated: e.updated.clone(),
+        endings_only: e.endings_only,
+        error: e.error.clone(),
+        non_unique: e.non_unique,
+        fuzzy: fuzzy,
+    }
+}
+
+pub fn compute_edit_result(env: std.Map<str, str>, source: str, old_string: str, new_string: str, replace_all: bool) -> FuzzyEditResult {
+    let pure = compute_edit(source, old_string, new_string, replace_all)
+    if pure.ok {
+        return rp_wrap_fuzzy(pure, false)
+    }
+    if pure.replacements > 0 || pure.endings_only {
+        return rp_wrap_fuzzy(pure, false)
+    }
+    if pure.non_unique {
+        return rp_wrap_fuzzy(pure, false)
+    }
+    if old_string.is_empty() || old_string == new_string {
+        return rp_wrap_fuzzy(pure, false)
+    }
+    if (env.get("CAVE_TOOLS_FUZZY_EDIT") ?? "") == "0" {
+        return rp_wrap_fuzzy(pure, false)
+    }
+    let fb = rp_find_fuzzy_candidate(env, source, old_string, replace_all)
+    if fb.non_unique {
+        return FuzzyEditResult {
+            error: "old_string is not unique (2+ matches). Add more surrounding context or set replace_all.",
+            non_unique: true,
+            fuzzy: true,
+        }
+    }
+    if !fb.error.is_empty() || fb.search.is_none() || fb.index.is_none() {
+        return rp_wrap_fuzzy(pure, false)
+    }
+    let .Some(search_str) = fb.search else {
+        return rp_wrap_fuzzy(pure, false)
+    }
+    let spans = find_occurrences(source, search_str)
+    if spans.is_empty() {
+        return rp_wrap_fuzzy(pure, false)
+    }
+    if spans.len() > 1 && !replace_all {
+        return FuzzyEditResult {
+            error: "Found ${spans.len()} matches for oldString, but expected exactly one. Add more surrounding context to make oldString unique, or set replaceAll to true to replace every occurrence.",
+            non_unique: true,
+            matches: spans,
+            replacements: spans.len().to_i64(),
+            fuzzy: true,
+        }
+    }
+    let file_ending = line_ending(source, "\n")
+    let replacement_view = new_string.replace("\r\n", "\n")
+    let applied = Vec.new<EditApplied>()
+    if replace_all {
+        for m in spans {
+            let reg_text = source[m.start.to_u64()..m.end.to_u64()]
+            let fe = line_ending(reg_text, file_ending)
+            applied.push(EditApplied { start: m.start, end: m.end, replacement: with_region_endings(reg_text, replacement_view, fe) })
+        }
+    } else {
+        let m = spans[0]
+        let reg_text = source[m.start.to_u64()..m.end.to_u64()]
+        let fe = line_ending(reg_text, file_ending)
+        applied.push(EditApplied { start: m.start, end: m.end, replacement: with_region_endings(reg_text, replacement_view, fe) })
+    }
+
+    let src: [u8] = source
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let pos: u64 = 0
+    for item in applied {
+        let a = item.start.to_u64()
+        let b = item.end.to_u64()
+        out.push_bytes(src[pos..a])
+        out.push_str(item.replacement)
+        pos = b
+    }
+    out.push_bytes(src[pos..])
+    let updated = std.text.from_utf8_lossy(out.view_of())
+    if updated == source {
+        return FuzzyEditResult {
+            error: "No changes to apply: the edit leaves the file unchanged. Line endings follow the file; to change them, write \\r explicitly in oldString or newString.",
+            matches: spans,
+            replacements: spans.len().to_i64(),
+            fuzzy: true,
+        }
+    }
+    FuzzyEditResult {
+        ok: true,
+        matches: spans,
+        applied: applied,
+        replacements: spans.len().to_i64(),
+        updated: updated,
+        fuzzy: true,
+    }
+}

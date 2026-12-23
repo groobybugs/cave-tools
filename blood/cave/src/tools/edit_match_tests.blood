@@ -1,0 +1,85 @@
+namespace cave.tools
+
+test "edit_match normalize" {
+    assert normalize_for_match("‘’‚‛“”„‟‐‑‒–—―−\u{a0}\u{2002}\u{200a}\u{202f}\u{205f}\u{3000}") == "''''\"\"\"\"-------      "
+    assert normalize_for_match("plain ASCII") == "plain ASCII"
+}
+
+test "edit_match find occurrences" {
+    let spans = find_occurrences("aaaa", "aa")
+    assert spans.len() == 2
+    assert spans[0] == EditSpan { start: 0, end: 2 }
+    assert spans[1] == EditSpan { start: 2, end: 4 }
+    assert find_occurrences("abc", "").is_empty()
+    assert find_occurrences("abc", "zzz").is_empty()
+}
+
+test "edit_match find line occurrences" {
+    let content = "alpha   \nbeta\t\n"
+    let spans = find_line_occurrences(content, "alpha\nbeta")
+    assert spans.len() == 1
+    assert content[spans[0].start.to_u64()..spans[0].end.to_u64()] == "alpha   \nbeta\t"
+    assert find_line_occurrences("foo \nfoo\t\n", "foo  ").len() == 2
+    assert find_line_occurrences("a\nb", "a\nb\n").is_empty()
+    let nl = find_line_occurrences("a\nb\n", "a\nb\n")
+    assert nl.len() == 1
+    assert "a\nb\n"[nl[0].start.to_u64()..nl[0].end.to_u64()] == "a\nb\n"
+}
+
+test "edit_match line ending and count before" {
+    assert line_ending("a\r\nb\r\nc\n", "\n") == "\r\n"
+    assert line_ending("a\nb\nc\r\n", "X") == "\n"
+    assert line_ending("a\r\nb\n", "F") == "F"
+    assert line_ending("", "\n") == "\n"
+    let positions: Vec<i64> = [1, 4, 7]
+    assert count_before(positions, 0) == 0
+    assert count_before(positions, 1) == 0
+    assert count_before(positions, 2) == 1
+    assert count_before(positions, 4) == 1
+    assert count_before(positions, 5) == 2
+    assert count_before(positions, 8) == 3
+}
+
+test "edit_match align lines and region endings" {
+    let b: Vec<str> = ["a", "b", "c"]
+    let a: Vec<str> = ["a", "B", "c", "d"]
+    let got = align_lines(b, a)
+    let want: Vec<i64> = [0, 1, 2, -1]
+    assert got == want
+    assert with_region_endings("a\r\nb\nc", "a\nB\nc\nd", "\r\n") == "a\r\nB\nc\r\nd"
+    assert with_region_endings("a\nb", "", "\n") == ""
+    assert is_endings_only_change("a\nb", "a\r\nb")
+    assert !is_endings_only_change("a\nb", "a\nc")
+}
+
+test "edit_match compute edit cases" {
+    assert !compute_edit("x", "x", "x", false).ok
+    assert !compute_edit("x", "", "y", false).ok
+    let b1 = compute_edit("hello world\n", "world", "there", false)
+    assert b1.ok && b1.updated == "hello there\n"
+    let b2 = compute_edit("a a a", "a", "b", false)
+    assert !b2.ok && b2.non_unique && b2.replacements == 3 && b2.matches.len() == 3
+    assert compute_edit("a a a", "a", "b", true).updated == "b b b"
+    let b4 = compute_edit("\u{2018}a\u{2019} and \u{201A}a\u{201B}\n", "'a'", "'b'", true)
+    assert b4.ok && b4.replacements == 2 && b4.applied.len() == 2 && b4.updated == "'b' and 'b'\n"
+    let b5 = compute_edit("foo \nfoo\t\n", "foo  ", "bar", true)
+    assert b5.ok && b5.updated == "bar\nbar\n"
+    let b6 = compute_edit("a\r\nb\r\nc\n", "b\nc", "X", false)
+    assert b6.ok && b6.updated == "a\r\nX\n" && b6.matches.len() == 1
+    let b7 = compute_edit("a\r\nb\r\n", "b", "x\ny", false)
+    assert b7.ok && b7.applied[0].replacement == "x\r\ny"
+    let b8 = compute_edit("a\r\nb\nc\r\n", "a\r\nb\nc", "a\nB\nc\nd", false)
+    assert b8.ok && b8.updated == "a\r\nB\nc\r\nd\r\n"
+    let b9f = compute_edit("a\nb\n", "a\nb", "a\r\nb", false)
+    assert b9f.ok && b9f.endings_only && b9f.updated == "a\r\nb\n"
+    let b9r = compute_edit("a\r\nb\r\n", "a\r\nb", "a\nb", false)
+    assert b9r.ok && b9r.endings_only && b9r.updated == "a\nb\r\n"
+    assert !compute_edit("a\r\nb", "a\nb", "a\r\nb", false).ok
+    assert compute_edit("\u{2018}hi\u{2019}", "'hi'", "\u{2018}hi\u{2019}", false).error.contains("unchanged")
+    assert compute_edit("foo\n", "foo   ", "foo", false).error.contains("unchanged")
+    assert compute_edit("‘x’ hello", "'x' hello", "Z", false).updated == "Z"
+    assert compute_edit("a ‘b’ c", "a 'b' c", "X", false).updated == "X"
+    let mv = match_view("a\r\nb\r\n", "b", "x\ny")
+    assert mv.matches.len() == 1
+    assert mv.replace(mv.matches[0]) == "x\r\ny"
+}

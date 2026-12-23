@@ -1,0 +1,77 @@
+namespace cave.tools
+
+// Private copies of jsre whitespace helpers (go/internal/jsre/jsre.go) used by the
+// edit engine. Another lane ports jsre; these stay private to the package so they
+// can be swapped at integration without touching public signatures.
+
+priv fn ws_is_space(r: u32) -> bool {
+    if r == 9 || r == 10 || r == 11 || r == 12 || r == 13 || r == 32 {
+        return true
+    }
+    if r == 0x00a0 || r == 0x1680 || r == 0x2028 || r == 0x2029 || r == 0x202f || r == 0x205f || r == 0x3000 || r == 0xfeff {
+        return true
+    }
+    r >= 0x2000 && r <= 0x200a
+}
+
+priv fn ws_trim(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let end: u64 = 0
+    let started = false
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if ws_is_space(d.c) {
+            i += d.len
+        } else {
+            if !started {
+                start = i
+                started = true
+            }
+            i += d.len
+            end = i
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn ws_trim_end(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    let end: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        if !ws_is_space(d.c) {
+            end = i
+        }
+    }
+    s[0..end].clone()
+}
+
+priv fn ws_split_ws(s: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if !ws_is_space(d.c) {
+            i += d.len
+            continue
+        }
+        parts.push(s[start..i].clone())
+        i += d.len
+        while i < n {
+            let nd = std.text.decode_char(s, i)
+            if !ws_is_space(nd.c) {
+                break
+            }
+            i += nd.len
+        }
+        start = i
+    }
+    parts.push(s[start..n].clone())
+    parts
+}

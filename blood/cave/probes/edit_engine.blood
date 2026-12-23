@@ -1,0 +1,5 @@
+namespace cave.probes.edit_engine
+
+pub fn main() -> u8 needs { std.os.Libc } {
+    cave.tools.edit_engine_probe_main()
+}
