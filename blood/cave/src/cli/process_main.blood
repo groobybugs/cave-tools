@@ -30,6 +30,8 @@ pub fn process_main_with(version: str) -> u8 needs { cave.runtime.Posix, std.sys
         cave.storage.StorageState.Live,
         cave.web.WebRx.Live,
     } {
+        // Go's internal/server registers these in an init function.
+        cave.runtime.set_known_tool_names(cave.server.tool_names())
         let argv = std.os.args()
         // Like go/cmd/cave-tools-go/main.go: the durable job worker selector
         // runs before any CLI parsing.
