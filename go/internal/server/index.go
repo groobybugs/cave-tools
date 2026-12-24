@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -239,6 +240,10 @@ func callToolForRequest(ctx context.Context, req mcp.Request) (mcp.Result, error
 	if argsErr != nil {
 		return nil, argsErr
 	}
+	if _, set := args["force"]; params.Name == "cave__read" && args != nil && !set && isScriptCall(params.Meta) {
+		args["force"] = true
+		cleanArgs = nil // the raw bytes no longer match args
+	}
 
 	if daemon.DaemonEnabled() {
 		call := &callruntime.CallContext{
@@ -271,6 +276,14 @@ func toolCallResult(result types.ToolResult) *mcpToolCallResult {
 		content = []types.Content{}
 	}
 	return &mcpToolCallResult{ResultBase: mcp.ResultBase{Meta: result.Meta}, Content: content, IsError: result.IsError}
+}
+
+// isScriptCall reports a call Claude Code made from inside a code-mode script,
+// marked by these tool_use_id prefixes (observed, undocumented). A script needs
+// the file text, not the "unchanged since read" stub.
+func isScriptCall(meta mcp.Meta) bool {
+	id, _ := meta["claudecode/toolUseId"].(string)
+	return strings.HasPrefix(id, "toolu_cc_") || strings.HasPrefix(id, "repl_")
 }
 
 // sessionIDFromMeta mirrors String(_meta?.["ai.opencode/sessionID"] ??

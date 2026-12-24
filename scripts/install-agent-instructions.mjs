@@ -26,6 +26,8 @@ const MARKER_BEGIN = '<!-- cave-tools-begin -->';
 const MARKER_END = '<!-- cave-tools-end -->';
 const DISCIPLINE_MARKER_BEGIN = '<!-- cave-discipline-begin -->';
 const DISCIPLINE_MARKER_END = '<!-- cave-discipline-end -->';
+const RTK_V2_HOOK = 'handleToolHook(e?.tool, e?.input';
+const RTK_CODEMODE_GUARD = 'e?.codemode === true /* cave-tools */ ? undefined : ';
 const DRY_RUN = process.argv.includes('--dry-run');
 const VERBOSE = process.argv.includes('--verbose');
 const WITH_EXTRA_RULES = process.argv.includes('--with-extra-rules');
@@ -1176,6 +1178,16 @@ function installOpencodeMcp() {
   );
   linkOpencodePluginForOrca(pluginDir);
 
+  // RTK's plugin also rewrites commands run by Code Mode scripts, which parse
+  // the output. Guard its V2 hook; re-run this installer after an RTK update.
+  const rtkPlugin = path.join(configDir, 'plugins', 'rtk.ts');
+  if (fs.existsSync(rtkPlugin)) {
+    const source = fs.readFileSync(rtkPlugin, 'utf8');
+    if (source.includes(RTK_CODEMODE_GUARD)) log(`unchanged: ${rtkPlugin} Code Mode guard`);
+    else if (source.includes(RTK_V2_HOOK)) writeText(rtkPlugin, source.replace(RTK_V2_HOOK, () => RTK_CODEMODE_GUARD + RTK_V2_HOOK));
+    else log(`skip: ${rtkPlugin} has an unknown shape, Code Mode guard not added`);
+  }
+
   // 4. Slash command
   copyFileIfNeeded(
     path.join(OPENCODE_PLUGIN_SRC, 'commands', 'cave-tools.md'),
@@ -2154,6 +2166,7 @@ function installCaveToolsClaudeHooks() {
     ['hooks/cave-tools-redirect.sh', path.join(hooksDir, 'cave-tools-redirect.sh'), 0o755],
     ['hooks/cave-tools-bash-filter.js', path.join(hooksDir, 'cave-tools-bash-filter.js'), 0o755],
     ['hooks/cave-tools-bash-wrap.js', path.join(hooksDir, 'cave-tools-bash-wrap.js'), 0o755],
+    ['hooks/cave-tools-rtk.sh', path.join(hooksDir, 'cave-tools-rtk.sh'), 0o755],
     ['skills/cave-tools/SKILL.md', path.join(skillsDir, 'SKILL.md'), 0o644],
     ['commands/cave-tools.md', path.join(commandsDir, 'cave-tools.md'), 0o644],
   ];
@@ -2250,6 +2263,16 @@ function installCaveToolsClaudeHooks() {
     command: `"${nodeBin}" "${path.join(hooksDir, 'cave-tools-bash-wrap.js')}"`,
     timeout: 3,
   });
+
+  // RTK's own hook also rewrites commands run by code-mode scripts. Where the
+  // user has it, route it through a shim that leaves those alone.
+  for (const group of settings.hooks.PreToolUse) {
+    for (const h of Array.isArray(group.hooks) ? group.hooks : []) {
+      if (h.command !== 'rtk hook claude') continue;
+      h.command = `"${path.join(hooksDir, 'cave-tools-rtk.sh')}"`;
+      log('patched: rtk hook claude → cave-tools-rtk.sh (skips code-mode scripts)');
+    }
+  }
 
   // Keep a failed or classifier-denied cave-tools call from pushing the model
   // back onto the built-ins: PostToolUseFailure injects the cave-tools retry,

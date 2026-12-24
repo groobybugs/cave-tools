@@ -91,7 +91,7 @@ pub fn try_daemon_first(
         } catch {
             e => std.Result<(std.json.Value, ArgsState, Option<std.bytes.Bytes>), JsonRpcError>.Err(e),
         }
-        let (args_clean, clean_raw) = match decoded {
+        let (args_sent, clean_raw) = match decoded {
             .Ok(pair) => (pair.0, pair.2),
             .Err(e) => {
                 let a = idle_attempt(true)
@@ -102,9 +102,16 @@ pub fn try_daemon_first(
                 return a
             },
         }
-        let raw_args_str = match clean_raw {
-            .Some(cb) => std.bytes.to_str(cb.view_of()) ?? "",
-            .None => "",
+        let force_read = cave.mcp.is_script_read(params_raw, args_sent)
+        let args_clean = if force_read { cave.mcp.with_force(args_sent) } else { args_sent }
+        // Empty raw args make the client encode args_clean instead.
+        let raw_args_str = if force_read {
+            ""
+        } else {
+            match clean_raw {
+                .Some(cb) => std.bytes.to_str(cb.view_of()) ?? "",
+                .None => "",
+            }
         }
         let tool = cave.mcp.tool_name_of_params(params_raw)
         let mut_call = call.clone()

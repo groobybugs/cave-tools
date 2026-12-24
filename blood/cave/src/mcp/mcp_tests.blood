@@ -89,6 +89,22 @@ test "gate initialize and modern protocol match go" {
     assert du == "{\"supported\":[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\",\"2024-11-05\"],\"requested\":\"2099-01-01\"}"
 }
 
+fn call_params(id: str, name: str) -> str {
+    "{\"name\":\"$name\",\"_meta\":{\"claudecode/toolUseId\":\"$id\"}}"
+}
+
+test "script reads default to force" {
+    let args = std.json.Value.parse("{\"file_path\":\"f\"}") ?? std.json.Value.Null
+    assert is_script_read(call_params("toolu_cc_5d7e", "cave__read"), args)
+    assert is_script_read(call_params("repl_f311", "cave__read"), args)
+    assert !is_script_read(call_params("toolu_01a", "cave__read"), args)
+    assert !is_script_read(call_params("repl_f311", "cave__grep"), args)
+    assert !is_script_read("{\"name\":\"cave__read\"}", args)
+    let explicit = std.json.Value.parse("{\"file_path\":\"f\",\"force\":false}") ?? std.json.Value.Null
+    assert !is_script_read(call_params("repl_f311", "cave__read"), explicit)
+    assert is_script_read(call_params("repl_f311", "cave__read"), args) && !is_script_read(call_params("repl_f311", "cave__read"), with_force(args))
+}
+
 test "session id and task meta helpers" {
     let meta = std.json.Value.parse("{\"ai.opencode/sessionID\":[\"a\",null,\"b\"],\"sessionID\":\"fallback\"}") ?? std.json.Value.Null
     assert session_id_from_meta(meta) == "a,,b"

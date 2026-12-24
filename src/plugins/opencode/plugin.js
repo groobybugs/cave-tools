@@ -603,6 +603,7 @@ function filterBashText(text, command, sessionId) {
 // intentionally return here. Completed nonzero shell results can be filtered.
 function filterV2BashResult(event) {
   if (!event || event.status !== 'completed' || normalizeBuiltin(event.tool || event.name) !== 'bash') return;
+  if (event.codemode === true) return; // a Code Mode script parses this output
   const input = event.input || event.args || {};
   const result = event.result;
   if (!result || input.background === true) return;
@@ -942,7 +943,9 @@ async function setup(ctx) {
       const toolName = event && (event.tool || event.name);
       const args = (event && (event.input || event.args)) || {};
       denyBuiltin(toolName, args);
-      wrapBuiltinBash(toolName, args, sessionID || (event && (event.sessionID || event.sessionId)));
+      if (!event || event.codemode !== true) {
+        wrapBuiltinBash(toolName, args, sessionID || (event && (event.sessionID || event.sessionId)));
+      }
     }));
 
     remember(await ctx.tool.hook('execute.after', async (event) => {

@@ -14,7 +14,8 @@
 // backgroundedToDeliverMessage) with empty stdout.
 //
 // Passes through (no output) when: mode off, CAVE_TOOLS_FILTER_BASH=0,
-// interrupted, isImage, background launch, output persisted to a file,
+// interrupted, isImage, background launch, output persisted to a file, call
+// made from inside a code-mode script (it parses the output),
 // command already starts with cave-tools (or rtk proxy / CAVE_RAW), output
 // under 2 KB, or the filter call fails / exceeds ~5 s. Failed commands go to
 // PostToolUseFailure, which cannot replace output, so they are left alone.
@@ -23,7 +24,7 @@
 
 const path = require('path');
 const os = require('os');
-const { readFlag, bashFilterSkipReason, runCaveFilter } = require('./cave-tools-config');
+const { readFlag, bashFilterSkipReason, isScriptToolUseId, runCaveFilter } = require('./cave-tools-config');
 
 let raw = '';
 process.stdin.on('data', (chunk) => { raw += chunk; });
@@ -40,7 +41,7 @@ function run() {
   const res = input && input.tool_response;
   if (!input || input.tool_name !== 'Bash' || !res || typeof res !== 'object') process.exit(0);
   if (typeof res.stdout !== 'string' || res.interrupted === true || res.isImage === true) process.exit(0);
-  if (res.backgroundTaskId || res.persistedOutputPath) process.exit(0);
+  if (res.backgroundTaskId || res.persistedOutputPath || isScriptToolUseId(input.tool_use_id)) process.exit(0);
 
   const command = input.tool_input && input.tool_input.command;
   const stderr = typeof res.stderr === 'string' ? res.stderr : '';

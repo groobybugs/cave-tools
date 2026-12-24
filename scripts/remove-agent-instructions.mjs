@@ -18,6 +18,7 @@ const MARKER_BEGIN = '<!-- cave-tools-begin -->';
 const MARKER_END = '<!-- cave-tools-end -->';
 const DISCIPLINE_MARKER_BEGIN = '<!-- cave-discipline-begin -->';
 const DISCIPLINE_MARKER_END = '<!-- cave-discipline-end -->';
+const RTK_CODEMODE_GUARD = 'e?.codemode === true /* cave-tools */ ? undefined : ';
 const DRY_RUN = process.argv.includes('--dry-run');
 const VERBOSE = process.argv.includes('--verbose');
 const WITH_EXTRA_RULES = process.argv.includes('--with-extra-rules');
@@ -286,6 +287,15 @@ function removeOpencodeMcp() {
     } else {
       log('unchanged: OpenCode has no cave-tools mcp/plugin entries');
     }
+  }
+
+  // Undo the Code Mode guard the installer added to RTK's own plugin.
+  const rtkPlugin = path.join(configDir, 'plugins', 'rtk.ts');
+  const rtkSource = fs.existsSync(rtkPlugin) ? fs.readFileSync(rtkPlugin, 'utf8') : '';
+  if (rtkSource.includes(RTK_CODEMODE_GUARD)) {
+    if (!DRY_RUN) fs.writeFileSync(rtkPlugin, rtkSource.replace(RTK_CODEMODE_GUARD, ''));
+    trackPath(rtkPlugin, 'write');
+    log(`${DRY_RUN ? 'dry-run: would update' : 'updated'}: ${rtkPlugin} removed Code Mode guard`);
   }
 
   removeBlock(path.join(configDir, 'AGENTS.md'));
@@ -559,6 +569,12 @@ function removeClaudeHooks() {
       const nextGroups = groups
         .map((group) => {
           if (!group || typeof group !== 'object' || !Array.isArray(group.hooks)) return group;
+          // The shim replaced the user's own RTK hook: put it back.
+          for (const hook of group.hooks) {
+            if (!String(hook?.command).includes('cave-tools-rtk.sh')) continue;
+            hook.command = 'rtk hook claude';
+            changed = true;
+          }
           const nextHooks = group.hooks.filter((hook) => {
             const command = typeof hook?.command === 'string' ? hook.command : '';
             return !command.includes('cave-tools') && !command.includes('statusline-wrapper.sh');
@@ -596,6 +612,7 @@ function removeKnownFiles() {
     path.join(claudeDir, 'hooks', 'cave-tools-recover.js'),
     path.join(claudeDir, 'hooks', 'cave-tools-bash-filter.js'),
     path.join(claudeDir, 'hooks', 'cave-tools-bash-wrap.js'),
+    path.join(claudeDir, 'hooks', 'cave-tools-rtk.sh'),
     path.join(claudeDir, 'hooks', 'cave-tools-statusline.sh'),
     path.join(claudeDir, 'hooks', 'cave-tools-statusline.ps1'),
     path.join(claudeDir, 'hooks', 'statusline-wrapper.sh'),

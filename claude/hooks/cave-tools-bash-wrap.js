@@ -13,6 +13,7 @@
 // which compresses output after the run without touching the command.
 // Passes the command through unchanged (no output) when: run_in_background,
 // already wrapped (cave-tools / rtk proxy / CAVE_RAW), interactive, mode off,
+// called from inside a code-mode script,
 // or cave-tools not on PATH. See
 // bashWrapSkipReason in cave-tools-config.js (shared with the opencode plugin).
 
@@ -20,7 +21,7 @@
 
 const path = require('path');
 const os = require('os');
-const { readFlag, bashWrapSkipReason, wrapBashCommand } = require('./cave-tools-config');
+const { readFlag, bashWrapSkipReason, isScriptToolUseId, wrapBashCommand } = require('./cave-tools-config');
 
 let raw = '';
 process.stdin.on('data', (chunk) => { raw += chunk; });
@@ -34,7 +35,7 @@ function run() {
   } catch (e) {
     process.exit(0);
   }
-  if (!input || input.tool_name !== 'Bash' || !input.tool_input) process.exit(0);
+  if (!input || input.tool_name !== 'Bash' || !input.tool_input || isScriptToolUseId(input.tool_use_id)) process.exit(0);
 
   const claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
   // Same as cave-tools-redirect.sh: missing/invalid flag means enforce.

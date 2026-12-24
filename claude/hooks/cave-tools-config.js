@@ -335,6 +335,13 @@ function wrapBashCommand(command, sessionId) {
 const FILTER_MIN_BYTES = 2048;
 const FILTER_TIMEOUT_MS = 5000;
 
+// Claude Code marks tool calls made from inside a code-mode script with these
+// tool_use_id prefixes (observed, undocumented); direct calls use "toolu_01…".
+// The script consumes that output as data, so it must not be compressed.
+function isScriptToolUseId(id) {
+  return typeof id === 'string' && /^(?:toolu_cc_|repl_)/.test(id);
+}
+
 function bashFilterSkipReason(command, combined, opts) {
   const o = opts || {};
   const env = o.env || process.env;
@@ -378,6 +385,7 @@ module.exports = {
   isInteractiveCommand,
   bashWrapSkipReason,
   wrapBashCommand,
+  isScriptToolUseId,
   VALID_MODES,
   DEFAULT_MODE,
   MAX_FLAG_BYTES,

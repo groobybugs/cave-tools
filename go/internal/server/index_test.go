@@ -556,6 +556,41 @@ func TestMCPPipeNamespacedSessionMeta(t *testing.T) {
 	}
 }
 
+func TestMCPPipeScriptReadSkipsDedup(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CAVE_TOOLS_DATA_DIR", filepath.Join(dir, "data"))
+	t.Setenv("CAVE_TOOLS_DAEMON", "0")
+	t.Setenv("CAVE_TOOLS_PROFILE", "full")
+	pipe := startMCPPipe(t)
+	pipe.initialize(t)
+
+	path := filepath.Join(dir, "script.txt")
+	if err := os.WriteFile(path, []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	read := func(id int, toolUseID string, args map[string]any) string {
+		args["file_path"] = path
+		call := pipe.call(t, id, "tools/call", map[string]any{
+			"name":      "cave__read",
+			"arguments": args,
+			"_meta":     map[string]any{"claudecode/toolUseId": toolUseID},
+		})
+		return firstText(t, call["result"].(map[string]any))
+	}
+
+	for i, toolUseID := range []string{"toolu_01a", "toolu_cc_5d7e", "repl_f311"} {
+		if got := read(2+i, toolUseID, map[string]any{}); got != "one\n" {
+			t.Fatalf("%s read = %q, want full text", toolUseID, got)
+		}
+	}
+	if got := read(5, "toolu_cc_5d7e", map[string]any{"force": false}); !strings.Contains(got, "unchanged since read") {
+		t.Fatalf("explicit force=false did not win: %q", got)
+	}
+	if got := read(6, "toolu_01b", map[string]any{}); !strings.Contains(got, "unchanged since read") {
+		t.Fatalf("direct call did not dedup: %q", got)
+	}
+}
+
 func TestMCPPipeNoHTMLEscaping(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("CAVE_TOOLS_DATA_DIR", filepath.Join(dir, "data"))

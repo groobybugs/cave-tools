@@ -64,6 +64,19 @@ server.setRequestHandler(ListToolsRequestSchema, async (request) => {
   return { tools: filtered };
 });
 
+// Claude Code marks tool calls made from inside a code-mode script with these
+// tool_use_id prefixes (observed, undocumented). A script needs the file text,
+// not the "unchanged since read" stub, so cave__read defaults to force there.
+function scriptCallArgs(
+  name: string,
+  args: Record<string, unknown> | undefined,
+  meta: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  const id = meta?.["claudecode/toolUseId"];
+  if (name !== "cave__read" || !args || "force" in args) return args;
+  return typeof id === "string" && /^(?:toolu_cc_|repl_)/.test(id) ? { ...args, force: true } : args;
+}
+
 async function handleCallTool(request: {
   params: {
     name: string;
@@ -79,7 +92,7 @@ async function handleCallTool(request: {
   // those clients is env-based: isSubagentContext() forces fresh reads.
   const meta = request.params._meta;
   const sessionId = String(meta?.["ai.opencode/sessionID"] ?? meta?.sessionID ?? "default");
-  const toolArgs = args as Record<string, unknown> | undefined;
+  const toolArgs = scriptCallArgs(name, args as Record<string, unknown> | undefined, meta);
   if (daemonEnabled()) {
     const outcome = await getDaemonClient().call(name, toolArgs, {
       sessionId,

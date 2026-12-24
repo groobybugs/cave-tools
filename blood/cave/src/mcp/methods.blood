@@ -273,6 +273,37 @@ pub fn params_meta_value(params_raw: str) -> std.json.Value {
     jnode_to_value(t, midx)
 }
 
+// is_script_read reports a cave__read call Claude Code made from inside a
+// code-mode script, marked by these tool_use_id prefixes (observed,
+// undocumented), that does not set force itself. A script needs the file text,
+// not the "unchanged since read" stub.
+pub fn is_script_read(params_raw: str, args: std.json.Value) -> bool {
+    if tool_name_of_params(params_raw) != "cave__read" || !args.is_object() { return false }
+    if args.get_view("force").is_some() { return false }
+    let meta = params_meta_value(params_raw)
+    if !meta.is_object() { return false }
+    match meta.get_view("claudecode/toolUseId") {
+        .Some(v) => match v {
+            .Str { value } => value.starts_with("toolu_cc_") || value.starts_with("repl_"),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn with_force(args: std.json.Value) -> std.json.Value {
+    match args.clone() {
+        .Object { keys, values } => {
+            let ks = keys
+            let vs = values
+            ks.push("force")
+            vs.push(std.json.Value.Bool { value: true })
+            std.json.Value.Object { keys: ks, values: vs }
+        },
+        other => other,
+    }
+}
+
 pub fn initialize_client_name(params_raw: str) -> str {
     if params_raw == "" { return "" }
     let pb = str_bytes_pub(params_raw)
@@ -417,7 +448,8 @@ pub fn run_tool_core_with_ctx(
         return outcome_err(-32603i64, zod_arguments_message(received), "")
     }
     let name = tool_name_of_params(params_raw)
-    let args_val = if has_args { arguments_value(params_raw) } else { std.json.Value.Null }
+    let sent_args = if has_args { arguments_value(params_raw) } else { std.json.Value.Null }
+    let args_val = if is_script_read(params_raw, sent_args) { with_force(sent_args) } else { sent_args }
     let (production, version) = Shared.with_mutex(lock) { s => (s.real_dispatch, s.version.clone()) }
     if production {
         let attempt = cave.server.try_daemon_first(cave.server.DAEMON_OP_CALL, params_raw.clone(), args_val.clone(), ctx.runtime.clone(), version)

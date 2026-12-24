@@ -3732,6 +3732,15 @@ process.exit(1);
     try {
       const env = { ...process.env, HOME: home };
       delete env.CLAUDE_CONFIG_DIR;
+      delete env.XDG_CONFIG_HOME;
+      const settingsPath = join(home, ".claude", "settings.json");
+      const rtkGroup = { matcher: "Bash", hooks: [{ type: "command", command: "rtk hook claude" }] };
+      mkdirSync(join(home, ".claude"));
+      writeFileSync(settingsPath, JSON.stringify({ hooks: { PreToolUse: [rtkGroup] } }));
+      const rtkPlugin = join(home, ".config", "opencode", "plugins", "rtk.ts");
+      const rtkSource = "hook((e: any) =>\n  handleToolHook(e?.tool, e?.input, e.agent)\n)\n";
+      mkdirSync(join(home, ".config", "opencode", "plugins"), { recursive: true });
+      writeFileSync(rtkPlugin, rtkSource);
       const r = spawnSync(process.execPath, [join(process.cwd(), "scripts", "install-agent-instructions.mjs"), "--agent", "claude"], { encoding: "utf8", env });
       assert.equal(r.status, 0, r.stderr);
       const hooksDir = join(home, ".claude", "hooks");
@@ -3749,6 +3758,37 @@ process.exit(1);
       const again = JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8"));
       const count = (again.hooks.PostToolUse || []).flatMap((g) => g.hooks || []).filter((h) => String(h.command).includes("cave-tools-bash-filter.js")).length;
       assert.equal(count, 1, "no duplicate filter hook after reinstall");
+
+      // RTK leaves code-mode scripts alone; everything else still reaches it.
+      const preCommands = () => JSON.parse(readFileSync(settingsPath, "utf8")).hooks.PreToolUse.flatMap((g) => g.hooks.map((h) => h.command));
+      const shim = join(hooksDir, "cave-tools-rtk.sh");
+      assert.equal(preCommands().filter((c) => c === `"${shim}"`).length, 1, "rtk hook routed through the shim once");
+      assert.ok(!preCommands().includes("rtk hook claude"));
+      const bin = join(home, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "rtk"), '#!/bin/sh\necho "$*"; cat\n');
+      chmodSync(join(bin, "rtk"), 0o755);
+      const rtk = (id, command = "git status") => {
+        const input = JSON.stringify({ tool_name: "Bash", tool_input: { command }, tool_use_id: id });
+        return { input, out: spawnSync(shim, [], { encoding: "utf8", input, env: { ...env, PATH: `${bin}:${env.PATH}` } }).stdout };
+      };
+      for (const id of ["toolu_cc_1", "repl_1"]) assert.equal(rtk(id).out, "", `${id} not rewritten`);
+      const direct = rtk("toolu_01a", 'echo \'"tool_use_id":"repl_1"\'');
+      assert.equal(direct.out, "hook claude\n" + direct.input, "direct call reaches rtk unchanged");
+
+      const script = (name) => {
+        const res = spawnSync(process.execPath, [join(process.cwd(), "scripts", name), "--agent", "opencode"], { encoding: "utf8", env });
+        assert.equal(res.status, 0, res.stderr);
+      };
+      script("install-agent-instructions.mjs");
+      script("install-agent-instructions.mjs");
+      assert.equal(readFileSync(rtkPlugin, "utf8"), rtkSource.replace("handleToolHook", "e?.codemode === true /* cave-tools */ ? undefined : handleToolHook"), "guard added once");
+      script("remove-agent-instructions.mjs");
+      assert.equal(readFileSync(rtkPlugin, "utf8"), rtkSource, "uninstall restores rtk.ts");
+      const un = spawnSync(process.execPath, [join(process.cwd(), "scripts", "remove-agent-instructions.mjs"), "--agent", "claude"], { encoding: "utf8", env });
+      assert.equal(un.status, 0, un.stderr);
+      assert.deepEqual(preCommands(), ["rtk hook claude"], "uninstall restores the rtk hook");
+      assert.equal(existsSync(shim), false);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -3950,10 +3990,10 @@ process.exit(1);
       // Claude PostToolUse hook.
       const hookPath = join(process.cwd(), "claude", "hooks", "cave-tools-bash-filter.js");
       const resp = (extra = {}) => ({ stdout: big, stderr: "", interrupted: false, isImage: false, noOutputExpected: false, ...extra });
-      const hook = (toolResponse, command = "make", extra = {}) => {
+      const hook = (toolResponse, command = "make", extra = {}, toolUseId = "toolu_01abc") => {
         const h = spawnSync(process.execPath, [hookPath], {
           encoding: "utf8", env: { ...env, ...extra },
-          input: JSON.stringify({ session_id: "sess-1", hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command }, tool_response: toolResponse }),
+          input: JSON.stringify({ session_id: "sess-1", hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command }, tool_response: toolResponse, tool_use_id: toolUseId }),
         });
         assert.equal(h.status, 0, h.stderr);
         return h.stdout ? JSON.parse(h.stdout) : null;
@@ -3981,6 +4021,15 @@ process.exit(1);
         [resp(), "make", { PATH: "/nonexistent" }],
       ];
       for (const [tr, cmd, extra] of passes) assert.equal(hook(tr, cmd, extra), null, JSON.stringify([cmd, extra, Object.keys(tr)]));
+      // Code-mode scripts parse the output, so it must arrive whole.
+      for (const id of ["toolu_cc_5d7e", "repl_f311"]) assert.equal(hook(resp(), "make", {}, id), null, `script call ${id} passes`);
+      for (const id of ["toolu_cc_5d7e", "repl_f311", "toolu_01abc"]) {
+        const w = spawnSync(process.execPath, [join(process.cwd(), "claude", "hooks", "cave-tools-bash-wrap.js")], {
+          encoding: "utf8", env: { ...env, CAVE_TOOLS_WRAP_BASH: "1" },
+          input: JSON.stringify({ session_id: "s", tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: id }),
+        });
+        assert.equal(w.stdout === "", id !== "toolu_01abc", `wrap ${id}`);
+      }
       writeFileSync(join(claudeDir, ".cave-tools-active"), "off");
       assert.equal(hook(resp()), null, "mode off passes");
       rmSync(join(claudeDir, ".cave-tools-active"));
@@ -4048,10 +4097,16 @@ process.exit(1);
         const recoveryPrompt = recoveryEvent.system.map((p) => typeof p === 'string' ? p : p.text || '').join('\\n');
         const w = { tool: 'shell', input: { command: 'ls' } };
         before(w);
+        const s = { status: 'completed', tool: 'shell', codemode: true, input: { command: 'make' }, result: { output: { exitCode: 0, output: big }, content: [{ type: 'text', text: big }] } };
+        after(s);
+        process.env.CAVE_TOOLS_WRAP_BASH = '1';
+        const sw = { tool: 'shell', codemode: true, input: { command: 'ls' } };
+        before(sw);
+        delete process.env.CAVE_TOOLS_WRAP_BASH;
         console.log(JSON.stringify({
           a: a.output.length, aMeta: a.metadata.exit, b: b.output.endsWith(meta), bLen: b.output.length,
           c: c.output, d: d.output.length, e: e.result.content.length, eMeta: e.result.metadata.x, eOut: e.result.output.exit,
-          f: f.result.content.length, w: w.input.command,
+          f: f.result.content.length, w: w.input.command, s: s.result.output.output.length, sText: s.result.content[0].text.length, sw: sw.input.command,
           g: g.result.content.length, gType: g.result.content[0].type, gLen: g.result.content[0].text.length,
           gMeta: g.result.metadata.truncated, gOut: g.result.output.exit,
           gPtr: g.result.content[0].text.endsWith(ptr.trim()), gOutText: g.result.output.output.length,
@@ -4073,6 +4128,9 @@ process.exit(1);
       assert.equal(o.eMeta, 1);
       assert.equal(o.eOut, 0);
       assert.equal(o.f, big.length, "V2 background untouched");
+      assert.equal(o.s, big.length, "Code Mode shell output untouched");
+      assert.equal(o.sText, big.length);
+      assert.equal(o.sw, "ls", "Code Mode command never wrapped");
       assert.equal(o.w, "ls", "V2 wrap off by default");
       assert.equal(o.g, 1, "V2 real shape: one text part");
       assert.equal(o.gType, "text");
