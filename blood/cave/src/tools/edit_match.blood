@@ -543,15 +543,20 @@ pub fn match_view(source: str, old_string: str, new_string: str) -> MatchViewRes
 }
 
 pub fn compute_edit(source: str, old_string: str, new_string: str, replace_all: bool) -> EditResult {
+    compute_edit_mode(source, old_string, new_string, replace_all, false)
+}
+
+fn compute_edit_mode(source: str, old_string: str, new_string: str, replace_all: bool, exact: bool) -> EditResult {
     if old_string == new_string {
         return EditResult { error: "No changes to apply: oldString and newString are identical." }
     }
     if old_string.is_empty() {
         return EditResult { error: "oldString must not be empty. Use write to create or overwrite a file." }
     }
-    let endings_only = is_endings_only_change(old_string, new_string)
-    let mv = match_view(source, old_string, new_string)
-    let matches = if endings_only { find_occurrences(source, old_string) } else { mv.matches.clone() }
+    let endings_only = !exact && is_endings_only_change(old_string, new_string)
+    let literal = exact || endings_only
+    let mv = if literal { MatchViewResult {} } else { match_view(source, old_string, new_string) }
+    let matches = if literal { find_occurrences(source, old_string) } else { mv.matches.clone() }
     let replacements = matches.len().to_i64()
     if replacements == 0 {
         return EditResult {
@@ -571,12 +576,12 @@ pub fn compute_edit(source: str, old_string: str, new_string: str, replace_all: 
     let applied = Vec.new<EditApplied>()
     if replace_all {
         for m in matches {
-            let rep = if endings_only { new_string.clone() } else { mv.replace(m) }
+            let rep = if literal { new_string.clone() } else { mv.replace(m) }
             applied.push(EditApplied { start: m.start, end: m.end, replacement: rep })
         }
     } else {
         let m = matches[0]
-        let rep = if endings_only { new_string.clone() } else { mv.replace(m) }
+        let rep = if literal { new_string.clone() } else { mv.replace(m) }
         applied.push(EditApplied { start: m.start, end: m.end, replacement: rep })
     }
 

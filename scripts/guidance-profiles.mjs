@@ -41,7 +41,7 @@ export function renderGuidance(host) {
     '# Cave Tools MCP',
     '',
     'Use `cave__read`/`cave__grep`/`cave__find`/`cave__ls`/`cave__websearch`/`cave__webfetch` over built-ins.',
-    'Read before edit; `cave__edit` edits, `cave__apply_patch` multi-file (`cave__read` line_numbers=true); `cave__invalidate` after outside edits. CLI: `cave-tools status`.',
+    '`cave__edit` exact=true (edits[]); `cave__write` create_only=true; `cave__apply_patch` multi-file; `cave__read` line_numbers=true. CLI: `cave-tools status`.',
     'Never double-wrap rtk in `cave__bash`.',
     `- Shell: ${shellLine}.`,
     `- \`cave__bash_start\` long runs; ${profile.jobs}; poll \`cave__bash_status\` (wait<=300s, MCP \`notifications/progress\` keepalive) only if blocked/unnotified; stop \`cave__bash_stop\`; no sleep-poll`,
@@ -75,7 +75,7 @@ export function renderClaudeCompact(mode) {
     '- seq `cave__bash` timeout<=600s or `cave__bash_start`; Claude Tasks Go server + `CAVE_TOOLS_TASKS!=0`; piggyback next `cave__*` (`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`); `cave__bash_status` wait<=300s if blocked/unnotified; `cave__bash_stop`; no sleep-poll',
     '- `[cave: full output … at <path>]`: `cave__read`/`cave__grep` it',
     '- `cave__edit` old_string/new_string or `cave__read` line_numbers=true + expected_hash/expected_range_checksum; `cave__write`; `cave__apply_patch`',
-    '- `cave__invalidate` after outside edits; read first, no parallel; no Plan Mode writes',
+    '- exact=true; edits[]; create_only=true; auto-cache; no Plan Mode writes',
   ];
   if (mode === undefined) return [...lines, ...CLAUDE_COMPACT_ROWS].join('\n');
   if (mode === 'off') return lines.join('\n');

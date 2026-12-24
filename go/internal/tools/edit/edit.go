@@ -79,6 +79,10 @@ var Tool = types.ToolDefinition{
 				"type": "boolean",
 				"description": "Replace all, not just a unique match"
 			},
+			"exact": {
+				"type": "boolean",
+				"description": "Require literal old_string; no fuzzy fallback. Use for direct edits."
+			},
 			"start_line": {
 				"type": "integer"
 			},
@@ -116,6 +120,7 @@ var Tool = types.ToolDefinition{
 						"old_string": {"type": "string"},
 						"new_string": {"type": "string"},
 						"replace_all": {"type": "boolean"},
+						"exact": {"type": "boolean"},
 						"start_line": {"type": "integer"},
 						"end_line": {"type": "integer"},
 						"content": {"type": "string"},
@@ -139,6 +144,7 @@ type strEdit struct {
 	oldString  string
 	newString  string
 	replaceAll bool
+	exact      bool
 }
 
 // rangeEdit is a line-range batch item.
@@ -205,6 +211,72 @@ func findClosestLineHint(content, oldStr string) string {
 		preview = utf16Slice(trimmed, 0, 97) + "..."
 	}
 	return "\nClosest match at line " + strconv.Itoa(bestNum) + ": `" + preview + "`\nHint: check indentation/whitespace differences."
+}
+
+// exactMiss renders an exact-mode miss with the closest-line hint and the raw
+// file hash (BOM included) unless the content is an intermediate batch state.
+func exactMiss(content, oldString string, sourceBytes []byte, intermediate bool) string {
+	proof := ""
+	if !intermediate {
+		proof = "\nfile_hash: " + compression.HashContent(sourceBytes)
+	}
+	return "old_string not found (exact)" + findClosestLineHint(content, oldString) + proof
+}
+
+// computeExactEdit matches oldString as literal bytes only (CRLF included),
+// with no fuzzy or line-ending normalization.
+func computeExactEdit(source, oldString, newString string, replaceAll bool) tools.EditResult {
+	if oldString == newString {
+		return tools.EditResult{Error: "No changes to apply: oldString and newString are identical."}
+	}
+	if oldString == "" {
+		return tools.EditResult{Error: "oldString must not be empty. Use write to create or overwrite a file."}
+	}
+	matches := tools.FindOccurrences(source, oldString)
+	replacements := len(matches)
+	if replacements == 0 {
+		return tools.EditResult{Error: "Could not find oldString in the file. It must match exactly, including whitespace and indentation."}
+	}
+	if replacements > 1 && !replaceAll {
+		return tools.EditResult{
+			Error:        "Found " + strconv.Itoa(replacements) + " matches for oldString, but expected exactly one. Add more surrounding context to make oldString unique, or set replaceAll to true to replace every occurrence.",
+			NonUnique:    true,
+			Matches:      matches,
+			Replacements: replacements,
+		}
+	}
+	targets := matches
+	if !replaceAll {
+		targets = matches[:1]
+	}
+	applied := make([]tools.EditApplied, len(targets))
+	for i, match := range targets {
+		applied[i] = tools.EditApplied{EditSpan: match, Replacement: newString}
+	}
+	var builder strings.Builder
+	builder.Grow(len(source) + len(targets)*max(0, len(newString)-len(oldString)))
+	pos := 0
+	for _, match := range targets {
+		builder.WriteString(source[pos:match.Start])
+		builder.WriteString(newString)
+		pos = match.End
+	}
+	builder.WriteString(source[pos:])
+	updated := builder.String()
+	if updated == source {
+		return tools.EditResult{
+			Error:        "No changes to apply: the edit leaves the file unchanged. Line endings follow the file; to change them, write \\r explicitly in oldString or newString.",
+			Matches:      matches,
+			Replacements: replacements,
+		}
+	}
+	return tools.EditResult{
+		OK:           true,
+		Matches:      matches,
+		Applied:      applied,
+		Replacements: replacements,
+		Updated:      updated,
+	}
 }
 
 // isMoveShape reports the start_line+insert_before shape.
@@ -301,8 +373,8 @@ func checkFieldTypes(raw map[string]any, label string) *types.ToolResult {
 			return errResultPtr(prefix + key + " must be a number")
 		}
 	}
-	for _, key := range []string{"replace_all", "delete"} {
-		if value, ok := raw[key]; ok && value != nil {
+	for _, key := range []string{"replace_all", "delete", "exact"} {
+		if value, ok := raw[key]; ok && (key == "exact" || value != nil) {
 			if _, isBool := value.(bool); !isBool {
 				return errResultPtr(prefix + key + " must be a boolean")
 			}
@@ -387,7 +459,7 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 		}
 		for _, key := range editOperationKeys {
 			if _, present := args[key]; present {
-				return errResult("batch operation fields belong inside edits[]; only file_path and expected_hash are top-level defaults"), nil
+				return errResult("batch operation fields belong inside edits[]; only file_path, expected_hash and exact are top-level defaults"), nil
 			}
 		}
 		return handleBatchEdits(ctx, args), nil
@@ -552,10 +624,19 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 			return errResult("old_string cannot be empty"), nil
 		}
 
-		single := tools.ComputeEditResult(lockedCtx, content, oldString, newString, replaceAll)
+		exact := args["exact"] == true
+		var single tools.EditResult
+		if exact {
+			single = computeExactEdit(content, oldString, newString, replaceAll)
+		} else {
+			single = tools.ComputeEditResult(lockedCtx, content, oldString, newString, replaceAll).EditResult
+		}
 		if !single.OK {
 			if single.NonUnique {
 				return errResult("old_string is not unique (2+ matches). Add more context or set replace_all."), nil
+			}
+			if exact {
+				return errResult(exactMiss(content, oldString, sourceBytes, false)), nil
 			}
 			if newString != oldString && strings.Contains(content, newString) {
 				return errResult("old_string not found — new_string already present, edit already applied?"), nil
@@ -588,11 +669,12 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 // port of src/tools/edit.ts:applyEditsToContent
 func applyEditsToContent(
 	ctx context.Context,
-	filePath string,
+	sourceBytes []byte,
 	content string,
 	edits []map[string]any,
 	indices []int,
 	fileHashProvided bool,
+	exact bool,
 ) (string, *types.ToolResult) {
 	var ranges []rangeEdit
 	var moves []moveEdit
@@ -698,6 +780,7 @@ func applyEditsToContent(
 			oldString:  oldString,
 			newString:  newString,
 			replaceAll: raw["replace_all"] == true,
+			exact:      exact || raw["exact"] == true,
 		}})
 	}
 
@@ -800,10 +883,18 @@ func applyEditsToContent(
 			if item.edit.oldString == item.edit.newString {
 				return "", errResultPtr("edits[" + strconv.Itoa(item.index) + "]: old_string and new_string are identical")
 			}
-			r := tools.ComputeEditResult(ctx, content, item.edit.oldString, item.edit.newString, item.edit.replaceAll)
+			var r tools.EditResult
+			if item.edit.exact {
+				r = computeExactEdit(content, item.edit.oldString, item.edit.newString, item.edit.replaceAll)
+			} else {
+				r = tools.ComputeEditResult(ctx, content, item.edit.oldString, item.edit.newString, item.edit.replaceAll).EditResult
+			}
 			if !r.OK {
 				if r.NonUnique {
 					return "", errResultPtr("edits[" + strconv.Itoa(item.index) + "]: old_string is not unique (2+ matches). Add more context or set replace_all.")
+				}
+				if item.edit.exact {
+					return "", errResultPtr("edits[" + strconv.Itoa(item.index) + "]: " + exactMiss(content, item.edit.oldString, sourceBytes, false))
 				}
 				message := r.Error
 				if message == "" {
@@ -819,20 +910,32 @@ func applyEditsToContent(
 				return "", errResultPtr("edits overlap. Merge them into one edit or target disjoint regions.")
 			}
 		}
-		updated = content
-		for i := len(allSpans) - 1; i >= 0; i-- {
-			m := allSpans[i]
-			updated = updated[:m.Start] + m.Replacement + updated[m.End:]
+		var builder strings.Builder
+		pos := 0
+		for _, m := range allSpans {
+			builder.WriteString(content[pos:m.Start])
+			builder.WriteString(m.Replacement)
+			pos = m.End
 		}
+		builder.WriteString(content[pos:])
+		updated = builder.String()
 	} else if len(strEdits) > 0 {
 		for _, item := range strEdits {
 			if item.edit.oldString == item.edit.newString {
 				return "", errResultPtr("edits[" + strconv.Itoa(item.index) + "]: old_string and new_string are identical")
 			}
-			r := tools.ComputeEditResult(ctx, updated, item.edit.oldString, item.edit.newString, item.edit.replaceAll)
+			var r tools.EditResult
+			if item.edit.exact {
+				r = computeExactEdit(updated, item.edit.oldString, item.edit.newString, item.edit.replaceAll)
+			} else {
+				r = tools.ComputeEditResult(ctx, updated, item.edit.oldString, item.edit.newString, item.edit.replaceAll).EditResult
+			}
 			if !r.OK {
 				if r.NonUnique {
 					return "", errResultPtr("edits[" + strconv.Itoa(item.index) + "]: old_string is not unique after prior edits.")
+				}
+				if item.edit.exact {
+					return "", errResultPtr("edits[" + strconv.Itoa(item.index) + "]: " + exactMiss(updated, item.edit.oldString, sourceBytes, true))
 				}
 				message := r.Error
 				if message == "" {
@@ -844,7 +947,6 @@ func applyEditsToContent(
 		}
 	}
 
-	_ = filePath // used by callers for messaging
 	return updated, nil
 }
 
@@ -1052,7 +1154,7 @@ func handleBatchEdits(ctx context.Context, args map[string]any) types.ToolResult
 				edits[i] = item.edit
 				indices[i] = item.index
 			}
-			updated, failure := applyEditsToContent(lockedCtx, file.filePath, file.content, edits, indices, len(groups) == 1 && topLevelHashProof)
+			updated, failure := applyEditsToContent(lockedCtx, file.sourceBytes, file.content, edits, indices, len(groups) == 1 && topLevelHashProof, args["exact"] == true)
 			if failure != nil {
 				return *failure, nil
 			}

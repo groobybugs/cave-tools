@@ -166,9 +166,8 @@ try {
     check(!isStub(numbered) && numbered.includes("cave_edit_meta"), "C4 numbered view delivers numbered full");
     forceBounce(dir); // restore bounce rate >= 0.3 so the numbered repeat is decided under force-full
     const numberedRepeat = await read({ file_path: file, line_numbers: true });
-    // Forced-block numbered bodies carry line tags but (pre-existing) no
-    // cave_edit_meta footer; the invariant is numbered full, never a stub.
-    check(!isStub(numberedRepeat) && numberedRepeat.includes("line 1"),
+    check(!isStub(numberedRepeat) && numberedRepeat.includes("line 1") &&
+      numberedRepeat.includes("file_hash:") && numberedRepeat.includes("range_checksum:"),
       "C5 numbered repeat under force-full still delivers numbered full (plain-only optimization)");
   }
 

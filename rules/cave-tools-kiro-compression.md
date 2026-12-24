@@ -20,7 +20,7 @@ MCP server: drop-in replacements for Kiro file/shell/search tools (token-optimiz
 | `cave__apply_patch` | multi-file edits | Add/update/delete/move patches |
 | `cave__websearch` | ad-hoc web search | Current web info (Exa/Parallel) |
 | `cave__webfetch` | raw URL fetch | URL → markdown/text/html or image |
-| `cave__invalidate` | — | Refresh read dedup after external edits |
+| `cave__invalidate` | — | Manual recovery only; reads check external changes |
 | `cave__compress` | — | Manually compress large text |
 | `cave__status` | — | Compression / RTK statistics |
 | `cave__configure` | — | Budgets, cache reset |

@@ -524,6 +524,16 @@ export const readTool: Tool & {
     }
 
     const isImageExt = Object.hasOwn(IMAGE_MIME, ext);
+    const forceFull = shouldForceFull(filePath);
+    const allowStub = !force && (!forceFull || (mode === "full" && !lineNumbers &&
+      hasDeliveredSinceLastEdit(filePath, sessionId, textDeliveryKey)));
+    if (fileStat && allowStub && await isFileUnchanged(filePath, sessionId, textDeliveryKey, fileStat, true)) {
+      if (forceFull) recordDedupDiagnostic("hit");
+      const stub = readStubFor(filePath, sessionId);
+      recordRead(filePath, false, stub.length);
+      return { content: [{ type: "text", text: stub }] };
+    }
+
     let imageMime: string | undefined;
     let isPdf = ext === ".pdf";
     let headerBytes: Buffer | undefined;
@@ -566,7 +576,7 @@ export const readTool: Tool & {
             deliveryKey: mediaDeliveryKey,
             content: svg,
             hash: svgHash,
-            mtimeMs: imageStat.mtimeMs,
+            observed: imageStat,
             emittedChars: svg.length,
           });
           return {
@@ -580,7 +590,7 @@ export const readTool: Tool & {
           deliveryKey: mediaDeliveryKey,
           content: buf,
           hash: hashContent(buf),
-          mtimeMs: imageStat.mtimeMs,
+          observed: imageStat,
           emittedChars: data.length,
         });
 
@@ -635,7 +645,7 @@ export const readTool: Tool & {
           deliveryKey: mediaDeliveryKey,
           content: buf,
           hash: hashContent(buf),
-          mtimeMs: fileStat.mtimeMs,
+          observed: fileStat,
           emittedChars: blob.length,
         });
         return {
@@ -681,13 +691,15 @@ export const readTool: Tool & {
     // received is snapshotted: answer with a diff when it changed. Checked
     // before the recently-edited bypass on purpose — a diff is lossless, and
     // re-reading right after an edit is where it saves the most.
+    let snapshot: Awaited<ReturnType<typeof readUtf8StrictSnapshot>> | undefined;
     let hadPrevSnapshot = false;
     if (mode === "full" && offset === 1 && !lineNumbers && !force && !isSubagentContext()) {
       const prev = getSnapshot(sessionId, filePath);
       if (prev) {
         hadPrevSnapshot = true;
         try {
-          const { content, contentHash } = await readUtf8StrictSnapshot(filePath);
+          snapshot = await readUtf8StrictSnapshot(filePath);
+          const { content, contentHash } = snapshot;
           if (contentHash !== prev.hash) {
             const sel = selectLines(content.split("\n"), 1, limit, false);
             const diff = !sel.truncated && sel.body === content
@@ -700,7 +712,7 @@ export const readTool: Tool & {
                 deliveryKey: textDeliveryKey,
                 content,
                 hash: contentHash,
-                mtimeMs: fileStat?.mtimeMs,
+                observed: fileStat,
                 emittedChars: text.length,
               });
               recordRead(filePath, false, text.length);
@@ -713,83 +725,15 @@ export const readTool: Tool & {
       }
     }
 
-    if (shouldForceFull(filePath)) {
-      // Dedup under force-full: an exact plain-full repeat may stub when
-      // this session already received this exact delivery (mode/offset/
-      // limit/numbered key) since the last recorded edit, and the file is
-      // unchanged. Explicit force, numbered views, other modes, subagents,
-      // first-after-edit reads, and never-delivered ranges keep the full
-      // delivery below. Diagnostics are separate from legacy hit/miss counts.
-      const plainFullText = mode === "full" && !lineNumbers;
-      if (
-        !force &&
-        plainFullText &&
-        !isSubagentContext() &&
-        hasDeliveredSinceLastEdit(filePath, sessionId, textDeliveryKey) &&
-        (await isFileUnchanged(filePath, sessionId, textDeliveryKey))
-      ) {
-        recordDedupDiagnostic("hit");
-        const stub = readStubFor(filePath, sessionId);
-        recordRead(filePath, false, stub.length);
-        return {
-          content: [
-            {
-              type: "text",
-              text: stub,
-            },
-          ],
-        };
-      }
-      try {
-          const { content, contentHash } = await readUtf8StrictSnapshot(filePath);
-          const lines = content.split("\n");
-          const sel = selectLines(lines, offset, limit, lineNumbers);
-          if (!sel.body && offset !== 1) return { content: [{ type: "text", text: `Offset ${offset} is out of range` }], isError: true };
-          const text = sel.body + truncationHint(sel);
-          if (!force && plainFullText && !isSubagentContext()) {
-            if (hasCacheEntry(filePath, sessionId)) {
-              recordDedupDiagnostic("repeatedMiss");
-            } else {
-              recordDedupDiagnostic("coldFirst");
-            }
-          }
-          recordDedupDiagnostic("forcedBypassed");
-          rememberIfFull(sessionId, filePath, contentHash, content, sel, offset, lineNumbers);
-        await updateFileCache(filePath, sessionId, {
-          deliveryKey: textDeliveryKey,
-          content,
-          hash: contentHash,
-          mtimeMs: fileStat?.mtimeMs,
-          emittedChars: text.length,
-        });
-        recordRead(filePath, false, text.length);
-        return {
-          content: [{ type: "text", text }],
-        };
-      } catch (error) {
-        return {
-          content: [
-            { type: "text", text: await formatReadError(error, filePath) },
-          ],
-          isError: true,
-        };
-      }
-    }
-
-    if (!force && (await isFileUnchanged(filePath, sessionId, textDeliveryKey))) {
+    if (allowStub && await isFileUnchanged(filePath, sessionId, textDeliveryKey, fileStat, false, snapshot?.contentHash)) {
+      if (forceFull) recordDedupDiagnostic("hit");
       const stub = readStubFor(filePath, sessionId);
       recordRead(filePath, false, stub.length);
-      return {
-        content: [
-          {
-            type: "text",
-            text: stub,
-          },
-        ],
-      };
+      return { content: [{ type: "text", text: stub }] };
     }
 
     if (
+      !forceFull &&
       mode === "full" &&
       !lineNumbers &&
       !force &&
@@ -812,7 +756,7 @@ export const readTool: Tool & {
           await updateFileCache(filePath, sessionId, {
             deliveryKey: textDeliveryKey,
             hash: contentHash,
-            mtimeMs: fileStat?.mtimeMs,
+            observed: fileStat,
             emittedChars: outText.length,
           });
           recordRead(filePath, false, outText.length);
@@ -829,9 +773,9 @@ export const readTool: Tool & {
     }
 
     try {
-      const { content, contentHash } = await readUtf8StrictSnapshot(filePath);
+      const { content, contentHash } = snapshot ?? await readUtf8StrictSnapshot(filePath);
 
-      if (mode === "aggressive") {
+      if (!forceFull && mode === "aggressive") {
         const compressedContent = aggressiveCompress(content, ext);
         const output =
           compressedContent.length < content.length ? compressedContent : content;
@@ -841,7 +785,7 @@ export const readTool: Tool & {
           deliveryKey: textDeliveryKey,
           content,
           hash: contentHash,
-          mtimeMs: fileStat?.mtimeMs,
+          observed: fileStat,
           emittedChars: compressed.length,
         });
         recordRead(filePath, wasCompressed, compressed.length);
@@ -850,7 +794,7 @@ export const readTool: Tool & {
         };
       }
 
-      if (mode === "signatures") {
+      if (!forceFull && mode === "signatures") {
         const sigs = formatSignatures(content, ext);
         const output = sigs || "(no signatures extracted for this file type)";
         const compressed = applyBudget(output, "read");
@@ -859,7 +803,7 @@ export const readTool: Tool & {
           deliveryKey: textDeliveryKey,
           content,
           hash: contentHash,
-          mtimeMs: fileStat?.mtimeMs,
+          observed: fileStat,
           emittedChars: compressed.length,
         });
         recordRead(filePath, wasCompressed, compressed.length);
@@ -873,7 +817,14 @@ export const readTool: Tool & {
       if (!sel.body && offset !== 1) {
         return { content: [{ type: "text", text: `Offset ${offset} is out of range` }], isError: true };
       }
-      const skipPipeline = fitsBudget(sel.body, "read", MAX_BYTES);
+      // Keep numbered proofs even when an edit or bounce bypasses compression.
+      if (forceFull) {
+        if (!force && mode === "full" && !lineNumbers && !isSubagentContext()) {
+          recordDedupDiagnostic(hasCacheEntry(filePath, sessionId) ? "repeatedMiss" : "coldFirst");
+        }
+        recordDedupDiagnostic("forcedBypassed");
+      }
+      const skipPipeline = forceFull || fitsBudget(sel.body, "read", MAX_BYTES);
 
       let outText: string;
       if (lineNumbers) {
@@ -908,7 +859,7 @@ export const readTool: Tool & {
           deliveryKey: textDeliveryKey,
           content,
           hash: contentHash,
-          mtimeMs: fileStat?.mtimeMs,
+          observed: fileStat,
           emittedChars: outText.length,
         });
         recordRead(filePath, false, outText.length);
@@ -921,7 +872,7 @@ export const readTool: Tool & {
         deliveryKey: textDeliveryKey,
         content,
         hash: contentHash,
-        mtimeMs: fileStat?.mtimeMs,
+        observed: fileStat,
         emittedChars: compressed.length,
       });
       recordRead(filePath, wasCompressed, compressed.length);

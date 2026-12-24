@@ -608,14 +608,19 @@ func truncationHint(sel selectResult) string {
 
 // updateFileCache forwards one delivery to the compression cache. read.ts
 // always passes every field, so the Go update mirrors that exactly.
-func updateFileCache(ctx context.Context, filePath string, sessionID string, deliveryKey string, hash string, mtimeMs *float64, emittedChars int, content []byte) {
+func updateFileCache(ctx context.Context, filePath string, sessionID string, deliveryKey string, hash string, info os.FileInfo, emittedChars int, content []byte) {
 	key := deliveryKey
 	chars := emittedChars
+	var observed *compression.FileIdentity
+	if info != nil {
+		identity := compression.FileIdentityFromInfo(info)
+		observed = &identity
+	}
 	compression.UpdateFileCache(ctx, filePath, sessionID, compression.FileCacheUpdate{
 		DeliveryKey:  &key,
 		Content:      content,
 		Hash:         hash,
-		MtimeMs:      mtimeMs,
+		Observed:     observed,
 		EmittedChars: &chars,
 	})
 }
@@ -686,6 +691,26 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		}
 	}
 
+	var observedIdentity *compression.FileIdentity
+	if fileStat != nil {
+		identity := compression.FileIdentityFromInfo(fileStat)
+		observedIdentity = &identity
+	}
+	forceFull := compression.ShouldForceFull(ctx, filePath)
+	allowStub := !force && (!forceFull || (mode == "full" && !lineNumbers &&
+		compression.HasDeliveredSinceLastEdit(filePath, sessionID, textDeliveryKey)))
+	// Only a previously delivered text representation may skip media sniffing.
+	// Metadata-only: changed metadata falls through to hash verification later.
+	if allowStub && observedIdentity != nil &&
+		compression.IsFileUnchangedObserved(ctx, filePath, sessionID, textDeliveryKey, observedIdentity, true, nil) {
+		if forceFull {
+			compression.RecordDedupDiagnostic(ctx, compression.DedupHit)
+		}
+		stub := compression.ReadStubFor(filePath, sessionID)
+		compression.RecordRead(ctx, filePath, false, int64(utf16Len(stub)))
+		return textResult(stub), nil
+	}
+
 	_, isImageExt := imageMIME[ext]
 	imageMime := ""
 	isImage := false
@@ -731,7 +756,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 			if err != nil {
 				return imageError(err), nil
 			}
-			updateFileCache(ctx, filePath, sessionID, mediaDeliveryKey, svgHash, mtimeMillis(imageStat), utf16Len(svg), nil)
+			updateFileCache(ctx, filePath, sessionID, mediaDeliveryKey, svgHash, imageStat, utf16Len(svg), nil)
 			return textResult(svg), nil
 		}
 
@@ -740,7 +765,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 			return imageError(err), nil
 		}
 		data := base64.StdEncoding.EncodeToString(buffer)
-		updateFileCache(ctx, filePath, sessionID, mediaDeliveryKey, compression.HashContent(buffer), mtimeMillis(imageStat), len(data), nil)
+		updateFileCache(ctx, filePath, sessionID, mediaDeliveryKey, compression.HashContent(buffer), imageStat, len(data), nil)
 		return types.ToolResult{Content: []types.Content{types.Image(data, imageMime)}}, nil
 	}
 
@@ -765,7 +790,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 			return pdfError(err), nil
 		}
 		blob := base64.StdEncoding.EncodeToString(buffer)
-		updateFileCache(ctx, filePath, sessionID, mediaDeliveryKey, compression.HashContent(buffer), mtimeMillis(pdfStat), len(blob), nil)
+		updateFileCache(ctx, filePath, sessionID, mediaDeliveryKey, compression.HashContent(buffer), pdfStat, len(blob), nil)
 		return types.ToolResult{Content: []types.Content{types.ResourceBlock("file://"+filePath, "application/pdf", blob)}}, nil
 	}
 
@@ -787,11 +812,16 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 	// before the recently-edited bypass on purpose — a diff is lossless, and
 	// re-reading right after an edit is where it saves the most.
 	hadPrevSnapshot := false
+	hasSnapshot := false
+	snapshotContent := ""
+	snapshotHash := ""
 	if mode == "full" && offset == 1 && !lineNumbers && !force && !compression.IsSubagentContext(ctx) {
 		if previous := compression.GetSnapshot(sessionID, filePath); previous != nil {
 			hadPrevSnapshot = true
 			// Errors fall through; the normal path reports read errors.
 			if content, contentHash, err := readUtf8StrictSnapshot(filePath); err == nil {
+				hasSnapshot = true
+				snapshotContent, snapshotHash = content, contentHash
 				if contentHash != previous.Hash {
 					if sel, selErr := selectLines(strings.Split(content, "\n"), 1, limit, false); selErr == nil {
 						var diff *string
@@ -801,7 +831,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 						if diff != nil && float64(utf16Len(*diff)) < diffMaxRatio*float64(utf16Len(content)) {
 							text := diffHeader + "\n" + *diff
 							compression.RememberSnapshot(sessionID, filePath, contentHash, content)
-							updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(text), nil)
+							updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStat, utf16Len(text), nil)
 							compression.RecordRead(ctx, filePath, false, int64(utf16Len(text)))
 							return textResult(text), nil
 						}
@@ -811,57 +841,24 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		}
 	}
 
-	if compression.ShouldForceFull(ctx, filePath) {
-		// Dedup under force-full: an exact plain-full repeat may stub when
-		// this session already received this exact delivery (mode/offset/
-		// limit/numbered key) since the last recorded edit, and the file is
-		// unchanged. Explicit force, numbered views, other modes,
-		// subagents, first-after-edit reads, and never-delivered ranges
-		// keep the full delivery below. Diagnostics are separate from the
-		// legacy hit/miss counts.
-		plainFullText := mode == "full" && !lineNumbers
-		if !force && plainFullText && !compression.IsSubagentContext(ctx) &&
-			compression.HasDeliveredSinceLastEdit(filePath, sessionID, textDeliveryKey) &&
-			compression.IsFileUnchanged(ctx, filePath, sessionID, textDeliveryKey) {
-			compression.RecordDedupDiagnostic(ctx, compression.DedupHit)
+	// Slow cache check after the snapshot/diff read: metadata changes may hash
+	// here or reuse the snapshot hash, and only matching entries are certified.
+	if allowStub && observedIdentity != nil {
+		var knownHash *string
+		if hasSnapshot {
+			knownHash = &snapshotHash
+		}
+		if compression.IsFileUnchangedObserved(ctx, filePath, sessionID, textDeliveryKey, observedIdentity, false, knownHash) {
+			if forceFull {
+				compression.RecordDedupDiagnostic(ctx, compression.DedupHit)
+			}
 			stub := compression.ReadStubFor(filePath, sessionID)
 			compression.RecordRead(ctx, filePath, false, int64(utf16Len(stub)))
 			return textResult(stub), nil
 		}
-		content, contentHash, err := readUtf8StrictSnapshot(filePath)
-		if err != nil {
-			return errorResult(formatReadError(err, filePath)), nil
-		}
-		lines := strings.Split(content, "\n")
-		sel, err := selectLines(lines, offset, limit, lineNumbers)
-		if err != nil {
-			return errorResult(formatReadError(err, filePath)), nil
-		}
-		if sel.body == "" && offset != 1 {
-			return errorResult(fmt.Sprintf("Offset %s is out of range", jsNumberString(offset))), nil
-		}
-		text := sel.body + truncationHint(sel)
-		if !force && plainFullText && !compression.IsSubagentContext(ctx) {
-			if compression.HasCacheEntry(filePath, sessionID) {
-				compression.RecordDedupDiagnostic(ctx, compression.DedupRepeatedMiss)
-			} else {
-				compression.RecordDedupDiagnostic(ctx, compression.DedupColdFirst)
-			}
-		}
-		compression.RecordDedupDiagnostic(ctx, compression.DedupForcedBypassed)
-		rememberIfFull(sessionID, filePath, contentHash, content, sel, offset, lineNumbers)
-		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(text), nil)
-		compression.RecordRead(ctx, filePath, false, int64(utf16Len(text)))
-		return textResult(text), nil
 	}
 
-	if !force && compression.IsFileUnchanged(ctx, filePath, sessionID, textDeliveryKey) {
-		stub := compression.ReadStubFor(filePath, sessionID)
-		compression.RecordRead(ctx, filePath, false, int64(utf16Len(stub)))
-		return textResult(stub), nil
-	}
-
-	useStreaming := mode == "full" && !lineNumbers && !force &&
+	useStreaming := !forceFull && mode == "full" && !lineNumbers && !force &&
 		!compression.IsSubagentContext(ctx) && !hadPrevSnapshot &&
 		!math.IsNaN(offset) && !math.IsInf(offset, 0) && offset == math.Trunc(offset) &&
 		!math.IsNaN(limit) && !math.IsInf(limit, 0) && limit == math.Trunc(limit) &&
@@ -878,18 +875,23 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		}
 		if compression.FitsBudget(sel.body, "read", maxBytes) {
 			outText := sel.body + truncationHint(sel)
-			updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(outText), nil)
+			updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStat, utf16Len(outText), nil)
 			compression.RecordRead(ctx, filePath, false, int64(utf16Len(outText)))
 			return textResult(outText), nil
 		}
 	}
 
-	content, contentHash, err := readUtf8StrictSnapshot(filePath)
-	if err != nil {
-		return errorResult(formatReadError(err, filePath)), nil
+	content := snapshotContent
+	contentHash := snapshotHash
+	if !hasSnapshot {
+		var err error
+		content, contentHash, err = readUtf8StrictSnapshot(filePath)
+		if err != nil {
+			return errorResult(formatReadError(err, filePath)), nil
+		}
 	}
 
-	if mode == "aggressive" {
+	if !forceFull && mode == "aggressive" {
 		compressedContent := compression.AggressiveCompress(content, ext)
 		output := content
 		if utf16Len(compressedContent) < utf16Len(content) {
@@ -897,12 +899,12 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		}
 		compressed := compression.ApplyBudget(ctx, output, "read")
 		wasCompressed := utf16Len(compressed) < utf16Len(output)
-		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(compressed), nil)
+		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStat, utf16Len(compressed), nil)
 		compression.RecordRead(ctx, filePath, wasCompressed, int64(utf16Len(compressed)))
 		return textResult(compressed), nil
 	}
 
-	if mode == "signatures" {
+	if !forceFull && mode == "signatures" {
 		signatures := compression.FormatSignatures(content, ext)
 		output := signatures
 		if output == "" {
@@ -910,7 +912,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		}
 		compressed := compression.ApplyBudget(ctx, output, "read")
 		wasCompressed := utf16Len(compressed) < utf16Len(output)
-		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(compressed), nil)
+		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStat, utf16Len(compressed), nil)
 		compression.RecordRead(ctx, filePath, wasCompressed, int64(utf16Len(compressed)))
 		return textResult(compressed), nil
 	}
@@ -923,7 +925,18 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 	if sel.body == "" && offset != 1 {
 		return errorResult(fmt.Sprintf("Offset %s is out of range", jsNumberString(offset))), nil
 	}
-	skipPipeline := compression.FitsBudget(sel.body, "read", maxBytes)
+	// Forced reads skip compression, not the numbered edit-proof footer.
+	if forceFull {
+		if !force && mode == "full" && !lineNumbers && !compression.IsSubagentContext(ctx) {
+			if compression.HasCacheEntry(filePath, sessionID) {
+				compression.RecordDedupDiagnostic(ctx, compression.DedupRepeatedMiss)
+			} else {
+				compression.RecordDedupDiagnostic(ctx, compression.DedupColdFirst)
+			}
+		}
+		compression.RecordDedupDiagnostic(ctx, compression.DedupForcedBypassed)
+	}
+	skipPipeline := forceFull || compression.FitsBudget(sel.body, "read", maxBytes)
 
 	var outText string
 	if lineNumbers {
@@ -963,14 +976,14 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 
 	if skipPipeline {
 		rememberIfFull(sessionID, filePath, contentHash, content, sel, offset, lineNumbers)
-		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(outText), nil)
+		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStat, utf16Len(outText), nil)
 		compression.RecordRead(ctx, filePath, false, int64(utf16Len(outText)))
 		return textResult(outText), nil
 	}
 
 	compressed := compression.ApplyBudget(ctx, outText, "read")
 	wasCompressed := utf16Len(compressed) < utf16Len(sel.body)
-	updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStatMtime(fileStat), utf16Len(compressed), nil)
+	updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStat, utf16Len(compressed), nil)
 	compression.RecordRead(ctx, filePath, wasCompressed, int64(utf16Len(compressed)))
 	return textResult(compressed), nil
 }
@@ -1062,17 +1075,4 @@ func orUnknown(ext string) string {
 		return "unknown"
 	}
 	return ext
-}
-
-// fileStatMtime renders Node's stat.mtimeMs for an optional stat result.
-func fileStatMtime(info os.FileInfo) *float64 {
-	if info == nil {
-		return nil
-	}
-	return mtimeMillis(info)
-}
-
-func mtimeMillis(info os.FileInfo) *float64 {
-	value := float64(info.ModTime().UnixNano()) / 1e6
-	return &value
 }

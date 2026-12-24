@@ -181,6 +181,7 @@ var (
 type cacheEntry struct {
 	hash       string
 	mtime      float64
+	observed   FileIdentity
 	deliveries *deliveries
 	readCount  int
 }
@@ -230,8 +231,10 @@ func (d *deliveries) deleteOldest() {
 type FileCacheUpdate struct {
 	DeliveryKey *string
 	// Content mirrors `content?: string | Buffer`; nil means "read the file".
-	Content      []byte
-	Hash         string
+	Content []byte
+	Hash    string
+	// Observed is the pre-read stat identity; MtimeMs is kept for compatibility.
+	Observed     *FileIdentity
 	MtimeMs      *float64
 	EmittedChars *int
 }
@@ -821,6 +824,13 @@ func GetDedupDiagnostics(ctx context.Context) DedupDiagnostics {
 // representation of an unchanged file.
 // port of src/compression/utils.ts:isFileUnchanged
 func IsFileUnchanged(ctx context.Context, filePath string, sessionID string, deliveryKey string) bool {
+	return IsFileUnchangedObserved(ctx, filePath, sessionID, deliveryKey, nil, false, nil)
+}
+
+// IsFileUnchangedObserved is IsFileUnchanged with a pre-read stat identity.
+// metadataOnly never hashes, so speculative checks cannot read a cache miss.
+// knownHash reuses a hash already computed by the caller for a diff/read.
+func IsFileUnchangedObserved(ctx context.Context, filePath string, sessionID string, deliveryKey string, observed *FileIdentity, metadataOnly bool, knownHash *string) bool {
 	if IsSubagentContext(ctx) {
 		return false
 	}
@@ -832,38 +842,94 @@ func IsFileUnchanged(ctx context.Context, filePath string, sessionID string, del
 		return false
 	}
 	entry, ok := sessionMap[filePath]
-	if !ok {
+	if !ok || !entry.deliveries.has(deliveryKey) {
 		utilsMu.Unlock()
 		return false
 	}
 	entryHash := entry.hash
-	entryMtime := entry.mtime
+	entryObserved := entry.observed
 	utilsMu.Unlock()
 
-	// stat + re-hash run outside utilsMu: hashing a large file must not block
-	// every other tool call. TS awaits these without a global lock.
-	info, err := os.Stat(filePath)
-	if err != nil {
-		return false
-	}
-	mtime := mtimeMsMillis(info)
-	if mtime != entryMtime {
-		currentHash := GetFileHash(filePath)
-		if currentHash == nil || *currentHash != entryHash {
+	currentIdentity := FileIdentity{}
+	if observed != nil {
+		currentIdentity = *observed
+	} else {
+		info, err := os.Stat(filePath)
+		if err != nil {
 			return false
 		}
+		currentIdentity = FileIdentityFromInfo(info)
+	}
+
+	// A legacy mtime alone cannot certify unchanged content: dev, inode, size,
+	// nanosecond mtime, and nanosecond ctime must all still match.
+	trusted := currentIdentity.trustedMatch(entryObserved)
+	if !trusted || knownHash != nil {
+		if metadataOnly {
+			return false
+		}
+		currentHash := ""
+		if knownHash != nil {
+			currentHash = *knownHash
+		} else {
+			computed := GetFileHash(filePath)
+			if computed == nil {
+				return false
+			}
+			currentHash = *computed
+		}
+		if currentHash != entryHash {
+			return false
+		}
+
+		utilsMu.Lock()
+		wouldEmit, ok := refreshObservedIfCurrentLocked(sessionID, filePath, entry, currentIdentity, deliveryKey)
+		utilsMu.Unlock()
+		if !ok {
+			return false
+		}
+		return recordFileCacheHit(ctx, filePath, wouldEmit)
 	}
 
 	utilsMu.Lock()
-	if mtime != entryMtime {
-		entry.mtime = mtime
-	}
-	wouldEmit, ok := entry.deliveries.get(deliveryKey)
+	wouldEmit, ok := deliveryIfCurrentLocked(sessionID, filePath, entry, deliveryKey)
 	utilsMu.Unlock()
 	if !ok {
 		return false
 	}
+	return recordFileCacheHit(ctx, filePath, wouldEmit)
+}
 
+// refreshObservedIfCurrentLocked updates the verified entry only when it is
+// still the same cache entry; a concurrent replacement must not be certified
+// with an older observation. Callers must hold utilsMu.
+func refreshObservedIfCurrentLocked(sessionID, filePath string, entry *cacheEntry, identity FileIdentity, deliveryKey string) (int, bool) {
+	sessionMap, ok := fileCache[sessionID]
+	if !ok {
+		return 0, false
+	}
+	current, ok := sessionMap[filePath]
+	if !ok || current != entry {
+		return 0, false
+	}
+	current.observed = identity
+	current.mtime = identity.mtimeMs()
+	return current.deliveries.get(deliveryKey)
+}
+
+func deliveryIfCurrentLocked(sessionID, filePath string, entry *cacheEntry, deliveryKey string) (int, bool) {
+	sessionMap, ok := fileCache[sessionID]
+	if !ok {
+		return 0, false
+	}
+	current, ok := sessionMap[filePath]
+	if !ok || current != entry {
+		return 0, false
+	}
+	return current.deliveries.get(deliveryKey)
+}
+
+func recordFileCacheHit(ctx context.Context, filePath string, wouldEmit int) bool {
 	// Same coalesced registry barrier as TS: never stub before the strict-mode
 	// read registry has the path.
 	rt.RegisterReadPathCompat(ctx, filePath)
@@ -882,7 +948,11 @@ func IsFileUnchanged(ctx context.Context, filePath string, sessionID string, del
 func UpdateFileCache(ctx context.Context, filePath string, sessionID string, update FileCacheUpdate) {
 	content := update.Content
 	hash := update.Hash
-	mtime := update.MtimeMs
+	observed := FileIdentity{}
+	if update.Observed != nil {
+		observed = *update.Observed
+	}
+	mtime := observed.mtimeMs()
 
 	if hash == "" {
 		if content == nil {
@@ -893,13 +963,6 @@ func UpdateFileCache(ctx context.Context, filePath string, sessionID string, upd
 			content = data
 		}
 		hash = HashContent(content)
-	}
-	if mtime == nil {
-		value := 0.0
-		if info, err := os.Stat(filePath); err == nil {
-			value = mtimeMsMillis(info)
-		}
-		mtime = &value
 	}
 	emittedChars := 0
 	if update.EmittedChars != nil {
@@ -949,7 +1012,8 @@ func UpdateFileCache(ctx context.Context, filePath string, sessionID string, upd
 	noteDeliveryLocked(sessionID, filePath, deliveryKey)
 	sessionMap[filePath] = &cacheEntry{
 		hash:       hash,
-		mtime:      *mtime,
+		mtime:      mtime,
+		observed:   observed,
 		deliveries: deliveriesForFile,
 		readCount:  readCount,
 	}

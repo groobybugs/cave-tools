@@ -280,7 +280,7 @@ test "compression StatsState counts from parallel tasks" {
                     record_dedup_diagnostic(ctx, DEDUP_HIT)
                     let _ = apply_budget(ctx, "one\ntwo\nthree", "read")
                     let path = "/virtual/${worker}_${i}.txt"
-                    StatsState.file_cache_update(ctx, path, "parallel", content_hash, 1.0, DEFAULT_DELIVERY_KEY, 16)
+                    StatsState.file_cache_update(ctx, path, "parallel", content_hash, .None, DEFAULT_DELIVERY_KEY, 16)
                 }
             } })
             let diag = get_dedup_diagnostics(ctx)

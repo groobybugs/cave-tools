@@ -43,6 +43,29 @@ priv fn ed_test_list(vals: Vec<std.json.Value>) -> std.json.Value {
     std.json.Value.List { items: b }
 }
 
+test "direct literal edits reject fuzzy matches and supply a retry proof" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
+        let dir = std.r#test.TempDir.with_prefix("edit-exact")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = ed_test_ctx(base, "enforce")
+        let path = ed_test_write(base, "exact.txt", "\u{feff}timeout: 6000\r\n")
+        let hash = cave.compression.hash_content(std.sys.Fs.read(path)?.view_of())
+        let miss = std.json.Value.parse("{\"file_path\":\"${path}\",\"exact\":true,\"old_string\":\"timeout: 5000\",\"new_string\":\"x\"}")?
+        let result = handle(ctx, miss)?
+        assert result.is_error
+        assert ed_test_text(result).contains("timeout: 6000")
+        assert ed_test_text(result).contains("file_hash: ${hash}")
+        let batch = std.json.Value.parse("{\"file_path\":\"${path}\",\"exact\":true,\"edits\":[{\"exact\":false,\"old_string\":\"timeout: 6000\\n\",\"new_string\":\"x\"}]}")?
+        assert handle(ctx, batch)?.is_error
+        assert std.sys.Fs.read_text(path)? == "\u{feff}timeout: 6000\r\n"
+        let retry = std.json.Value.parse("{\"file_path\":\"${path}\",\"exact\":true,\"expected_hash\":\"${hash}\",\"old_string\":\"6000\",\"new_string\":\"7000\"}")?
+        assert !handle(ctx, retry)?.is_error
+        assert handle(ctx, retry)?.is_error
+        assert std.sys.Fs.read_text(path)? == "\u{feff}timeout: 7000\r\n"
+    }
+}
+
 test "edit string, fuzzy, crlf and bom behavior" {
     provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("edit-string")?

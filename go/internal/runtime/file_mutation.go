@@ -251,6 +251,35 @@ func FileLockQueueSize() int {
 	return len(locks.gates)
 }
 
+// CreateTextExclusive creates a new file and fails if the path already exists.
+// It opens the requested name with O_EXCL (never following a final symlink) and
+// creates missing parent directories first.
+func CreateTextExclusive(ctx context.Context, filePath, content string) (MutationTarget, error) {
+	absolute := resolvePath(GetCwd(ctx), filePath)
+	target, err := ResolveMutationTarget(ctx, filePath)
+	if err != nil {
+		return MutationTarget{}, err
+	}
+	err = withLock(ctx, target.Canonical, func() error {
+		if err := EnsureParentDirectory(absolute); err != nil {
+			return err
+		}
+		file, err := os.OpenFile(absolute, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+		if err != nil {
+			return err
+		}
+		if _, err := file.WriteString(content); err != nil {
+			_ = file.Close()
+			return err
+		}
+		return file.Close()
+	})
+	if err != nil {
+		return MutationTarget{}, err
+	}
+	return MutationTarget{Canonical: target.Canonical, Existed: false}, nil
+}
+
 // port of src/runtime/file-mutation.ts:writeTextPreservingBom
 func WriteTextPreservingBom(ctx context.Context, filePath, content string) (MutationTarget, error) {
 	target, err := ResolveMutationTarget(ctx, filePath)
@@ -294,7 +323,7 @@ func WriteIfUnchanged(ctx context.Context, filePath string, expected []byte, con
 			return readErr
 		}
 		if !SameBytes(current, expected) {
-			return errors.New("File changed after it was read. Re-run cave__read (or cave__invalidate) and retry the edit.")
+			return errors.New("File changed after it was read. Review current content with cave__read force=true before retrying.")
 		}
 		return os.WriteFile(target.Canonical, []byte(content), 0o666)
 	})

@@ -21,6 +21,11 @@ pub fn definition() -> cave.types.ToolDefinition {
 				"type": "boolean",
 				"description": "Write a 0-byte file",
 				"default": false
+			},
+			"create_only": {
+				"type": "boolean",
+				"description": "Create exclusively; fail if the path already exists.",
+				"default": false
 			}
 		},
 		"required": ["file_path"]
@@ -33,12 +38,19 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
     fails { cave.runtime.RuntimeError } {
     let file_path = ""
     let truncate = false
+    let create_only = false
     let has_content = false
     let content = ""
     if args is std.json.Value.Object { .. } {
         match args.get_view("file_path") {
             .Some(v) => file_path = wr_js_string(v),
             .None => (),
+        }
+        if args.get_view("create_only") is .Some(v) {
+            match v {
+                std.json.Value.Bool { value: b } => create_only = b,
+                _ => return wr_err("create_only must be a boolean"),
+            }
         }
         match args.get_view("truncate") {
             .Some(v) => match v {
@@ -68,13 +80,20 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         content = ""
     }
     let written: Result<cave.runtime.MutationTarget, cave.runtime.RuntimeError> = try {
-        .Ok(cave.runtime.write_text_preserving_bom(ctx, file_path, content)?)
+        if create_only {
+            .Ok(cave.runtime.create_text_exclusive(ctx, file_path, content)?)
+        } else {
+            .Ok(cave.runtime.write_text_preserving_bom(ctx, file_path, content)?)
+        }
     } catch {
         e => .Err(e),
     }
     let result = match written {
         .Ok(v) => v,
-        .Err(_) => return wr_err("cannot write ${file_path}"),
+        .Err(_) => {
+            if create_only { return wr_err("cannot create ${file_path} (create_only: path exists or is not writable)") }
+            return wr_err("cannot write ${file_path}")
+        },
     }
     cave.compression.invalidate_file_cache(ctx, result.canonical)
     cave.compression.invalidate_file_cache(ctx, file_path)

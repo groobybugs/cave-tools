@@ -726,6 +726,10 @@ priv fn rp_wrap_fuzzy(e: EditResult, fuzzy: bool) -> FuzzyEditResult {
     }
 }
 
+pub fn compute_literal_edit(source: str, old_string: str, new_string: str, replace_all: bool) -> FuzzyEditResult {
+    rp_wrap_fuzzy(compute_edit_mode(source, old_string, new_string, replace_all, true), false)
+}
+
 pub fn compute_edit_result(env: std.Map<str, str>, source: str, old_string: str, new_string: str, replace_all: bool) -> FuzzyEditResult {
     let pure = compute_edit(source, old_string, new_string, replace_all)
     if pure.ok {

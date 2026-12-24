@@ -14,7 +14,7 @@ import (
 var Tool = types.ToolDefinition{
 	Name:        "cave__invalidate",
 	Annotations: json.RawMessage(`{"readOnlyHint":true}`),
-	Description: "Drop cave__read cache entries (no disk write). Call after editing files outside Cave Tools.",
+	Description: "Drop cave__read cache entries (no disk write). Recovery only; reads automatically check external changes.",
 	InputSchema: json.RawMessage(`{"type":"object","properties":{"file_paths":{"type":"array","items":{"type":"string"},"description":"Absolute paths"}},"required":["file_paths"]}`),
 	Handler:     handle,
 }

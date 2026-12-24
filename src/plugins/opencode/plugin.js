@@ -135,9 +135,9 @@ function reinforcementLine(mode) {
     'Native shell default (filtered); cave__bash for RTK/failure; MCP down: cave-tools bash -- \'<cmd>\'; no double-wrap rtk. ' +
     'Jobs: cave__bash_start long runs; seq cave__bash timeout<=600s; plugin next-context summaries (wait 0); V2 idle wake; piggyback next cave__* (CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0); cave__bash_status wait<=300s (progress keepalive) if blocked/unnotified; cave__bash_stop; no sleep-poll. ' +
     '[cave: full output … at <path>]: cave__read/grep path; do not re-run. Raw: cave-tools raw <cmd>. ' +
-    'CLI: cave-tools status. Read before edit. ' +
+    'CLI: cave-tools status. ' +
     'cave__edit explicit file_path/old_string/new_string; medium+ cave__read line_numbers=true + expected_hash/expected_range_checksum; delete/insert_before. ' +
-    'cave__invalidate after external edits.' +
+    'exact=true; edits[]; create_only=true.' +
     nativeFilterHealthPrompt();
   if (mode === 'strict') {
     return base + ' STRICT: built-in edit/write need prior cave__read; range/move need hash or range_checksum. Text reads use cave__read.';
@@ -262,7 +262,7 @@ function denyMessage(tool) {
     case 'websearch':
       return 'Use cave__websearch instead of websearch — optimized drop-in (filtered results).';
     case 'edit':
-      return 'STRICT: cave__read this file first before editing — keeps dedup cache coherent.';
+      return 'STRICT: cave__read this file first for built-in edits. For known text use cave__edit exact=true; for new files use cave__write create_only=true.';
     default:
       return 'Use cave-tools MCP (cave__*) instead of this built-in.';
   }

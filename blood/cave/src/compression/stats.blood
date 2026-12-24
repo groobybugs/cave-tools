@@ -47,7 +47,10 @@ pub struct FileCacheUpdate {
     pub delivery_key: Option<str> = .None,
     pub content: Option<Vec<u8>> = .None,
     pub hash: str = "",
+    // Legacy probe input only; an mtime alone is not evidence of content identity.
     pub mtime_ms: Option<f64> = .None,
+    // Only metadata captured before reading bytes can certify a cache hit.
+    pub observed: Option<std.sys.Stat> = .None,
     pub emitted_chars: Option<i64> = .None,
 }
 
@@ -122,7 +125,7 @@ priv struct StatsDeliveries {
 
 priv struct StatsCacheEntry {
     hash: str = "",
-    mtime: f64 = 0.0,
+    observed: Option<std.sys.Stat> = .None,
     deliveries: StatsDeliveries = StatsDeliveries {},
     read_count: i64 = 0,
 }
@@ -544,10 +547,10 @@ pub shareable service StatsState {
     fn mark_local_persisted(version: u64)
     fn take_dirty_stats() -> Vec<cave.storage.PersistedStats>
     fn take_pending_read_paths() -> Vec<(str, str)>
-    fn cache_lookup(session_id: str, file_path: str) -> Option<(str, f64)>
-    fn cache_refresh_and_delivery(session_id: str, file_path: str, mtime: f64, delivery_key: str) -> Option<i64>
+    fn cache_lookup(session_id: str, file_path: str, delivery_key: str) -> Option<(str, Option<std.sys.Stat>)>
+    fn cache_refresh_and_delivery(session_id: str, file_path: str, hash: str, observed: std.sys.Stat, delivery_key: str) -> Option<i64>
     fn cache_record_hit(ctx: cave.runtime.CallContext, saved_chars: i64)
-    fn file_cache_update(ctx: cave.runtime.CallContext, file_path: str, session_id: str, hash: str, mtime: f64, delivery_key: str, emitted_chars: i64)
+    fn file_cache_update(ctx: cave.runtime.CallContext, file_path: str, session_id: str, hash: str, observed: Option<std.sys.Stat>, delivery_key: str, emitted_chars: i64)
     fn mark_full_delivered(file_path: str, session_id: str)
     fn read_stub_for(file_path: str, session_id: str) -> str
     fn invalidate_file_cache(ctx: cave.runtime.CallContext, file_path: str)
@@ -725,23 +728,25 @@ pub layer StatsState.Live(): StatsState needs { std.sys.Process, std.sys.Clock }
         })
     }
 
-    fn cache_lookup(session_id: str, file_path: str) -> Option<(str, f64)> {
-        std.sync.Shared.with_mutex<StatsData, Option<(str, f64)>>(cell, |mut st: StatsData| {
+    fn cache_lookup(session_id: str, file_path: str, delivery_key: str) -> Option<(str, Option<std.sys.Stat>)> {
+        std.sync.Shared.with_mutex<StatsData, Option<(str, Option<std.sys.Stat>)>>(cell, |mut st: StatsData| {
             let .Some(session_map) = st.file_cache.get_view(session_id) else { return .None }
             let .Some(entry) = session_map.get_view(file_path) else { return .None }
-            .Some((entry.hash.clone(), entry.mtime))
+            if !st_delivery_has(entry.deliveries, delivery_key) { return .None }
+            .Some((entry.hash.clone(), entry.observed))
         })
     }
 
-    fn cache_refresh_and_delivery(session_id: str, file_path: str, mtime: f64, delivery_key: str) -> Option<i64> {
+    fn cache_refresh_and_delivery(session_id: str, file_path: str, hash: str, observed: std.sys.Stat, delivery_key: str) -> Option<i64> {
         std.sync.Shared.with_mutex<StatsData, Option<i64>>(cell, |mut st: StatsData| {
             let result: Option<i64> = .None
             let _ = std.Map.modify(mut st.file_cache, session_id, |mut session_map: Map<str, StatsCacheEntry>| {
                 let _ = std.Map.modify(mut session_map, file_path, |mut entry: StatsCacheEntry| {
-                    if mtime != entry.mtime {
-                        entry.mtime = mtime
+                    // Lookup and validation run outside this lock. Never certify a newer entry.
+                    if entry.hash == hash {
+                        entry.observed = .Some(observed)
+                        result = st_delivery_get(entry.deliveries, delivery_key)
                     }
-                    result = st_delivery_get(entry.deliveries, delivery_key)
                 })
             })
             result
@@ -760,7 +765,7 @@ pub layer StatsState.Live(): StatsState needs { std.sys.Process, std.sys.Clock }
         })
     }
 
-    fn file_cache_update(ctx: cave.runtime.CallContext, file_path: str, session_id: str, hash: str, mtime: f64, delivery_key: str, emitted_chars: i64) {
+    fn file_cache_update(ctx: cave.runtime.CallContext, file_path: str, session_id: str, hash: str, observed: Option<std.sys.Stat>, delivery_key: str, emitted_chars: i64) {
         std.sync.Shared.with_mutex<StatsData, ()>(cell, |mut st: StatsData| {
             if !st.file_cache.contains(session_id) {
                 st.file_cache.insert(session_id.clone(), Map.new<str, StatsCacheEntry>())
@@ -809,7 +814,7 @@ pub layer StatsState.Live(): StatsState needs { std.sys.Process, std.sys.Clock }
             st_note_delivery_locked(mut st, session_id, file_path, delivery_key)
             let entry = StatsCacheEntry {
                 hash: hash.clone(),
-                mtime: mtime,
+                observed: observed,
                 deliveries: mut_deliveries,
                 read_count: read_count,
             }

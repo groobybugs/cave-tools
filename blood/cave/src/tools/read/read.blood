@@ -411,17 +411,6 @@ fn stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     }
 }
 
-fn mtime_millis_of(info: std.sys.Stat) -> f64 {
-    info.modified.ns.to_f64() / 1000000.0
-}
-
-fn file_stat_mtime_opt(info: Option<std.sys.Stat>) -> Option<f64> {
-    match info {
-        .Some(st) => .Some(mtime_millis_of(st)),
-        .None => .None,
-    }
-}
-
 pub fn read_file_all(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ReadError } {
     let fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.Read)?
@@ -810,7 +799,7 @@ fn update_cache_for_read(
     session_id: str,
     delivery_key: str,
     hash: str,
-    mtime_ms: Option<f64>,
+    observed: Option<std.sys.Stat>,
     emitted_chars: i64,
 ) needs {
     cave.compression.StatsState,
@@ -824,7 +813,7 @@ fn update_cache_for_read(
         delivery_key: .Some(delivery_key.clone()),
         content: .None,
         hash: hash.clone(),
-        mtime_ms,
+        observed,
         emitted_chars: .Some(emitted_chars),
     })
 }
@@ -1042,6 +1031,18 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         }
     }
 
+    // Only a previously delivered text representation may skip media sniffing.
+    let force_full = cave.compression.should_force_full(ctx, file_path)
+    let allow_stub = !force && (!force_full || (mode == "full" && !line_numbers
+        && cave.compression.has_delivered_since_last_edit(file_path, session_id, text_delivery_key)))
+    if allow_stub && file_stat is .Some(st)
+        && cave.compression.delivered_unchanged(ctx, file_path, session_id, text_delivery_key, st, .None, true) {
+        if force_full { cave.compression.record_dedup_diagnostic(ctx, cave.compression.DEDUP_HIT) }
+        let stub = cave.compression.read_stub_for(file_path, session_id)
+        cave.compression.record_read(ctx, file_path, false, utf16_len(stub))
+        return text_result(stub)
+    }
+
     let is_image_ext = image_mime(ext).is_some()
     let image_mime_val = ""
     let is_image = false
@@ -1097,7 +1098,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
                 e => return error_result("Error reading image: ${e.message}"),
             }
             let (svg_text, svg_hash) = svg
-            update_cache_for_read(ctx, file_path, session_id, media_delivery_key, svg_hash, .Some(mtime_millis_of(image_info)), utf16_len(svg_text))
+            update_cache_for_read(ctx, file_path, session_id, media_delivery_key, svg_hash, .Some(image_info), utf16_len(svg_text))
             return text_result(svg_text)
         }
         let buffer = try {
@@ -1106,7 +1107,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
             e => return error_result("Error reading image: ${e.message}"),
         }
         let data = std.enc.base64_str(buffer.view_of(), std.enc.Base64.Standard)
-        update_cache_for_read(ctx, file_path, session_id, media_delivery_key, cave.compression.hash_content(buffer.view_of()), .Some(mtime_millis_of(image_info)), data.len().to_i64())
+        update_cache_for_read(ctx, file_path, session_id, media_delivery_key, cave.compression.hash_content(buffer.view_of()), .Some(image_info), data.len().to_i64())
         let content = Vec.new<cave.types.Content>()
         content.push(cave.types.Content.Image(cave.types.image(data, image_mime_val)))
         return cave.types.ToolResult { content }
@@ -1130,7 +1131,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
             e => return error_result("Error reading PDF: ${e.message}"),
         }
         let blob = std.enc.base64_str(pdf_buf.view_of(), std.enc.Base64.Standard)
-        update_cache_for_read(ctx, file_path, session_id, media_delivery_key, cave.compression.hash_content(pdf_buf.view_of()), .Some(mtime_millis_of(pdf_info)), blob.len().to_i64())
+        update_cache_for_read(ctx, file_path, session_id, media_delivery_key, cave.compression.hash_content(pdf_buf.view_of()), .Some(pdf_info), blob.len().to_i64())
         let content = Vec.new<cave.types.Content>()
         content.push(cave.types.Content.Resource(cave.types.resource_block(std.text.concat("file://", file_path), "application/pdf", blob)))
         return cave.types.ToolResult { content }
@@ -1147,17 +1148,18 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         return error_result("Cannot read binary file: ${file_path}")
     }
 
+    let snapshot_read: Option<(str, str)> = .None
     let had_prev_snapshot = false
     if mode == "full" && offset == 1.0 && !line_numbers && !force && !cave.compression.is_subagent_context(ctx) {
         let prev_opt = cave.compression.get_snapshot(session_id, file_path)
         if prev_opt is .Some(previous) {
             had_prev_snapshot = true
-            let prev_read: Option<(str, str)> = try {
+            snapshot_read = try {
                 .Some(read_utf8_strict_snapshot(file_path)?)
             } catch {
                 ReadError { .. } => .None,
             }
-            if prev_read is .Some(cur) {
+            if snapshot_read is .Some(cur) {
                 let (cur_content, cur_hash) = cur
                 if cur_hash != previous.hash {
                     let sel_opt: Option<SelectResult> = try {
@@ -1173,7 +1175,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
                                 if utf16_len(d).to_f64() < DIFF_MAX_RATIO * utf16_len(cur_content).to_f64() {
                                     let text = std.text.concat(DIFF_HEADER, std.text.concat("\n", d))
                                     cave.compression.remember_snapshot(session_id, file_path, cur_hash, cur_content)
-                                    update_cache_for_read(ctx, file_path, session_id, text_delivery_key, cur_hash, file_stat_mtime_opt(file_stat), utf16_len(text))
+                                    update_cache_for_read(ctx, file_path, session_id, text_delivery_key, cur_hash, file_stat, utf16_len(text))
                                     cave.compression.record_read(ctx, file_path, false, utf16_len(text))
                                     return text_result(text)
                                 }
@@ -1185,53 +1187,19 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         }
     }
 
-    if cave.compression.should_force_full(ctx, file_path) {
-        let plain_full_text = mode == "full" && !line_numbers
-        if !force && plain_full_text && !cave.compression.is_subagent_context(ctx)
-            && cave.compression.has_delivered_since_last_edit(file_path, session_id, text_delivery_key)
-            && cave.compression.is_file_unchanged(ctx, file_path, session_id, text_delivery_key) {
-            cave.compression.record_dedup_diagnostic(ctx, cave.compression.DEDUP_HIT)
+    if allow_stub && file_stat is .Some(st) {
+        let known_hash: Option<str> = match snapshot_read {
+            .Some(pair) => .Some(pair.1.clone()),
+            .None => .None,
+        }
+        if cave.compression.delivered_unchanged(ctx, file_path, session_id, text_delivery_key, st, known_hash, false) {
+            if force_full { cave.compression.record_dedup_diagnostic(ctx, cave.compression.DEDUP_HIT) }
             let stub = cave.compression.read_stub_for(file_path, session_id)
             cave.compression.record_read(ctx, file_path, false, utf16_len(stub))
             return text_result(stub)
         }
-        let full_pair = try {
-            read_utf8_strict_snapshot(file_path)?
-        } catch {
-            e => return error_result(format_read_error(e, file_path)),
-        }
-        let (content, content_hash) = full_pair
-        let sel = try {
-            let flines = content.split("\n")
-            select_lines(flines.view_of(), offset, limit, line_numbers)?
-        } catch {
-            e => return error_result(format_read_error(e, file_path)),
-        }
-        if sel.body == "" && offset != 1.0 {
-            return fmt_offset_err(offset)
-        }
-        let text = std.text.concat(sel.body, truncation_hint(sel))
-        if !force && plain_full_text && !cave.compression.is_subagent_context(ctx) {
-            if cave.compression.has_cache_entry(file_path, session_id) {
-                cave.compression.record_dedup_diagnostic(ctx, cave.compression.DEDUP_REPEATED_MISS)
-            } else {
-                cave.compression.record_dedup_diagnostic(ctx, cave.compression.DEDUP_COLD_FIRST)
-            }
-        }
-        cave.compression.record_dedup_diagnostic(ctx, cave.compression.DEDUP_FORCED_BYPASSED)
-        remember_if_full(session_id, file_path, content_hash, content, sel, offset, line_numbers)
-        update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat_mtime_opt(file_stat), utf16_len(text))
-        cave.compression.record_read(ctx, file_path, false, utf16_len(text))
-        return text_result(text)
     }
-
-    if !force && cave.compression.is_file_unchanged(ctx, file_path, session_id, text_delivery_key) {
-        let stub = cave.compression.read_stub_for(file_path, session_id)
-        cave.compression.record_read(ctx, file_path, false, utf16_len(stub))
-        return text_result(stub)
-    }
-
-    let base_streaming = mode == "full" && !line_numbers && !force
+    let base_streaming = !force_full && mode == "full" && !line_numbers && !force
         && !cave.compression.is_subagent_context(ctx) && !had_prev_snapshot
         && !std.f64.is_nan(offset) && !std.f64.is_infinite(offset) && offset == std.f64.trunc(offset)
         && !std.f64.is_nan(limit) && !std.f64.is_infinite(limit) && limit == std.f64.trunc(limit)
@@ -1264,7 +1232,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
                 }
                 if cave.compression.fits_budget(sel.body, "read", MAX_BYTES) {
                     let out_text = std.text.concat(sel.body, truncation_hint(sel))
-                    update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat_mtime_opt(file_stat), utf16_len(out_text))
+                    update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat, utf16_len(out_text))
                     cave.compression.record_read(ctx, file_path, false, utf16_len(out_text))
                     return text_result(out_text)
                 }
@@ -1272,29 +1240,33 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         }
     }
 
-    let final_pair = try {
-        read_utf8_strict_snapshot(file_path)?
-    } catch {
-        e => return error_result(format_read_error(e, file_path)),
+    let final_pair = if snapshot_read is .Some(pair) {
+        pair
+    } else {
+        try {
+            read_utf8_strict_snapshot(file_path)?
+        } catch {
+            e => return error_result(format_read_error(e, file_path)),
+        }
     }
     let (content, content_hash) = final_pair
 
-    if mode == "aggressive" {
+    if !force_full && mode == "aggressive" {
         let compressed_content = cave.compression.aggressive_compress(content, ext)
         let output = if utf16_len(compressed_content) < utf16_len(content) { compressed_content } else { content }
         let compressed = cave.compression.apply_budget(ctx, output, "read")
         let was_compressed = utf16_len(compressed) < utf16_len(output)
-        update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat_mtime_opt(file_stat), utf16_len(compressed))
+        update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat, utf16_len(compressed))
         cave.compression.record_read(ctx, file_path, was_compressed, utf16_len(compressed))
         return text_result(compressed)
     }
 
-    if mode == "signatures" {
+    if !force_full && mode == "signatures" {
         let signatures = cave.compression.format_signatures(content, ext)
         let output = if signatures == "" { "(no signatures extracted for this file type)" } else { signatures }
         let compressed = cave.compression.apply_budget(ctx, output, "read")
         let was_compressed = utf16_len(compressed) < utf16_len(output)
-        update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat_mtime_opt(file_stat), utf16_len(compressed))
+        update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat, utf16_len(compressed))
         cave.compression.record_read(ctx, file_path, was_compressed, utf16_len(compressed))
         return text_result(compressed)
     }
@@ -1308,7 +1280,19 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
     if sel.body == "" && offset != 1.0 {
         return fmt_offset_err(offset)
     }
-    let skip_pipeline = cave.compression.fits_budget(sel.body, "read", MAX_BYTES)
+    // Forced reads skip compression, not the numbered edit-proof footer.
+    if force_full {
+        if !force && mode == "full" && !line_numbers && !cave.compression.is_subagent_context(ctx) {
+            let kind = if cave.compression.has_cache_entry(file_path, session_id) {
+                cave.compression.DEDUP_REPEATED_MISS
+            } else {
+                cave.compression.DEDUP_COLD_FIRST
+            }
+            cave.compression.record_dedup_diagnostic(ctx, kind)
+        }
+        cave.compression.record_dedup_diagnostic(ctx, cave.compression.DEDUP_FORCED_BYPASSED)
+    }
+    let skip_pipeline = force_full || cave.compression.fits_budget(sel.body, "read", MAX_BYTES)
 
     let out_text = ""
     if line_numbers {
@@ -1357,14 +1341,14 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
 
     if skip_pipeline {
         remember_if_full(session_id, file_path, content_hash, content, sel, offset, line_numbers)
-        update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat_mtime_opt(file_stat), utf16_len(out_text))
+        update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat, utf16_len(out_text))
         cave.compression.record_read(ctx, file_path, false, utf16_len(out_text))
         return text_result(out_text)
     }
 
     let compressed = cave.compression.apply_budget(ctx, out_text, "read")
     let was_compressed = utf16_len(compressed) < utf16_len(sel.body)
-    update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat_mtime_opt(file_stat), utf16_len(compressed))
+    update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat, utf16_len(compressed))
     cave.compression.record_read(ctx, file_path, was_compressed, utf16_len(compressed))
     text_result(compressed)
 }

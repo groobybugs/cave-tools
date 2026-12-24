@@ -118,7 +118,7 @@ function runStatus() {
 function buildReminder(mode) {
   return 'CAVE-TOOLS MODE ACTIVE (' + mode + '). ' +
     'Prefer cave__read / cave__bash / cave__grep / cave__find / cave__ls over built-ins. ' +
-    'Call cave__invalidate after external edits; never run `rtk <cmd>` inside cave__bash. ' +
+    'Known text: cave__edit exact=true; new files: cave__write create_only=true; cache auto-checks; never run `rtk <cmd>` inside cave__bash. ' +
     'Medium+ edits: cave__read line_numbers=true → cave__edit start_line/end_line/content ' +
     '(+ expected_hash or expected_range_checksum); delete:true / insert_before for move.';
 }

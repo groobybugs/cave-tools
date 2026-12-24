@@ -11,6 +11,7 @@ priv struct EdStrEdit {
     old_string: str,
     new_string: str,
     replace_all: bool,
+    exact: bool,
 }
 
 priv struct EdRangeEdit {
@@ -115,6 +116,10 @@ pub fn definition() -> cave.types.ToolDefinition {
 				"type": "boolean",
 				"description": "Replace all, not just a unique match"
 			},
+			"exact": {
+				"type": "boolean",
+				"description": "Require literal old_string; no fuzzy fallback. Use for direct edits."
+			},
 			"start_line": {
 				"type": "integer"
 			},
@@ -152,6 +157,7 @@ pub fn definition() -> cave.types.ToolDefinition {
 						"old_string": {"type": "string"},
 						"new_string": {"type": "string"},
 						"replace_all": {"type": "boolean"},
+						"exact": {"type": "boolean"},
 						"start_line": {"type": "integer"},
 						"end_line": {"type": "integer"},
 						"content": {"type": "string"},
@@ -316,10 +322,10 @@ priv fn ed_check_field_types(raw: view std.json.Value, label: str) -> Option<cav
             }
         }
     }
-    let bool_keys: [str; 2] = ["replace_all", "delete"]
+    let bool_keys: [str; 3] = ["replace_all", "delete", "exact"]
     for key in bool_keys {
         if raw.get_view(key) is .Some(v) {
-            if !v.is_null() && !v.is_bool() {
+            if (key == "exact" || !v.is_null()) && !v.is_bool() {
                 return .Some(ed_err("${prefix}${key} must be a boolean"))
             }
         }
@@ -539,6 +545,19 @@ priv fn ed_find_closest_line_hint(content: str, old_str: str) -> str {
         preview = "${ed_utf16_slice(trimmed, 0, 97)}..."
     }
     "\nClosest match at line ${best_num}: `${preview}`\nHint: check indentation/whitespace differences."
+}
+
+priv fn ed_compute(ctx: cave.runtime.CallContext, content: str, edit: EdStrEdit) -> cave.tools.FuzzyEditResult {
+    if edit.exact {
+        return cave.tools.compute_literal_edit(content, edit.old_string, edit.new_string, edit.replace_all)
+    }
+    cave.tools.compute_edit_result(ctx.env, content, edit.old_string, edit.new_string, edit.replace_all)
+}
+
+priv fn ed_exact_miss(content: str, old_string: str, source: [u8], intermediate: bool) -> str {
+    let hint = ed_find_closest_line_hint(content, old_string)
+    let proof = if intermediate { "" } else { "\nfile_hash: ${cave.compression.hash_content(source)}" }
+    "old_string not found (exact)${hint}${proof}"
 }
 
 priv fn ed_is_hex(value: str) -> bool {
@@ -774,6 +793,9 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         return ed_err("edit arguments must be an object")
     }
     if ed_arg_exists(args, "edits") {
+        if args.get_view("exact") is .Some(v) && !v.is_bool() {
+            return ed_err("exact must be a boolean")
+        }
         let raw_edits = match args.get_view("edits") {
             .Some(v) => v,
             .None => return ed_err("edits must be an array of edit objects"),
@@ -783,7 +805,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         }
         for key in ED_OPERATION_KEYS {
             if ed_arg_exists(args, key) {
-                return ed_err("batch operation fields belong inside edits[]; only file_path and expected_hash are top-level defaults")
+                return ed_err("batch operation fields belong inside edits[]; only file_path, expected_hash and exact are top-level defaults")
             }
         }
         return ed_handle_batch_edits(ctx, args)
@@ -948,11 +970,13 @@ priv fn ed_single_locked(ctx: cave.runtime.CallContext, file_path: str, args: st
     if old_string.is_empty() {
         return ed_err("old_string cannot be empty")
     }
-    let single = cave.tools.compute_edit_result(ctx.env, content, old_string, new_string, replace_all)
+    let exact = ed_arg_true(args, "exact")
+    let single = ed_compute(ctx, content, EdStrEdit { old_string: old_string.clone(), new_string: new_string.clone(), replace_all, exact })
     if !single.ok {
         if single.non_unique {
             return ed_err("old_string is not unique (2+ matches). Add more context or set replace_all.")
         }
+        if exact { return ed_err(ed_exact_miss(content, old_string, source_bytes.view_of(), false)) }
         if new_string != old_string && content.contains(new_string) {
             return ed_err("old_string not found — new_string already present, edit already applied?")
         }
@@ -1170,7 +1194,7 @@ priv fn ed_batch_locked(
 
     let plans = Vec.new<EdPlan>()
     for file in loaded_files {
-        let applied = ed_apply_edits_to_content(ctx, file.file_path, file.content, file.items, groups.len() == 1u64 && top_level_hash_proof)
+        let applied = ed_apply_edits_to_content(ctx, file.source_bytes.view_of(), file.content, file.items, groups.len() == 1u64 && top_level_hash_proof, ed_arg_true(args, "exact"))
         if applied.failure is .Some(failure) {
             return failure
         }
@@ -1226,12 +1250,12 @@ priv fn ed_join(items: [str], sep: str) -> str {
 
 priv fn ed_apply_edits_to_content(
     ctx: cave.runtime.CallContext,
-    file_path: str,
+    source: [u8],
     content: str,
     items: [EdBatchItem],
     file_hash_provided: bool,
+    exact: bool,
 ) -> EdApplyResult needs { cave.compression.StatsState } {
-    let _ = file_path
     let ranges = Vec.new<EdRangeEdit>()
     let moves = Vec.new<EdMoveEdit>()
     let str_edits = Vec.new<EdStrItem>()
@@ -1311,6 +1335,7 @@ priv fn ed_apply_edits_to_content(
                 old_string: old_string,
                 new_string: new_string,
                 replace_all: ed_arg_true(raw, "replace_all"),
+                exact: exact || ed_arg_true(raw, "exact"),
             },
         })
     }
@@ -1406,10 +1431,14 @@ priv fn ed_apply_edits_to_content(
             if item.edit.old_string == item.edit.new_string {
                 return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: old_string and new_string are identical")) }
             }
-            let r = cave.tools.compute_edit_result(ctx.env, content, item.edit.old_string, item.edit.new_string, item.edit.replace_all)
+            let r = ed_compute(ctx, content, item.edit)
             if !r.ok {
                 if r.non_unique {
                     return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: old_string is not unique (2+ matches). Add more context or set replace_all.")) }
+                }
+                if item.edit.exact {
+                    let miss = ed_exact_miss(content, item.edit.old_string, source, false)
+                    return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: ${miss}")) }
                 }
                 let message = if r.error.is_empty() { "string edit failed" } else { r.error }
                 return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: ${message}")) }
@@ -1432,19 +1461,20 @@ priv fn ed_apply_edits_to_content(
                 return EdApplyResult { content: "", failure: .Some(ed_err("edits overlap. Merge them into one edit or target disjoint regions.")) }
             }
         }
+        let bytes: [u8] = content
         let out = std.bytes.Bytes.with_capacity(content.len())
         let pos: u64 = 0
         for span in all_spans {
             let s = span.start.to_u64()
             let e = span.end.to_u64()
             if s > pos {
-                out.push_bytes(std.bytes.of_str(content).view_of()[pos..s])
+                out.push_bytes(bytes[pos..s])
             }
             out.push_str(span.replacement)
             pos = e
         }
         if pos < content.len() {
-            out.push_bytes(std.bytes.of_str(content).view_of()[pos..])
+            out.push_bytes(bytes[pos..])
         }
         updated = std.text.from_utf8_lossy(out.view_of())
     } else if str_edits.len() > 0u64 {
@@ -1452,10 +1482,14 @@ priv fn ed_apply_edits_to_content(
             if item.edit.old_string == item.edit.new_string {
                 return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: old_string and new_string are identical")) }
             }
-            let r = cave.tools.compute_edit_result(ctx.env, updated, item.edit.old_string, item.edit.new_string, item.edit.replace_all)
+            let r = ed_compute(ctx, updated, item.edit)
             if !r.ok {
                 if r.non_unique {
                     return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: old_string is not unique after prior edits.")) }
+                }
+                if item.edit.exact {
+                    let miss = ed_exact_miss(updated, item.edit.old_string, source, true)
+                    return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: ${miss}")) }
                 }
                 let message = if r.error.is_empty() { "string edit failed" } else { r.error }
                 return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: ${message}")) }

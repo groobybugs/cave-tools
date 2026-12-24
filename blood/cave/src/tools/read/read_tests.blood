@@ -390,6 +390,19 @@ test "read handle sequences stubs force diffs and media" {
             let f3 = handle_json(ctx, "{\"file_path\":\"${force_file}\",\"force\":true}")?
             assert text_of(f3).contains("initial content")
 
+            // No explicit invalidate, even for a same-size write with restored mtime.
+            let before = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(force_file))?
+            let saved = std.sys.FileTime.At { value: before.modified }
+            std.sys.Fs.write(force_file, std.bytes.of_str("updated content\n"))?
+            std.sys.Fs.set_times(force_file, .Omit, saved)?
+            assert text_of(handle_path(ctx, force_file)?).contains("updated content")
+            let other = std.path.join(root, "replacement.txt")
+            std.sys.Fs.write(other, std.bytes.of_str("swapped content\n"))?
+            std.sys.Fs.set_times(other, .Omit, saved)?
+            std.sys.Fs.rename(other, force_file)?
+            assert text_of(handle_path(ctx, force_file)?).contains("swapped content")
+            assert text_of(handle_path(ctx, force_file)?).contains("unchanged since read #")
+
             // Validation.
             let bad_path = handle_json(ctx, "{\"file_path\":\"\"}")?
             assert bad_path.is_error

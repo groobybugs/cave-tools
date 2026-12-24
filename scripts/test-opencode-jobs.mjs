@@ -183,11 +183,12 @@ function assertOpencodeGuidance(text, hiddenHelpers, { mode = "hint", normalHeal
   assert.match(text, /no sleep-poll/);
   assert.match(text, /\[cave: full output … at <path>\]: cave__read\/grep path; do not re-run/);
   assert.match(text, /Raw: cave-tools raw <cmd>/);
-  assert.match(text, /CLI: cave-tools status\. Read before edit/);
+  assert.match(text, /CLI: cave-tools status\./);
   assert.match(text, /cave__edit explicit file_path\/old_string\/new_string/);
   assert.match(text, /cave__read line_numbers=true \+ expected_hash\/expected_range_checksum/);
   assert.match(text, /delete\/insert_before/);
-  assert.match(text, /cave__invalidate after external edits/);
+  assert.match(text, /exact=true.*create_only=true/);
+  assert.doesNotMatch(text, /Read before edit|invalidate after external edits/);
   for (const hidden of hiddenHelpers) {
     assert.doesNotMatch(text, new RegExp(`\\b${hidden}\\b`), `guidance must not advertise hidden helper ${hidden}`);
   }

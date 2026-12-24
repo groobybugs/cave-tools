@@ -8,7 +8,7 @@ import {
   recordRangeEchoSaved,
 } from "../compression/utils.js";
 import { computeEditResult } from "./replacers.js";
-import type { EditApplied } from "./edit-match.js";
+import { applySortedSpans, computeEdit, type EditApplied } from "./edit-match.js";
 import {
   activeEditMode,
   applyMoveLines,
@@ -60,7 +60,13 @@ function findClosestLineHint(content: string, oldStr: string): string {
   return `\nClosest match at line ${bestLine.num}: \`${preview}\`\nHint: check indentation/whitespace differences.`;
 }
 
+function exactMiss(content: string, old: string, bytes?: Buffer): string {
+  const proof = bytes ? "\nfile_hash: " + hashContent(bytes) : "";
+  return "old_string not found (exact)" + findClosestLineHint(content, old) + proof;
+}
+
 interface StrEdit {
+  exact?: boolean;
   old_string: string;
   new_string: string;
   replace_all?: boolean;
@@ -167,9 +173,9 @@ function checkFieldTypes(raw: Record<string, unknown>, label: string): ToolResul
       return err(`${prefix}${key} must be a number`);
     }
   }
-  for (const key of ["replace_all", "delete"]) {
+  for (const key of ["replace_all", "delete", "exact"]) {
     const v = raw[key];
-    if (v !== undefined && v !== null && typeof v !== "boolean") {
+    if (v !== undefined && (key === "exact" || v !== null) && typeof v !== "boolean") {
       return err(`${prefix}${key} must be a boolean`);
     }
   }
@@ -287,6 +293,10 @@ export const editTool: Tool & {
         type: "boolean",
         description: "Replace all, not just a unique match",
       },
+      exact: {
+        type: "boolean",
+        description: "Require literal old_string; no fuzzy fallback. Use for direct edits.",
+      },
       start_line: {
         type: "integer",
       },
@@ -324,6 +334,7 @@ export const editTool: Tool & {
             old_string: { type: "string" },
             new_string: { type: "string" },
             replace_all: { type: "boolean" },
+            exact: { type: "boolean" },
             start_line: { type: "integer" },
             end_line: { type: "integer" },
             content: { type: "string" },
@@ -347,7 +358,7 @@ export const editTool: Tool & {
     }
     if (Array.isArray(args.edits)) {
       if (editOperationKeys.some((key) => args[key] !== undefined)) {
-        return err("batch operation fields belong inside edits[]; only file_path and expected_hash are top-level defaults");
+        return err("batch operation fields belong inside edits[]; only file_path, expected_hash and exact are top-level defaults");
       }
       return handleBatchEdits(args);
     }
@@ -498,11 +509,14 @@ export const editTool: Tool & {
       return err("old_string cannot be empty");
     }
 
-    const single = computeEditResult(content, oldString, newString, replaceAll);
+    const single = args.exact === true
+      ? computeEdit(content, oldString, newString, replaceAll, true)
+      : computeEditResult(content, oldString, newString, replaceAll);
     if (!single.ok) {
       if ("nonUnique" in single && single.nonUnique) {
         return err("old_string is not unique (2+ matches). Add more context or set replace_all.");
       }
+      if (args.exact === true) return err(exactMiss(content, oldString, sourceBytes));
       if (newString !== oldString && content.includes(newString)) {
         return err("old_string not found — new_string already present, edit already applied?");
       }
@@ -523,7 +537,8 @@ export const editTool: Tool & {
 };
 
 async function applyEditsToContent(
-  filePath: string,
+  sourceBytes: Buffer,
+  exact: boolean,
   content: string,
   edits: Record<string, unknown>[],
   indices?: number[],
@@ -709,7 +724,7 @@ async function applyEditsToContent(
 
   if (strEdits.length > 0 && ranges.length === 0 && moves.length === 0) {
     // Match every applied span per item against the ORIGINAL snapshot, then
-    // globally overlap-check source coordinates, then apply in reverse, so
+    // globally overlap-check source coordinates, then assemble in order, so
     // disjoint items never observe each other's changes. Per-span
     // replacements come from the shared matcher (unicode/trailing variants
     // each change, not just the first literal shape).
@@ -718,16 +733,20 @@ async function applyEditsToContent(
       if (edit.old_string === edit.new_string) {
         return err(`edits[${index}]: old_string and new_string are identical`);
       }
-      const r = computeEditResult(content, edit.old_string, edit.new_string, edit.replace_all ?? false);
+      const literal = exact || edit.exact === true;
+      const r = literal
+        ? computeEdit(content, edit.old_string, edit.new_string, edit.replace_all ?? false, true)
+        : computeEditResult(content, edit.old_string, edit.new_string, edit.replace_all ?? false);
       if (!r.ok) {
         if ("nonUnique" in r && r.nonUnique) {
           return err(
             `edits[${index}]: old_string is not unique (2+ matches). Add more context or set replace_all.`,
           );
         }
+        if (literal) return err(`edits[${index}]: ${exactMiss(content, edit.old_string, sourceBytes)}`);
         return err(`edits[${index}]: ${"error" in r ? r.error : "string edit failed"}`);
       }
-      allSpans.push(...r.applied);
+      for (const span of r.applied) allSpans.push(span);
     }
     allSpans.sort((a, b) => a.start - b.start);
     for (let i = 1; i < allSpans.length; i++) {
@@ -737,11 +756,7 @@ async function applyEditsToContent(
         return err("edits overlap. Merge them into one edit or target disjoint regions.");
       }
     }
-    updated = content;
-    for (let i = allSpans.length - 1; i >= 0; i--) {
-      const m = allSpans[i];
-      updated = updated.substring(0, m.start) + m.replacement + updated.substring(m.end);
-    }
+    updated = applySortedSpans(content, allSpans);
   } else if (strEdits.length > 0) {
     for (const { index, edit } of strEdits) {
       if (edit.old_string === edit.new_string) {
@@ -750,18 +765,21 @@ async function applyEditsToContent(
       // Sequential on updated content (current mixed-batch semantics), but
       // each item still gets per-span replacements, endingsOnly handling,
       // and computed-unchanged rejection from the shared matcher.
-      const r = computeEditResult(updated, edit.old_string, edit.new_string, edit.replace_all ?? false);
+      const literal = exact || edit.exact === true;
+      const r = literal
+        ? computeEdit(updated, edit.old_string, edit.new_string, edit.replace_all ?? false, true)
+        : computeEditResult(updated, edit.old_string, edit.new_string, edit.replace_all ?? false);
       if (!r.ok) {
         if ("nonUnique" in r && r.nonUnique) {
           return err(`edits[${index}]: old_string is not unique after prior edits.`);
         }
+        if (literal) return err(`edits[${index}]: ${exactMiss(updated, edit.old_string)}`);
         return err(`edits[${index}]: ${"error" in r ? r.error : "string edit failed"}`);
       }
       updated = r.updated;
     }
   }
 
-  void filePath; // used by callers for messaging
   return { ok: true, content: updated };
 }
 
@@ -918,7 +936,8 @@ async function handleBatchEdits(args: Record<string, unknown>): Promise<ToolResu
   }[] = [];
   for (const file of loadedFiles) {
     const result = await applyEditsToContent(
-      file.filePath,
+      file.sourceBytes,
+      args.exact === true,
       file.content,
       file.items.map((x) => x.edit),
       file.items.map((x) => x.index),

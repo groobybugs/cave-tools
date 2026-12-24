@@ -201,7 +201,7 @@ function fallbackRuleset(mode) {
     '- seq `cave__bash` timeout<=600s or `cave__bash_start`; Claude Tasks Go server + `CAVE_TOOLS_TASKS!=0`; piggyback next `cave__*` (`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`); `cave__bash_status` wait<=300s if blocked/unnotified; `cave__bash_stop`; no sleep-poll\n' +
     '- `[cave: full output … at <path>]`: `cave__read`/`cave__grep` it\n' +
     '- `cave__edit` old_string/new_string or `cave__read` line_numbers=true + expected_hash/expected_range_checksum; `cave__write`; `cave__apply_patch`\n' +
-    '- `cave__invalidate` after outside edits; read first, no parallel; no Plan Mode writes\n' +
+    '- exact=true; edits[]; create_only=true; auto-cache; no Plan Mode writes\n' +
     '| **hint** | Advisory; built-ins allowed. |\n' +
     '| **enforce** | Built-in Read/Grep/Glob/WebFetch/WebSearch are blocked. |\n' +
     '| **strict** | Above + Edit/Write need prior cave__read; range/move need hash. |',

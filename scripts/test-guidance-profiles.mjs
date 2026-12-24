@@ -22,8 +22,8 @@ const VISIBLE = [
 
 const ROUTING = [
   'Use `cave__read`/`cave__grep`/`cave__find`/`cave__ls`/`cave__websearch`/`cave__webfetch` over built-ins',
-  'Read before edit', '`cave__edit` edits', '`cave__read` line_numbers=true',
-  '`cave__apply_patch` multi-file', '`cave__invalidate` after outside edits',
+  '`cave__edit` exact=true', '`cave__write` create_only=true', '`cave__read` line_numbers=true',
+  '`cave__apply_patch` multi-file', 'edits[]',
   'CLI: `cave-tools status`',
   'Never double-wrap rtk in `cave__bash`', '`cave__bash_start` long runs',
   'seq `cave__bash` timeout<=600s', 'parallel `cave__bash_start`',
@@ -67,6 +67,7 @@ for (const [host, expected] of Object.entries(MATRIX)) {
   assert.match(block, /cave-tools status/, `${host}: CLI status`);
   assert.doesNotMatch(block, /cave__compress|cave__configure|cave__status/, `${host}: no hidden helpers`);
   assert.doesNotMatch(block, /CAVE_TOOLS_WRAP_BASH/, `${host}: no confusing wrap suggestion`);
+  assert.doesNotMatch(block, /read before edit|invalidate.*after (outside|external) edits/i);
   const used = new Set(block.match(/\bcave__[a-z_]+/g));
   assert.ok(used.size > 0, `${host}: references tools`);
   assert.deepEqual([...used].filter((name) => !VISIBLE.includes(name)), [], `${host}: only visible tools`);

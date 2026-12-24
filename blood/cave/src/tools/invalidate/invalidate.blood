@@ -6,7 +6,7 @@ pub fn definition() -> cave.types.ToolDefinition {
     cave.types.ToolDefinition {
         name: "cave__invalidate",
         annotations: r#"{"readOnlyHint":true}"#,
-        description: "Drop cave__read cache entries (no disk write). Call after editing files outside Cave Tools.",
+        description: "Drop cave__read cache entries (no disk write). Recovery only; reads automatically check external changes.",
         input_schema: r#"{"type":"object","properties":{"file_paths":{"type":"array","items":{"type":"string"},"description":"Absolute paths"}},"required":["file_paths"]}"#,
     }
 }

@@ -300,9 +300,13 @@ priv fn fm_with_lock<T, E>(key: str, operation: || -> T from { operation } fails
 }
 
 priv fn fm_write_file(path: str, data: str) -> () needs { std.sys.Fs } fails { RuntimeError } {
+    fm_open_and_write(path, data, .Truncate)?
+}
+
+priv fn fm_open_and_write(path: str, data: str, how: std.sys.OpenHow) -> () needs { std.sys.Fs } fails { RuntimeError } {
     let bytes = std.bytes.of_str(data)
     let opened: Result<std.os.Fd, std.sys.IoError> = try {
-        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666u32)?)
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0o666u32)?)
     } catch {
         e => .Err(e),
     }
@@ -407,7 +411,7 @@ priv fn fm_write_bom_locked(canonical: str, content: str) -> bool needs { std.sy
 priv fn fm_write_unchanged_locked(canonical: str, expected: [u8], content: str) -> () needs { std.sys.Fs } fails { RuntimeError } {
     let current = fm_read_required(canonical)?
     if !same_bytes(current.view_of(), expected) {
-        fail RuntimeError { message: "File changed after it was read. Re-run cave__read (or cave__invalidate) and retry the edit." }
+        fail RuntimeError { message: "File changed after it was read. Review current content with cave__read force=true before retrying." }
     }
     fm_write_file(canonical, content)?
 }
@@ -415,6 +419,19 @@ priv fn fm_write_unchanged_locked(canonical: str, expected: [u8], content: str) 
 priv fn fm_locked_write_locked(canonical: str, content: str) -> () needs { std.sys.Fs, std.sys.FsSys } fails { RuntimeError } {
     ensure_parent_directory(canonical)?
     fm_write_file(canonical, content)?
+}
+
+// Never resolve the last path component before exclusive creation: even a
+// dangling symlink must cause CreateNew to fail rather than create its target.
+pub fn create_text_exclusive(ctx: CallContext, file_path: str, content: str) -> MutationTarget
+    needs { FileMutation, std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { RuntimeError } {
+    let path = resolve_path(get_cwd(ctx), file_path)
+    let target = resolve_mutation_target(ctx, file_path)?
+    let _ = fm_with_lock<(), RuntimeError>(target.canonical, { =>
+        ensure_parent_directory(path)?
+        fm_open_and_write(path, content, .CreateNew)?
+    })?
+    MutationTarget { canonical: target.canonical, existed: false }
 }
 
 // WriteTextPreservingBom preserves a UTF-8 BOM already on disk or supplied in

@@ -1,4 +1,5 @@
 import { createHash } from "crypto";
+import type { Stats } from "fs";
 import { resetSnapshots } from "./snapshots.js";
 import { readFile, access, stat } from "fs/promises";
 import {
@@ -24,7 +25,7 @@ export type { LifetimeStats, PersistedStats } from "../storage/db.js";
 
 interface CacheEntry {
   hash: string;
-  mtime: number;
+  observed?: Stats;
   deliveries: Map<string, number>;
   readCount: number;
 }
@@ -33,6 +34,8 @@ export interface FileCacheUpdate {
   deliveryKey?: string;
   content?: string | Buffer;
   hash?: string;
+  /** Pre-read stat. A legacy mtime alone cannot certify unchanged content. */
+  observed?: Stats;
   mtimeMs?: number;
   emittedChars?: number;
 }
@@ -476,6 +479,9 @@ export async function isFileUnchanged(
   filePath: string,
   sessionId: string = DEFAULT_SESSION,
   deliveryKey: string = DEFAULT_DELIVERY_KEY,
+  observed?: Stats,
+  metadataOnly = false,
+  knownHash?: string,
 ): Promise<boolean> {
   // Env-detected subagent context → never stub (force fresh). Different session
   // → no entry → fresh. Same session re-read + hash match + delivered → stub.
@@ -483,25 +489,22 @@ export async function isFileUnchanged(
   const sessionMap = fileCache.get(sessionId);
   if (!sessionMap) return false;
   const entry = sessionMap.get(filePath);
-  if (!entry) return false;
+  if (!entry || !entry.deliveries.has(deliveryKey)) return false;
 
-  let st;
+  let st: Stats;
   try {
-    st = await stat(filePath);
+    st = observed ?? await stat(filePath);
   } catch {
     return false;
   }
 
-  // mtime fast-path: if on-disk mtime matches the cached one, content is
-  // guaranteed unchanged — skip the expensive full re-hash. Ported from lean-ctx
-  // cache.rs stored_mtime + is_cache_entry_stale_verified.
-  if (st.mtimeMs !== entry.mtime) {
-    // mtime changed — re-hash to confirm (could be a touch with same content).
-    const currentHash = await getFileHash(filePath);
-    if (currentHash === null || currentHash !== entry.hash) {
-      return false;
-    }
-    entry.mtime = st.mtimeMs;
+  const old = entry.observed;
+  const trusted = old && st.ino && st.ctimeMs && st.ino === old.ino && st.dev === old.dev &&
+    st.size === old.size && st.mtimeMs === old.mtimeMs && st.ctimeMs === old.ctimeMs;
+  if (!trusted || knownHash !== undefined) {
+    if (metadataOnly || (knownHash ?? await getFileHash(filePath)) !== entry.hash) return false;
+    if (fileCache.get(sessionId)?.get(filePath) !== entry) return false;
+    entry.observed = st;
   }
 
   // Stub only when this exact representation/range was delivered. A prior
@@ -529,7 +532,6 @@ export async function updateFileCache(
 ): Promise<void> {
   let content = update.content;
   let hash = update.hash;
-  let mtime = update.mtimeMs;
 
   if (!hash) {
     try {
@@ -539,14 +541,6 @@ export async function updateFileCache(
       return;
     }
   }
-  if (mtime === undefined) {
-    try {
-      mtime = (await stat(filePath)).mtimeMs;
-    } catch {
-      mtime = 0;
-    }
-  }
-
   let sessionMap = fileCache.get(sessionId);
   if (!sessionMap) {
     sessionMap = new Map();
@@ -576,7 +570,7 @@ export async function updateFileCache(
   noteDelivery(sessionId, filePath, deliveryKey);
   sessionMap.set(filePath, {
     hash,
-    mtime,
+    observed: update.observed,
     deliveries,
     readCount,
   });

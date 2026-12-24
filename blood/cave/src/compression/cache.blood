@@ -15,10 +15,6 @@ priv fn stats_reset_snapshots() needs { Snapshots } {
     cave.compression.reset_snapshots()
 }
 
-priv fn st_mtime_ms_from_stat(info: std.sys.Stat) -> f64 {
-    info.modified.ns.to_f64() / 1000000.0
-}
-
 // SuppressSubagentEnvLog suppresses the one-time unknown-subagent env warning.
 pub fn suppress_subagent_env_log() needs { StatsState } {
     StatsState.suppress_subagent_env_log()
@@ -237,35 +233,31 @@ pub fn get_dedup_diagnostics(ctx: cave.runtime.CallContext) -> DedupDiagnostics 
 // representation of an unchanged file.
 pub fn is_file_unchanged(ctx: cave.runtime.CallContext, file_path: str, session_id: str, delivery_key: str) -> bool
     needs { StatsState, StatsRegex, cave.runtime.ReadRegistry, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    if is_subagent_context(ctx) {
-        return false
-    }
-    let entry = match StatsState.cache_lookup(session_id, file_path) {
-        .Some(value) => value,
-        .None => return false,
-    }
-    let entry_hash = entry.0
-    let entry_mtime = entry.1
-
-    // stat + re-hash run outside the state lock.
+    if !has_cache_entry(file_path, session_id) { return false }
     let info = try {
         std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file_path))?
     } catch {
         std.sys.IoError { .. } => return false
     }
-    let mtime = st_mtime_ms_from_stat(info)
-    if mtime != entry_mtime {
-        match get_file_hash(file_path) {
-            .Some(current_hash) => {
-                if current_hash != entry_hash {
-                    return false
-                }
-            },
-            .None => return false,
-        }
-    }
+    delivered_unchanged(ctx, file_path, session_id, delivery_key, info, .None, false)
+}
 
-    let would_emit = match StatsState.cache_refresh_and_delivery(session_id, file_path, mtime, delivery_key) {
+// A speculative check before header/snapshot IO must never hash a cache miss.
+// On the slow path reuse a hash already computed for the diff, if available.
+pub fn delivered_unchanged(ctx: cave.runtime.CallContext, file_path: str, session_id: str,
+    delivery_key: str, info: std.sys.Stat, known_hash: Option<str>, metadata_only: bool) -> bool
+    needs { StatsState, StatsRegex, cave.runtime.ReadRegistry, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if is_subagent_context(ctx) { return false }
+    let .Some(entry) = StatsState.cache_lookup(session_id, file_path, delivery_key) else { return false }
+    let trusted = info.changed.ns != 0 && (info.inode != 0 || info.inode_hi != 0) && entry.1 == .Some(info)
+    if known_hash is .Some(current) {
+        if current != entry.0 { return false }
+    } else if !trusted {
+        if metadata_only { return false }
+        let .Some(current) = get_file_hash(file_path) else { return false }
+        if current != entry.0 { return false }
+    }
+    let would_emit = match StatsState.cache_refresh_and_delivery(session_id, file_path, entry.0, info, delivery_key) {
         .Some(value) => value,
         .None => return false,
     }
@@ -283,7 +275,6 @@ pub fn update_file_cache(ctx: cave.runtime.CallContext, file_path: str, session_
     needs { StatsState, StatsRegex, cave.runtime.ReadRegistry, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let content: Option<Vec<u8>> = update.content.clone()
     let hash = update.hash.clone()
-    let mtime_opt: Option<f64> = update.mtime_ms
     let emitted_opt: Option<i64> = update.emitted_chars
     let delivery_opt: Option<str> = update.delivery_key.clone()
 
@@ -305,20 +296,6 @@ pub fn update_file_cache(ctx: cave.runtime.CallContext, file_path: str, session_
             .None => (),
         }
     }
-    let mtime: f64 = match mtime_opt {
-        .Some(value) => value,
-        .None => {
-            let info = try {
-                std.Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file_path))?)
-            } catch {
-                e => std.Result<std.sys.Stat, std.sys.IoError>.Err(e)
-            }
-            match info {
-                .Ok(found) => st_mtime_ms_from_stat(found),
-                .Err(_) => 0.0,
-            }
-        },
-    }
     let emitted_chars: i64 = if emitted_opt is .Some(value) {
         value
     } else if mut_content is .Some(data) {
@@ -331,7 +308,7 @@ pub fn update_file_cache(ctx: cave.runtime.CallContext, file_path: str, session_
         .Some(value) => value,
         .None => DEFAULT_DELIVERY_KEY,
     }
-    StatsState.file_cache_update(ctx, file_path, session_id, mut_hash, mtime, delivery_key, emitted_chars)
+    StatsState.file_cache_update(ctx, file_path, session_id, mut_hash, update.observed, delivery_key, emitted_chars)
 
     stats_register_read_path_compat(ctx, file_path)
 }

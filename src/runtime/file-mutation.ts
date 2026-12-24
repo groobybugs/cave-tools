@@ -1,11 +1,13 @@
 import { readFile, writeFile } from "fs/promises";
+import { resolve } from "path";
+import { getCwd } from "./context.js";
 import { AsyncLocalStorage } from "async_hooks";
 import { ensureParentDirectory, resolveMutationTarget } from "./path.js";
 
 // Per-process write queue only. Cross-process MCP writers are not serialized
 // (no flock/fcntl — too easy to deadlock or leave stale locks). Concurrent
 // processes rely on writeIfUnchanged's expected-bytes check; a mismatch throws
-// so the caller re-reads and cave__invalidate's the stale cache.
+// so the caller can review the new content before retrying.
 const locks = new Map<string, Promise<void>>();
 
 // Locks held by the current async context. Tokens are marked inactive when
@@ -145,6 +147,17 @@ export function fileLockQueueSize(): number {
   return locks.size;
 }
 
+export async function createTextExclusive(filePath: string, content: string) {
+  const target = await resolveMutationTarget(filePath);
+  // Open the requested name, not its realpath: never follow a final symlink.
+  const absolute = resolve(getCwd(), filePath);
+  return withLock(target.canonical, async () => {
+    await ensureParentDirectory(absolute);
+    await writeFile(absolute, content, { flag: "wx" });
+    return { canonical: target.canonical, existed: false };
+  });
+}
+
 export async function writeTextPreservingBom(filePath: string, content: string): Promise<{ canonical: string; existed: boolean }> {
   const target = await resolveMutationTarget(filePath);
   return withLock(target.canonical, async () => {
@@ -173,7 +186,7 @@ export async function writeIfUnchanged(
     const current = await readFile(target.canonical);
     if (!sameBytes(current, expected)) {
       throw new Error(
-        "File changed after it was read. Re-run cave__read (or cave__invalidate) and retry the edit.",
+        "File changed after it was read. Review current content with cave__read force=true before retrying.",
       );
     }
     await writeFile(target.canonical, content, "utf-8");

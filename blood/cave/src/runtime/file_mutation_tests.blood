@@ -136,7 +136,7 @@ test "file mutation stale write and symlink alias" {
         } catch {
             RuntimeError { message } => message,
         }
-        assert stale == "File changed after it was read. Re-run cave__read (or cave__invalidate) and retry the edit."
+        assert stale == "File changed after it was read. Review current content with cave__read force=true before retrying."
         let body = std.sys.Fs.read(path)?
         assert same_bytes(body.view_of(), [97u8, 99u8, 116u8, 117u8, 97u8, 108u8, 10u8])
         assert file_lock_queue_size() == 0

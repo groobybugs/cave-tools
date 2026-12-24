@@ -1,7 +1,7 @@
 import type { ToolResult } from "../types.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { invalidateFileCache, recordEdit } from "../compression/utils.js";
-import { writeTextPreservingBom } from "../runtime/file-mutation.js";
+import { createTextExclusive, writeTextPreservingBom } from "../runtime/file-mutation.js";
 
 export const writeTool: Tool & {
   handler: (args: Record<string, unknown>) => Promise<ToolResult>;
@@ -25,6 +25,11 @@ export const writeTool: Tool & {
         description: "Write a 0-byte file",
         default: false,
       },
+      create_only: {
+        type: "boolean",
+        description: "Create exclusively; fail if the path already exists.",
+        default: false,
+      },
     },
     required: ["file_path"],
   },
@@ -34,6 +39,9 @@ export const writeTool: Tool & {
       return err("`file_path` is required");
     }
 
+    if (args.create_only !== undefined && typeof args.create_only !== "boolean") {
+      return err("create_only must be a boolean");
+    }
     const truncate = args.truncate === true;
     const hasContent = typeof args.content === "string";
 
@@ -43,7 +51,9 @@ export const writeTool: Tool & {
 
     const content = truncate ? "" : String(args.content);
     try {
-      const result = await writeTextPreservingBom(filePath, content);
+      const result = args.create_only
+        ? await createTextExclusive(filePath, content)
+        : await writeTextPreservingBom(filePath, content);
       invalidateFileCache(result.canonical);
       invalidateFileCache(filePath);
       recordEdit(result.canonical);
@@ -53,6 +63,7 @@ export const writeTool: Tool & {
           : `Wrote ${content.length} chars to ${result.canonical} (${result.existed ? "overwrote existing file" : "created new file"})`,
       );
     } catch (error) {
+      if (args.create_only) return err(`cannot create ${filePath} (create_only: path exists or is not writable)`);
       return err(`cannot write ${filePath}`);
     }
   },

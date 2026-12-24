@@ -16,7 +16,7 @@ Prefer Cave Tools MCP over Kiro built-ins. Same results, fewer tokens. Always on
 | `cave__apply_patch` | multi-file add/update/delete/move |
 | `cave__websearch` | ad-hoc web search when a local tool is needed |
 | `cave__webfetch` | fetch one URL → markdown/text/html (or image) |
-| `cave__invalidate` | after external edits (never empty `cave__write` for cache-only) |
+| `cave__invalidate` | manual cache recovery only |
 
 ## Rules
 
@@ -25,7 +25,7 @@ Prefer Cave Tools MCP over Kiro built-ins. Same results, fewer tokens. Always on
 - Long jobs: `cave__bash_start` + poll `cave__bash_status { wait: 60 }`; native background only for servers/watchers that must stream. Never `sleep`-poll.
 - `[cave: full output … at <path>]`: `cave__read` offset/limit or `cave__grep` that path; do not re-run. Unfiltered: `cave-tools raw <cmd>`.
 - Do not double-wrap: never run `rtk <cmd>` inside `cave__bash`; pass the raw command.
-- After editing a file outside Cave Tools, call `cave__invalidate` with changed path(s).
-- Prefer `cave__read` then `cave__edit` / `cave__apply_patch`. Do not batch read and edit in parallel.
+- Reads check external changes automatically. Use `force:true` for full text or `cave__invalidate` only for cache recovery.
+- Known unique text: `cave__edit` with `exact:true` (batch `edits[]`). New file: `cave__write` with `create_only:true`. Read for context, before destructive changes, or when host rules require it.
 - Hidden helpers in the standard profile are CLI-only: `cave-tools status` or `cave-tools tool <name>` (or `CAVE_TOOLS_PROFILE=full`).
 - MCP tool names may appear as `cave__read` or `@cave-tools/cave__read` — same tools.

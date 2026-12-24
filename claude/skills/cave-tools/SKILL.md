@@ -47,7 +47,7 @@ Default level: **enforce**. Switch: `/cave-tools off|hint|enforce|strict`.
 - **Line-range (token-cheap):** `cave__read` with `line_numbers=true` (lines tagged `N:tag|`, footer has `file_hash` + `range_checksum`). Then `cave__edit` with `start_line`/`end_line`/`content` (new body only). Pass `expected_hash` and/or `expected_range_checksum`. `delete:true` removes lines; `insert_before` moves a block; batch `edits[]` may set per-item `file_path`. Insert before N: `end_line=start_line-1`. STRICT (`CAVE_TOOLS_MODE=strict`) requires a hash/checksum proof for range/move. Tiny one-liners may still use `old_string`/`new_string`.
 - Use `cave__websearch` for current web information when a local web search tool is needed; results are redacted, archived when trimmed, and budget-compressed.
 - Use `cave__webfetch` to fetch a specific URL and return markdown/text/html (or a base64 image block); output is redacted, archived when trimmed, and budget-compressed.
-- After editing a file outside Cave Tools, call `cave__invalidate` with the changed path(s) so the next `cave__read` returns fresh content (not a stub).
+- Reads check external changes automatically. Use `force:true` for full text or `cave__invalidate` only for cache recovery.
 - Pass raw file paths / patterns / commands. Do not wrap cave-tools calls in extra Python/shell scripts.
 - Interactive commands (vim, less, ssh, `git add -p`) and hook-sensitive stdin: native shell.
 
@@ -62,12 +62,12 @@ Default level: **enforce**. Switch: `/cave-tools off|hint|enforce|strict`.
 
 ## Edit Safety
 
-- Before any file edit, read the exact target path first in the current session/context.
+- Known unique text: `cave__edit` with `exact:true` (batch `edits[]`). New file: `cave__write` with `create_only:true`. Read for context, before destructive changes, or when host rules require it.
 - Built-in `Update` / `Edit` tools require the same file path to be read earlier; otherwise they fail with `File must be read first`.
 - In Plan Mode / read-only phase, never call write-capable tools: `Update`, `Edit`, `apply_patch`, `cave__edit`, `cave__write`, or shell commands that modify files.
-- Do not batch read and edit calls in parallel. Read must complete before edit.
+- Wait for any read your edit depends on. Batch independent changes, not dependent operations.
 - Prefer `cave__read` for inspection, then `cave__edit`, `cave__apply_patch`, or built-in `Edit` for changes.
-- `cave__write` always writes to disk (`content`, or `truncate: true` for an empty file). For cache-only invalidation after external edits, use `cave__invalidate` — it never touches disk.
+- `cave__write` always writes to disk. Never use empty content or `truncate:true` to refresh cache.
 
 ## Examples
 
@@ -81,7 +81,7 @@ Not: `Grep("pattern", "src/")`
 Yes: `cave__grep({pattern: "pattern", path: "src/"})`
 
 Not: editing `foo.ts` with built-in Edit after `cave__read` saw a cached stub
-Yes: `cave__read` returns stub → edit with built-in Edit → call `cave__invalidate({file_paths:["/abs/foo.ts"]})` to refresh cache
+Yes: `cave__edit({file_path:"/abs/foo.ts",old_string:"timeout: 5000",new_string:"timeout: 6000",exact:true})`
 
 ## Savings
 
@@ -98,7 +98,7 @@ Prefer Cave:
 - seq `cave__bash` timeout<=600s or `cave__bash_start`; Claude Tasks Go server + `CAVE_TOOLS_TASKS!=0`; piggyback next `cave__*` (`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`); `cave__bash_status` wait<=300s if blocked/unnotified; `cave__bash_stop`; no sleep-poll
 - `[cave: full output … at <path>]`: `cave__read`/`cave__grep` it
 - `cave__edit` old_string/new_string or `cave__read` line_numbers=true + expected_hash/expected_range_checksum; `cave__write`; `cave__apply_patch`
-- `cave__invalidate` after outside edits; read first, no parallel; no Plan Mode writes
+- exact=true; edits[]; create_only=true; auto-cache; no Plan Mode writes
 | **hint** | Advisory; built-ins allowed. |
 | **enforce** | Built-in Read/Grep/Glob/WebFetch/WebSearch are blocked. |
 | **strict** | Above + Edit/Write need prior cave__read; range/move need hash. |

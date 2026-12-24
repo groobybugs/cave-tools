@@ -141,7 +141,7 @@ Overall average: **60-90% token reduction** on common development operations.
 # Cave Tools MCP
 
 Use `cave__read`/`cave__grep`/`cave__find`/`cave__ls`/`cave__websearch`/`cave__webfetch` over built-ins.
-Read before edit; `cave__edit` edits, `cave__apply_patch` multi-file (`cave__read` line_numbers=true); `cave__invalidate` after outside edits. CLI: `cave-tools status`.
+`cave__edit` exact=true (edits[]); `cave__write` create_only=true; `cave__apply_patch` multi-file; `cave__read` line_numbers=true. CLI: `cave-tools status`.
 Never double-wrap rtk in `cave__bash`.
 - Shell: native Bash default (PostToolUse CLI filter); RTK/failure: `cave__bash`; seq `cave__bash` timeout<=600s; parallel `cave__bash_start`; native-bg (wake+compressed) `cave-tools bash -- '<cmd>'`; MCP down same.
 - `cave__bash_start` long runs; Claude Tasks only Go server Tasks + `CAVE_TOOLS_TASKS!=0`; piggyback next `cave__*` (`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`); poll `cave__bash_status` (wait<=300s, MCP `notifications/progress` keepalive) only if blocked/unnotified; stop `cave__bash_stop`; no sleep-poll

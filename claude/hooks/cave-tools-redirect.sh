@@ -234,7 +234,7 @@ case "$TOOL" in
           ;;
       esac
     fi
-    deny "STRICT: cave__read this file first before editing — keeps dedup cache coherent."
+    deny "STRICT: cave__read this file first for built-in edits. For known text use cave__edit exact=true; for new files use cave__write create_only=true."
     ;;
 esac
 

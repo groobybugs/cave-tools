@@ -270,6 +270,7 @@ export function computeEdit(
   oldString: string,
   newString: string,
   replaceAll: boolean,
+  exact = false,
 ): EditResult {
   if (oldString === newString) {
     return {
@@ -292,8 +293,8 @@ export function computeEdit(
   // Strings that differ only in \r ask to change line endings themselves, so
   // they apply to the exact bytes. Every other edit matches the LF view Read
   // shows the model and keeps the file's endings.
-  const endingsOnly = isEndingsOnlyChange(oldString, newString);
-  const view = endingsOnly
+  const endingsOnly = !exact && isEndingsOnlyChange(oldString, newString);
+  const view = exact || endingsOnly
     ? { matches: findOccurrences(source, oldString), replace: (): string => newString }
     : matchView(source, oldString, newString);
   const matches = view.matches;
@@ -318,18 +319,13 @@ export function computeEdit(
       endingsOnly,
     };
   }
-  // NOTE: upstream uses .toReversed() (ES2023); slice().reverse() is the
-  // ES2022-compatible equivalent with identical semantics (no input mutation).
   const targets = replaceAll ? matches : matches.slice(0, 1);
   const applied: EditApplied[] = targets.map((match) => ({
     start: match.start,
     end: match.end,
     replacement: view.replace(match),
   }));
-  let updated = source;
-  for (const item of applied.slice().reverse()) {
-    updated = updated.slice(0, item.start) + item.replacement + updated.slice(item.end);
-  }
+  const updated = applySortedSpans(source, applied);
   if (updated === source) {
     return {
       ok: false,
@@ -342,4 +338,16 @@ export function computeEdit(
     };
   }
   return { ok: true, matches, applied, replacements, updated, endingsOnly };
+}
+
+/** Assemble non-overlapping spans in source order, without rebuilding the file per match. */
+export function applySortedSpans(source: string, spans: readonly EditApplied[]): string {
+  let pos = 0;
+  const chunks: string[] = [];
+  for (const span of spans) {
+    chunks.push(source.slice(pos, span.start), span.replacement);
+    pos = span.end;
+  }
+  chunks.push(source.slice(pos));
+  return chunks.join("");
 }

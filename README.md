@@ -148,15 +148,30 @@ All tool names use the MCP names exported by the server.
 | `cave__grep`      | Search file contents with `rg --json`, match limits, context lines, long-line truncation. | Based on `grep`.                                                    |
 | `cave__find`      | Find files by glob (`fd` if present, else `rg --files`, else Node). Relative paths, result limit. | Based on `glob` / search.                                           |
 | `cave__ls`        | List directory entries, directories first, sorted, directories suffixed with `/`, paginated. | Based on directory read/list behavior.                              |
-| `cave__edit`      | Str-replace (fuzzy), line-range (`start_line`/`end_line`/`content`), `delete`, or `insert_before` move. Optional `expected_hash` / `expected_range_checksum`. Multi-file `edits[]`. Auto-invalidates dedup cache. | Cave Tools-specific edit tool.                                      |
-| `cave__write`     | Write a single file (create/overwrite, or `truncate` to empty). Auto-invalidates dedup cache. | Cave Tools-specific write tool.                                     |
+| `cave__edit`      | String replace (`exact: true` for literal-only, legacy fuzzy otherwise), line-range (`start_line`/`end_line`/`content`), `delete`, or `insert_before` move. Optional `expected_hash` / `expected_range_checksum`. Multi-file `edits[]`. Auto-invalidates dedup cache. | Cave Tools-specific edit tool.                                      |
+| `cave__write`     | Write a single file (`create_only: true` refuses existing paths; otherwise create/overwrite or `truncate` to empty). Auto-invalidates dedup cache. | Cave Tools-specific write tool.                                     |
 | `cave__apply_patch` | Apply add/update/delete/move patches with verification before any disk write; preserves UTF-8 BOM and invalidates the read dedup cache for changed paths. Write-time failures after verification may leave partial state. | Based on `apply_patch`, with Cave cache integration. |
 | `cave__websearch` | Search current web via Exa/Parallel MCP backends, then redact/budget-compress output (trimmed output archived). | Based on `websearch`, with Cave compression.                         |
 | `cave__webfetch`  | Fetch a URL and return markdown/text/html (or a base64 image block); output is redacted, archived when trimmed, and budget-compressed. | Based on `webfetch`, with Cave compression.                          |
-| `cave__invalidate`| Invalidate the read dedup cache for one or more paths without touching disk.              | Cave Tools-specific cache tool.                                    |
+| `cave__invalidate`| Manual recovery only. Reads check external changes automatically.              | Cave Tools-specific cache tool.                                    |
 | `cave__compress`  | Optimize arbitrary text down to fewer tokens (structured extraction + line budgets).     | Cave Tools-specific helper.                                         |
 | `cave__status`    | Show RTK availability, cache stats, and budgets.                                          | Cave Tools-specific helper.                                         |
 | `cave__configure` | Change line budgets for the current MCP session.                                          | Cave Tools-specific helper.                                         |
+
+### Direct edits and read freshness
+
+When the exact text is known, no preliminary `cave__read` is needed unless the host or project requires one:
+
+```json
+{"file_path":"config.ts","old_string":"timeout: 5000","new_string":"timeout: 6000","exact":true}
+```
+
+- `exact: true` disables fuzzy matching, Unicode substitutions and line-ending normalization. Ambiguous matches fail unless you explicitly request `replace_all`. A miss returns a file hash and, when available, a short line hint. Check the hint before retrying with `expected_hash`; it is never applied automatically.
+- Batch independent replacements with `edits[]`. Top-level `exact: true` applies to every string edit; individual items can also opt in. Use numbered reads and a hash or range checksum for line edits. Review destructive changes first. Strict native-tool read guards are unchanged.
+- For a new file use `cave__write` with `create_only: true`. Creation is exclusive, including against dangling symlinks. Ordinary `write` can overwrite existing data. Check that your installed tool schema advertises these flags before relying on them.
+- Reads revalidate the session and requested view against file identity, size and timestamps. Uncertain metadata falls back to a content hash. If the filesystem conceals changes or you need the full body instead of a stub or diff, pass `force: true`. No background watcher is required.
+
+Run `node scripts/test-smart-io.mjs <built-binary>` for native MCP checks, or omit the binary after `pnpm build` for TypeScript. Append `--bench` to measure 500 warm reads of a 16 KB fixture instead.
 
 ### Tool profile
 
@@ -339,7 +354,7 @@ Guidance is generated from `scripts/guidance-profiles.mjs`; edit the profile the
 # Cave Tools MCP
 
 Use `cave__read`/`cave__grep`/`cave__find`/`cave__ls`/`cave__websearch`/`cave__webfetch` over built-ins.
-Read before edit; `cave__edit` edits, `cave__apply_patch` multi-file (`cave__read` line_numbers=true); `cave__invalidate` after outside edits. CLI: `cave-tools status`.
+`cave__edit` exact=true (edits[]); `cave__write` create_only=true; `cave__apply_patch` multi-file; `cave__read` line_numbers=true. CLI: `cave-tools status`.
 Never double-wrap rtk in `cave__bash`.
 - Shell: native Bash/shell default on Claude Code/opencode (CLI-filtered; never prefix `cave-tools`/`rtk`); elsewhere `cave__bash`; sequential waits use `cave__bash` (`timeout<=600s`) instead of polling; parallel/durable jobs `cave__bash_start`; on hosts with reactive native background shell run `cave-tools bash -- '<cmd>'` in native background (native idle wake + compressed output); native interactive/streaming; MCP down: `cave-tools bash -- '<cmd>'`.
 - `cave__bash_start` long runs; notifications: MCP piggyback on next `cave__*` tool call (`CAVE_TOOLS_JOB_PIGGYBACK=auto|1|0`) for hosts without native hooks (Antigravity, Gemini CLI, Grok, Codex >9m, Cursor, etc.), opt-in Orca idle-wake bridge (`CAVE_TOOLS_ORCA_NOTIFY=1`), Claude Code Tasks (Go server with Tasks + `CAVE_TOOLS_TASKS!=0`), Codex PostToolUse <=9m + next prompt, OpenCode next context + V2 idle wake (`session.synthetic`), Cursor CLI postToolUse/sessionStart/beforeSubmitPrompt; bounded redacted output tails; `CAVE_TOOLS_JOB_NOTIFY=off|failures` for Codex/OpenCode/Cursor, `CAVE_TOOLS_JOB_NOTIFY_OUTPUT=off|failures` (default all); `cave-tools jobs` fallback; poll `cave__bash_status` (wait<=300s, MCP `notifications/progress` keepalive) only if blocked/unnotified; stop `cave__bash_stop`; no sleep-poll

@@ -20,6 +20,7 @@ The `cave-tools` plugin blocks `read_file` and `search_files` at `enforce`, so r
 - Long jobs: `cave__bash_start` (returns a jobId), poll `cave__bash_status` (`wait` up to 60s), stop `cave__bash_stop`; `terminal` background only for servers/watchers that must stream. Never `sleep`-poll.
 - `[cave: full output … at <path>]`: `cave__read` offset/limit or `cave__grep` that path; do not re-run. Unfiltered: `cave-tools raw <cmd>`.
 - Do not double-wrap: never run `rtk <cmd>` inside `cave__bash`. The `rtk-rewrite` plugin already rewrites `terminal` commands, and `cave__bash` prepends `rtk` itself.
-- After editing a file outside Cave Tools, call `cave__invalidate` with the changed path(s) so the next `cave__read` returns fresh content.
+- Known unique text: `cave__edit` with `exact:true` (batch `edits[]`). New file: `cave__write` with `create_only:true`. Read for context, before destructive changes, or when host rules require it.
+- Reads check external changes automatically. Use `force:true` for full text or `cave__invalidate` only for cache recovery.
 - Hidden helpers in the standard profile are CLI-only: `cave-tools status` or `cave-tools tool <name>` (or `CAVE_TOOLS_PROFILE=full`).
 - `terminal` stays available as the escape hatch — it is not blocked.

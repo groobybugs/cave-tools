@@ -36,6 +36,11 @@ var Tool = types.ToolDefinition{
 				"type": "boolean",
 				"description": "Write a 0-byte file",
 				"default": false
+			},
+			"create_only": {
+				"type": "boolean",
+				"description": "Create exclusively; fail if the path already exists.",
+				"default": false
 			}
 		},
 		"required": ["file_path"]
@@ -51,6 +56,14 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 		return errResult("`file_path` is required"), nil
 	}
 
+	createOnly := false
+	if value, present := args["create_only"]; present {
+		flag, ok := value.(bool)
+		if !ok {
+			return errResult("create_only must be a boolean"), nil
+		}
+		createOnly = flag
+	}
 	truncate := args["truncate"] == true
 	_, hasContent := args["content"].(string)
 
@@ -62,8 +75,17 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 	if !truncate {
 		content = jsString(args["content"])
 	}
-	result, writeErr := runtime.WriteTextPreservingBom(ctx, filePath, content)
+	var result runtime.MutationTarget
+	var writeErr error
+	if createOnly {
+		result, writeErr = runtime.CreateTextExclusive(ctx, filePath, content)
+	} else {
+		result, writeErr = runtime.WriteTextPreservingBom(ctx, filePath, content)
+	}
 	if writeErr != nil {
+		if createOnly {
+			return errResult(fmt.Sprintf("cannot create %s (create_only: path exists or is not writable)", filePath)), nil
+		}
 		return errResult(fmt.Sprintf("cannot write %s", filePath)), nil
 	}
 	compression.InvalidateFileCache(ctx, result.Canonical)

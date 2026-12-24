@@ -2675,7 +2675,7 @@ async function test() {
       writeFileSync(changed, "new");
       await assert.rejects(
         () => writeIfUnchanged(changed, expected, "newer"),
-        /File changed after it was read.*cave__read.*cave__invalidate/,
+        /File changed after it was read.*cave__read force=true/,
       );
 
       rmSync(dir, { recursive: true, force: true });

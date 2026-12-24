@@ -26,7 +26,7 @@ IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".pd
 DENIALS = {
     "read": "Use cave__read instead of read_file — optimized drop-in (dedup + line budgets).",
     "search": "Use cave__grep instead of search_files — optimized drop-in (ripgrep + line budgets).",
-    "edit": "STRICT: cave__read this file first before editing — keeps the dedup cache coherent.",
+    "edit": "STRICT: cave__read this file first for built-in edits. For known text use cave__edit exact=true; for new files use cave__write create_only=true.",
 }
 
 

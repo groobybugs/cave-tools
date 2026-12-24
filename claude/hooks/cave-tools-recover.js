@@ -77,15 +77,17 @@ function buildRecovery(tool) {
   let hint;
   switch (short) {
     case 'cave__read':
-      hint = 'Stale dedup cache or a stub? Call `cave__invalidate` with the path, or retry ' +
-        '`cave__read` with `force: true`. Binary file? It is rejected by design — inspect it ' +
+      hint = 'Need the full body? Retry `cave__read` with `force: true`. ' +
+        'Binary file? It is rejected by design — inspect it ' +
         'with `cave__bash` instead.';
       break;
     case 'cave__edit':
+      hint = 'Review the match hint. If the intended text is clear, retry with `exact: true` ' +
+        'and the returned file_hash as expected_hash. Otherwise read the relevant lines ' +
+        'with `line_numbers: true` for context and a fresh range_checksum.';
+      break;
     case 'cave__apply_patch':
-      hint = 'Re-read the target with `cave__read` (`line_numbers: true`) to refresh ' +
-        '`file_hash` / `range_checksum`, then retry the edit with the new proof. A fuzzy ' +
-        '`old_string` miss usually means the file moved on since the last read.';
+      hint = 'Read the affected lines with `cave__read` and update the patch context.';
       break;
     case 'cave__bash':
       hint = 'Expected a non-zero exit? Retry with `allowFailure: true`. For parallel/durable ' +

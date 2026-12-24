@@ -39,8 +39,8 @@ const caveInstructions = "# Cave Tools — token-optimized MCP\n" +
 	"- `[cave: full output … at <path>]`: `cave__read` offset/limit or `cave__grep` that path instead of re-running. Unfiltered: `cave-tools raw <cmd>` / `CAVE_RAW=1`. `CAVE_TOOLS_FILTER_BASH=0` disables the native filter; `CAVE_TOOLS_WRAP_BASH=1` wraps commands before they run (changes which permission/deny rules match).\n" +
 	"- `cave__compress` to optimize large pasted or tool-produced text down to fewer tokens.\n" +
 	"- `cave__status` to inspect savings, cache hit rate, reduction % + budgets.\n" +
-	"- `cave__write` to create/overwrite a single file; `cave__edit` for fuzzy string replacement.\n" +
-	"- After editing a file outside Cave Tools, call `cave__invalidate` to refresh the read dedup cache.\n" +
+	"- Known text: `cave__edit` exact=true (batch edits[]); new file: `cave__write` create_only=true. Read first for context or destructive changes.\n" +
+	"- Reads check for changes automatically; `cave__invalidate` is for recovery only.\n" +
 	"\n" +
 	"## Rules\n" +
 	"- Do not double-wrap: never run `rtk <cmd>` inside `cave__bash` (it already prepends rtk).\n" +

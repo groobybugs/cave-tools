@@ -34,8 +34,8 @@ fewer tokens. Prefer file/web/edit replacements over built-ins; use shell routin
 - \`[cave: full output … at <path>]\`: \`cave__read\` offset/limit or \`cave__grep\` that path instead of re-running. Unfiltered: \`cave-tools raw <cmd>\` / \`CAVE_RAW=1\`. \`CAVE_TOOLS_FILTER_BASH=0\` disables the native filter; \`CAVE_TOOLS_WRAP_BASH=1\` wraps commands before they run (changes which permission/deny rules match).
 - \`cave__compress\` to optimize large pasted or tool-produced text down to fewer tokens.
 - \`cave__status\` to inspect savings, cache hit rate, reduction % + budgets.
-- \`cave__write\` to create/overwrite a single file; \`cave__edit\` for fuzzy string replacement.
-- After editing a file outside Cave Tools, call \`cave__invalidate\` to refresh the read dedup cache.
+- Known text: \`cave__edit\` exact=true (batch edits[]); new file: \`cave__write\` create_only=true. Read first for context or destructive changes.
+- Reads check for changes automatically; \`cave__invalidate\` is for recovery only.
 
 ## Rules
 - Do not double-wrap: never run \`rtk <cmd>\` inside \`cave__bash\` (it already prepends rtk).

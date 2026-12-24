@@ -53,6 +53,25 @@ test "write definition and basic file writes" {
     }
 }
 
+test "create_only refuses existing files and dangling links" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
+        let dir = std.r#test.TempDir.with_prefix("create-only")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = cave.runtime.CallContext { cwd: base.clone(), has_call: true }
+        let path = "${base}/new/out.txt"
+        let args = std.json.Value.parse("{\"file_path\":\"${path}\",\"content\":\"fresh\",\"create_only\":true}")?
+        assert !handle(ctx, args)?.is_error
+        std.sys.Fs.write(path, std.bytes.of_str("preserve"))?
+        assert handle(ctx, args)?.is_error
+        assert std.sys.Fs.read_text(path)? == "preserve"
+        let link = "${base}/link"
+        std.sys.Fs.symlink("missing", link)?
+        let bad = std.json.Value.parse("{\"file_path\":\"${link}\",\"content\":\"bad\",\"create_only\":true}")?
+        assert handle(ctx, bad)?.is_error
+    }
+}
+
 test "write truncate, bom, symlink and mode preservation" {
     provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
         let dir = std.r#test.TempDir.with_prefix("write-edge")?

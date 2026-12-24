@@ -8,7 +8,7 @@ export const invalidateTool: Tool & {
   name: "cave__invalidate",
   annotations: { readOnlyHint: true },
   description:
-    "Drop cave__read cache entries (no disk write). Call after editing files outside Cave Tools.",
+    "Drop cave__read cache entries (no disk write). Recovery only; reads automatically check external changes.",
   inputSchema: {
     type: "object",
     properties: {
