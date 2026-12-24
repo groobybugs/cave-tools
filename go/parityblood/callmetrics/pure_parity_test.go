@@ -80,8 +80,8 @@ func TestParitySanitizeCallMetricVersion(t *testing.T) {
 		}
 	}
 	anchors := map[string]string{
-		"1..2.3": "1..2.3", ".1.2.3.": ".1.2.3.", "1.2.3.abc": "1.2.3.abc", "1-2+3abc": "0.9.0",
-		"\uFEFF1.2.3\uFEFF": "0.9.0", "\u00851.2.3\u0085": "1.2.3", "v1.2.3": "0.9.0",
+		"1..2.3": "1..2.3", ".1.2.3.": ".1.2.3.", "1.2.3.abc": "1.2.3.abc", "1-2+3abc": "0.10.0",
+		"\uFEFF1.2.3\uFEFF": "0.10.0", "\u00851.2.3\u0085": "1.2.3", "v1.2.3": "0.10.0",
 	}
 	for in, want := range anchors {
 		g := callString(t, sharedGo, "sanitize_call_metric_version", map[string]any{"version": in})

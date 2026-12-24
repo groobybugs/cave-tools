@@ -43,13 +43,13 @@ test "sanitize call metric version exact allowlist and fields" {
     assert sanitize_call_metric_version("1..2.3") == "1..2.3"
     assert sanitize_call_metric_version(".1.2.3.") == ".1.2.3."
     assert sanitize_call_metric_version("1.2.3.abc") == "1.2.3.abc"
-    assert sanitize_call_metric_version("1-2+3abc") == "0.9.0"
-    assert sanitize_call_metric_version("v1.2.3") == "0.9.0"
-    assert sanitize_call_metric_version("1.2") == "0.9.0"
-    assert sanitize_call_metric_version("") == "0.9.0"
-    assert sanitize_call_metric_version("\u{FEFF}1.2.3") == "0.9.0"
+    assert sanitize_call_metric_version("1-2+3abc") == "0.10.0"
+    assert sanitize_call_metric_version("v1.2.3") == "0.10.0"
+    assert sanitize_call_metric_version("1.2") == "0.10.0"
+    assert sanitize_call_metric_version("") == "0.10.0"
+    assert sanitize_call_metric_version("\u{FEFF}1.2.3") == "0.10.0"
     assert sanitize_call_metric_version("\u{0085}1.2.3\u{0085}") == "1.2.3"
-    assert sanitize_call_metric_version("1.٢.3") == "0.9.0"
+    assert sanitize_call_metric_version("1.٢.3") == "0.10.0"
 }
 
 test "host detection meta client name and env precedence" {
@@ -116,7 +116,7 @@ test "record build json line order omitempty and special floats" {
         version: "not-a-version", host: "evil", runtime: "evil", event: "call",
         ok: false, ms: std.f64.from_bits(0x7ff8000000000000u64), tool: "cave__nope_secret", lag_ms: .Some(std.f64.from_bits(0x7ff0000000000000u64)),
     }, nowMs)
-    assert call_metric_record_json(bad) == "{\"ts\":1767315845000,\"version\":\"0.9.0\",\"host\":\"unknown\",\"runtime\":\"go\",\"event\":\"call\",\"ok\":false,\"ms\":0,\"lagMs\":0}"
+    assert call_metric_record_json(bad) == "{\"ts\":1767315845000,\"version\":\"0.10.0\",\"host\":\"unknown\",\"runtime\":\"go\",\"event\":\"call\",\"ok\":false,\"ms\":0,\"lagMs\":0}"
 
     // -0 preserved in output, lag 0.0 present when Some(0).
     let negZero = build_call_metric_record(CallMetricInput {

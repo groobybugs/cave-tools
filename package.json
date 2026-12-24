@@ -1,6 +1,6 @@
 {
   "name": "@groobybugs/cave-tools",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "private": true,
   "description": "A caveman needs their tools. Token-optimized MCP server providing drop-in replacements for any agent.",
   "type": "module",

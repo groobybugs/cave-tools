@@ -23,7 +23,7 @@ import (
 //	go build -ldflags "-X main.version=$(node -p "require('./package.json').version")" ./cmd/cave-tools-go
 //
 // Without -ldflags the constant below is used (plain `go build` / `go test`).
-var version = "0.9.0"
+var version = "0.10.0"
 
 func main() {
 	if isMCPInvocation(os.Args) {

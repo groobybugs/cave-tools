@@ -32,7 +32,7 @@ import (
 
 // fallbackCallMetricVersion is used only when the version handed to
 // newMCPServer is missing or malformed.
-const fallbackCallMetricVersion = "0.9.0"
+const fallbackCallMetricVersion = "0.10.0"
 
 const (
 	callMetricRuntimeTS     = "ts"
