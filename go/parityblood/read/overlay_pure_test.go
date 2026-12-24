@@ -460,8 +460,8 @@ func TestBloodDirectPureParity(t *testing.T) {
 		s := sb.String()
 		for fnName, want := range map[string]string{
 			"node_extname":  nodeExtname(s),
-			"node_dirname":  nodeDirname(s),
-			"node_basename": nodeBasename(s),
+			"node_dirname":  rt.NodeDirname(s),
+			"node_basename": rt.NodeBasename(s),
 		} {
 			res, _ := p.call(map[string]any{"fn": fnName, "text": s})
 			var got string
@@ -711,7 +711,7 @@ func TestBloodDirectPureParity(t *testing.T) {
 		if r.Intn(4) == 0 {
 			pth = filepath.Join(dirA, "no-dir", cand)
 		}
-		want := suggestPaths(pth)
+		want := rt.SuggestPaths(pth, "")
 		res, _ := p.call(map[string]any{"fn": "suggest_paths", "path": pth})
 		var got string
 		_ = json.Unmarshal(res, &got)

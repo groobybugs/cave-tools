@@ -27,6 +27,8 @@ import { formatSignatures } from "../compression/signatures.js";
 import { aggressiveCompress } from "../compression/aggressive.js";
 import { addCodebookFile, compressWithCodebook } from "../compression/codebook.js";
 import { containsPath } from "../runtime/path.js";
+import { getCwd } from "../runtime/context.js";
+import { suggestPaths } from "../runtime/suggest-paths.js";
 
 const IMAGE_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -321,32 +323,11 @@ async function readBoundedSlice(
   };
 }
 
-// Build a "did you mean" hint for a missing path, mirroring opencode.
-async function suggestPaths(filePath: string): Promise<string> {
-  try {
-    const dir = dirname(filePath);
-    const base = basename(filePath).toLowerCase();
-    const entries = await readdir(dir);
-    const matches = entries
-      .filter(
-        (e) =>
-          e.toLowerCase().includes(base) || base.includes(e.toLowerCase()),
-      )
-      .slice(0, 3)
-      .map((e) => join(dir, e));
-    return matches.length > 0
-      ? `\n\nDid you mean one of these?\n${matches.join("\n")}`
-      : "";
-  } catch {
-    return "";
-  }
-}
-
 async function formatReadError(error: unknown, filePath: string): Promise<string> {
   const code = (error as NodeJS.ErrnoException)?.code;
   const message = error instanceof Error ? error.message : String(error);
   if (code === "ENOENT") {
-    return `File not found: ${filePath}${await suggestPaths(filePath)}`;
+    return `File not found: ${filePath}${await suggestPaths(filePath, getCwd())}`;
   }
   return `Error reading file: ${message}`;
 }
@@ -427,6 +408,92 @@ function truncationHint(sel: SelectResult): string {
     : `\n\n(File has more lines. Use offset=${next} and limit, or force=true to re-read.)`;
 }
 
+async function handleBatchRead(args: Record<string, unknown>): Promise<ToolResult> {
+  const fail = (text: string): ToolResult => ({
+    content: [{ type: "text", text }],
+    isError: true,
+  });
+  if (
+    (args.file_path !== undefined && args.file_path !== null) ||
+    (args.path !== undefined && args.path !== null)
+  ) {
+    return fail("Pass file_path or file_paths, not both.");
+  }
+  const filePaths = args.file_paths;
+  if (
+    !Array.isArray(filePaths) ||
+    filePaths.length === 0 ||
+    filePaths.length > 20 ||
+    filePaths.some((p) => typeof p !== "string" || p.trim() === "")
+  ) {
+    return fail("file_paths must be an array of 1 to 20 non-empty strings.");
+  }
+  let maxChars = 40000;
+  if (args.max_chars !== undefined && args.max_chars !== null) {
+    if (
+      typeof args.max_chars !== "number" ||
+      !Number.isFinite(args.max_chars) ||
+      args.max_chars < 1
+    ) {
+      return fail("max_chars must be a number >= 1.");
+    }
+    maxChars = args.max_chars;
+  }
+
+  const paths: string[] = [];
+  for (const p of filePaths as string[]) {
+    if (!paths.includes(p)) paths.push(p);
+  }
+
+  const sections: string[] = [];
+  const media: ToolResult["content"] = [];
+  const skipped: string[] = [];
+  let total = 0;
+  let readCount = 0;
+  let failedCount = 0;
+
+  for (const p of paths) {
+    if (total >= maxChars) {
+      skipped.push(p);
+      continue;
+    }
+    const singleArgs: Record<string, unknown> = { ...args, file_path: p };
+    delete singleArgs.file_paths;
+    delete singleArgs.max_chars;
+    const result = await readTool.handler(singleArgs);
+    readCount++;
+    if (result.isError) failedCount++;
+    const parts: string[] = [];
+    for (const block of result.content) {
+      if (block.type === "text") parts.push(block.text);
+      else if (block.type === "image") {
+        parts.push("(image attached)");
+        media.push(block);
+      } else if (block.type === "resource") {
+        parts.push("(resource attached)");
+        media.push(block);
+      } else {
+        media.push(block);
+      }
+    }
+    const text = parts.join("\n");
+    const section = result.isError
+      ? `=== ${p} === [error]\n${text}`
+      : `=== ${p} ===\n${text}`;
+    sections.push(section);
+    total += section.length;
+  }
+
+  if (skipped.length > 0) {
+    sections.push(`[cave: ${skipped.length} not read, max_chars reached: ${skipped.join(", ")}]`);
+  }
+
+  return {
+    content: [{ type: "text", text: sections.join("\n\n") }, ...media],
+    ...(readCount > 0 && failedCount === readCount ? { isError: true } : {}),
+  };
+}
+
 export const readTool: Tool & {
   handler: (args: Record<string, unknown>) => Promise<ToolResult>;
 } = {
@@ -453,8 +520,8 @@ export const readTool: Tool & {
       },
       mode: {
         type: "string",
-        enum: ["full", "signatures", "aggressive"],
-        description: "signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit.",
+        enum: ["full", "signatures", "aggressive", "auto"],
+        description: "signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit. auto: full if the file fits one page, else signatures when supported.",
         default: "full",
       },
       line_numbers: {
@@ -468,10 +535,24 @@ export const readTool: Tool & {
         description: "Bypass dedup cache",
         default: false,
       },
+      file_paths: {
+        type: "array",
+        items: { type: "string" },
+        minItems: 1,
+        maxItems: 20,
+        description: "Read several files in one call instead of file_path; other options apply to each.",
+      },
+      max_chars: {
+        type: "number",
+        description: "file_paths only: start no more files after this many characters.",
+        default: 40000,
+      },
     },
-    required: ["file_path"],
   },
   handler: async (args) => {
+    if (args.file_paths !== undefined && args.file_paths !== null) {
+      return handleBatchRead(args);
+    }
     const filePath = args.file_path ?? args.path;
     if (typeof filePath !== "string" || filePath.trim() === "") {
       return {
@@ -481,10 +562,11 @@ export const readTool: Tool & {
     }
     const offset = Number(args.offset) || 1;
     const limit = Number(args.limit) || 200;
-    const mode = String(args.mode || "full");
+    const requestedMode = String(args.mode || "full");
+    let mode = requestedMode;
     const lineNumbers = args.line_numbers === true;
     const force = args.force === true;
-    const textDeliveryKey = `text:${mode}:offset=${offset}:limit=${limit}:numbered=${lineNumbers}`;
+    const textDeliveryKey = `text:${requestedMode}:offset=${offset}:limit=${limit}:numbered=${lineNumbers}`;
     // Session id injected by index.ts from MCP _meta.sessionID (opencode patch).
     // Falls back to "default" for clients that don't send _meta — preserving
     // prior single-session dedup behavior.
@@ -687,6 +769,26 @@ export const readTool: Tool & {
       };
     }
 
+    let autoSignaturesLines: number | undefined;
+    if (mode === "auto") {
+      mode = "full";
+      if (offset === 1 && !lineNumbers) {
+        try {
+          const { content } = await readUtf8StrictSnapshot(filePath);
+          const lines = content.split("\n");
+          if (lines.length > limit) {
+            const sigs = formatSignatures(content, ext);
+            if (sigs && sigs.length < content.length / 2) {
+              mode = "signatures";
+              autoSignaturesLines = lines.length;
+            }
+          }
+        } catch {
+          mode = "full";
+        }
+      }
+    }
+
     // Plain full re-read of a file whose last full content this session
     // received is snapshotted: answer with a diff when it changed. Checked
     // before the recently-edited bypass on purpose — a diff is lossless, and
@@ -799,16 +901,20 @@ export const readTool: Tool & {
         const output = sigs || "(no signatures extracted for this file type)";
         const compressed = applyBudget(output, "read");
         const wasCompressed = compressed.length < output.length;
+        const text =
+          autoSignaturesLines !== undefined
+            ? `${compressed}\n\n[cave: signatures of ${autoSignaturesLines} lines; use offset/limit or mode=full for bodies]`
+            : compressed;
         await updateFileCache(filePath, sessionId, {
           deliveryKey: textDeliveryKey,
           content,
           hash: contentHash,
           observed: fileStat,
-          emittedChars: compressed.length,
+          emittedChars: text.length,
         });
-        recordRead(filePath, wasCompressed, compressed.length);
+        recordRead(filePath, wasCompressed, text.length);
         return {
-          content: [{ type: "text", text: compressed }],
+          content: [{ type: "text", text }],
         };
       }
 

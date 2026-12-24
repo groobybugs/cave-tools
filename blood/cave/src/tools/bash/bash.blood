@@ -250,8 +250,13 @@ pub fn filter_shell_output(ctx: cave.runtime.CallContext, input: ShellOutput) ->
     // Apply budget compression
     let budgeted = cave.compression.apply_budget(ctx, collapsed, "bash")
     let handle = cave.compression.archive_handle(full, budgeted, command)
+    let diagnostics = if (input.exit_code ?? 0i64) != 0i64 {
+        cave.compression.trimmed_diagnostics(full, budgeted)
+    } else {
+        ""
+    }
     FilteredShellOutput {
-        stdout: std.text.concat(budgeted, handle),
+        stdout: std.text.concat(diagnostics, std.text.concat(budgeted, handle)),
         stderr,
     }
 }

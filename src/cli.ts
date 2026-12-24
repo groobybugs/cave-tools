@@ -35,6 +35,7 @@ fewer tokens. Prefer file/web/edit replacements over built-ins; use shell routin
 - \`cave__compress\` to optimize large pasted or tool-produced text down to fewer tokens.
 - \`cave__status\` to inspect savings, cache hit rate, reduction % + budgets.
 - Known text: \`cave__edit\` exact=true (batch edits[]); new file: \`cave__write\` create_only=true. Read first for context or destructive changes.
+- Search, then edit: \`cave__grep\` edit_refs=true returns the range_checksum \`cave__edit\` needs. Several files: \`cave__read\` file_paths; long file: mode=auto. Preview: \`cave__edit\` dry_run=true.
 - Reads check for changes automatically; \`cave__invalidate\` is for recovery only.
 
 ## Rules
@@ -213,7 +214,14 @@ if (args[0] === "mcp" || args.length === 0) {
     runErrorsCommand(args.slice(1)).then((code) => process.exit(code)),
   );
 } else if (args[0] === "doctor") {
-  void import("../scripts/doctor.mjs").then(({ runDoctor }) => process.exit(runDoctor(args.slice(1))));
+  void import("../scripts/doctor.mjs").then(async ({ runDoctor, runPerformance }) => {
+    const doctorArgs = args.slice(1);
+    process.exit(
+      doctorArgs.includes("--performance")
+        ? await runPerformance(doctorArgs)
+        : runDoctor(doctorArgs),
+    );
+  });
 } else if (args[0] === "help" || args[0] === "--help" || args[0] === "-h") {
   void import("./cli-tools.js").then(({ runHelpCommand }) => runHelpCommand(args[1]));
 } else if (args[0] === "raw") {

@@ -322,7 +322,7 @@ func normalizePaths(name string, args map[string]any, cwd string) map[string]any
 			out["edits"] = normalized
 		}
 	}
-	if name == "cave__invalidate" {
+	if name == "cave__invalidate" || name == "cave__read" {
 		switch paths := out["file_paths"].(type) {
 		case []any:
 			normalized := make([]any, len(paths))

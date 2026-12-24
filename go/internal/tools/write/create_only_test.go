@@ -48,7 +48,7 @@ func TestWriteCreateOnly(t *testing.T) {
 	result = run(t, dir, map[string]any{
 		"file_path": path, "content": "overwrite", "create_only": true,
 	})
-	wantErr := "Error: cannot create " + path + " (create_only: path exists or is not writable)"
+	wantErr := "Error: cannot create " + path + " (create_only: path exists or is not writable)\nexisting: 8 bytes, file_hash: " + compression.HashContent([]byte("preserve"))[:16]
 	if !result.IsError || textOf(result) != wantErr {
 		t.Fatalf("existing create_only = isError=%v text=%q want=%q", result.IsError, textOf(result), wantErr)
 	}

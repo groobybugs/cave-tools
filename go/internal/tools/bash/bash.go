@@ -162,8 +162,13 @@ func FilterShellOutput(ctx context.Context, input ShellOutput) FilteredShellOutp
 	// Apply budget compression
 	processed = compression.ApplyBudget(ctx, processed, "bash")
 
+	shown := processed
+	if input.ExitCode != nil && *input.ExitCode != 0 {
+		shown = compression.LostDiagnosticsPrefix(full, processed) + processed
+	}
+
 	return FilteredShellOutput{
-		Stdout: processed + compression.ArchiveHandle(full, processed, command),
+		Stdout: shown + compression.ArchiveHandle(full, processed, command),
 		Stderr: stderr,
 	}
 }

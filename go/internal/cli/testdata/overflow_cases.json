@@ -68,7 +68,7 @@
    ],
    "exitCode": 2,
    "stdout": "",
-   "stderr": "cave-tools read: --offset expects a number, got \"1e400\"\nusage: cave-tools read <file_path> [--offset <number>] [--limit <number>] [--mode <string>] [--line_numbers] [--force]\n"
+   "stderr": "cave-tools read: --offset expects a number, got \"1e400\"\nusage: cave-tools read [--file_path <string>] [--offset <number>] [--limit <number>] [--mode <string>] [--line_numbers] [--force] [--file_paths <array>] [--max_chars <number>]\n"
   },
   {
    "name": "read-limit-overflow",
@@ -80,7 +80,7 @@
    ],
    "exitCode": 2,
    "stdout": "",
-   "stderr": "cave-tools read: --limit expects a number, got \"1e400\"\nusage: cave-tools read <file_path> [--offset <number>] [--limit <number>] [--mode <string>] [--line_numbers] [--force]\n"
+   "stderr": "cave-tools read: --limit expects a number, got \"1e400\"\nusage: cave-tools read [--file_path <string>] [--offset <number>] [--limit <number>] [--mode <string>] [--line_numbers] [--force] [--file_paths <array>] [--max_chars <number>]\n"
   },
   {
    "name": "bash-timeout-overflow",

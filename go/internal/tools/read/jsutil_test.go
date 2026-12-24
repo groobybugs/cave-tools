@@ -50,10 +50,10 @@ func TestNodePathHelpers(t *testing.T) {
 		{"a/b/.c", "a/b", ".c", ""},
 	}
 	for _, testCase := range cases {
-		if got := nodeDirname(testCase.path); got != testCase.dirname {
+		if got := rt.NodeDirname(testCase.path); got != testCase.dirname {
 			t.Errorf("dirname(%q) = %q, want %q", testCase.path, got, testCase.dirname)
 		}
-		if got := nodeBasename(testCase.path); got != testCase.basename {
+		if got := rt.NodeBasename(testCase.path); got != testCase.basename {
 			t.Errorf("basename(%q) = %q, want %q", testCase.path, got, testCase.basename)
 		}
 		if got := nodeExtname(testCase.path); got != testCase.extname {

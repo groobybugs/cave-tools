@@ -1,0 +1,62 @@
+namespace cave.compression
+
+// Compiler and test failures that the output budget trimmed away.
+
+priv const DIAGNOSTIC_RE_SOURCE: str = r#"^(?:\S.*?\(\d+,\d+\): error |\S.*?:\d+(?::\d+)?(?::| -) (?:fatal )?error\b|\S+\.go:\d+:\d+: |error(?:\[E\d+\])?: |\s*--- FAIL: |FAILED \S|FAIL\s+\S|not ok \d|\s*[●✕×] \S)"#
+priv const DIAGNOSTIC_LOCATION_RE_SOURCE: str = r#"^\s*--> (\S+)$"#
+priv const DIAGNOSTIC_MIN_TRIMMED: i64 = 200
+priv const DIAGNOSTIC_MAX_LINE: i64 = 1000
+priv const DIAGNOSTIC_MAX_ITEM: i64 = 240
+priv const DIAGNOSTIC_MAX_ITEMS: u64 = 20u64
+
+// trimmed_diagnostics returns the header listing diagnostics present in full
+// but missing from shown, or "" when nothing relevant was trimmed.
+pub fn trimmed_diagnostics(full: str, shown: str) -> str needs { StatsRegex } {
+    if cave.runtime.utf16_length(full) - cave.runtime.utf16_length(shown) <= DIAGNOSTIC_MIN_TRIMMED {
+        return ""
+    }
+    let diagnostic = cave.jsre.must_compile(DIAGNOSTIC_RE_SOURCE, "")
+    let location = cave.jsre.must_compile(DIAGNOSTIC_LOCATION_RE_SOURCE, "")
+    let lines = Vec.new<str>()
+    for raw in strip_ansi(full).split("\n") {
+        lines.push(if raw.ends_with("\r") { raw[0..raw.len() - 1u64].clone() } else { raw.clone() })
+    }
+    let items = Vec.new<str>()
+    let seen = Map.new<str, bool>()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if cave.runtime.utf16_length(line) > DIAGNOSTIC_MAX_LINE || !diagnostic.is_match(line) || shown.contains(line) {
+            continue
+        }
+        let item = line.clone()
+        if line.starts_with("error") && i + 1u64 < lines.len() {
+            let found = location.find_string_submatch(lines[i + 1u64])
+            if found.len() == 2u64 {
+                item = "${line} (${found[1]})"
+            }
+        }
+        if seen.get_view(item) is .None {
+            seen.insert(item.clone(), true)
+            items.push(item)
+        }
+    }
+    if items.is_empty() {
+        return ""
+    }
+    let out = std.text.with_capacity(1024)
+    out.push("[cave: ${items.len()} diagnostic${if items.len() == 1u64 { "" } else { "s" }} from the trimmed output]")
+    for i in 0..std.num.min<u64>(items.len(), DIAGNOSTIC_MAX_ITEMS) {
+        out.push("\n")
+        if cave.runtime.utf16_length(items[i]) > DIAGNOSTIC_MAX_ITEM {
+            out.push(cave.runtime.truncate_utf16(items[i], DIAGNOSTIC_MAX_ITEM))
+            out.push("...")
+        } else {
+            out.push(items[i])
+        }
+    }
+    if items.len() > DIAGNOSTIC_MAX_ITEMS {
+        out.push("\n+${items.len() - DIAGNOSTIC_MAX_ITEMS} more")
+    }
+    out.push("\n\n")
+    out
+}

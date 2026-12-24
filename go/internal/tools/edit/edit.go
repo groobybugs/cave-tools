@@ -8,7 +8,9 @@ package edit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"sort"
@@ -83,6 +85,7 @@ var Tool = types.ToolDefinition{
 				"type": "boolean",
 				"description": "Require literal old_string; no fuzzy fallback. Use for direct edits."
 			},
+			"dry_run": {"type":"boolean","description":"Validate and return the diff without writing."},
 			"start_line": {
 				"type": "integer"
 			},
@@ -304,7 +307,7 @@ func isStrShape(edit map[string]any) bool {
 
 // checkExpectedHash verifies the optional file hash proof.
 // port of src/tools/edit.ts:checkExpectedHash
-func checkExpectedHash(expected any, sourceBytes []byte) *types.ToolResult {
+func checkExpectedHash(expected any, sourceBytes []byte, hint ...func() string) *types.ToolResult {
 	if expected == nil {
 		return nil
 	}
@@ -327,9 +330,13 @@ func checkExpectedHash(expected any, sourceBytes []byte) *types.ToolResult {
 	if len(want) > 16 {
 		suffix = "…"
 	}
+	extra := ""
+	if len(hint) > 0 {
+		extra = hint[0]()
+	}
 	return errResultPtr("expected_hash mismatch — file changed since read. Re-run cave__read with line_numbers=true.\n" +
 		"expected: " + sliceHex(want, 0, 16) + suffix + "\n" +
-		"actual:   " + sliceHex(actualLc, 0, 16) + "…")
+		"actual:   " + sliceHex(actualLc, 0, 16) + "…" + extra)
 }
 
 // checkRangeChecksumOrError verifies the optional range checksum proof.
@@ -387,6 +394,13 @@ func checkFieldTypes(raw map[string]any, label string) *types.ToolResult {
 			}
 		}
 	}
+	if label == "" {
+		if value, ok := raw["dry_run"]; ok {
+			if _, isBool := value.(bool); !isBool {
+				return errResultPtr(prefix + "dry_run must be a boolean")
+			}
+		}
+	}
 	return nil
 }
 
@@ -410,6 +424,117 @@ func requireProofInStrict(ctx context.Context, hasFileHash, hasRangeChecksum boo
 		"(from cave__read line_numbers footer)")
 }
 
+// nonUniqueLinesSuffix lists distinct 1-based start lines of literal matches.
+func nonUniqueLinesSuffix(content, oldString string) string {
+	occurrences := tools.FindOccurrences(content, oldString)
+	if len(occurrences) < 2 {
+		return ""
+	}
+	lines := make([]int, 0, len(occurrences))
+	last := -1
+	line, pos := 1, 0
+	for _, span := range occurrences {
+		line += strings.Count(content[pos:span.Start], "\n")
+		pos = int(span.Start)
+		if line != last {
+			lines = append(lines, line)
+			last = line
+		}
+	}
+	end := min(5, len(lines))
+	parts := make([]string, end)
+	for i := 0; i < end; i++ {
+		parts[i] = strconv.Itoa(lines[i])
+	}
+	suffix := "\nMatches at lines " + strings.Join(parts, ", ")
+	if len(lines) > 5 {
+		suffix += ", +" + strconv.Itoa(len(lines)-5) + " more"
+	}
+	return suffix
+}
+
+// expectedHashMismatchHint adds the recovery window or unique-match location.
+func expectedHashMismatchHint(content string, raw map[string]any) string {
+	rangeShape := isMoveShape(raw) || isRangeShape(raw) || (raw["delete"] == true && keySet(raw, "start_line"))
+	if rangeShape {
+		start, startOK := integerField(raw, "start_line")
+		end, endOK := integerField(raw, "end_line")
+		lines := tools.ToLfLines(content)
+		lineCount := len(lines)
+		if !startOK || !endOK || start < 1 || start > end || end > lineCount || end-start+1 > 40 {
+			return ""
+		}
+		window := tools.FormatNumberedWindow(lines, max(1, start-2), min(lineCount, end+2), true)
+		if utf16Length(window) > 4000 {
+			return ""
+		}
+		return "\nwindow:\n" + window + "\nrange_checksum: " + strconv.Itoa(start) + "-" + strconv.Itoa(end) + ":" + tools.RangeChecksum(lines, start, end)
+	}
+	if isStrShape(raw) {
+		oldString, _ := raw["old_string"].(string)
+		occurrences := tools.FindOccurrences(content, oldString)
+		if len(occurrences) == 1 {
+			line := 1 + strings.Count(content[:occurrences[0].Start], "\n")
+			return "\nold_string still matches once, at line " + strconv.Itoa(line) + "."
+		}
+	}
+	return ""
+}
+
+// dryRunDiff renders the unified diff for a dry run.
+func dryRunDiff(content, updated string) string {
+	diff := compression.UnifiedDiff(content, updated)
+	if diff == nil {
+		return "(diff too large)"
+	}
+	if *diff == "" {
+		return "(no changes)"
+	}
+	if utf16Length(*diff) > 6000 {
+		return utf16Slice(*diff, 0, 6000) + "\n... (diff truncated)"
+	}
+	return *diff
+}
+
+// dryRunResult renders one file's dry-run output block.
+func dryRunResult(filePath, content, updated string) types.ToolResult {
+	return okResult("Dry run: " + filePath + "\n" + dryRunDiff(content, updated))
+}
+
+type writtenBatchFile struct {
+	filePath     string
+	writtenBytes []byte
+	originalData []byte
+}
+
+// rollbackWrittenBatch restores written files in reverse order when unchanged.
+func rollbackWrittenBatch(ctx context.Context, written []writtenBatchFile) (restored []string, failed []string) {
+	restoredFlags := make([]bool, len(written))
+	failedFlags := make([]bool, len(written))
+	for i := len(written) - 1; i >= 0; i-- {
+		item := written[i]
+		_, err := runtime.WriteIfUnchanged(ctx, item.filePath, item.writtenBytes, string(item.originalData))
+		if err != nil {
+			failedFlags[i] = true
+		} else {
+			restoredFlags[i] = true
+		}
+		compression.InvalidateFileCache(ctx, item.filePath)
+		if target, resolveErr := runtime.ResolveMutationTarget(ctx, item.filePath); resolveErr == nil {
+			compression.InvalidateFileCache(ctx, target.Canonical)
+		}
+	}
+	for i, item := range written {
+		if restoredFlags[i] {
+			restored = append(restored, item.filePath)
+		}
+		if failedFlags[i] {
+			failed = append(failed, item.filePath)
+		}
+	}
+	return restored, failed
+}
+
 // writeEdited writes the updated text through writeIfUnchanged and refreshes caches.
 // port of src/tools/edit.ts:writeEdited
 func writeEdited(ctx context.Context, filePath string, sourceBytes []byte, bom bool, updated string) *types.ToolResult {
@@ -425,9 +550,12 @@ func writeEdited(ctx context.Context, filePath string, sourceBytes []byte, bom b
 
 // loadFile reads and decodes one edit target.
 // port of src/tools/edit.ts:loadFile
-func loadFile(filePath string) (content string, sourceBytes []byte, bom bool, failure *types.ToolResult) {
+func loadFile(ctx context.Context, filePath string) (content string, sourceBytes []byte, bom bool, failure *types.ToolResult) {
 	sourceBytes, readErr := os.ReadFile(filePath)
 	if readErr != nil {
+		if errors.Is(readErr, fs.ErrNotExist) {
+			return "", nil, false, errResultPtr("Cannot read file: " + filePath + runtime.SuggestPaths(filePath, runtime.GetCwd(ctx)))
+		}
 		return "", nil, false, errResultPtr("Cannot read file: " + filePath)
 	}
 	text, hasBom, decodeErr := runtime.DecodeUtf8PreserveBom(sourceBytes)
@@ -484,6 +612,7 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 	if fieldErr := checkFieldTypes(args, ""); fieldErr != nil {
 		return *fieldErr, nil
 	}
+	dryRun := args["dry_run"] == true
 
 	hasMove := isMoveShape(args)
 	hasRange := present(args, "start_line") && !hasMove &&
@@ -522,12 +651,12 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 	}
 
 	singleResult, lockErr := runtime.WithFileLocks(ctx, []string{target.Canonical}, func(lockedCtx context.Context) (types.ToolResult, error) {
-		content, sourceBytes, bom, loaded := loadFile(filePath)
+		content, sourceBytes, bom, loaded := loadFile(lockedCtx, filePath)
 		if loaded != nil {
 			return *loaded, nil
 		}
 
-		if hashErr := checkExpectedHash(args["expected_hash"], sourceBytes); hashErr != nil {
+		if hashErr := checkExpectedHash(args["expected_hash"], sourceBytes, func() string { return expectedHashMismatchHint(content, args) }); hashErr != nil {
 			return *hashErr, nil
 		}
 
@@ -563,6 +692,9 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 			}
 			compression.RecordRangeEchoSaved(lockedCtx, int64(result.MovedChars))
 
+			if dryRun {
+				return dryRunResult(filePath, content, result.Content), nil
+			}
 			if writeErr := writeEdited(lockedCtx, filePath, sourceBytes, bom, result.Content); writeErr != nil {
 				return *writeErr, nil
 			}
@@ -600,6 +732,9 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 			}
 			compression.RecordRangeEchoSaved(lockedCtx, int64(result.ReplacedChars))
 
+			if dryRun {
+				return dryRunResult(filePath, content, result.Content), nil
+			}
 			if writeErr := writeEdited(lockedCtx, filePath, sourceBytes, bom, result.Content); writeErr != nil {
 				return *writeErr, nil
 			}
@@ -633,7 +768,7 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 		}
 		if !single.OK {
 			if single.NonUnique {
-				return errResult("old_string is not unique (2+ matches). Add more context or set replace_all."), nil
+				return errResult("old_string is not unique (2+ matches). Add more context or set replace_all." + nonUniqueLinesSuffix(content, oldString)), nil
 			}
 			if exact {
 				return errResult(exactMiss(content, oldString, sourceBytes, false)), nil
@@ -648,6 +783,9 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 			return errResult(message + findClosestLineHint(content, oldString)), nil
 		}
 
+		if dryRun {
+			return dryRunResult(filePath, content, single.Updated), nil
+		}
 		if writeErr := writeEdited(lockedCtx, filePath, sourceBytes, bom, single.Updated); writeErr != nil {
 			return *writeErr, nil
 		}
@@ -891,7 +1029,7 @@ func applyEditsToContent(
 			}
 			if !r.OK {
 				if r.NonUnique {
-					return "", errResultPtr("edits[" + strconv.Itoa(item.index) + "]: old_string is not unique (2+ matches). Add more context or set replace_all.")
+					return "", errResultPtr("edits[" + strconv.Itoa(item.index) + "]: old_string is not unique (2+ matches). Add more context or set replace_all." + nonUniqueLinesSuffix(content, item.edit.oldString))
 				}
 				if item.edit.exact {
 					return "", errResultPtr("edits[" + strconv.Itoa(item.index) + "]: " + exactMiss(content, item.edit.oldString, sourceBytes, false))
@@ -1064,6 +1202,8 @@ func handleBatchEdits(ctx context.Context, args map[string]any) types.ToolResult
 		}
 	}
 
+	dryRun := args["dry_run"] == true
+
 	topLevelHash := false
 	if value, ok := args["expected_hash"]; ok && value != nil {
 		topLevelHash = jsre.Trim(jsStringValue(value)) != ""
@@ -1113,13 +1253,13 @@ func handleBatchEdits(ctx context.Context, args map[string]any) types.ToolResult
 		}
 		loadedFiles := make([]loadedFile, 0, len(groups))
 		for _, group := range groups {
-			content, sourceBytes, bom, loaded := loadFile(group.path)
+			content, sourceBytes, bom, loaded := loadFile(lockedCtx, group.path)
 			if loaded != nil {
 				return *loaded, nil
 			}
 
 			for _, item := range group.items {
-				if hashErr := checkExpectedHash(item.edit["expected_hash"], sourceBytes); hashErr != nil {
+				if hashErr := checkExpectedHash(item.edit["expected_hash"], sourceBytes, func() string { return expectedHashMismatchHint(content, item.edit) }); hashErr != nil {
 					return errResult("edits[" + strconv.Itoa(item.index) + "]: " + errorText(*hashErr)), nil
 				}
 			}
@@ -1141,6 +1281,7 @@ func handleBatchEdits(ctx context.Context, args map[string]any) types.ToolResult
 		// Compute every file's new content before the first write.
 		type plan struct {
 			filePath    string
+			content     string
 			sourceBytes []byte
 			bom         bool
 			updated     string
@@ -1160,6 +1301,7 @@ func handleBatchEdits(ctx context.Context, args map[string]any) types.ToolResult
 			}
 			plans = append(plans, plan{
 				filePath:    file.filePath,
+				content:     file.content,
 				sourceBytes: file.sourceBytes,
 				bom:         file.bom,
 				updated:     updated,
@@ -1167,8 +1309,17 @@ func handleBatchEdits(ctx context.Context, args map[string]any) types.ToolResult
 			})
 		}
 
+		if dryRun {
+			blocks := make([]string, len(plans))
+			for i, plan := range plans {
+				blocks[i] = "Dry run: " + plan.filePath + "\n" + dryRunDiff(plan.content, plan.updated)
+			}
+			return okResult(strings.Join(blocks, "\n\n")), nil
+		}
+
 		var summaries []string
 		var written []string
+		var writtenFiles []writtenBatchFile
 		for i, plan := range plans {
 			if writeErr := writeEdited(lockedCtx, plan.filePath, plan.sourceBytes, plan.bom, plan.updated); writeErr != nil {
 				notAttempted := make([]string, 0, len(plans)-i-1)
@@ -1183,12 +1334,29 @@ func handleBatchEdits(ctx context.Context, args map[string]any) types.ToolResult
 				if len(notAttempted) > 0 {
 					notAttemptedText = strings.Join(notAttempted, ", ")
 				}
-				return errResult(errorText(*writeErr) + "\n" +
+				message := errorText(*writeErr) + "\n" +
 					"Failed file (may be partially modified): " + plan.filePath + "\n" +
 					"Files written before failure: " + writtenText + "\n" +
-					"Files not attempted: " + notAttemptedText), nil
+					"Files not attempted: " + notAttemptedText
+				if len(writtenFiles) > 0 {
+					restored, failed := rollbackWrittenBatch(lockedCtx, writtenFiles)
+					restoredText := "(none)"
+					if len(restored) > 0 {
+						restoredText = strings.Join(restored, ", ")
+					}
+					message += "\nRolled back: " + restoredText
+					if len(failed) > 0 {
+						message += "\nRollback failed (still modified): " + strings.Join(failed, ", ")
+					}
+				}
+				return errResult(message), nil
 			}
 			written = append(written, plan.filePath)
+			writtenFiles = append(writtenFiles, writtenBatchFile{
+				filePath:     plan.filePath,
+				writtenBytes: []byte(runtime.JoinBom(plan.updated, plan.bom)),
+				originalData: plan.sourceBytes,
+			})
 			summaries = append(summaries, plan.filePath+" ("+strconv.Itoa(plan.itemCount)+")")
 		}
 

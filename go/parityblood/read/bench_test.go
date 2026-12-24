@@ -576,11 +576,11 @@ func runGoPureBench(j ovBenchJob, n int) int64 {
 		}
 	case "node_dirname":
 		for i := 0; i < n; i++ {
-			ovSinkStr = nodeDirname(j.Text)
+			ovSinkStr = rt.NodeDirname(j.Text)
 		}
 	case "node_basename":
 		for i := 0; i < n; i++ {
-			ovSinkStr = nodeBasename(j.Text)
+			ovSinkStr = rt.NodeBasename(j.Text)
 		}
 	case "path_clean_posix":
 		for i := 0; i < n; i++ {
@@ -729,7 +729,7 @@ func runGoPureBench(j ovBenchJob, n int) int64 {
 		return time.Since(st).Nanoseconds()
 	case "suggest_paths":
 		for i := 0; i < n; i++ {
-			ovSinkStr = suggestPaths(j.Path)
+			ovSinkStr = rt.SuggestPaths(j.Path, "")
 		}
 	case "format_read_error":
 		var err error
@@ -740,7 +740,7 @@ func runGoPureBench(j ovBenchJob, n int) int64 {
 		}
 		st := time.Now()
 		for i := 0; i < n; i++ {
-			ovSinkStr = formatReadError(err, j.Path)
+			ovSinkStr = formatReadError(err, j.Path, "")
 		}
 		return time.Since(st).Nanoseconds()
 	case "node_error_message_for":

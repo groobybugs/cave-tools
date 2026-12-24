@@ -6,6 +6,10 @@ pub const MAX_IMAGE_BYTES: i64 = 20971520
 pub const MAX_PDF_BYTES: i64 = 20971520
 pub const MAX_LINE_LENGTH: i64 = 2000
 pub const MAX_BYTES: i64 = 51200
+
+// cave__read file_paths: most files per call and the default character budget.
+priv const MAX_BATCH_FILES: u64 = 20u64
+priv const DEFAULT_BATCH_CHARS: f64 = 40000.0
 pub const DIFF_MAX_RATIO: f64 = 0.4
 pub const DIFF_HEADER: str = "[cave: changed since last read in this session — unified diff; no prior copy? re-read with force=true]"
 
@@ -717,36 +721,9 @@ fn collect_raw_entries(listing: std.os.DirListing) -> Vec<RawEntry> {
     out
 }
 
-pub fn suggest_paths(file_path: str) -> str needs { std.sys.Fs } {
-    let dir = node_dirname(file_path)
-    let base = cave.jsre.to_lower_js(node_basename(file_path))
-    let listing = try {
-        std.sys.Fs.list_lossless(dir)?
-    } catch {
-        std.sys.IoError { .. } => return "",
-    }
-    let raw_entries = collect_raw_entries(listing)
-    let matches: Vec<str> = Vec.new<str>()
-    for i in 0..raw_entries.len() {
-        let name = raw_entries[i].name
-        let lower = cave.jsre.to_lower_js(name)
-        if !lower.contains(base) && !base.contains(lower) {
-            continue
-        }
-        matches.push(filepath_join(dir, name))
-        if matches.len() == 3u64 {
-            break
-        }
-    }
-    if matches.len() == 0u64 {
-        return ""
-    }
-    std.text.concat("\n\nDid you mean one of these?\n", std.text.join(matches, "\n"))
-}
-
-pub fn format_read_error(err: ReadError, file_path: str) -> str needs { std.sys.Fs } {
+pub fn format_read_error(err: ReadError, file_path: str, cwd: str) -> str needs { std.sys.Fs } {
     if err.not_found {
-        return "File not found: ${file_path}${suggest_paths(file_path)}"
+        return "File not found: ${file_path}${suggest_paths(file_path, cwd)}"
     }
     "Error reading file: ${err.message}"
 }
@@ -939,7 +916,7 @@ pub fn definition() -> cave.types.ToolDefinition {
         name: "cave__read",
         annotations: "{\"readOnlyHint\":true}",
         description: "Read files instead of cat or shell slices. Use offset/limit for pages, line_numbers=true before range edits, force=true to refresh an unchanged stub. Images return as image blocks, PDFs as resources; other binary files are rejected.",
-        input_schema: "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\",\"description\":\"File to read; prefer an absolute path.\"},\"offset\":{\"type\":\"number\",\"description\":\"1-indexed start line\",\"default\":1},\"limit\":{\"type\":\"number\",\"description\":\"Maximum lines per page in full mode.\",\"default\":200},\"mode\":{\"type\":\"string\",\"enum\":[\"full\",\"signatures\",\"aggressive\"],\"description\":\"signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit.\",\"default\":\"full\"},\"line_numbers\":{\"type\":\"boolean\",\"description\":\"Tag lines and append a file_hash/range_checksum footer for cave__edit range mode. Disables codebook compression.\",\"default\":false},\"force\":{\"type\":\"boolean\",\"description\":\"Bypass dedup cache\",\"default\":false}},\"required\":[\"file_path\"]}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\",\"description\":\"File to read; prefer an absolute path.\"},\"offset\":{\"type\":\"number\",\"description\":\"1-indexed start line\",\"default\":1},\"limit\":{\"type\":\"number\",\"description\":\"Maximum lines per page in full mode.\",\"default\":200},\"mode\":{\"type\":\"string\",\"enum\":[\"full\",\"signatures\",\"aggressive\",\"auto\"],\"description\":\"signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit. auto: full if the file fits one page, else signatures when supported.\",\"default\":\"full\"},\"line_numbers\":{\"type\":\"boolean\",\"description\":\"Tag lines and append a file_hash/range_checksum footer for cave__edit range mode. Disables codebook compression.\",\"default\":false},\"force\":{\"type\":\"boolean\",\"description\":\"Bypass dedup cache\",\"default\":false},\"file_paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":20,\"description\":\"Read several files in one call instead of file_path; other options apply to each.\"},\"max_chars\":{\"type\":\"number\",\"description\":\"file_paths only: start no more files after this many characters.\",\"default\":40000}}}",
     }
 }
 
@@ -969,6 +946,161 @@ fn fmt_offset_err(offset: f64) -> cave.types.ToolResult {
 }
 
 pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.Snapshots,
+    cave.compression.State,
+    cave.runtime.ReadRegistry,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+} fails { cave.runtime.RuntimeError } {
+    if is_null_opt(arg(args, "file_paths")) {
+        return read_one(ctx, args)?
+    }
+    read_batch(ctx, args)?
+}
+
+// batch_paths validates file_paths and drops exact duplicates.
+priv fn batch_paths(value: std.json.Value) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    match value {
+        .List { items } => {
+            if items.len() == 0u64 || items.len() > MAX_BATCH_FILES {
+                return .None
+            }
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value: path } => {
+                        if cave.jsre.trim(path) == "" {
+                            return .None
+                        }
+                        if !out.contains(path) {
+                            out.push(path.clone())
+                        }
+                    },
+                    _ => return .None,
+                }
+            }
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+// args_for_file keeps the shared options and targets one file.
+priv fn args_for_file(args: std.json.Value, path: str) -> std.json.Value {
+    let obj = std.json.object()
+    match args {
+        .Object { keys, values } => {
+            for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                if keys[i] != "file_paths" && keys[i] != "max_chars" && keys[i] != "file_path" && keys[i] != "path" {
+                    obj.push(keys[i], values[i].clone())
+                }
+            }
+        },
+        _ => (),
+    }
+    obj.push("file_path", std.json.Value.Str { value: path.clone() })
+    obj.finish()
+}
+
+// read_batch reads files in order until max_chars is reached. A skipped file is
+// never handed to read_one, which would mark it as delivered.
+priv fn read_batch(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs {
+    cave.compression.StatsState,
+    cave.compression.StatsRegex,
+    cave.compression.Snapshots,
+    cave.compression.State,
+    cave.runtime.ReadRegistry,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+} fails { cave.runtime.RuntimeError } {
+    if !is_null_opt(arg(args, "file_path")) || !is_null_opt(arg(args, "path")) {
+        return error_result("Pass file_path or file_paths, not both.")
+    }
+    let paths = match batch_paths(arg_or_null(args, "file_paths")) {
+        .Some(v) => v,
+        .None => return error_result("file_paths must be an array of 1 to 20 non-empty strings."),
+    }
+    let max_chars = match arg_or_null(args, "max_chars") {
+        .Null => DEFAULT_BATCH_CHARS,
+        .Number { value: number } => json_number_f64(number),
+        _ => 0.0,
+    }
+    if !std.f64.is_finite(max_chars) || max_chars < 1.0 {
+        return error_result("max_chars must be a number >= 1.")
+    }
+    let sections = Vec.new<str>()
+    let media = Vec.new<cave.types.Content>()
+    let skipped = Vec.new<str>()
+    let total: i64 = 0
+    let failed: u64 = 0
+    for path in paths {
+        if total.to_f64() >= max_chars {
+            skipped.push(path.clone())
+            continue
+        }
+        let result = read_one(ctx, args_for_file(args, path))?
+        let texts = Vec.new<str>()
+        for i in 0..result.content.len() {
+            match result.content[i] {
+                .Text(t) => texts.push(t.text.clone()),
+                .Image(_) => {
+                    texts.push("(image attached)")
+                    media.push(result.content[i].clone())
+                },
+                .Resource(_) => {
+                    texts.push("(resource attached)")
+                    media.push(result.content[i].clone())
+                },
+            }
+        }
+        if result.is_error {
+            failed += 1
+        }
+        let mark = if result.is_error { " [error]" } else { "" }
+        let section = std.text.concat("=== ${path} ===${mark}\n", std.text.join(texts, "\n"))
+        total += utf16_len(section)
+        sections.push(section)
+    }
+    let all_failed = failed == sections.len()
+    if !skipped.is_empty() {
+        sections.push("[cave: ${skipped.len()} not read, max_chars reached: ${std.text.join(skipped, ", ")}]")
+    }
+    let content = Vec.new<cave.types.Content>()
+    content.push(cave.types.Content.Text(cave.types.text(std.text.join(sections, "\n\n"))))
+    for item in media {
+        content.push(item.clone())
+    }
+    cave.types.ToolResult { content, is_error: all_failed }
+}
+
+// resolve_auto_mode picks signatures for a supported file longer than one page,
+// else full. The content read here is returned so the caller reads once.
+priv fn resolve_auto_mode(file_path: str, ext: str, offset: f64, limit: f64, line_numbers: bool) -> (str, Option<(str, str)>) needs { cave.compression.State, std.sys.Fs } {
+    if offset != 1.0 || line_numbers {
+        return ("full", .None)
+    }
+    let pair = try {
+        read_utf8_strict_snapshot(file_path)?
+    } catch {
+        ReadError { .. } => return ("full", .None),
+    }
+    let mode = "full"
+    if pair.0.split("\n").len().to_f64() > limit {
+        let signatures = cave.compression.format_signatures(pair.0, ext)
+        if signatures != "" && utf16_len(signatures) * 2 < utf16_len(pair.0) {
+            mode = "signatures"
+        }
+    }
+    (mode, .Some(pair))
+}
+
+priv fn read_one(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult needs {
     cave.compression.StatsState,
     cave.compression.StatsRegex,
     cave.compression.Snapshots,
@@ -1148,16 +1280,28 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         return error_result("Cannot read binary file: ${file_path}")
     }
 
+    let auto_read: Option<(str, str)> = .None
+    let is_auto = mode == "auto"
+    if is_auto {
+        let resolved = resolve_auto_mode(file_path, ext, offset, limit, line_numbers)
+        mode = resolved.0
+        auto_read = resolved.1
+    }
+
     let snapshot_read: Option<(str, str)> = .None
     let had_prev_snapshot = false
     if mode == "full" && offset == 1.0 && !line_numbers && !force && !cave.compression.is_subagent_context(ctx) {
         let prev_opt = cave.compression.get_snapshot(session_id, file_path)
         if prev_opt is .Some(previous) {
             had_prev_snapshot = true
-            snapshot_read = try {
-                .Some(read_utf8_strict_snapshot(file_path)?)
-            } catch {
-                ReadError { .. } => .None,
+            snapshot_read = if auto_read.is_some() {
+                auto_read.clone()
+            } else {
+                try {
+                    .Some(read_utf8_strict_snapshot(file_path)?)
+                } catch {
+                    ReadError { .. } => .None,
+                }
             }
             if snapshot_read is .Some(cur) {
                 let (cur_content, cur_hash) = cur
@@ -1223,7 +1367,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
             e => .Err(e),
         }
         match stream_res {
-            .Err(e) => return error_result(format_read_error(e, file_path)),
+            .Err(e) => return error_result(format_read_error(e, file_path, ctx.cwd)),
             .Ok(pair) => {
                 let content_hash = pair.0
                 let sel = pair.1
@@ -1242,11 +1386,13 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
 
     let final_pair = if snapshot_read is .Some(pair) {
         pair
+    } else if auto_read is .Some(pair) {
+        pair
     } else {
         try {
             read_utf8_strict_snapshot(file_path)?
         } catch {
-            e => return error_result(format_read_error(e, file_path)),
+            e => return error_result(format_read_error(e, file_path, ctx.cwd)),
         }
     }
     let (content, content_hash) = final_pair
@@ -1266,6 +1412,9 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         let output = if signatures == "" { "(no signatures extracted for this file type)" } else { signatures }
         let compressed = cave.compression.apply_budget(ctx, output, "read")
         let was_compressed = utf16_len(compressed) < utf16_len(output)
+        if is_auto {
+            compressed = "${compressed}\n\n[cave: signatures of ${content.split("\n").len()} lines; use offset/limit or mode=full for bodies]"
+        }
         update_cache_for_read(ctx, file_path, session_id, text_delivery_key, content_hash, file_stat, utf16_len(compressed))
         cave.compression.record_read(ctx, file_path, was_compressed, utf16_len(compressed))
         return text_result(compressed)
@@ -1275,7 +1424,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
     let sel = try {
         select_lines(lines.view_of(), offset, limit, line_numbers)?
     } catch {
-        e => return error_result(format_read_error(e, file_path)),
+        e => return error_result(format_read_error(e, file_path, ctx.cwd)),
     }
     if sel.body == "" && offset != 1.0 {
         return fmt_offset_err(offset)

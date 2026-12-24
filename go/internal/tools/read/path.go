@@ -1,9 +1,8 @@
-// Node path semantics (path.dirname/basename/extname).
+// Node path semantics (path.extname; dirname and basename live in runtime).
 //
-// read.ts calls path.extname on every path and dirname/basename when it builds
-// the "did you mean" hint. Go's filepath.Dir/Base/Ext disagree with Node on
-// dotfiles, trailing dots and trailing separators, so the algorithms are ported
-// directly. Separator handling is platform-specific (path_unix.go /
+// read.ts calls path.extname on every path. Go's filepath.Ext disagrees with
+// Node on dotfiles, trailing dots and trailing separators, so the algorithm is
+// ported directly. Separator handling is platform-specific (path_unix.go /
 // path_windows.go); device roots ("C:", `\\host\share`) come from
 // filepath.VolumeName, which is empty on unix.
 
@@ -65,87 +64,4 @@ func allDots(segment string) bool {
 		}
 	}
 	return true
-}
-
-// nodeDirname mirrors path.dirname: trailing separators are ignored, a
-// separator-only path is the root, and a leading "//" is preserved (posix).
-func nodeDirname(path string) string {
-	if path == "" {
-		return "."
-	}
-	volume := filepath.VolumeName(path)
-	start := len(volume)
-	if start > len(path) {
-		start = len(path)
-	}
-	hasRoot := start < len(path) && pathIsSeparator(path[start])
-
-	end := -1
-	matchedSlash := true
-	for i := len(path) - 1; i >= start && i >= 1; i-- {
-		if pathIsSeparator(path[i]) {
-			if !matchedSlash {
-				end = i
-				break
-			}
-			continue
-		}
-		matchedSlash = false
-	}
-
-	if end == -1 {
-		if volume != "" {
-			if hasRoot {
-				return path[:start+1]
-			}
-			return volume
-		}
-		if hasRoot {
-			return "/"
-		}
-		return "."
-	}
-	if volume != "" {
-		if hasRoot && end == start {
-			return path[:start+1]
-		}
-		return path[:end]
-	}
-	if hasRoot && end == 1 {
-		return "//"
-	}
-	return path[:end]
-}
-
-// nodeBasename mirrors path.basename: the last path component without its
-// trailing separators.
-func nodeBasename(path string) string {
-	if path == "" {
-		return ""
-	}
-	start := len(filepath.VolumeName(path))
-	if start > len(path) {
-		start = len(path)
-	}
-
-	segmentStart := start
-	end := -1
-	matchedSlash := true
-	for i := len(path) - 1; i >= start; i-- {
-		if pathIsSeparator(path[i]) {
-			if !matchedSlash {
-				segmentStart = i + 1
-				break
-			}
-			continue
-		}
-		if end == -1 {
-			matchedSlash = false
-			end = i + 1
-		}
-	}
-	if end == -1 {
-		return ""
-	}
-	return path[segmentStart:end]
 }

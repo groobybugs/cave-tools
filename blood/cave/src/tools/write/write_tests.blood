@@ -109,3 +109,19 @@ test "write truncate, bom, symlink and mode preservation" {
         assert wr_test_text(blocked).starts_with("Error: cannot write ")
     }
 }
+
+test "create_only reports the existing regular file, not a symlink" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
+        let dir = std.r#test.TempDir.with_prefix("write-create")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = cave.runtime.CallContext { cwd: base.clone(), has_call: true }
+        std.sys.Fs.write("${base}/there.txt", std.bytes.of_str("hello"))?
+        std.sys.Fs.symlink("there.txt", "${base}/link.txt")?
+        let blocked = handle(ctx, std.json.Value.parse("{\"file_path\":\"${base}/there.txt\",\"content\":\"x\",\"create_only\":true}")?)?
+        assert wr_test_text(blocked).ends_with("\nexisting: 5 bytes, file_hash: 2cf24dba5fb0a30e")
+        let linked = handle(ctx, std.json.Value.parse("{\"file_path\":\"${base}/link.txt\",\"content\":\"x\",\"create_only\":true}")?)?
+        assert linked.is_error
+        assert !wr_test_text(linked).contains("existing:")
+    }
+}

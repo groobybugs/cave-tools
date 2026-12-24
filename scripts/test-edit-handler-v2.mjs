@@ -618,7 +618,7 @@ try {
       ok("I9 failed-file label", /Failed file \(may be partially modified\): .*rel-wf-blocked\.txt/.test(text(r)), text(r));
       ok("I9 written label", /Files written before failure: .*rel-wf-first\.txt/.test(text(r)), text(r));
       ok("I9 not-attempted label", /Files not attempted: \(none\)/.test(text(r)), text(r));
-      eq("I9 first written", read(first), "FIRST\n");
+      eq("I9 first rolled back", read(first), "first\n");
       eq("I9 blocked unchanged", read(blocked), "second\n");
     } else {
       skipped++;

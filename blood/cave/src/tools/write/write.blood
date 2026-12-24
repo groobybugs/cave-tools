@@ -91,7 +91,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
     let result = match written {
         .Ok(v) => v,
         .Err(_) => {
-            if create_only { return wr_err("cannot create ${file_path} (create_only: path exists or is not writable)") }
+            if create_only { return wr_err("cannot create ${file_path} (create_only: path exists or is not writable)${wr_existing_proof(cave.runtime.resolve_path(cave.runtime.get_cwd(ctx), file_path))}") }
             return wr_err("cannot write ${file_path}")
         },
     }
@@ -104,6 +104,20 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
     let state = if result.existed { "overwrote existing file" } else { "created new file" }
     let count = wr_utf16_length(content)
     wr_ok("Wrote ${count} chars to ${result.canonical} (${state})")
+}
+
+// wr_existing_proof describes the regular file that blocked create_only, or "".
+priv fn wr_existing_proof(path: str) -> str needs { std.sys.Fs } {
+    let raw = try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind != std.sys.FileKind.File || st.len > 1048576u64 {
+            return ""
+        }
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    "\nexisting: ${raw.len()} bytes, file_hash: ${cave.compression.hash_content(raw.view_of())[0..16]}"
 }
 
 priv fn wr_ok(text: str) -> cave.types.ToolResult {

@@ -167,3 +167,38 @@ test "handle respects gitignore, searches hidden files, skips symlinks" {
         assert !std.text.contains(text, "linked.ts")
     }
 }
+
+priv fn first_line_hit(path: str, text: str) -> cave.runtime.GrepMatch {
+    cave.runtime.GrepMatch { path: path.clone(), line: 1, text: text.clone() }
+}
+
+test "edit_refs tag only lines cave__edit can address" {
+    provide { std.sys.Host, std.sys.FsSys, cave.compression.State.Live } {
+        let dir = std.r#test.TempDir.with_prefix("grep-refs")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let long = std.text.repeat("x", 501)
+        std.sys.write_text(std.path.join(base, "ok.txt"), "\u{feff}one\r\ntwo\r\n")?
+        std.sys.Fs.write(std.path.join(base, "bad.txt"), b"one\n\xff\n".to_vec())?
+        std.sys.write_text(std.path.join(base, "cr.txt"), "one\ntwo\rthree\n")?
+        std.sys.write_text(std.path.join(base, "long.txt"), "${long}\n")?
+        let matches: Vec<cave.runtime.GrepMatch> = [
+            first_line_hit("ok.txt", "one"),
+            first_line_hit("bad.txt", "one"),
+            first_line_hit("cr.txt", "one"),
+            first_line_hit("long.txt", "${std.text.repeat("x", 500)}..."),
+            first_line_hit("missing.txt", "one"),
+        ]
+        let sum = cave.tools.range_checksum(["one", "two", ""], 1, 1)
+        let tagged = format_matches(matches.view_of(), base, base, 0.0, false, 100.0, true).0
+        assert tagged.contains("ok.txt:1 [${sum}]: one")
+        assert tagged.contains("bad.txt:1: one")
+        assert tagged.contains("cr.txt:1: one")
+        assert tagged.contains("long.txt:1: xxx")
+        assert tagged.contains("missing.txt:1: one")
+        assert !format_matches(matches.view_of(), base, base, 0.0, false, 100.0).0.contains("[${sum}]")
+        std.sys.write_text(std.path.join(base, "plain.txt"), "one\ntwo\n")?
+        let window = format_matches([first_line_hit("plain.txt", "one")], base, base, 1.0, false, 100.0, true).0
+        assert window == "plain.txt:1 [${sum}]: one\nplain.txt-2- two"
+    }
+}

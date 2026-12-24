@@ -12,7 +12,7 @@ pub fn definition() -> cave.types.ToolDefinition {
         name: "cave__grep",
         annotations: "{\"readOnlyHint\":true}",
         description: "Use instead of Grep (ripgrep) to search file contents; respects .gitignore, caps hits per file, and trims output to a budget. Use cave__find for file paths/names, not content search. pattern is a regex by default; set literal=true for literal text (metacharacters are not escaped automatically).",
-        input_schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regex by default; literal text with literal=true\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory to search (default: cwd)\"},\"glob\":{\"type\":\"string\",\"description\":\"File filter, e.g. '*.ts'\"},\"ignoreCase\":{\"type\":\"boolean\",\"description\":\"Case-insensitive search\"},\"literal\":{\"type\":\"boolean\",\"description\":\"Treat pattern as literal text, not regex\"},\"context\":{\"type\":\"number\",\"description\":\"Lines around each match\"},\"limit\":{\"type\":\"number\",\"description\":\"Max matches (default 100)\"}},\"required\":[\"pattern\"]}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Regex by default; literal text with literal=true\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory to search (default: cwd)\"},\"glob\":{\"type\":\"string\",\"description\":\"File filter, e.g. '*.ts'\"},\"ignoreCase\":{\"type\":\"boolean\",\"description\":\"Case-insensitive search\"},\"literal\":{\"type\":\"boolean\",\"description\":\"Treat pattern as literal text, not regex\"},\"context\":{\"type\":\"number\",\"description\":\"Lines around each match\"},\"limit\":{\"type\":\"number\",\"description\":\"Max matches (default 100)\"},\"edit_refs\":{\"type\":\"boolean\",\"description\":\"Tag each match with a range_checksum for cave__edit, so it can be edited without a read.\"}},\"required\":[\"pattern\"]}",
     }
 }
 
@@ -51,8 +51,51 @@ fn Formatter.push_line(mut f: Formatter, relative: str, line: str) {
     f.output_lines.push(line.clone())
 }
 
+// RefLines caches the edit view (BOM-free LF lines) of the last matched file.
+priv struct RefLines {
+    path: str = "",
+    lines: Vec<str> = Vec.new<str>(),
+}
+
+priv fn has_lone_cr(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if b[i] == 13u8 && (i + 1u64 == b.len() || b[i + 1u64] != 10u8) {
+            return true
+        }
+    }
+    false
+}
+
+// load_ref_lines returns no lines for a file cave__edit could not address by line.
+priv fn load_ref_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let content = try {
+        let raw = std.sys.Fs.read(path)?
+        cave.runtime.decode_utf8_preserve_bom(raw.view_of())?.0
+    } catch {
+        std.sys.IoError { .. } => return Vec.new<str>(),
+        cave.runtime.RuntimeError { .. } => return Vec.new<str>(),
+    }
+    if has_lone_cr(content) {
+        return Vec.new<str>()
+    }
+    cave.tools.to_lf_lines(content)
+}
+
+// edit_ref renders " [checksum]" when the shown text is exactly that file line.
+priv fn edit_ref(mut cache: RefLines, path: str, line: i64, shown: str) -> str needs { std.sys.Fs } {
+    if cache.path != path {
+        cache.lines = load_ref_lines(path)
+        cache.path = path.clone()
+    }
+    if line < 1 || line > cache.lines.len().to_i64() || cache.lines[(line - 1).to_u64()] != shown {
+        return ""
+    }
+    " [${cave.tools.range_checksum(cache.lines, line, line)}]"
+}
+
 // format_matches renders matches with context windows and the per-file cap.
-pub fn format_matches(matches: [cave.runtime.GrepMatch], cwd: str, search_path: str, context_value: f64, truncated: bool, effective_limit: f64) -> (str, str) needs { std.sys.Fs, cave.compression.State } {
+pub fn format_matches(matches: [cave.runtime.GrepMatch], cwd: str, search_path: str, context_value: f64, truncated: bool, effective_limit: f64, edit_refs: bool = false) -> (str, str) needs { std.sys.Fs, cave.compression.State } {
     if matches.len() == 0 {
         return ("", "")
     }
@@ -64,6 +107,7 @@ pub fn format_matches(matches: [cave.runtime.GrepMatch], cwd: str, search_path: 
         file_line_count: 0,
         file_overflow: 0,
     }
+    let ref_lines = RefLines {}
     let cached_path = ""
     let cached_lines = Vec.new<str>()
 
@@ -78,7 +122,8 @@ pub fn format_matches(matches: [cave.runtime.GrepMatch], cwd: str, search_path: 
             if std.text.contains(m.text, "...") {
                 f.lines_truncated = true
             }
-            f.push_line(mut_relative, "${mut_relative}:${std.text.show(m.line)}: ${m.text}")
+            let tag = if edit_refs { edit_ref(mut ref_lines, absolute, m.line, m.text) } else { "" }
+            f.push_line(mut_relative, "${mut_relative}:${std.text.show(m.line)}${tag}: ${m.text}")
             continue()
         }
         if cached_path != absolute {
@@ -106,7 +151,8 @@ pub fn format_matches(matches: [cave.runtime.GrepMatch], cwd: str, search_path: 
             }
             let line_number = cave.jsval.js_number_to_string(item.line)
             if item.r#match {
-                f.push_line(mut_relative, "${mut_relative}:${line_number}: ${item.text}")
+                let tag = if edit_refs { edit_ref(mut ref_lines, absolute, m.line, item.text) } else { "" }
+                f.push_line(mut_relative, "${mut_relative}:${line_number}${tag}: ${item.text}")
             } else {
                 f.push_line(mut_relative, "${mut_relative}-${line_number}- ${item.text}")
             }
@@ -210,6 +256,10 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
         .Some(raw) => is_true(raw),
         .None => false,
     }
+    let edit_refs = match arg(args, "edit_refs") {
+        .Some(raw) => is_true(raw),
+        .None => false,
+    }
     let context_value = 0.0
     match arg(args, "context") {
         .Some(raw) => match number_value(raw) {
@@ -271,7 +321,7 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
     }
     let truncated = result.truncated
     let matches_path = if is_directory { search_path } else { cwd }
-    let (output, full) = format_matches(result.matches, cwd, matches_path, context_value, truncated, effective_limit)
+    let (output, full) = format_matches(result.matches, cwd, matches_path, context_value, truncated, effective_limit, edit_refs)
 
     if output == "" {
         return text_result("No matches found")

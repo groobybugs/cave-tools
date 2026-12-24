@@ -205,7 +205,7 @@ fn disp_norm_value(name: str, key: str, v: view std.json.Value, cwd: str) -> std
             _ => (),
         }
     }
-    if name == "cave__invalidate" && key == "file_paths" {
+    if (name == "cave__invalidate" || name == "cave__read") && key == "file_paths" {
         match v {
             .List { items } => {
                 let out = std.buf.new<std.json.Value>()

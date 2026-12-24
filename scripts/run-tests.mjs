@@ -31,6 +31,7 @@ const DEDICATED_SUITE = [
   { name: "call-metrics", script: "scripts/test-call-metrics.mjs" },
   { name: "cache-reuse", script: "scripts/test-cache-reuse.mjs" },
   { name: "smart-io", script: "scripts/test-smart-io.mjs" },
+  { name: "agent-io", script: "scripts/test-agent-io.mjs" },
   { name: "edit-reliability", script: "scripts/test-edit-reliability.mjs" },
   { name: "edit-schema", script: "scripts/test-edit-schema.mjs" },
   { name: "opencode-invocation", script: "scripts/test-opencode-invocation.mjs" },

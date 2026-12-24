@@ -63,6 +63,7 @@ Default level: **enforce**. Switch: `/cave-tools off|hint|enforce|strict`.
 ## Edit Safety
 
 - Known unique text: `cave__edit` with `exact:true` (batch `edits[]`). New file: `cave__write` with `create_only:true`. Read for context, before destructive changes, or when host rules require it.
+- Found by search: `cave__grep` with `edit_refs:true`, then `cave__edit` with that line and its `expected_range_checksum`; no read needed. Several files: `cave__read` `file_paths`. Unknown size: `mode:"auto"`. Risky batch: `dry_run:true` first.
 - Built-in `Update` / `Edit` tools require the same file path to be read earlier; otherwise they fail with `File must be read first`.
 - In Plan Mode / read-only phase, never call write-capable tools: `Update`, `Edit`, `apply_patch`, `cave__edit`, `cave__write`, or shell commands that modify files.
 - Wait for any read your edit depends on. Batch independent changes, not dependent operations.

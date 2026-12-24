@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -417,51 +418,12 @@ func readBoundedSlice(filePath string, offset float64, limit float64) (string, s
 	}, nil
 }
 
-// suggestPaths builds a "did you mean" hint for a missing path.
-// port of src/tools/read.ts:suggestPaths
-func suggestPaths(filePath string) string {
-	dir := nodeDirname(filePath)
-	base := jsre.ToLowerJS(nodeBasename(filePath))
-
-	handle, err := os.Open(dir)
-	if err != nil {
-		return ""
-	}
-	defer handle.Close()
-	entries, err := handle.ReadDir(-1)
-	if err != nil {
-		return ""
-	}
-	// Node's readdir uses libuv's scandir, which sorts entries bytewise
-	// (strcmp) on POSIX; Go's File.ReadDir preserves filesystem order.
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
-
-	matches := make([]string, 0, 3)
-	for _, entry := range entries {
-		name := entry.Name()
-		lower := jsre.ToLowerJS(name)
-		if !strings.Contains(lower, base) && !strings.Contains(base, lower) {
-			continue
-		}
-		matches = append(matches, filepath.Join(dir, name))
-		if len(matches) == 3 {
-			break
-		}
-	}
-	if len(matches) == 0 {
-		return ""
-	}
-	return "\n\nDid you mean one of these?\n" + strings.Join(matches, "\n")
-}
-
 // formatReadError renders the TS "File not found" / "Error reading file"
 // messages.
 // port of src/tools/read.ts:formatReadError
-func formatReadError(err error, filePath string) string {
+func formatReadError(err error, filePath string, cwd string) string {
 	if errors.Is(err, fs.ErrNotExist) {
-		return "File not found: " + filePath + suggestPaths(filePath)
+		return "File not found: " + filePath + rt.SuggestPaths(filePath, cwd)
 	}
 	return "Error reading file: " + nodeErrorMessage(err)
 }
@@ -641,7 +603,7 @@ var Tool = types.ToolDefinition{
 	Name:        "cave__read",
 	Annotations: json.RawMessage(`{"readOnlyHint":true}`),
 	Description: "Read files instead of cat or shell slices. Use offset/limit for pages, line_numbers=true before range edits, force=true to refresh an unchanged stub. Images return as image blocks, PDFs as resources; other binary files are rejected.",
-	InputSchema: json.RawMessage(`{"type":"object","properties":{"file_path":{"type":"string","description":"File to read; prefer an absolute path."},"offset":{"type":"number","description":"1-indexed start line","default":1},"limit":{"type":"number","description":"Maximum lines per page in full mode.","default":200},"mode":{"type":"string","enum":["full","signatures","aggressive"],"description":"signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit.","default":"full"},"line_numbers":{"type":"boolean","description":"Tag lines and append a file_hash/range_checksum footer for cave__edit range mode. Disables codebook compression.","default":false},"force":{"type":"boolean","description":"Bypass dedup cache","default":false}},"required":["file_path"]}`),
+	InputSchema: json.RawMessage(`{"type":"object","properties":{"file_path":{"type":"string","description":"File to read; prefer an absolute path."},"offset":{"type":"number","description":"1-indexed start line","default":1},"limit":{"type":"number","description":"Maximum lines per page in full mode.","default":200},"mode":{"type":"string","enum":["full","signatures","aggressive","auto"],"description":"signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit. auto: full if the file fits one page, else signatures when supported.","default":"full"},"line_numbers":{"type":"boolean","description":"Tag lines and append a file_hash/range_checksum footer for cave__edit range mode. Disables codebook compression.","default":false},"force":{"type":"boolean","description":"Bypass dedup cache","default":false},"file_paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":20,"description":"Read several files in one call instead of file_path; other options apply to each."},"max_chars":{"type":"number","description":"file_paths only: start no more files after this many characters.","default":40000}}}`),
 	Handler:     handleRead,
 }
 
@@ -650,6 +612,9 @@ var Tool = types.ToolDefinition{
 // returned as an isError result.
 // port of src/tools/read.ts:readTool.handler
 func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, error) {
+	if rawPaths, present := args["file_paths"]; present && rawPaths != nil {
+		return handleBatchRead(ctx, args, rawPaths), nil
+	}
 	rawPath, hasPath := args["file_path"]
 	if !hasPath || rawPath == nil {
 		if rawAlias, ok := args["path"]; ok {
@@ -807,6 +772,26 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		return errorResult("Cannot read binary file: " + filePath), nil
 	}
 
+	autoFromSignatures := false
+	autoLineCount := 0
+	if mode == "auto" {
+		resolved := "full"
+		if offset == 1 && !lineNumbers {
+			if content, _, err := readUtf8StrictSnapshot(filePath); err == nil {
+				lines := strings.Split(content, "\n")
+				autoLineCount = len(lines)
+				if float64(len(lines)) > limit {
+					sigs := compression.FormatSignatures(content, ext)
+					if sigs != "" && float64(utf16Len(sigs)) < float64(utf16Len(content))/2 {
+						resolved = "signatures"
+					}
+				}
+			}
+		}
+		mode = resolved
+		autoFromSignatures = mode == "signatures"
+	}
+
 	// Plain full re-read of a file whose last full content this session
 	// received is snapshotted: answer with a diff when it changed. Checked
 	// before the recently-edited bypass on purpose — a diff is lossless, and
@@ -868,7 +853,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 	if useStreaming {
 		contentHash, sel, err := readBoundedSlice(filePath, offset, limit)
 		if err != nil {
-			return errorResult(formatReadError(err, filePath)), nil
+			return errorResult(formatReadError(err, filePath, rt.GetCwd(ctx))), nil
 		}
 		if sel.body == "" && offset != 1 {
 			return errorResult(fmt.Sprintf("Offset %s is out of range", jsNumberString(offset))), nil
@@ -887,7 +872,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 		var err error
 		content, contentHash, err = readUtf8StrictSnapshot(filePath)
 		if err != nil {
-			return errorResult(formatReadError(err, filePath)), nil
+			return errorResult(formatReadError(err, filePath, rt.GetCwd(ctx))), nil
 		}
 	}
 
@@ -911,6 +896,9 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 			output = "(no signatures extracted for this file type)"
 		}
 		compressed := compression.ApplyBudget(ctx, output, "read")
+		if autoFromSignatures {
+			compressed += fmt.Sprintf("\n\n[cave: signatures of %d lines; use offset/limit or mode=full for bodies]", autoLineCount)
+		}
 		wasCompressed := utf16Len(compressed) < utf16Len(output)
 		updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStat, utf16Len(compressed), nil)
 		compression.RecordRead(ctx, filePath, wasCompressed, int64(utf16Len(compressed)))
@@ -920,7 +908,7 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 	lines := strings.Split(content, "\n")
 	sel, err := selectLines(lines, offset, limit, lineNumbers)
 	if err != nil {
-		return errorResult(formatReadError(err, filePath)), nil
+		return errorResult(formatReadError(err, filePath, rt.GetCwd(ctx))), nil
 	}
 	if sel.body == "" && offset != 1 {
 		return errorResult(fmt.Sprintf("Offset %s is out of range", jsNumberString(offset))), nil
@@ -986,6 +974,144 @@ func handleRead(ctx context.Context, args map[string]any) (types.ToolResult, err
 	updateFileCache(ctx, filePath, sessionID, textDeliveryKey, contentHash, fileStat, utf16Len(compressed), nil)
 	compression.RecordRead(ctx, filePath, wasCompressed, int64(utf16Len(compressed)))
 	return textResult(compressed), nil
+}
+
+// handleBatchRead implements cave__read's file_paths batch mode.
+func handleBatchRead(ctx context.Context, args map[string]any, rawPaths any) types.ToolResult {
+	if value, ok := args["file_path"]; ok && value != nil {
+		return errorResult("Pass file_path or file_paths, not both.")
+	}
+	if value, ok := args["path"]; ok && value != nil {
+		return errorResult("Pass file_path or file_paths, not both.")
+	}
+
+	var list []any
+	switch typed := rawPaths.(type) {
+	case []any:
+		list = typed
+	case []string:
+		list = make([]any, len(typed))
+		for i, item := range typed {
+			list[i] = item
+		}
+	default:
+		return errorResult("file_paths must be an array of 1 to 20 non-empty strings.")
+	}
+	if len(list) == 0 || len(list) > 20 {
+		return errorResult("file_paths must be an array of 1 to 20 non-empty strings.")
+	}
+	for _, item := range list {
+		text, isString := item.(string)
+		if !isString || jsre.Trim(text) == "" {
+			return errorResult("file_paths must be an array of 1 to 20 non-empty strings.")
+		}
+	}
+
+	maxChars := float64(40000)
+	if rawMax, ok := args["max_chars"]; ok && rawMax != nil {
+		value, isNumber := batchJSONNumber(rawMax)
+		if !isNumber || math.IsNaN(value) || math.IsInf(value, 0) || value < 1 {
+			return errorResult("max_chars must be a number >= 1.")
+		}
+		maxChars = value
+	}
+
+	paths := make([]string, 0, len(list))
+	seen := make(map[string]bool, len(list))
+	for _, item := range list {
+		path := item.(string)
+		if !seen[path] {
+			seen[path] = true
+			paths = append(paths, path)
+		}
+	}
+
+	sections := make([]string, 0, len(paths)+1)
+	media := make([]types.Content, 0)
+	skipped := make([]string, 0)
+	total := 0
+	readCount := 0
+	failedCount := 0
+
+	for _, path := range paths {
+		if float64(total) >= maxChars {
+			skipped = append(skipped, path)
+			continue
+		}
+		subArgs := make(map[string]any, len(args))
+		for key, value := range args {
+			if key == "file_paths" || key == "max_chars" {
+				continue
+			}
+			subArgs[key] = value
+		}
+		subArgs["file_path"] = path
+
+		result, runErr := handleRead(ctx, subArgs)
+		parts := make([]string, 0, len(result.Content))
+		for _, block := range result.Content {
+			switch typed := block.(type) {
+			case types.TextContent:
+				parts = append(parts, typed.Text)
+			case types.ImageContent:
+				media = append(media, block)
+				parts = append(parts, "(image attached)")
+			case types.ResourceContent:
+				media = append(media, block)
+				parts = append(parts, "(resource attached)")
+			}
+		}
+		text := strings.Join(parts, "\n")
+		isError := result.IsError
+		if runErr != nil {
+			isError = true
+			if text == "" {
+				text = runErr.Error()
+			}
+		}
+		header := "=== " + path + " ===\n"
+		if isError {
+			header = "=== " + path + " === [error]\n"
+		}
+		section := header + text
+		sections = append(sections, section)
+		total += utf16Len(section)
+		readCount++
+		if isError {
+			failedCount++
+		}
+	}
+
+	if len(skipped) > 0 {
+		sections = append(sections, "[cave: "+strconv.Itoa(len(skipped))+" not read, max_chars reached: "+strings.Join(skipped, ", ")+"]")
+	}
+
+	content := make([]types.Content, 0, len(media)+1)
+	content = append(content, types.Text(strings.Join(sections, "\n\n")))
+	content = append(content, media...)
+	return types.ToolResult{
+		Content: content,
+		IsError: readCount > 0 && failedCount == readCount,
+	}
+}
+
+// batchJSONNumber reports whether value is a JSON number (not a string or bool).
+func batchJSONNumber(value any) (float64, bool) {
+	switch typed := value.(type) {
+	case float64:
+		return typed, true
+	case float32:
+		return float64(typed), true
+	case int:
+		return float64(typed), true
+	case int64:
+		return float64(typed), true
+	case json.Number:
+		parsed, err := typed.Float64()
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
 }
 
 // listDirectory renders a directory listing with offset/limit pagination.

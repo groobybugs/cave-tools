@@ -497,7 +497,7 @@ fn time_pure_dispatch(root: std.json.Value, fn_name: str) -> str needs { std.sys
         return rp_bench_out(time_loop(iterations, { _ => mix_opt_str(cave.tools.read.sniff_image_mime(path, ext)) }))
     }
     if fn_name == "suggest_paths" {
-        return rp_bench_out(time_loop(iterations, { _ => mix_str(cave.tools.read.suggest_paths(path)) }))
+        return rp_bench_out(time_loop(iterations, { _ => mix_str(cave.tools.read.suggest_paths(path, "")) }))
     }
     if fn_name == "format_read_error" {
         let fp = path
@@ -505,7 +505,7 @@ fn time_pure_dispatch(root: std.json.Value, fn_name: str) -> str needs { std.sys
             message: rp_field_str(root, "err_msg", "open failed"),
             not_found: rp_field_bool(root, "not_found", false),
         }
-        return rp_bench_out(time_loop(iterations, { _ => mix_str(cave.tools.read.format_read_error(err, fp)) }))
+        return rp_bench_out(time_loop(iterations, { _ => mix_str(cave.tools.read.format_read_error(err, fp, "")) }))
     }
     if fn_name == "node_error_message_for" {
         let op = rp_field_str(root, "op", "open")
@@ -855,7 +855,7 @@ fn dispatch(root: std.json.Value) -> str needs {
         return time_pure_dispatch(root, pure_fn)
     }
     if fn_name == "suggest_paths" {
-        return rp_ok(rp_json_str(cave.tools.read.suggest_paths(rp_field_str(root, "path", ""))))
+        return rp_ok(rp_json_str(cave.tools.read.suggest_paths(rp_field_str(root, "path", ""), rp_field_str(root, "cwd", ""))))
     }
     if fn_name == "record_edit" {
         cave.compression.record_edit(rp_ctx(root), rp_field_str(root, "path", ""))

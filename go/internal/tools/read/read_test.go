@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/groobybugs/cave-tools/go/internal/compression"
+	rt "github.com/groobybugs/cave-tools/go/internal/runtime"
 	"github.com/groobybugs/cave-tools/go/internal/testenv"
 	"github.com/groobybugs/cave-tools/go/internal/types"
 )
@@ -119,7 +120,7 @@ func TestToolDefinition(t *testing.T) {
 	if Tool.Description != wantDescription {
 		t.Fatalf("Description = %q", Tool.Description)
 	}
-	wantSchema := `{"type":"object","properties":{"file_path":{"type":"string","description":"File to read; prefer an absolute path."},"offset":{"type":"number","description":"1-indexed start line","default":1},"limit":{"type":"number","description":"Maximum lines per page in full mode.","default":200},"mode":{"type":"string","enum":["full","signatures","aggressive"],"description":"signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit.","default":"full"},"line_numbers":{"type":"boolean","description":"Tag lines and append a file_hash/range_checksum footer for cave__edit range mode. Disables codebook compression.","default":false},"force":{"type":"boolean","description":"Bypass dedup cache","default":false}},"required":["file_path"]}`
+	wantSchema := `{"type":"object","properties":{"file_path":{"type":"string","description":"File to read; prefer an absolute path."},"offset":{"type":"number","description":"1-indexed start line","default":1},"limit":{"type":"number","description":"Maximum lines per page in full mode.","default":200},"mode":{"type":"string","enum":["full","signatures","aggressive","auto"],"description":"signatures: TS/JS/Rust signatures only; aggressive: drop comments/blank lines. Both ignore offset/limit. auto: full if the file fits one page, else signatures when supported.","default":"full"},"line_numbers":{"type":"boolean","description":"Tag lines and append a file_hash/range_checksum footer for cave__edit range mode. Disables codebook compression.","default":false},"force":{"type":"boolean","description":"Bypass dedup cache","default":false},"file_paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":20,"description":"Read several files in one call instead of file_path; other options apply to each."},"max_chars":{"type":"number","description":"file_paths only: start no more files after this many characters.","default":40000}}}`
 	if string(Tool.InputSchema) != wantSchema {
 		t.Fatalf("InputSchema drifted:\n got %s\nwant %s", Tool.InputSchema, wantSchema)
 	}
@@ -856,7 +857,7 @@ func TestSuggestPathsSortedBytewise(t *testing.T) {
 		}
 	}
 
-	got := suggestPaths(filepath.Join(dir, "MATCH"))
+	got := rt.SuggestPaths(filepath.Join(dir, "MATCH"), dir)
 	want := "\n\nDid you mean one of these?\n" +
 		filepath.Join(dir, "Bmatch.txt") + "\n" +
 		filepath.Join(dir, "Zmatch.txt") + "\n" +
@@ -876,13 +877,13 @@ func TestSuggestPathsCases(t *testing.T) {
 		}
 	}
 
-	if got, want := suggestPaths(filepath.Join(dir, "one")), "\n\nDid you mean one of these?\n"+filepath.Join(dir, "one.txt"); got != want {
+	if got, want := rt.SuggestPaths(filepath.Join(dir, "one"), dir), "\n\nDid you mean one of these?\n"+filepath.Join(dir, "one.txt"); got != want {
 		t.Fatalf("single match = %q, want %q", got, want)
 	}
-	if got := suggestPaths(filepath.Join(dir, "zzz")); got != "" {
+	if got := rt.SuggestPaths(filepath.Join(dir, "zzz"), dir); got != "" {
 		t.Fatalf("no match = %q, want empty", got)
 	}
-	if got := suggestPaths(filepath.Join(dir, "nomatchdir", "x")); got != "" {
+	if got := rt.SuggestPaths(filepath.Join(dir, "nomatchdir", "x"), dir); got != "" {
 		t.Fatalf("missing dir = %q, want empty", got)
 	}
 }
@@ -902,19 +903,19 @@ func TestSuggestPathsJSUnicodeCase(t *testing.T) {
 		}
 	}
 
-	if got, want := suggestPaths(filepath.Join(dir, "imatch")),
+	if got, want := rt.SuggestPaths(filepath.Join(dir, "imatch"), dir),
 		"\n\nDid you mean one of these?\n"+filepath.Join(dir, "imatch.txt"); got != want {
 		t.Fatalf("ascii needle = %q, want %q", got, want)
 	}
-	if got, want := suggestPaths(filepath.Join(dir, dottedI)),
+	if got, want := rt.SuggestPaths(filepath.Join(dir, dottedI), dir),
 		"\n\nDid you mean one of these?\n"+filepath.Join(dir, dottedI); got != want {
 		t.Fatalf("dotted-I needle = %q, want %q", got, want)
 	}
 	// Word-final sigma lowercases to U+03C2, so the ASCII "σ" needle misses.
-	if got := suggestPaths(filepath.Join(dir, "\u03b1\u03c3")); got != "" {
+	if got := rt.SuggestPaths(filepath.Join(dir, "\u03b1\u03c3"), dir); got != "" {
 		t.Fatalf("sigma needle = %q, want empty", got)
 	}
-	if got, want := suggestPaths(filepath.Join(dir, "\u03b1\u03c2")),
+	if got, want := rt.SuggestPaths(filepath.Join(dir, "\u03b1\u03c2"), dir),
 		"\n\nDid you mean one of these?\n"+filepath.Join(dir, "\u0391\u03a3"); got != want {
 		t.Fatalf("final-sigma needle = %q, want %q", got, want)
 	}

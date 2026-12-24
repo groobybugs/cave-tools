@@ -171,6 +171,17 @@ When the exact text is known, no preliminary `cave__read` is needed unless the h
 - For a new file use `cave__write` with `create_only: true`. Creation is exclusive, including against dangling symlinks. Ordinary `write` can overwrite existing data. Check that your installed tool schema advertises these flags before relying on them.
 - Reads revalidate the session and requested view against file identity, size and timestamps. Uncertain metadata falls back to a content hash. If the filesystem conceals changes or you need the full body instead of a stub or diff, pass `force: true`. No background watcher is required.
 
+### Fewer round trips
+
+- **Search, then edit:** `cave__grep` with `edit_refs: true` prints `src/a.ts:42 [98c41f77]: code`. Pass that line as `start_line`/`end_line` and the bracketed value as `expected_range_checksum` to `cave__edit`; no read in between. A match has no tag when its line was clipped or the file is not plain UTF-8.
+- **Read several files:** `cave__read` with `file_paths` (up to 20). It starts no more files after `max_chars` (default 40000) and lists the ones it skipped.
+- **Unknown file size:** `cave__read` with `mode: "auto"` returns the full file when it fits one page, else TS/JS/Rust signatures.
+- **Preview and rollback:** `cave__edit` with `dry_run: true` validates the whole call and returns the diff without writing. If a multi-file batch fails while writing, files already written are restored, unless something else changed them in the meantime.
+- **Errors that need no extra read:** a missing file suggests files with the same name in the project, an ambiguous `old_string` lists its lines, a stale hash on a line edit returns the current lines with a new checksum, and `create_only` reports the size and hash of the existing file.
+- **Failed commands:** when `cave__bash` output is trimmed and the command failed, compiler and test errors from the trimmed part are listed first.
+
+Run `node scripts/test-agent-io.mjs <built-binary>` to check these in any engine.
+
 Run `node scripts/test-smart-io.mjs <built-binary>` for native MCP checks, or omit the binary after `pnpm build` for TypeScript. Append `--bench` to measure 500 warm reads of a 16 KB fixture instead.
 
 ### Tool profile
@@ -209,10 +220,13 @@ Normal agents on Claude Code / opencode do **not** need to spell out `cave-tools
 ```bash
 cave-tools doctor          # human-readable static audit
 cave-tools doctor --json   # machine-readable report
+cave-tools doctor --performance --days 7   # local latency, error and cache report
 cave-tools doctor --help
 ```
 
 Read-only static audit of installed Claude Code, Codex, OpenCode (v1/v2), and Cursor config: MCP registration, host-specific managed guidance, job hooks/plugin files, and stale hidden-helper recommendations in managed blocks. Each host reports `healthy`, `missing`, `stale`, `unsupported`, `unreadable`, or `not-installed`; Claude's job-notify check reports `skipped` because Claude Tasks cannot be verified statically. Exit `0` clean, `1` findings, `2` usage error. Static only: no network, no config execution, no writes, no `--fix`.
+
+`doctor --performance [--days 1..30] [--json]` reports measured local data instead: calls, errors and p50/p95 per tool, missing-file and repeated failures, manual invalidations and the read-cache hit rate. It reads the local metrics and SQLite files, never writes, and prints `n/a` for data that does not exist.
 
 ### Usage analysis
 

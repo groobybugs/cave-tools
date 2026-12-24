@@ -87,7 +87,8 @@ test "read definition matches reference metadata" {
     assert d.name == "cave__read"
     assert d.annotations == "{\"readOnlyHint\":true}"
     assert d.description == "Read files instead of cat or shell slices. Use offset/limit for pages, line_numbers=true before range edits, force=true to refresh an unchanged stub. Images return as image blocks, PDFs as resources; other binary files are rejected."
-    assert d.input_schema.contains("\"required\":[\"file_path\"]")
+    assert !d.input_schema.contains("\"required\"")
+    assert d.input_schema.ends_with("\"default\":40000}}}")
 }
 
 test "read node path helpers match node posix table" {
@@ -494,5 +495,43 @@ test "read handle sequences stubs force diffs and media" {
 
             reset_read_state()
         }
+    }
+}
+
+test "batch leaves files past max_chars undelivered and auto keeps numbered reads full" {
+    provide {
+        std.sys.Host,
+        std.sys.FsSys,
+        cave.runtime.ReadRegistry.Live,
+        cave.compression.StatsState.Live,
+        cave.compression.StatsRegex.Live,
+        cave.compression.Snapshots.Live,
+        cave.compression.State.Live,
+    } {
+        reset_read_state()
+        let dir = std.r#test.TempDir.with_prefix("read-batch")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let ctx = read_test_ctx(root, Map.new<str, str>())
+        std.sys.write_text(std.path.join(root, "a.txt"), "alpha\n")?
+        std.sys.write_text(std.path.join(root, "b.txt"), "beta\n")?
+        let r = handle_json(ctx, "{\"file_paths\":[\"${root}/a.txt\",\"${root}/a.txt\",\"${root}/b.txt\"],\"max_chars\":5}")?
+        assert text_of(r) == "=== ${root}/a.txt ===\nalpha\n\n\n[cave: 1 not read, max_chars reached: ${root}/b.txt]"
+        assert text_of(handle_path(ctx, std.path.join(root, "b.txt"))?) == "beta\n"
+        assert handle_json(ctx, "{\"file_paths\":[\"${root}/none1\"]}")?.is_error
+        assert text_of(handle_json(ctx, "{\"file_paths\":[],\"max_chars\":5}")?) == "file_paths must be an array of 1 to 20 non-empty strings."
+        assert text_of(handle_json(ctx, "{\"file_paths\":[\"x\"],\"max_chars\":\"5\"}")?) == "max_chars must be a number >= 1."
+
+        let code = ""
+        for i in 0..300u64 {
+            code.push("export function name${i}(value: number): number {\\n  const doubled = value * 2;\\n  console.log('a body line long enough to make signatures worthwhile here', doubled);\\n  return doubled + ${i};\\n}\\n")
+        }
+        let ts = std.path.join(root, "big.ts")
+        std.sys.write_text(ts, code.replace("\\n", "\n"))?
+        let auto = text_of(handle_json(ctx, "{\"file_path\":\"${ts}\",\"mode\":\"auto\"}")?)
+        assert auto.ends_with("[cave: signatures of 1501 lines; use offset/limit or mode=full for bodies]")
+        let numbered = text_of(handle_json(ctx, "{\"file_path\":\"${ts}\",\"mode\":\"auto\",\"line_numbers\":true}")?)
+        assert numbered.contains("range_checksum: 1-200:")
+        reset_read_state()
     }
 }

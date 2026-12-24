@@ -177,7 +177,7 @@ export async function writeTextPreservingBom(filePath: string, content: string):
 export async function writeIfUnchanged(
   filePath: string,
   expected: Uint8Array,
-  content: string,
+  content: string | Uint8Array,
 ): Promise<{ canonical: string; existed: boolean }> {
   // Optimistic concurrency: `expected` must be the exact on-disk bytes from
   // the last read. withLock only orders writers in this process.
@@ -189,7 +189,7 @@ export async function writeIfUnchanged(
         "File changed after it was read. Review current content with cave__read force=true before retrying.",
       );
     }
-    await writeFile(target.canonical, content, "utf-8");
+    await writeFile(target.canonical, content);
     return { ...target, existed: true };
   });
 }

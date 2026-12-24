@@ -40,6 +40,7 @@ const caveInstructions = "# Cave Tools — token-optimized MCP\n" +
 	"- `cave__compress` to optimize large pasted or tool-produced text down to fewer tokens.\n" +
 	"- `cave__status` to inspect savings, cache hit rate, reduction % + budgets.\n" +
 	"- Known text: `cave__edit` exact=true (batch edits[]); new file: `cave__write` create_only=true. Read first for context or destructive changes.\n" +
+	"- Search, then edit: `cave__grep` edit_refs=true returns the range_checksum `cave__edit` needs. Several files: `cave__read` file_paths; long file: mode=auto. Preview: `cave__edit` dry_run=true.\n" +
 	"- Reads check for changes automatically; `cave__invalidate` is for recovery only.\n" +
 	"\n" +
 	"## Rules\n" +

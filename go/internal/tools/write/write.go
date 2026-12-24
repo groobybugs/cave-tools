@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"unicode/utf16"
 
@@ -84,7 +86,17 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 	}
 	if writeErr != nil {
 		if createOnly {
-			return errResult(fmt.Sprintf("cannot create %s (create_only: path exists or is not writable)", filePath)), nil
+			message := fmt.Sprintf("cannot create %s (create_only: path exists or is not writable)", filePath)
+			absolute := filePath
+			if !filepath.IsAbs(absolute) {
+				absolute = filepath.Join(runtime.GetCwd(ctx), absolute)
+			}
+			if info, statErr := os.Lstat(absolute); statErr == nil && info.Mode().IsRegular() && info.Size() <= 1048576 {
+				if data, readErr := os.ReadFile(absolute); readErr == nil {
+					message += fmt.Sprintf("\nexisting: %d bytes, file_hash: %s", len(data), compression.HashContent(data)[:16])
+				}
+			}
+			return errResult(message), nil
 		}
 		return errResult(fmt.Sprintf("cannot write %s", filePath)), nil
 	}

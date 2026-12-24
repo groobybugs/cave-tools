@@ -13,6 +13,7 @@ import (
 	"github.com/groobybugs/cave-tools/go/internal/compression"
 	"github.com/groobybugs/cave-tools/go/internal/jsre"
 	rt "github.com/groobybugs/cave-tools/go/internal/runtime"
+	"github.com/groobybugs/cave-tools/go/internal/tools"
 	"github.com/groobybugs/cave-tools/go/internal/types"
 )
 
@@ -27,7 +28,7 @@ var Tool = types.ToolDefinition{
 	Name:        "cave__grep",
 	Annotations: json.RawMessage(`{"readOnlyHint":true}`),
 	Description: "Use instead of Grep (ripgrep) to search file contents; respects .gitignore, caps hits per file, and trims output to a budget. Use cave__find for file paths/names, not content search. pattern is a regex by default; set literal=true for literal text (metacharacters are not escaped automatically).",
-	InputSchema: json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string","description":"Regex by default; literal text with literal=true"},"path":{"type":"string","description":"File or directory to search (default: cwd)"},"glob":{"type":"string","description":"File filter, e.g. '*.ts'"},"ignoreCase":{"type":"boolean","description":"Case-insensitive search"},"literal":{"type":"boolean","description":"Treat pattern as literal text, not regex"},"context":{"type":"number","description":"Lines around each match"},"limit":{"type":"number","description":"Max matches (default 100)"}},"required":["pattern"]}`),
+	InputSchema: json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string","description":"Regex by default; literal text with literal=true"},"path":{"type":"string","description":"File or directory to search (default: cwd)"},"glob":{"type":"string","description":"File filter, e.g. '*.ts'"},"ignoreCase":{"type":"boolean","description":"Case-insensitive search"},"literal":{"type":"boolean","description":"Treat pattern as literal text, not regex"},"context":{"type":"number","description":"Lines around each match"},"limit":{"type":"number","description":"Max matches (default 100)"},"edit_refs":{"type":"boolean","description":"Tag each match with a range_checksum for cave__edit, so it can be edited without a read."}},"required":["pattern"]}`),
 	Handler:     handle,
 }
 
@@ -108,7 +109,7 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 	if isDirectory {
 		matchesPath = searchPath
 	}
-	output, full := formatMatches(result.Matches, cwd, matchesPath, contextValue, truncated, effectiveLimit)
+	output, full := formatMatches(result.Matches, cwd, matchesPath, contextValue, truncated, effectiveLimit, isTrue(args["edit_refs"]))
 
 	if output == "" {
 		return textResult("No matches found"), nil
@@ -157,7 +158,7 @@ func (f *formatter) pushLine(relative, line string) {
 
 // formatMatches renders matches with context windows and the per-file cap.
 // port of src/tools/grep.ts:formatMatches
-func formatMatches(matches []rt.GrepMatch, cwd, searchPath string, contextValue float64, truncated bool, effectiveLimit float64) (string, string) {
+func formatMatches(matches []rt.GrepMatch, cwd, searchPath string, contextValue float64, truncated bool, effectiveLimit float64, editRefs bool) (string, string) {
 	if len(matches) == 0 {
 		return "", ""
 	}
@@ -166,6 +167,7 @@ func formatMatches(matches []rt.GrepMatch, cwd, searchPath string, contextValue 
 		allLines:    []string{},
 	}
 	linesCache := map[string][]string{}
+	refCache := map[string]*grepRefLines{}
 
 	for _, match := range matches {
 		absolute := resolvePath(cwd, match.Path)
@@ -177,14 +179,28 @@ func formatMatches(matches []rt.GrepMatch, cwd, searchPath string, contextValue 
 			if strings.Contains(match.Text, "...") {
 				f.linesTruncated = true
 			}
-			f.pushLine(relative, relative+":"+strconv.FormatInt(match.Line, 10)+": "+match.Text)
+			lineNumber := strconv.FormatInt(match.Line, 10)
+			rendered := relative + ":" + lineNumber + ": " + match.Text
+			if editRefs {
+				if sum := grepRefForFile(absolute, refCache).checksum(int(match.Line), match.Text, 2000); sum != "" {
+					rendered = relative + ":" + lineNumber + " [" + sum + "]: " + match.Text
+				}
+			}
+			f.pushLine(relative, rendered)
 			continue
 		}
 		lines, cached := linesCache[absolute]
 		if !cached {
 			loaded, err := rt.ReadWindowLines(absolute)
 			if err != nil {
-				f.pushLine(relative, relative+":"+strconv.FormatInt(match.Line, 10)+": "+match.Text)
+				lineNumber := strconv.FormatInt(match.Line, 10)
+				rendered := relative + ":" + lineNumber + ": " + match.Text
+				if editRefs {
+					if sum := grepRefForFile(absolute, refCache).checksum(int(match.Line), match.Text, 2000); sum != "" {
+						rendered = relative + ":" + lineNumber + " [" + sum + "]: " + match.Text
+					}
+				}
+				f.pushLine(relative, rendered)
 				continue
 			}
 			lines = loaded
@@ -196,7 +212,16 @@ func formatMatches(matches []rt.GrepMatch, cwd, searchPath string, contextValue 
 			}
 			lineNumber := jsNumberString(item.Line)
 			if item.Match {
-				f.pushLine(relative, relative+":"+lineNumber+": "+item.Text)
+				rendered := relative + ":" + lineNumber + ": " + item.Text
+				if editRefs {
+					ln := int(item.Line)
+					if float64(ln) == item.Line {
+						if sum := grepRefForFile(absolute, refCache).checksum(ln, item.Text, 500); sum != "" {
+							rendered = relative + ":" + lineNumber + " [" + sum + "]: " + item.Text
+						}
+					}
+				}
+				f.pushLine(relative, rendered)
 			} else {
 				f.pushLine(relative, relative+"-"+lineNumber+"- "+item.Text)
 			}
@@ -220,6 +245,67 @@ func formatMatches(matches []rt.GrepMatch, cwd, searchPath string, contextValue 
 		full += notice
 	}
 	return output, full
+}
+
+// grepRefLines holds one file's strict UTF-8 LF lines for edit_refs tags.
+type grepRefLines struct {
+	ok    bool
+	lines []string
+}
+
+// grepRefForFile loads and decodes a file once per formatMatches call.
+func grepRefForFile(absolute string, cache map[string]*grepRefLines) *grepRefLines {
+	if cached, ok := cache[absolute]; ok {
+		return cached
+	}
+	info := &grepRefLines{}
+	cache[absolute] = info
+	raw, err := os.ReadFile(absolute)
+	if err != nil {
+		return info
+	}
+	text, _, decErr := rt.DecodeUtf8PreserveBom(raw)
+	if decErr != nil || hasLoneCR(text) {
+		return info
+	}
+	info.lines = tools.ToLfLines(text)
+	info.ok = true
+	return info
+}
+
+// checksum returns the range_checksum for line when it is safe to edit directly.
+func (rf *grepRefLines) checksum(line int, text string, maxTextLen int) string {
+	if rf == nil || !rf.ok || line < 1 || line > len(rf.lines) {
+		return ""
+	}
+	if grepUTF16Len(text) > maxTextLen {
+		return ""
+	}
+	if rf.lines[line-1] != text {
+		return ""
+	}
+	return tools.RangeChecksum(rf.lines, line, line)
+}
+
+func hasLoneCR(text string) bool {
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\r' && (i+1 >= len(text) || text[i+1] != '\n') {
+			return true
+		}
+	}
+	return false
+}
+
+func grepUTF16Len(value string) int {
+	n := 0
+	for _, r := range value {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
 }
 
 // resolvePath mirrors Node's path.resolve(cwd, value): absolute values win,

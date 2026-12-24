@@ -8,15 +8,21 @@ import {
   recordRangeEchoSaved,
 } from "../compression/utils.js";
 import { computeEditResult } from "./replacers.js";
+import { unifiedDiff } from "../compression/diff.js";
 import { applySortedSpans, computeEdit, type EditApplied } from "./edit-match.js";
 import {
   activeEditMode,
   applyMoveLines,
   applyRangeEdit,
+  formatNumberedWindow,
+  rangeChecksum,
+  toLfLines,
   verifyRangeChecksum,
 } from "./line-range.js";
 import { decodeUtf8PreserveBom, joinBom, withFileLocks, writeIfUnchanged } from "../runtime/file-mutation.js";
 import { resolveMutationTarget } from "../runtime/path.js";
+import { getCwd } from "../runtime/context.js";
+import { suggestPaths } from "../runtime/suggest-paths.js";
 
 // Re-export for tests / external callers
 export {
@@ -108,9 +114,73 @@ function isStrShape(edit: Record<string, unknown>): boolean {
   return typeof edit.old_string === "string" && edit.old_string.length > 0;
 }
 
+function literalOccurrenceIndices(content: string, needle: string): number[] {
+  const indices: number[] = [];
+  if (!needle) return indices;
+  let pos = 0;
+  while (pos <= content.length - needle.length) {
+    const idx = content.indexOf(needle, pos);
+    if (idx === -1) break;
+    indices.push(idx);
+    pos = idx + needle.length;
+  }
+  return indices;
+}
+
+function lineAtIndex(content: string, index: number): number {
+  let line = 1;
+  for (let i = 0; i < index; i++) {
+    if (content.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+
+function notUniqueMessage(content: string, oldString: string): string {
+  const base = "old_string is not unique (2+ matches). Add more context or set replace_all.";
+  const indices = literalOccurrenceIndices(content, oldString);
+  if (indices.length < 2) return base;
+  const distinct: number[] = [];
+  let line = 1;
+  let pos = 0;
+  for (const idx of indices) {
+    for (; pos < idx; pos++) if (content.charCodeAt(pos) === 10) line++;
+    if (distinct[distinct.length - 1] !== line) distinct.push(line);
+  }
+  const head = distinct.slice(0, 5).join(", ");
+  const more = distinct.length > 5 ? `, +${distinct.length - 5} more` : "";
+  return `${base}\nMatches at lines ${head}${more}`;
+}
+
+function hashMismatchRecovery(content: string, raw: Record<string, unknown>): string {
+  const rangeLike = isMoveShape(raw) || isRangeShape(raw) || raw.delete === true;
+  if (rangeLike) {
+    if (Number.isInteger(raw.start_line) && Number.isInteger(raw.end_line)) {
+      const start = raw.start_line as number;
+      const end = raw.end_line as number;
+      const lines = toLfLines(content);
+      const lineCount = lines.length;
+      if (start >= 1 && start <= end && end <= lineCount && end - start + 1 <= 40) {
+        const window = formatNumberedWindow(lines, Math.max(1, start - 2), Math.min(lineCount, end + 2), true);
+        if (window.length <= 4000) {
+          return `\nwindow:\n${window}\nrange_checksum: ${start}-${end}:${rangeChecksum(lines, start, end)}`;
+        }
+      }
+    }
+    return "";
+  }
+  if (isStrShape(raw)) {
+    const indices = literalOccurrenceIndices(content, raw.old_string as string);
+    if (indices.length === 1) {
+      return `\nold_string still matches once, at line ${lineAtIndex(content, indices[0])}.`;
+    }
+  }
+  return "";
+}
+
 function checkExpectedHash(
   expected: unknown,
   sourceBytes: Buffer,
+  detail?: { content: string; edit: Record<string, unknown> },
 ): ToolResult | null {
   if (expected === undefined || expected === null) return null;
   const want = String(expected).trim().toLowerCase();
@@ -129,7 +199,8 @@ function checkExpectedHash(
   return err(
     `expected_hash mismatch — file changed since read. Re-run cave__read with line_numbers=true.\n` +
       `expected: ${want.slice(0, 16)}${want.length > 16 ? "…" : ""}\n` +
-      `actual:   ${actualLc.slice(0, 16)}…`,
+      `actual:   ${actualLc.slice(0, 16)}…` +
+      (detail ? hashMismatchRecovery(detail.content, detail.edit) : ""),
   );
 }
 
@@ -229,6 +300,9 @@ async function loadFile(
     const decoded = decodeUtf8PreserveBom(sourceBytes);
     return { content: decoded.text, sourceBytes, bom: decoded.bom };
   } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return err(`Cannot read file: ${filePath}${await suggestPaths(filePath, getCwd())}`);
+    }
     return err(
       error instanceof Error && error.message.includes("encoded data")
         ? `File is not valid UTF-8: ${filePath}`
@@ -296,6 +370,10 @@ export const editTool: Tool & {
       exact: {
         type: "boolean",
         description: "Require literal old_string; no fuzzy fallback. Use for direct edits.",
+      },
+      dry_run: {
+        type: "boolean",
+        description: "Validate and return the diff without writing.",
       },
       start_line: {
         type: "integer",
@@ -382,6 +460,9 @@ export const editTool: Tool & {
 
     const fieldErr = checkFieldTypes(args, "");
     if (fieldErr) return fieldErr;
+    if (args.dry_run !== undefined && typeof args.dry_run !== "boolean") {
+      return err("dry_run must be a boolean");
+    }
 
     const hasMove = isMoveShape(args);
     const hasRange =
@@ -423,7 +504,7 @@ export const editTool: Tool & {
     if (isToolResult(loaded)) return loaded;
     const { content, sourceBytes, bom } = loaded;
 
-    const hashErr = checkExpectedHash(args.expected_hash, sourceBytes);
+    const hashErr = checkExpectedHash(args.expected_hash, sourceBytes, { content, edit: args });
     if (hashErr) return hashErr;
 
     if (hasMove || hasRange) {
@@ -453,6 +534,9 @@ export const editTool: Tool & {
       if (!result.ok) return err("error" in result ? result.error : "move failed");
       recordRangeEchoSaved(result.movedChars);
 
+      if (args.dry_run === true) {
+        return ok(formatDryRunSection(filePath, content, result.content));
+      }
       const writeErr = await writeEdited(filePath, sourceBytes, bom, result.content);
       if (writeErr) return writeErr;
       return ok(
@@ -483,6 +567,9 @@ export const editTool: Tool & {
       if (!result.ok) return err("error" in result ? result.error : "range edit failed");
       recordRangeEchoSaved(result.replacedChars);
 
+      if (args.dry_run === true) {
+        return ok(formatDryRunSection(filePath, content, result.content));
+      }
       const writeErr = await writeEdited(filePath, sourceBytes, bom, result.content);
       if (writeErr) return writeErr;
 
@@ -514,7 +601,7 @@ export const editTool: Tool & {
       : computeEditResult(content, oldString, newString, replaceAll);
     if (!single.ok) {
       if ("nonUnique" in single && single.nonUnique) {
-        return err("old_string is not unique (2+ matches). Add more context or set replace_all.");
+        return err(notUniqueMessage(content, oldString));
       }
       if (args.exact === true) return err(exactMiss(content, oldString, sourceBytes));
       if (newString !== oldString && content.includes(newString)) {
@@ -523,6 +610,9 @@ export const editTool: Tool & {
       return err(`${"error" in single ? single.error : "edit failed"}${findClosestLineHint(content, oldString)}`);
     }
 
+    if (args.dry_run === true) {
+      return ok(formatDryRunSection(filePath, content, single.updated));
+    }
     const writeErr = await writeEdited(filePath, sourceBytes, bom, single.updated);
     if (writeErr) return writeErr;
 
@@ -740,7 +830,7 @@ async function applyEditsToContent(
       if (!r.ok) {
         if ("nonUnique" in r && r.nonUnique) {
           return err(
-            `edits[${index}]: old_string is not unique (2+ matches). Add more context or set replace_all.`,
+            `edits[${index}]: ${notUniqueMessage(content, edit.old_string)}`,
           );
         }
         if (literal) return err(`edits[${index}]: ${exactMiss(content, edit.old_string, sourceBytes)}`);
@@ -820,6 +910,9 @@ async function handleBatchEdits(args: Record<string, unknown>): Promise<ToolResu
 
   const topTypeErr = checkFieldTypes(args, "");
   if (topTypeErr) return topTypeErr;
+  if (args.dry_run !== undefined && typeof args.dry_run !== "boolean") {
+    return err("dry_run must be a boolean");
+  }
 
   let defaultPath = "";
   if (args.file_path !== undefined && args.file_path !== null) {
@@ -913,7 +1006,10 @@ async function handleBatchEdits(args: Record<string, unknown>): Promise<ToolResu
     if (isToolResult(loaded)) return loaded;
 
     for (const { index, edit } of items) {
-      const hashErr = checkExpectedHash(edit.expected_hash, loaded.sourceBytes);
+      const hashErr = checkExpectedHash(edit.expected_hash, loaded.sourceBytes, {
+        content: loaded.content,
+        edit,
+      });
       if (hashErr) {
         return err(`edits[${index}]: ${errorText(hashErr)}`);
       }
@@ -931,6 +1027,7 @@ async function handleBatchEdits(args: Record<string, unknown>): Promise<ToolResu
     filePath: string;
     sourceBytes: Buffer;
     bom: boolean;
+    content: string;
     updated: string;
     itemCount: number;
   }[] = [];
@@ -950,9 +1047,16 @@ async function handleBatchEdits(args: Record<string, unknown>): Promise<ToolResu
       filePath: file.filePath,
       sourceBytes: file.sourceBytes,
       bom: file.bom,
+      content: file.content,
       updated: result.content,
       itemCount: file.items.length,
     });
+  }
+
+  if (args.dry_run === true) {
+    return ok(
+      plans.map((p) => formatDryRunSection(p.filePath, p.content, p.updated)).join("\n\n"),
+    );
   }
 
   const summaries: string[] = [];
@@ -962,12 +1066,34 @@ async function handleBatchEdits(args: Record<string, unknown>): Promise<ToolResu
     const writeErr = await writeEdited(plan.filePath, plan.sourceBytes, plan.bom, plan.updated);
     if (writeErr) {
       const notAttempted = plans.slice(i + 1).map((p) => p.filePath);
-      return err(
+      const restoreOk: boolean[] = [];
+      for (let j = i - 1; j >= 0; j--) {
+        const prev = plans[j];
+        const writtenBytes = Buffer.from(joinBom(prev.updated, prev.bom), "utf-8");
+        try {
+          const restored = await writeIfUnchanged(prev.filePath, writtenBytes, prev.sourceBytes);
+          invalidateFileCache(restored.canonical);
+          invalidateFileCache(prev.filePath);
+          restoreOk[j] = true;
+        } catch {
+          restoreOk[j] = false;
+        }
+      }
+      const done = plans.slice(0, i);
+      const restoredPaths = done.filter((_, j) => restoreOk[j]).map((p) => p.filePath);
+      const failedPaths = done.filter((_, j) => !restoreOk[j]).map((p) => p.filePath);
+      let message =
         `${errorText(writeErr)}\n` +
-          `Failed file (may be partially modified): ${plan.filePath}\n` +
-          `Files written before failure: ${written.length ? written.join(", ") : "(none)"}\n` +
-          `Files not attempted: ${notAttempted.length ? notAttempted.join(", ") : "(none)"}`,
-      );
+        `Failed file (may be partially modified): ${plan.filePath}\n` +
+        `Files written before failure: ${written.length ? written.join(", ") : "(none)"}\n` +
+        `Files not attempted: ${notAttempted.length ? notAttempted.join(", ") : "(none)"}`;
+      if (written.length > 0) {
+        message += `\nRolled back: ${restoredPaths.length ? restoredPaths.join(", ") : "(none)"}`;
+        if (failedPaths.length > 0) {
+          message += `\nRollback failed (still modified): ${failedPaths.join(", ")}`;
+        }
+      }
+      return err(message);
     }
     written.push(plan.filePath);
     summaries.push(`${plan.filePath} (${plan.itemCount})`);
@@ -985,6 +1111,13 @@ async function handleBatchEdits(args: Record<string, unknown>): Promise<ToolResu
 
 function ok(text: string): ToolResult {
   return { content: [{ type: "text", text }] };
+}
+
+function formatDryRunSection(filePath: string, content: string, updated: string): string {
+  const raw = unifiedDiff(content, updated);
+  let diff = raw === null ? "(diff too large)" : raw === "" ? "(no changes)" : raw;
+  if (diff.length > 6000) diff = `${diff.slice(0, 6000)}\n... (diff truncated)`;
+  return `Dry run: ${filePath}\n${diff}`;
 }
 function err(text: string): ToolResult {
   return { content: [{ type: "text", text: `Error: ${text}` }], isError: true };

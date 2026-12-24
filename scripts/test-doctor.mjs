@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
@@ -12,6 +13,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -483,6 +485,186 @@ function testHelpArgsReadOnlyAndCli() {
   console.log("ok - --help, no --fix, usage errors, and read-only snapshot");
 }
 
+function rawSnapshot(dir) {
+  const out = [];
+  const walk = (current, base) => {
+    const entries = readdirSync(current, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    for (const entry of entries) {
+      const full = join(current, entry.name);
+      const rel = full.slice(base.length + 1);
+      if (entry.isDirectory()) {
+        out.push([rel, "dir"]);
+        walk(full, base);
+      } else {
+        const st = statSync(full);
+        out.push([
+          rel,
+          createHash("sha256").update(readFileSync(full)).digest("hex"),
+          st.size,
+          st.mtimeMs,
+        ]);
+      }
+    }
+  };
+  walk(dir, dir);
+  return out;
+}
+
+async function testPerformance() {
+  const home = tempHome();
+  const dataDir = join(home, "perf-data");
+  const metricsDir = join(dataDir, "metrics");
+  mkdirSync(metricsDir, { recursive: true });
+  const extraEnv = { CAVE_TOOLS_DATA_DIR: dataDir, CAVE_TOOLS_METRICS_DIR: metricsDir };
+
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const rec = (tool, ms, ok = true, event = "call") => ({
+    ts: now,
+    version: "0.9.0",
+    host: "unknown",
+    runtime: "ts",
+    event,
+    ok,
+    ms,
+    tool,
+  });
+  const records = [
+    rec("cave__read", 0.4, true),
+    rec("cave__read", 0.4, true),
+    rec("cave__read", 0.4, true),
+    rec("cave__read", 2.1, false),
+    rec("cave__invalidate", 1),
+    rec("cave__invalidate", 1),
+    rec("cave__read", 999, true, "register"),
+  ];
+  writeFileSync(
+    join(metricsDir, `${today}.jsonl`),
+    `${records.map((r) => JSON.stringify(r)).join("\n")}\n`,
+    "utf8",
+  );
+
+  const { default: Database } = await import("better-sqlite3");
+  const db = new Database(join(dataDir, "cave-tools.db"));
+    db.exec(`
+      CREATE TABLE tool_errors (
+        created_at INTEGER NOT NULL,
+        tool TEXT NOT NULL,
+        reason_code TEXT NOT NULL,
+        session_hash TEXT NOT NULL,
+        file_hash TEXT
+      );
+      CREATE TABLE sessions (
+        updated_at INTEGER NOT NULL,
+        cache_hits INTEGER NOT NULL,
+        cache_misses INTEGER NOT NULL
+      );
+    `);
+    const insErr = db.prepare(
+      "INSERT INTO tool_errors (created_at, tool, reason_code, session_hash, file_hash) VALUES (?, ?, ?, ?, ?)",
+    );
+    insErr.run(now, "cave__read", "not_found", "s0", null);
+    insErr.run(now, "cave__read", "not_found", "s0b", null);
+    insErr.run(now, "cave__edit", "not_found", "s0c", null);
+    insErr.run(now, "cave__bash", "not_found", "s0d", null);
+    insErr.run(now - 10 * 86_400_000, "cave__read", "not_found", "s0e", null);
+    for (let i = 0; i < 3; i += 1) insErr.run(now, "cave__edit", "stale_hash", "s1", "f1");
+    for (let i = 0; i < 2; i += 1) insErr.run(now, "cave__read", "not_unique", "s1b", "f2");
+    insErr.run(now, "cave__edit", "conflict", "s2", "f3");
+    for (let i = 0; i < 3; i += 1) insErr.run(now, "cave__bash", "exec_failed", "s3", null);
+    for (let i = 0; i < 3; i += 1) {
+      insErr.run(now - 10 * 86_400_000, "cave__edit", "stale_hash", "s4", "f4");
+    }
+    const insSes = db.prepare(
+      "INSERT INTO sessions (updated_at, cache_hits, cache_misses) VALUES (?, ?, ?)",
+    );
+    insSes.run(now, 3, 1);
+    insSes.run(now - 1000, 1, 5);
+    insSes.run(now - 30 * 86_400_000, 100, 0);
+    db.close();
+
+    const before = rawSnapshot(home);
+
+    const json = runDoctor(["--performance", "--days", "7", "--json"], home, extraEnv);
+    assert.equal(json.status, 0, json.stderr || json.stdout);
+    const report = JSON.parse(json.stdout);
+    assert.equal(report.days, 7);
+    assert.equal(report.calls, 6);
+    assert.equal(report.errors, 1);
+    assert.deepEqual(report.tools, [
+      { tool: "cave__read", calls: 4, errors: 1, p50: 0.4, p95: 2.1 },
+      { tool: "cave__invalidate", calls: 2, errors: 0, p50: 1, p95: 1 },
+    ]);
+    assert.equal(report.missingFiles, 3);
+    assert.equal(report.repeatedFailures, 3);
+    assert.equal(report.invalidateCalls, 2);
+    assert.deepEqual(report.cache, { hits: 4, total: 10, hitRate: 0.4 });
+
+    const text = runDoctor(["--performance", "--days", "7"], home, extraEnv);
+    assert.equal(text.status, 0, text.stderr || text.stdout);
+    const lines = text.stdout.trimEnd().split("\n");
+    assert.equal(lines[0], "cave-tools performance (last 7 days, local data)");
+    assert.equal(lines[1], "calls: 6, errors: 1 (16.7%)");
+    assert.equal(lines[2], "  cave__read  calls 4  errors 1  p50 0.4ms  p95 2.1ms");
+    assert.equal(lines[3], "  cave__invalidate  calls 2  errors 0  p50 1ms  p95 1ms");
+    assert.ok(lines.includes("missing files: 3"), text.stdout);
+    assert.ok(lines.includes("repeated failures: 3"), text.stdout);
+    assert.ok(lines.includes("invalidate calls: 2"), text.stdout);
+    assert.ok(lines.includes("read cache: 4 of 10 hits (40.0%)"), text.stdout);
+
+    if (existsSync(CLI)) {
+      const cli = spawnSync(process.execPath, [CLI, "doctor", "--performance", "--days", "7", "--json"], {
+        cwd: ROOT,
+        env: envFor(home, { ...extraEnv, CAVE_TOOLS_IMPL: "ts" }),
+        encoding: "utf8",
+        timeout: 15000,
+      });
+      assert.equal(cli.status, 0, cli.stderr || cli.stdout);
+      assert.deepEqual(JSON.parse(cli.stdout), report);
+    }
+
+    assert.deepEqual(rawSnapshot(home), before, "performance report must not create or change files");
+
+    const home2 = tempHome();
+    const dataDir2 = join(home2, "no-db");
+    mkdirSync(dataDir2, { recursive: true });
+    const env2 = {
+      CAVE_TOOLS_DATA_DIR: dataDir2,
+      CAVE_TOOLS_METRICS_DIR: join(dataDir2, "missing-metrics"),
+    };
+    const before2 = rawSnapshot(home2);
+    const missJson = runDoctor(["--performance", "--json"], home2, env2);
+    assert.equal(missJson.status, 0, missJson.stderr || missJson.stdout);
+    const missReport = JSON.parse(missJson.stdout);
+    assert.equal(missReport.missingFiles, null);
+    assert.equal(missReport.repeatedFailures, null);
+    assert.deepEqual(missReport.cache, { hits: null, total: null, hitRate: null });
+    assert.equal(missReport.calls, 0);
+    const missText = runDoctor(["--performance"], home2, env2);
+    assert.equal(missText.status, 0, missText.stderr || missText.stdout);
+    assert.match(missText.stdout, /missing files: n\/a/);
+    assert.match(missText.stdout, /repeated failures: n\/a/);
+    assert.match(missText.stdout, /read cache: n\/a/);
+    assert.equal(existsSync(join(dataDir2, "cave-tools.db")), false);
+    assert.deepEqual(rawSnapshot(home2), before2, "missing db must not be created or modified");
+
+    for (const bad of [
+      ["--performance", "--days", "0"],
+      ["--performance", "--days", "31"],
+      ["--performance", "--days", "abc"],
+      ["--performance", "--days"],
+      ["--performance", "--bogus"],
+    ]) {
+      const res = runDoctor(bad, home, extraEnv);
+      assert.equal(res.status, 2, `${bad.join(" ")}: ${res.stdout}`);
+      assert.match(res.stderr, /Usage: cave-tools doctor/);
+    }
+    assert.deepEqual(rawSnapshot(home), before);
+    console.log("ok - doctor --performance seeded/missing db, bad --days, read-only");
+}
+
 try {
   testEmptyHome();
   testHealthy("v2");
@@ -495,6 +677,7 @@ try {
   testUnsupportedUnreadable();
   testInstallerRoundtrip();
   testHelpArgsReadOnlyAndCli();
+  await testPerformance();
   console.log("doctor tests passed");
 } finally {
   for (const home of homes) rmSync(home, { recursive: true, force: true });

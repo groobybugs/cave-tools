@@ -11,6 +11,7 @@ import { compressStructuredSemantic } from "../compression/structured.js";
 import { redactSecrets } from "../compression/redact.js";
 import { classifyCommand } from "../compression/classify.js";
 import { archiveHandle } from "../compression/archive.js";
+import { diagnosticsPrefix } from "../compression/diagnostics.js";
 import { captureNotice, defaultShell, runCommand, tailUtf8Safe } from "../runtime/process.js";
 import { resolveExistingDirectory } from "../runtime/path.js";
 import { constants as osConstants } from "os";
@@ -95,9 +96,16 @@ export async function filterShellOutput(input: ShellOutput): Promise<{ stdout: s
   processed = collapseRepetition(processed);
 
   // Apply budget compression
-  processed = applyBudget(processed, "bash");
+  const budgeted = applyBudget(processed, "bash");
+  const prefix =
+    input.exitCode !== undefined &&
+    input.exitCode !== null &&
+    input.exitCode !== 0 &&
+    full.length - budgeted.length > 200
+      ? diagnosticsPrefix(full, budgeted)
+      : "";
 
-  return { stdout: `${processed}${await archiveHandle(full, processed, command)}`, stderr };
+  return { stdout: `${prefix}${budgeted}${await archiveHandle(full, budgeted, command)}`, stderr };
 }
 
 export const bashTool: Tool & {

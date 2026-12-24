@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderGuidance } from "./guidance-profiles.mjs";
+import { collectMetrics } from "./metrics.mjs";
 
 const HOME = homedir();
 const SCOPE = "static read-only audit of local config/guidance files; no network, no config execution, no writes";
@@ -17,12 +18,15 @@ const FEATURES_SECTION = /^features$/;
 const LABELS = { mcp: "mcp", guidance: "guidance", jobNotify: "job-notify", hiddenHelpers: "hidden-helpers" };
 const ISSUE_ORDER = ["unreadable", "unsupported", "missing", "stale"];
 const USAGE = `Usage: cave-tools doctor [--json] [--help]
+       cave-tools doctor --performance [--days 1..30] [--json]
 
 Read-only static audit of Claude Code, Codex, OpenCode (v1/v2), and Cursor:
 MCP configuration, host-specific managed guidance, job hooks/plugin, and stale
 hidden-helper recommendations in managed blocks. No network, no config
 execution, no writes, no --fix. Statuses: healthy, missing, stale,
 unsupported, unreadable, not-installed. Exit: 0 clean, 1 findings, 2 usage.
+--performance reports measured local metrics and cave-tools.db read-only
+(--days 1..30, default 7). Database numbers print n/a when unavailable.
 `;
 
 const plain = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -549,6 +553,199 @@ export function runDoctor(argv = process.argv.slice(2)) {
   return report.ok ? 0 : 1;
 }
 
+const DAY_MS = 86_400_000;
+
+function parsePerformanceArgs(argv) {
+  const opts = { days: 7, json: false, help: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--performance") continue;
+    if (arg === "--json") opts.json = true;
+    else if (arg === "--help" || arg === "-h") opts.help = true;
+    else if (arg === "--days" || arg.startsWith("--days=")) {
+      let raw;
+      if (arg === "--days") {
+        raw = argv[++i];
+        if (raw === undefined) return { error: "--days needs a value" };
+      } else {
+        raw = arg.slice("--days=".length);
+      }
+      if (!/^[0-9]+$/.test(raw)) return { error: "--days must be an integer between 1 and 30" };
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 1 || n > 30) {
+        return { error: "--days must be an integer between 1 and 30" };
+      }
+      opts.days = n;
+    } else {
+      return { error: `unknown argument: ${arg}` };
+    }
+  }
+  return opts;
+}
+
+async function collectDatabasePerformance(dbPath, cutoff) {
+  const empty = {
+    missingFiles: null,
+    repeatedFailures: null,
+    cache: { hits: null, total: null, hitRate: null },
+  };
+  let db;
+  try {
+    const { default: Database } = await import("better-sqlite3");
+    db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  } catch {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close failure.
+    }
+    return empty;
+  }
+
+  let missingFiles = null;
+  let repeatedFailures = null;
+  let cache = { hits: null, total: null, hitRate: null };
+  try {
+    try {
+      const row = db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM tool_errors
+           WHERE created_at >= ? AND reason_code = 'not_found' AND tool IN ('cave__read', 'cave__edit')`,
+        )
+        .get(cutoff);
+      missingFiles = Number(row.n);
+    } catch {
+      missingFiles = null;
+    }
+
+    try {
+      const row = db
+        .prepare(
+          `SELECT COALESCE(SUM(cnt - 1), 0) AS extra FROM (
+             SELECT COUNT(*) AS cnt FROM tool_errors
+             WHERE created_at >= ? AND file_hash IS NOT NULL
+             GROUP BY session_hash, tool, reason_code, file_hash
+             HAVING COUNT(*) > 1
+           )`,
+        )
+        .get(cutoff);
+      repeatedFailures = Number(row.extra);
+    } catch {
+      repeatedFailures = null;
+    }
+
+    try {
+      const row = db
+        .prepare(
+          `SELECT COALESCE(SUM(cache_hits), 0) AS hits,
+                  COALESCE(SUM(cache_hits + cache_misses), 0) AS total
+           FROM sessions WHERE updated_at >= ?`,
+        )
+        .get(cutoff);
+      const hits = Number(row.hits);
+      const total = Number(row.total);
+      cache = { hits, total, hitRate: total > 0 ? hits / total : null };
+    } catch {
+      cache = { hits: null, total: null, hitRate: null };
+    }
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Ignore close failure.
+    }
+  }
+
+  return { missingFiles, repeatedFailures, cache };
+}
+
+function formatMs(value) {
+  return value === null || value === undefined ? "n/a" : `${Number(value.toFixed(1))}ms`;
+}
+
+function formatRatioPct(part, total) {
+  return total > 0 ? `${((part / total) * 100).toFixed(1)}%` : "n/a";
+}
+
+function renderPerformanceText(report) {
+  const lines = [
+    `cave-tools performance (last ${report.days} days, local data)`,
+    `calls: ${report.calls}, errors: ${report.errors} (${formatRatioPct(report.errors, report.calls)})`,
+  ];
+  for (const t of report.tools.slice(0, 5)) {
+    lines.push(
+      `  ${t.tool}  calls ${t.calls}  errors ${t.errors}  p50 ${formatMs(t.p50)}  p95 ${formatMs(t.p95)}`,
+    );
+  }
+  lines.push(
+    `missing files: ${report.missingFiles === null ? "n/a" : report.missingFiles}`,
+    `repeated failures: ${report.repeatedFailures === null ? "n/a" : report.repeatedFailures}`,
+    `invalidate calls: ${report.invalidateCalls === null ? "n/a" : report.invalidateCalls}`,
+    `read cache: ${
+      report.cache.hits === null
+        ? "n/a"
+        : report.cache.hits
+    } of ${report.cache.total === null ? "n/a" : report.cache.total} hits (${
+      report.cache.hitRate === null ? "n/a" : `${(report.cache.hitRate * 100).toFixed(1)}%`
+    })`,
+  );
+  return `${lines.join("\n")}\n`;
+}
+
+export async function runPerformance(argv = process.argv.slice(2)) {
+  const opts = parsePerformanceArgs(argv);
+  if (opts.error) {
+    process.stderr.write(`cave-tools doctor: ${opts.error}\n\n${USAGE}`);
+    return 2;
+  }
+  if (opts.help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+
+  const metrics = await collectMetrics({ days: opts.days, env: process.env });
+  const tools = Object.entries(metrics.byTool)
+    .filter(([tool]) => tool !== "(none)")
+    .map(([tool, s]) => ({
+      tool,
+      calls: s.total,
+      errors: s.errors,
+      p50: s.p50,
+      p95: s.p95,
+    }))
+    .sort((a, b) => b.calls - a.calls || (a.tool < b.tool ? -1 : a.tool > b.tool ? 1 : 0));
+  const calls = metrics.byEvent?.call?.total ?? 0;
+  const errors = metrics.byEvent?.call?.errors ?? 0;
+  const invalidateCalls = metrics.byTool?.cave__invalidate?.total ?? 0;
+
+  const dataDir = process.env.CAVE_TOOLS_DATA_DIR?.trim()
+    ? process.env.CAVE_TOOLS_DATA_DIR.trim()
+    : join(homedir(), ".cache", "cave-tools");
+  const cutoff = Date.now() - opts.days * DAY_MS;
+  const dbStats = await collectDatabasePerformance(join(dataDir, "cave-tools.db"), cutoff);
+
+  const report = {
+    days: opts.days,
+    calls,
+    errors,
+    tools,
+    missingFiles: dbStats.missingFiles,
+    repeatedFailures: dbStats.repeatedFailures,
+    invalidateCalls,
+    cache: dbStats.cache,
+  };
+
+  process.stdout.write(
+    opts.json ? `${JSON.stringify(report, null, 2)}\n` : renderPerformanceText(report),
+  );
+  return 0;
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.exitCode = runDoctor(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (argv.includes("--performance")) {
+    process.exitCode = await runPerformance(argv);
+  } else {
+    process.exitCode = runDoctor(argv);
+  }
 }

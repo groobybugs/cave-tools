@@ -3247,7 +3247,6 @@ process.exit(1);
     assert.equal(p.args.text, "piped");
     // Usage errors.
     for (const [tool, argv, msg] of [
-      ["read", [], /missing required: file_path/],
       ["read", ["/f", "--bogus", "1"], /unknown flag --bogus/],
       ["read", ["/f", "--limit", "abc"], /expects a number/],
       ["read", ["/f", "--force=maybe"], /expects true or false/],
@@ -3281,7 +3280,7 @@ process.exit(1);
       assert.equal(r.stdout, "");
       r = cli(["read", "--bogus"]);
       assert.equal(r.status, 2, "bad flag exits 2");
-      assert.match(r.stderr, /usage: cave-tools read <file_path>/);
+      assert.match(r.stderr, /usage: cave-tools read \[--file_path <string>\]/);
       r = cli(["no-such-tool"]);
       assert.equal(r.status, 2, "unknown tool exits 2");
       r = cli(["help", "grep"]);

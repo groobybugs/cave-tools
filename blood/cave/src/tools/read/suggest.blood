@@ -1,0 +1,147 @@
+namespace cave.tools.read
+
+// Path suggestions for a missing file, shared by cave__read and cave__edit.
+
+priv const SUGGEST_MAX_ENTRIES: u64 = 20000u64
+priv const SUGGEST_MAX_HITS: u64 = 50u64
+priv const SUGGEST_MIN_ROOT_SEGMENTS: u64 = 3u64
+
+priv struct SuggestHit {
+    path: str,
+    shared: u64,
+    segments: u64,
+}
+
+priv fn sg_segments(path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in path.split("/") {
+        if part != "" {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn sg_shared_tail(a: [str], b: [str]) -> u64 {
+    let limit = std.num.min<u64>(a.len(), b.len())
+    let n: u64 = 0
+    while n < limit && a[a.len() - 1u64 - n] == b[b.len() - 1u64 - n] {
+        n += 1
+    }
+    n
+}
+
+priv fn sg_is_skipped_dir(name: str) -> bool {
+    name.starts_with(".") || name == "node_modules" || name == "dist" || name == "build" || name == "target" || name == "vendor"
+}
+
+// sg_root is cwd when the missing path is inside it, else the nearest existing
+// ancestor directory of the missing path.
+priv fn sg_root(missing: str, cwd: str) -> str needs { std.sys.Fs } {
+    if cwd != "" && missing.starts_with(if cwd.ends_with("/") { cwd } else { std.text.concat(cwd, "/") }) {
+        return cwd.clone()
+    }
+    let dir = node_dirname(missing)
+    loop {
+        if stat_follow(dir) is .Some(st) && st.kind == std.sys.FileKind.Dir {
+            return dir
+        }
+        let parent = node_dirname(dir)
+        if parent == dir {
+            return ""
+        }
+        dir = parent
+    }
+}
+
+priv fn sg_same_directory(file_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let matches: Vec<str> = Vec.new<str>()
+    let dir = node_dirname(file_path)
+    let base = cave.jsre.to_lower_js(node_basename(file_path))
+    let listing = try {
+        std.sys.Fs.list_lossless(dir)?
+    } catch {
+        std.sys.IoError { .. } => return matches,
+    }
+    let raw_entries = collect_raw_entries(listing)
+    for i in 0..raw_entries.len() {
+        let name = raw_entries[i].name
+        let lower = cave.jsre.to_lower_js(name)
+        if !lower.contains(base) && !base.contains(lower) {
+            continue
+        }
+        matches.push(filepath_join(dir, name))
+        if matches.len() == 3u64 {
+            break
+        }
+    }
+    matches
+}
+
+// sg_tree searches breadth-first for files with the same name, ignoring case.
+// It is bounded, never follows symlinks and skips an unreadable directory.
+priv fn sg_tree(missing: str, cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let root = sg_root(missing, cwd)
+    if sg_segments(root).len() < SUGGEST_MIN_ROOT_SEGMENTS {
+        return out
+    }
+    let want = cave.jsre.to_lower_js(node_basename(missing))
+    let wanted_segments = sg_segments(missing)
+    let hits = Vec.new<SuggestHit>()
+    let queue = Vec.new<str>()
+    queue.push(root)
+    let head: u64 = 0
+    let seen: u64 = 0
+    while head < queue.len() && seen < SUGGEST_MAX_ENTRIES && hits.len() < SUGGEST_MAX_HITS {
+        let dir = queue[head].clone()
+        head += 1
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        entries.sort_by({ a, b => std.bytes.cmp(a.name, b.name) })
+        for i in 0..entries.len() {
+            if seen >= SUGGEST_MAX_ENTRIES || hits.len() >= SUGGEST_MAX_HITS {
+                break
+            }
+            seen += 1
+            let name = entries[i].name
+            if entries[i].kind == std.sys.FileKind.Dir {
+                if !sg_is_skipped_dir(name) {
+                    queue.push(filepath_join(dir, name))
+                }
+            } else if entries[i].kind == std.sys.FileKind.File && cave.jsre.to_lower_js(name) == want {
+                let path = filepath_join(dir, name)
+                let segments = sg_segments(path)
+                hits.push(SuggestHit { shared: sg_shared_tail(segments.view_of(), wanted_segments.view_of()), segments: segments.len(), path })
+            }
+        }
+    }
+    hits.sort_by { (a: SuggestHit, b: SuggestHit) -> std.Ordering =>
+        if a.shared != b.shared {
+            if a.shared > b.shared { .Less } else { .Greater }
+        } else if a.segments != b.segments {
+            if a.segments < b.segments { .Less } else { .Greater }
+        } else {
+            std.bytes.cmp(a.path, b.path)
+        }
+    }
+    for i in 0..std.num.min<u64>(hits.len(), 3u64) {
+        out.push(hits[i].path.clone())
+    }
+    out
+}
+
+// suggest_paths renders up to three likely files for a missing path, or "".
+pub fn suggest_paths(file_path: str, cwd: str) -> str needs { std.sys.Fs } {
+    let matches = sg_same_directory(file_path)
+    if matches.is_empty() {
+        matches = sg_tree(cave.runtime.resolve_path(cwd, file_path), cwd)
+    }
+    if matches.is_empty() {
+        return ""
+    }
+    std.text.concat("\n\nDid you mean one of these?\n", std.text.join(matches, "\n"))
+}

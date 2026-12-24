@@ -80,7 +80,7 @@ function normalizePaths(name: string, args: Record<string, unknown> | undefined,
         : item,
     );
   }
-  if (name === "cave__invalidate" && Array.isArray(out.file_paths)) {
+  if ((name === "cave__invalidate" || name === "cave__read") && Array.isArray(out.file_paths)) {
     out.file_paths = out.file_paths.map((p) => absolutize(p, cwd));
   }
   return out;

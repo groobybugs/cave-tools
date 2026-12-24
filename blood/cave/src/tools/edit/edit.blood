@@ -50,6 +50,7 @@ priv struct EdLoadedFile {
 
 priv struct EdPlan {
     file_path: str,
+    content: str,
     source_bytes: Vec<u8>,
     bom: bool,
     updated: str,
@@ -119,6 +120,10 @@ pub fn definition() -> cave.types.ToolDefinition {
 			"exact": {
 				"type": "boolean",
 				"description": "Require literal old_string; no fuzzy fallback. Use for direct edits."
+			},
+			"dry_run": {
+				"type": "boolean",
+				"description": "Validate and return the diff without writing."
 			},
 			"start_line": {
 				"type": "integer"
@@ -329,6 +334,9 @@ priv fn ed_check_field_types(raw: view std.json.Value, label: str) -> Option<cav
                 return .Some(ed_err("${prefix}${key} must be a boolean"))
             }
         }
+    }
+    if label.is_empty() && raw.get_view("dry_run") is .Some(v) && !v.is_bool() {
+        return .Some(ed_err("dry_run must be a boolean"))
     }
     let str_keys: [str; 3] = ["content", "old_string", "file_path"]
     for key in str_keys {
@@ -573,6 +581,74 @@ priv fn ed_is_hex(value: str) -> bool {
     true
 }
 
+// ed_line_at is the 1-based line of a byte offset.
+priv fn ed_line_at(content: str, offset: i64) -> i64 {
+    let b: [u8] = content
+    let line: i64 = 1
+    for i in 0..offset.to_u64() {
+        if b[i] == 10u8 {
+            line += 1
+        }
+    }
+    line
+}
+
+// ed_match_lines lists where a literal old_string repeats, or "".
+priv fn ed_match_lines(content: str, old_string: str) -> str {
+    let spans = cave.tools.find_occurrences(content, old_string)
+    if spans.len() < 2u64 {
+        return ""
+    }
+    let b: [u8] = content
+    let shown = Vec.new<str>()
+    let distinct: i64 = 0
+    let line: i64 = 1
+    let last: i64 = 0
+    let pos: u64 = 0
+    for span in spans {
+        while pos < span.start.to_u64() {
+            if b[pos] == 10u8 {
+                line += 1
+            }
+            pos += 1
+        }
+        if line == last {
+            continue
+        }
+        last = line
+        distinct += 1
+        if distinct <= 5 {
+            shown.push("${line}")
+        }
+    }
+    let more = if distinct > 5 { ", +${distinct - 5} more" } else { "" }
+    "\nMatches at lines ${ed_join(shown.view_of(), ", ")}${more}"
+}
+
+// ed_stale_hint shows what a stale edit would touch now, so it can be retried
+// without another read.
+priv fn ed_stale_hint(content: str, edit: view std.json.Value) -> str {
+    if ed_is_str_shape(edit) {
+        let spans = cave.tools.find_occurrences(content, ed_arg_str(edit, "old_string"))
+        if spans.len() != 1u64 {
+            return ""
+        }
+        return "\nold_string still matches once, at line ${ed_line_at(content, spans[0].start)}."
+    }
+    let start = ed_integer_field(edit, "start_line") ?? 0
+    let end = ed_integer_field(edit, "end_line") ?? 0
+    let lines = cave.tools.to_lf_lines(content)
+    let count = lines.len().to_i64()
+    if start < 1 || end < start || end > count || end - start + 1 > 40 {
+        return ""
+    }
+    let window = cave.tools.format_numbered_window(lines, if start > 3 { start - 2 } else { 1 }, if end + 2 < count { end + 2 } else { count }, true)
+    if ed_utf16_length(window) > 4000 {
+        return ""
+    }
+    "\nwindow:\n${window}\nrange_checksum: ${start}-${end}:${cave.tools.range_checksum(lines, start, end)}"
+}
+
 priv fn ed_check_expected_hash(expected: Option<std.json.Value>, source_bytes: [u8]) -> Option<cave.types.ToolResult> {
     let exp = match expected {
         .Some(v) => v,
@@ -597,6 +673,15 @@ priv fn ed_check_expected_hash(expected: Option<std.json.Value>, source_bytes: [
     let expected_preview = ed_slice_hex(want, 0, 16)
     let actual_preview = ed_slice_hex(actual_lc, 0, 16)
     .Some(ed_err("expected_hash mismatch — file changed since read. Re-run cave__read with line_numbers=true.\nexpected: ${expected_preview}${suffix}\nactual:   ${actual_preview}…"))
+}
+
+// ed_with_stale_hint adds the hint to a hash mismatch only, not to a malformed hash.
+priv fn ed_with_stale_hint(failure: cave.types.ToolResult, content: str, edit: view std.json.Value) -> cave.types.ToolResult {
+    let message = ed_error_text(failure)
+    if !message.starts_with("expected_hash mismatch") {
+        return failure.clone()
+    }
+    ed_err("${message}${ed_stale_hint(content, edit)}")
 }
 
 priv fn ed_check_range_checksum_or_error(content: str, start_line: i64, end_line: i64, expected: Option<str>) -> Option<cave.types.ToolResult> {
@@ -718,7 +803,7 @@ priv fn ed_single_expected_range_checksum(raw: view std.json.Value) -> Option<st
     }
 }
 
-priv fn ed_load_file(file_path: str) -> EdLoadResult needs { std.sys.Fs } {
+priv fn ed_load_file(ctx: cave.runtime.CallContext, file_path: str) -> EdLoadResult needs { std.sys.Fs } {
     let read_res: Result<Vec<u8>, std.sys.IoError> = try {
         .Ok(std.sys.Fs.read(file_path)?)
     } catch {
@@ -726,11 +811,14 @@ priv fn ed_load_file(file_path: str) -> EdLoadResult needs { std.sys.Fs } {
     }
     let source_bytes = match read_res {
         .Ok(v) => v,
-        .Err(_) => return EdLoadResult {
-            content: "",
-            source_bytes: Vec.new<u8>(),
-            bom: false,
-            failure: .Some(ed_err("Cannot read file: ${file_path}")),
+        .Err(e) => {
+            let suggestion = if e.kind is std.sys.IoKind.NotFound { cave.tools.read.suggest_paths(file_path, ctx.cwd) } else { "" }
+            return EdLoadResult {
+                content: "",
+                source_bytes: Vec.new<u8>(),
+                bom: false,
+                failure: .Some(ed_err("Cannot read file: ${file_path}${suggestion}")),
+            }
         },
     }
     let decoded: Result<(str, bool), cave.runtime.RuntimeError> = try {
@@ -887,16 +975,17 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
 priv fn ed_single_locked(ctx: cave.runtime.CallContext, file_path: str, args: std.json.Value) -> cave.types.ToolResult
     needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock }
     fails { cave.runtime.RuntimeError } {
-    let loaded = ed_load_file(file_path)
+    let loaded = ed_load_file(ctx, file_path)
     if loaded.failure is .Some(failure) {
         return failure
     }
     let content = loaded.content
     let source_bytes = loaded.source_bytes
     let bom = loaded.bom
+    let dry_run = ed_arg_true(args, "dry_run")
 
     if ed_check_expected_hash(ed_arg_nonnull(args, "expected_hash"), source_bytes.view_of()) is .Some(hash_err) {
-        return hash_err
+        return ed_with_stale_hint(hash_err, content, args)
     }
     let has_move = ed_is_move_shape(args)
     let has_range = ed_arg_present(args, "start_line") && !has_move && (ed_arg_exists(args, "content") || ed_arg_true(args, "delete"))
@@ -917,6 +1006,9 @@ priv fn ed_single_locked(ctx: cave.runtime.CallContext, file_path: str, args: st
         if !result.ok {
             let message = if result.error.is_empty() { "move failed" } else { result.error }
             return ed_err(message)
+        }
+        if dry_run {
+            return ed_ok(ed_dry_run_text(file_path, content, result.content))
         }
         cave.compression.record_range_echo_saved(ctx, result.moved_chars)
         if ed_write_edited(ctx, file_path, source_bytes.view_of(), bom, result.content) is .Some(write_err) {
@@ -953,6 +1045,9 @@ priv fn ed_single_locked(ctx: cave.runtime.CallContext, file_path: str, args: st
             let message = if result.error.is_empty() { "range edit failed" } else { result.error }
             return ed_err(message)
         }
+        if dry_run {
+            return ed_ok(ed_dry_run_text(file_path, content, result.content))
+        }
         cave.compression.record_range_echo_saved(ctx, result.replaced_chars)
         if ed_write_edited(ctx, file_path, source_bytes.view_of(), bom, result.content) is .Some(write_err) {
             return write_err
@@ -974,7 +1069,7 @@ priv fn ed_single_locked(ctx: cave.runtime.CallContext, file_path: str, args: st
     let single = ed_compute(ctx, content, EdStrEdit { old_string: old_string.clone(), new_string: new_string.clone(), replace_all, exact })
     if !single.ok {
         if single.non_unique {
-            return ed_err("old_string is not unique (2+ matches). Add more context or set replace_all.")
+            return ed_err("old_string is not unique (2+ matches). Add more context or set replace_all.${ed_match_lines(content, old_string)}")
         }
         if exact { return ed_err(ed_exact_miss(content, old_string, source_bytes.view_of(), false)) }
         if new_string != old_string && content.contains(new_string) {
@@ -982,6 +1077,9 @@ priv fn ed_single_locked(ctx: cave.runtime.CallContext, file_path: str, args: st
         }
         let message = if single.error.is_empty() { "edit failed" } else { single.error }
         return ed_err("${message}${ed_find_closest_line_hint(content, old_string)}")
+    }
+    if dry_run {
+        return ed_ok(ed_dry_run_text(file_path, content, single.updated))
     }
     if ed_write_edited(ctx, file_path, source_bytes.view_of(), bom, single.updated) is .Some(write_err) {
         return write_err
@@ -1157,6 +1255,59 @@ priv fn ed_handle_batch_edits(ctx: cave.runtime.CallContext, args: std.json.Valu
     }
 }
 
+priv fn ed_dry_run_text(file_path: str, content: str, updated: str) -> str {
+    let diff = match cave.compression.unified_diff(content, updated) {
+        .None => "(diff too large)",
+        .Some(text) => if text == "" {
+            "(no changes)"
+        } else if ed_utf16_length(text) > 6000 {
+            "${ed_utf16_slice(text, 0, 6000)}\n... (diff truncated)"
+        } else {
+            text
+        },
+    }
+    "Dry run: ${file_path}\n${diff}"
+}
+
+// ed_restore puts one written file back, only while it still holds our bytes.
+priv fn ed_restore(ctx: cave.runtime.CallContext, plan: EdPlan) -> bool
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    let ours = std.bytes.of_str(cave.runtime.join_bom(plan.updated, plan.bom))
+    let original = std.text.from_utf8_lossy(plan.source_bytes.view_of())
+    let target = try {
+        cave.runtime.write_if_unchanged(ctx, plan.file_path, ours.view_of(), original)?
+    } catch {
+        cave.runtime.RuntimeError { .. } => return false,
+    }
+    cave.compression.invalidate_file_cache(ctx, target.canonical)
+    cave.compression.invalidate_file_cache(ctx, plan.file_path)
+    true
+}
+
+// ed_rollback restores the files a failed batch already wrote, last first, and
+// reports them in their original order.
+priv fn ed_rollback(ctx: cave.runtime.CallContext, done: [EdPlan]) -> str
+    needs { cave.runtime.FileMutation, cave.compression.StatsState, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    if done.is_empty() {
+        return ""
+    }
+    let restored = Vec.new<str>()
+    let kept = Vec.new<str>()
+    for k in 0..done.len() {
+        let plan = done[done.len() - 1u64 - k]
+        if ed_restore(ctx, plan) {
+            restored.push(plan.file_path.clone())
+        } else {
+            kept.push(plan.file_path.clone())
+        }
+    }
+    restored.reverse()
+    kept.reverse()
+    let restored_text = if restored.is_empty() { "(none)" } else { ed_join(restored.view_of(), ", ") }
+    let kept_text = if kept.is_empty() { "" } else { "\nRollback failed (still modified): ${ed_join(kept.view_of(), ", ")}" }
+    "\nRolled back: ${restored_text}${kept_text}"
+}
+
 priv fn ed_batch_locked(
     ctx: cave.runtime.CallContext,
     args: std.json.Value,
@@ -1169,13 +1320,13 @@ priv fn ed_batch_locked(
     let loaded_files = Vec.new<EdLoadedFile>()
     for gi in 0..groups.len() {
         let group = groups[gi]
-        let loaded = ed_load_file(group.path)
+        let loaded = ed_load_file(ctx, group.path)
         if loaded.failure is .Some(failure) {
             return failure
         }
         for item in group.items {
             if ed_check_expected_hash(ed_arg_nonnull(item.edit, "expected_hash"), loaded.source_bytes.view_of()) is .Some(hash_err) {
-                return ed_err("edits[${item.index}]: ${ed_error_text(hash_err)}")
+                return ed_err("edits[${item.index}]: ${ed_error_text(ed_with_stale_hint(hash_err, loaded.content, item.edit))}")
             }
         }
         if groups.len() == 1u64 && top_level_hash {
@@ -1200,11 +1351,20 @@ priv fn ed_batch_locked(
         }
         plans.push(EdPlan {
             file_path: file.file_path.clone(),
+            content: file.content.clone(),
             source_bytes: file.source_bytes.clone(),
             bom: file.bom,
             updated: applied.content,
             item_count: file.items.len().to_i64(),
         })
+    }
+
+    if ed_arg_true(args, "dry_run") {
+        let previews = Vec.new<str>()
+        for plan in plans {
+            previews.push(ed_dry_run_text(plan.file_path, plan.content, plan.updated))
+        }
+        return ed_ok(ed_join(previews.view_of(), "\n\n"))
     }
 
     let summaries = Vec.new<str>()
@@ -1218,7 +1378,7 @@ priv fn ed_batch_locked(
             }
             let written_text = if written.is_empty() { "(none)" } else { ed_join(written.view_of(), ", ") }
             let not_attempted_text = if not_attempted.is_empty() { "(none)" } else { ed_join(not_attempted.view_of(), ", ") }
-            return ed_err("${ed_error_text(write_err)}\nFailed file (may be partially modified): ${plan.file_path}\nFiles written before failure: ${written_text}\nFiles not attempted: ${not_attempted_text}")
+            return ed_err("${ed_error_text(write_err)}\nFailed file (may be partially modified): ${plan.file_path}\nFiles written before failure: ${written_text}\nFiles not attempted: ${not_attempted_text}${ed_rollback(ctx, plans[0u64..i])}")
         }
         written.push(plan.file_path.clone())
         summaries.push("${plan.file_path} (${plan.item_count})")
@@ -1434,7 +1594,7 @@ priv fn ed_apply_edits_to_content(
             let r = ed_compute(ctx, content, item.edit)
             if !r.ok {
                 if r.non_unique {
-                    return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: old_string is not unique (2+ matches). Add more context or set replace_all.")) }
+                    return EdApplyResult { content: "", failure: .Some(ed_err("edits[${item.index}]: old_string is not unique (2+ matches). Add more context or set replace_all.${ed_match_lines(content, item.edit.old_string)}")) }
                 }
                 if item.edit.exact {
                     let miss = ed_exact_miss(content, item.edit.old_string, source, false)

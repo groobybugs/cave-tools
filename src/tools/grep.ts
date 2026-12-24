@@ -1,4 +1,4 @@
-import { stat } from "fs/promises";
+import { readFile, stat } from "fs/promises";
 import path from "path";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { ToolResult } from "../types.js";
@@ -7,6 +7,7 @@ import { collapseRepetition } from "../compression/repetition.js";
 import { archiveHandle } from "../compression/archive.js";
 import { lineWindowFromLines, readWindowLines, rgGrep } from "../runtime/ripgrep.js";
 import { getCwd } from "../runtime/context.js";
+import { rangeChecksum, toLfLines } from "./line-range.js";
 
 const DEFAULT_LIMIT = 100;
 const PER_FILE_LINE_CAP = 10;
@@ -47,6 +48,10 @@ export const grepTool: Tool & {
       limit: {
         type: "number",
         description: "Max matches (default 100)",
+      },
+      edit_refs: {
+        type: "boolean",
+        description: "Tag each match with a range_checksum for cave__edit, so it can be edited without a read.",
       },
     },
     required: ["pattern"],
@@ -101,7 +106,7 @@ export const grepTool: Tool & {
         ignoreCase,
         literal,
       });
-      const { output, full } = await formatMatches(result.matches, cwd, isDirectory ? searchPath : cwd, contextValue, result.truncated, effectiveLimit);
+      const { output, full } = await formatMatches(result.matches, cwd, isDirectory ? searchPath : cwd, contextValue, result.truncated, effectiveLimit, args.edit_refs === true);
 
       if (!output) {
         return {
@@ -140,6 +145,7 @@ async function formatMatches(
   contextValue: number,
   truncated: boolean,
   effectiveLimit: number,
+  editRefs = false,
 ): Promise<{ output: string; full: string }> {
   if (matches.length === 0) return { output: "", full: "" };
   const outputLines: string[] = [];
@@ -150,6 +156,23 @@ async function formatMatches(
   let fileLineCount = 0;
   let fileOverflow = 0;
   const linesCache = new Map<string, string[]>();
+  const refCache = new Map<string, { lines: string[]; ok: boolean } | null>();
+
+  const loadRefSource = async (absolute: string): Promise<{ lines: string[]; ok: boolean } | null> => {
+    if (refCache.has(absolute)) return refCache.get(absolute) ?? null;
+    let entry: { lines: string[]; ok: boolean } | null = null;
+    try {
+      const bytes = await readFile(absolute);
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+        .decode(bytes)
+        .replace(/^\uFEFF/, "");
+      entry = { lines: toLfLines(text), ok: !/\r(?!\n)/.test(text) };
+    } catch {
+      entry = null;
+    }
+    refCache.set(absolute, entry);
+    return entry;
+  };
 
   const flushOverflow = () => {
     if (fileOverflow > 0 && currentFile) {
@@ -178,7 +201,21 @@ async function formatMatches(
     const relative = path.relative(searchPath, absolute).replace(/\\/g, "/") || path.basename(absolute);
     if (contextValue === 0) {
       if (match.text.includes("...")) linesTruncated = true;
-      pushLine(relative, `${relative}:${match.line}: ${match.text}`);
+      let refTag = "";
+      if (editRefs) {
+        const src = await loadRefSource(absolute);
+        if (
+          src &&
+          src.ok &&
+          match.line >= 1 &&
+          match.line <= src.lines.length &&
+          src.lines[match.line - 1].length <= 2000 &&
+          src.lines[match.line - 1] === match.text
+        ) {
+          refTag = ` [${rangeChecksum(src.lines, match.line, match.line)}]`;
+        }
+      }
+      pushLine(relative, `${relative}:${match.line}${refTag}: ${match.text}`);
       continue;
     }
     try {
@@ -189,6 +226,20 @@ async function formatMatches(
       }
       for (const item of lineWindowFromLines(lines, match.line, contextValue)) {
         if (item.text.includes("... (truncated)")) linesTruncated = true;
+        if (item.match && editRefs) {
+          const src = await loadRefSource(absolute);
+          if (
+            src &&
+            src.ok &&
+            item.line >= 1 &&
+            item.line <= src.lines.length &&
+            src.lines[item.line - 1].length <= 500 &&
+            src.lines[item.line - 1] === item.text
+          ) {
+            pushLine(relative, `${relative}:${item.line} [${rangeChecksum(src.lines, item.line, item.line)}]: ${item.text}`);
+            continue;
+          }
+        }
         pushLine(
           relative,
           item.match

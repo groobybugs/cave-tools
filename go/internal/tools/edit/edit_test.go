@@ -1222,7 +1222,7 @@ func TestEditBatchWriteFailureLabels(t *testing.T) {
 			t.Fatalf("message %q missing %q", message, want)
 		}
 	}
-	if got := h.read(first); got != "FIRST\n" {
+	if got := h.read(first); got != "first\n" {
 		t.Fatalf("first content = %q", got)
 	}
 	if got := h.read(blocked); got != "second\n" {

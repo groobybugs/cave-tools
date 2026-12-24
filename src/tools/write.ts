@@ -1,5 +1,7 @@
 import type { ToolResult } from "../types.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { lstat, readFile } from "fs/promises";
+import { createHash } from "crypto";
 import { invalidateFileCache, recordEdit } from "../compression/utils.js";
 import { createTextExclusive, writeTextPreservingBom } from "../runtime/file-mutation.js";
 
@@ -63,7 +65,20 @@ export const writeTool: Tool & {
           : `Wrote ${content.length} chars to ${result.canonical} (${result.existed ? "overwrote existing file" : "created new file"})`,
       );
     } catch (error) {
-      if (args.create_only) return err(`cannot create ${filePath} (create_only: path exists or is not writable)`);
+      if (args.create_only) {
+        let suffix = "";
+        try {
+          const info = await lstat(filePath);
+          if (info.isFile() && info.size <= 1048576) {
+            const bytes = await readFile(filePath);
+            const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+            suffix = `\nexisting: ${bytes.length} bytes, file_hash: ${hash}`;
+          }
+        } catch {
+          // Keep the base create_only message when lstat/read fails.
+        }
+        return err(`cannot create ${filePath} (create_only: path exists or is not writable)${suffix}`);
+      }
       return err(`cannot write ${filePath}`);
     }
   },

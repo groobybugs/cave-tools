@@ -341,3 +341,62 @@ test "edit parallel calls on same file preserve every edit" {
         assert cave.runtime.file_lock_queue_size() == 0
     }
 }
+
+test "failed edits report where the text is now" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
+        let dir = std.r#test.TempDir.with_prefix("edit-recover")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = ed_test_ctx(base, "enforce")
+        let path = ed_test_write(base, "r.txt", "a a\na\na\na\na\na\nonce\n")
+        let many = handle(ctx, std.json.Value.parse("{\"file_path\":\"${path}\",\"old_string\":\"a\",\"new_string\":\"b\"}")?)?
+        assert ed_test_text(many).ends_with("set replace_all.\nMatches at lines 1, 2, 3, 4, 5, +1 more")
+        let stale = handle(ctx, std.json.Value.parse("{\"file_path\":\"${path}\",\"old_string\":\"once\",\"new_string\":\"b\",\"expected_hash\":\"00000000\"}")?)?
+        assert ed_test_text(stale).ends_with("\nold_string still matches once, at line 7.")
+        let short = handle(ctx, std.json.Value.parse("{\"file_path\":\"${path}\",\"old_string\":\"once\",\"new_string\":\"b\",\"expected_hash\":\"00\"}")?)?
+        assert ed_test_text(short) == "Error: expected_hash must be at least 8 hex characters"
+        let range = handle(ctx, std.json.Value.parse("{\"file_path\":\"${path}\",\"start_line\":7,\"end_line\":7,\"content\":\"b\",\"expected_hash\":\"00000000\"}")?)?
+        assert ed_test_text(range).ends_with("range_checksum: 7-7:${cave.tools.range_checksum(["a a", "a", "a", "a", "a", "a", "once", ""], 7, 7)}")
+        let wide = ed_test_write(base, "wide.txt", "${std.text.repeat("w", 5000)}\n")
+        let huge = handle(ctx, std.json.Value.parse("{\"file_path\":\"${wide}\",\"start_line\":1,\"end_line\":1,\"content\":\"b\",\"expected_hash\":\"00000000\"}")?)?
+        assert !ed_test_text(huge).contains("window:")
+    }
+}
+
+test "dry run writes nothing and rejects a non-boolean" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
+        let dir = std.r#test.TempDir.with_prefix("edit-dry")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = ed_test_ctx(base, "enforce")
+        let path = ed_test_write(base, "d.txt", "one\ntwo\n")
+        let dry = handle(ctx, std.json.Value.parse("{\"file_path\":\"${path}\",\"start_line\":1,\"end_line\":1,\"content\":\"ONE\",\"dry_run\":true}")?)?
+        assert !dry.is_error
+        assert ed_test_text(dry).starts_with("Dry run: ${path}\n")
+        assert ed_test_text(dry).contains("+ONE")
+        assert std.sys.Fs.read_text(path)? == "one\ntwo\n"
+        let bad = handle(ctx, std.json.Value.parse("{\"file_path\":\"${path}\",\"old_string\":\"one\",\"new_string\":\"b\",\"dry_run\":\"yes\"}")?)?
+        assert ed_test_text(bad) == "Error: dry_run must be a boolean"
+        assert ed_dry_run_text("p", "a", "a") == "Dry run: p\n(no changes)"
+    }
+}
+
+priv fn ed_test_plan(path: str, before: str, bom: bool, after: str) -> EdPlan {
+    EdPlan { file_path: path.clone(), content: "", source_bytes: std.bytes.of_str(before), bom, updated: after.clone(), item_count: 1 }
+}
+
+test "rollback restores our bytes and never a file someone else changed" {
+    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys, cave.runtime.FileMutation.Live, cave.compression.StatsState.Live } {
+        let dir = std.r#test.TempDir.with_prefix("edit-rollback")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = dir.path()
+        let ctx = ed_test_ctx(base, "enforce")
+        let ours = ed_test_write(base, "ours.txt", "\u{feff}new\r\n")
+        let theirs = ed_test_write(base, "theirs.txt", "someone else\n")
+        let plans: Vec<EdPlan> = [ed_test_plan(ours, "\u{feff}old\r\n", true, "new\r\n"), ed_test_plan(theirs, "old\n", false, "new\n")]
+        assert ed_rollback(ctx, plans.view_of()) == "\nRolled back: ${ours}\nRollback failed (still modified): ${theirs}"
+        assert std.sys.Fs.read_text(ours)? == "\u{feff}old\r\n"
+        assert std.sys.Fs.read_text(theirs)? == "someone else\n"
+        assert ed_rollback(ctx, plans[0u64..0u64]) == ""
+    }
+}

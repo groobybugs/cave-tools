@@ -241,7 +241,7 @@ func TestFormatMatchesNotices(t *testing.T) {
 	output, full := formatMatches([]rt.GrepMatch{
 		{Path: "a.ts", Line: 1, Text: "short"},
 		{Path: "a.ts", Line: 2, Text: "long ... middle"},
-	}, t.TempDir(), t.TempDir(), 0, true, 100)
+	}, t.TempDir(), t.TempDir(), 0, true, 100, false)
 	for _, want := range []string{
 		"100 matches limit. Use limit=200 for more, or refine pattern",
 		"Some lines truncated. Use cave__read to see full lines",
@@ -262,7 +262,7 @@ func TestFormatMatchesPerFileOverflow(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		matches = append(matches, rt.GrepMatch{Path: "b.ts", Line: int64(i), Text: "b"})
 	}
-	output, _ := formatMatches(matches, dir, dir, 0, false, 100)
+	output, _ := formatMatches(matches, dir, dir, 0, false, 100, false)
 	if !strings.Contains(output, "+2 more in a.ts") {
 		t.Fatalf("output = %q", output)
 	}

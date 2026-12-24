@@ -53,7 +53,7 @@ func TestSchemaPropertyNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"file_path", "offset", "limit", "mode", "line_numbers", "force"}
+	want := []string{"file_path", "offset", "limit", "mode", "line_numbers", "force", "file_paths", "max_chars"}
 	if got := schemaPropertyNames(tool.InputSchema); !reflect.DeepEqual(got, want) {
 		t.Fatalf("schema props = %v, want %v", got, want)
 	}

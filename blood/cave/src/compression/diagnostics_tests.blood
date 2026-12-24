@@ -1,0 +1,20 @@
+namespace cave.compression
+
+test "trimmed diagnostics are listed once, capped and located" {
+    provide { StatsRegex.Live } {
+        let filler = std.text.repeat("plain output line\n", 50)
+        assert trimmed_diagnostics("src/a.ts(1,2): error TS1: x\n", "") == ""
+        assert trimmed_diagnostics(filler, "") == ""
+        let one = trimmed_diagnostics("${filler}error[E0308]: mismatched types\r\n  --> src/main.rs:4:5\nerror[E0308]: mismatched types\n  --> src/main.rs:4:5\nshown.go:1:2: kept\n", "shown.go:1:2: kept")
+        assert one == "[cave: 1 diagnostic from the trimmed output]\nerror[E0308]: mismatched types (src/main.rs:4:5)\n\n"
+        let many = filler.clone()
+        for i in 0..25u64 {
+            many.push("  ● failing test ${i}\n")
+        }
+        let listed = trimmed_diagnostics(many, "")
+        assert listed.starts_with("[cave: 25 diagnostics from the trimmed output]\n  ● failing test 0\n")
+        assert listed.ends_with("  ● failing test 19\n+5 more\n\n")
+        let long = trimmed_diagnostics("${filler}error: ${std.text.repeat("y", 400)}\n", "")
+        assert long == "[cave: 1 diagnostic from the trimmed output]\nerror: ${std.text.repeat("y", 233)}...\n\n"
+    }
+}

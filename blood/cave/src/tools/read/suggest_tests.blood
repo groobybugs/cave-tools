@@ -1,0 +1,20 @@
+namespace cave.tools.read
+
+test "suggestions search the tree without following links or skipped directories" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let dir = std.r#test.TempDir.with_prefix("suggest")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = std.path.join(dir.path(), "a/b")
+        std.sys.Fs.make_dir_all(std.path.join(base, "src/tools"))?
+        std.sys.Fs.make_dir_all(std.path.join(base, "node_modules/tools"))?
+        std.sys.Fs.make_dir_all(std.path.join(base, "other"))?
+        std.sys.write_text(std.path.join(base, "src/tools/Edit.ts"), "x")?
+        std.sys.write_text(std.path.join(base, "other/edit.ts"), "x")?
+        std.sys.write_text(std.path.join(base, "node_modules/tools/edit.ts"), "x")?
+        std.sys.Fs.symlink(std.path.join(base, "src"), std.path.join(base, "linked"))?
+        let got = suggest_paths(std.path.join(base, "lib/tools/edit.ts"), base)
+        assert got == "\n\nDid you mean one of these?\n${base}/other/edit.ts\n${base}/src/tools/Edit.ts"
+        assert suggest_paths(std.path.join(base, "lib/tools/nothing.ts"), base) == ""
+        assert suggest_paths("/tmp-cave-missing/zzz-not-here.ts", "") == ""
+    }
+}

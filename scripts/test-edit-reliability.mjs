@@ -329,7 +329,7 @@ try {
     assert.match(writeFailText, /Files written before failure: .*write-fail-first\.txt/);
     assert.match(writeFailText, /Failed file \(may be partially modified\): .*write-fail-blocked\.txt/);
     assert.match(writeFailText, /Files not attempted: \(none\)/);
-    equal(readText(firstWrite), "FIRST\n", "earlier file may be written before a write-time failure");
+    equal(readText(firstWrite), "first\n", "earlier file is rolled back after a write-time failure");
     equal(readText(blockedWrite), "second\n", "blocked file must stay unchanged");
   } else {
     console.log("6. write-time failure reporting skipped (root/unsupported platform)");
