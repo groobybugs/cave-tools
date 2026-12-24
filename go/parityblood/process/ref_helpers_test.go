@@ -30,7 +30,7 @@ import (
 	"github.com/groobybugs/cave-tools/go/internal/runtime"
 )
 
-// refTailUTF8Safe mirrors process.go:tailUTF8Safe.
+// refTailUTF8Safe mirrors process.go:TailUTF8Safe.
 func refTailUTF8Safe(raw string, maxLines, maxBytes int) string {
 	lines := raw
 	if maxLines > 0 {
@@ -87,7 +87,9 @@ func (c *refBoundedCapture) finalize() (string, bool) {
 	for _, chunk := range c.chunks {
 		raw = append(raw, chunk...)
 	}
-	return refTailUTF8Safe(runtime.DecodeUTF8Replace(raw), c.maxLines, c.maxBytes), c.cut
+	decoded := runtime.DecodeUTF8Replace(raw)
+	text := refTailUTF8Safe(decoded, c.maxLines, c.maxBytes)
+	return text, c.cut || len(text) != len(decoded)
 }
 
 // refUTF16Length and refTruncateUTF16 mirror process.go:utf16Length/truncateUTF16.

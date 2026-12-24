@@ -231,7 +231,9 @@ priv fn rt_capture_finalize(c: RtCapture) -> (str, bool) {
         raw.push_bytes(c.chunks[i].view_of())
     }
     let decoded = decode_utf8_replace(raw.view_of())
-    (tail_utf8_safe(decoded, c.max_lines, c.max_bytes), c.cut)
+    let text = tail_utf8_safe(decoded, c.max_lines, c.max_bytes)
+    let cut = c.cut || text.len() != decoded.len()
+    (text, cut)
 }
 
 priv fn rt_proc_signal_number_name_mac(signal: u8) -> str {

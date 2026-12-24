@@ -11,7 +11,7 @@ import { compressStructuredSemantic } from "../compression/structured.js";
 import { redactSecrets } from "../compression/redact.js";
 import { classifyCommand } from "../compression/classify.js";
 import { archiveHandle } from "../compression/archive.js";
-import { captureNotice, defaultShell, runCommand } from "../runtime/process.js";
+import { captureNotice, defaultShell, runCommand, tailUtf8Safe } from "../runtime/process.js";
 import { resolveExistingDirectory } from "../runtime/path.js";
 import { constants as osConstants } from "os";
 
@@ -25,6 +25,13 @@ export function cliShell(): string {
 
 const DEFAULT_TIMEOUT = 120000;
 const MAX_TIMEOUT = 10 * 60 * 1000;
+
+// Per stream, so the archive behind "[cave: full output …]" really is full.
+const CAPTURE_MAX_BYTES = 8 * 1024 * 1024;
+// Most of a passthrough or verbatim output that is ever shown: neither has a
+// character budget, so one huge line would otherwise reach the model whole.
+const SHOWN_MAX_BYTES = 100 * 1024;
+const PASSTHROUGH_MAX_LINES = 2000;
 
 // Shell-style exit status: real code, 124 on timeout, 128+n on signal.
 export function shellExitCode(result: { exitCode: number | null; signal: NodeJS.Signals | null; timedOut: boolean }): number {
@@ -72,6 +79,7 @@ export async function filterShellOutput(input: ShellOutput): Promise<{ stdout: s
         ...lines.slice(-250),
       ].join("\n");
     }
+    processed = tailUtf8Safe(processed, 0, SHOWN_MAX_BYTES);
     return { stdout: `${processed}${await archiveHandle(full, processed, command)}`, stderr };
   }
 
@@ -185,12 +193,14 @@ export const bashTool: Tool & {
       rewrittenCommand = await rewriteCommandWithRtk(peeled.command, {
         incomingAlreadyWrapped: peeled.stripped,
       });
+      // Passthrough output is shown as is and never archived.
+      const passthrough = classifyCommand(command) === "passthrough";
       const result = await runCommand(rewrittenCommand, {
         timeout,
         cwd,
         shell: cliMode ? cliShell() : defaultShell(),
-        maxBytes: 100 * 1024, // generous; cave's budget table tightens further downstream
-        maxLines: 2000,
+        maxBytes: passthrough ? SHOWN_MAX_BYTES : CAPTURE_MAX_BYTES,
+        maxLines: passthrough ? PASSTHROUGH_MAX_LINES : CAPTURE_MAX_BYTES,
       });
 
       // Exit code as data: non-zero (and timeout/signal) are reported inline

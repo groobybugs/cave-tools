@@ -25,6 +25,17 @@ const defaultTimeout = 120000
 // port of src/tools/bash.ts:MAX_TIMEOUT
 const maxTimeout = 10 * 60 * 1000
 
+const (
+	// captureMaxBytes is per stream, so the archive behind
+	// "[cave: full output …]" really is full.
+	captureMaxBytes = 8 * 1024 * 1024
+	// shownMaxBytes is the most of a passthrough or verbatim output that is
+	// ever shown: neither has a character budget, so one huge line would
+	// otherwise reach the model whole.
+	shownMaxBytes       = 100 * 1024
+	passthroughMaxLines = 2000
+)
+
 // Tool is the cave__bash MCP definition.
 var Tool = types.ToolDefinition{
 	Name:        "cave__bash",
@@ -127,6 +138,7 @@ func FilterShellOutput(ctx context.Context, input ShellOutput) FilteredShellOutp
 			trimmed = append(trimmed, lines[len(lines)-250:]...)
 			processed = strings.Join(trimmed, "\n")
 		}
+		processed = rt.TailUTF8Safe(processed, 0, shownMaxBytes)
 		return FilteredShellOutput{
 			Stdout: processed + compression.ArchiveHandle(full, processed, command),
 			Stderr: stderr,
@@ -210,12 +222,17 @@ func handle(ctx context.Context, args map[string]any) (types.ToolResult, error) 
 	if timeout > 0 && timeoutMillis < 1 {
 		timeoutMillis = 1
 	}
+	maxBytes, maxLines := int64(captureMaxBytes), int64(captureMaxBytes)
+	if compression.ClassifyCommand(command) == compression.PolicyPassthrough {
+		// Shown as is and never archived.
+		maxBytes, maxLines = shownMaxBytes, passthroughMaxLines
+	}
 	result, err := rt.RunCommand(ctx, rewrittenCommand, rt.RunCommandOptions{
 		Timeout:  timeoutMillis,
 		Cwd:      cwd,
 		Shell:    shell,
-		MaxBytes: 100 * 1024, // generous; cave's budget table tightens further downstream
-		MaxLines: 2000,
+		MaxBytes: maxBytes,
+		MaxLines: maxLines,
 	})
 	if err != nil {
 		return launchFailure(ctx, command, rewrittenCommand, err.Error(), shouldRedact, allowFailure), nil

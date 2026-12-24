@@ -108,6 +108,15 @@ pub fn shell_exit_code(result: cave.runtime.RunCommandResult) -> i64 {
     }
 }
 
+// CAPTURE_MAX_BYTES is per stream, so the archive behind
+// "[cave: full output …]" really is full.
+const CAPTURE_MAX_BYTES: i64 = 8388608
+// SHOWN_MAX_BYTES is the most of a passthrough or verbatim output that is ever
+// shown: neither has a character budget, so one huge line would otherwise reach
+// the model whole.
+const SHOWN_MAX_BYTES: i64 = 102400
+const PASSTHROUGH_MAX_LINES: i64 = 2000
+
 // verbatim_truncate is Go's strings.Split-based head+tail trim for the
 // verbatim policy, done without materialising every line: only more than 500
 // lines are trimmed, keeping 250 head and 250 tail lines.
@@ -217,7 +226,7 @@ pub fn filter_shell_output(ctx: cave.runtime.CallContext, input: ShellOutput) ->
     let full = processed.clone()
 
     if policy == cave.compression.PolicyVerbatim {
-        let shown = verbatim_truncate(processed)
+        let shown = cave.runtime.tail_utf8_safe(verbatim_truncate(processed), 0, SHOWN_MAX_BYTES)
         let handle = cave.compression.archive_handle(full, shown, command)
         return FilteredShellOutput {
             stdout: std.text.concat(shown, handle),
@@ -426,13 +435,15 @@ pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types
     if timeout > 0.0 && mut_timeout_millis < 1i64 {
         mut_timeout_millis = 1i64
     }
+    // Passthrough output is shown as is and never archived.
+    let passthrough = cave.compression.classify_command(command) == cave.compression.PolicyPassthrough
     let run_result: Result<cave.runtime.RunCommandResult, cave.runtime.RuntimeError> = try {
         .Ok(cave.runtime.run_command(ctx, mut_rewritten_command, cave.runtime.RunCommandOptions {
             timeout: mut_timeout_millis,
             cwd,
             shell,
-            max_bytes: 100i64 * 1024i64,
-            max_lines: 2000i64,
+            max_bytes: if passthrough { SHOWN_MAX_BYTES } else { CAPTURE_MAX_BYTES },
+            max_lines: if passthrough { PASSTHROUGH_MAX_LINES } else { CAPTURE_MAX_BYTES },
         })?)
     } catch {
         e => .Err(e),

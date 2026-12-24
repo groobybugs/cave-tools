@@ -88,7 +88,7 @@ func CaptureNotice(stdoutTruncated, stderrTruncated bool) *string {
 // port of src/runtime/process.ts:BoundedCapture
 //
 // Chunks are kept up to keep = maxBytes*2, the oldest ones are dropped over
-// budget, and the final string is UTF-8-boundary safe via tailUTF8Safe.
+// budget, and the final string is UTF-8-boundary safe via TailUTF8Safe.
 type boundedCapture struct {
 	maxBytes int
 	maxLines int
@@ -127,7 +127,9 @@ func (c *boundedCapture) finalize() (string, bool) {
 	for _, chunk := range c.chunks {
 		raw = append(raw, chunk...)
 	}
-	return tailUTF8Safe(DecodeUTF8Replace(raw), c.maxLines, c.maxBytes), c.cut
+	decoded := DecodeUTF8Replace(raw)
+	text := TailUTF8Safe(decoded, c.maxLines, c.maxBytes)
+	return text, c.cut || len(text) != len(decoded)
 }
 
 // Write makes boundedCapture an io.Writer for os/exec.
@@ -136,10 +138,10 @@ func (c *boundedCapture) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// tailUTF8Safe keeps the last maxLines lines, capped at maxBytes, walking back
+// TailUTF8Safe keeps the last maxLines lines, capped at maxBytes, walking back
 // to a char boundary when the byte slice would split a multibyte sequence.
 // port of src/runtime/process.ts:tailUtf8Safe
-func tailUTF8Safe(raw string, maxLines, maxBytes int) string {
+func TailUTF8Safe(raw string, maxLines, maxBytes int) string {
 	lines := raw
 	if maxLines > 0 {
 		all := strings.Split(raw, "\n")

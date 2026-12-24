@@ -73,14 +73,14 @@ class BoundedCapture {
   finalize(): { text: string; truncated: boolean } {
     const raw = Buffer.concat(this.chunks).toString("utf-8");
     const text = tailUtf8Safe(raw, this.maxLines, this.maxBytes);
-    return { text, truncated: this.cut };
+    return { text, truncated: this.cut || text.length !== raw.length };
   }
 }
 
 // UTF-8-boundary-safe tail: keep the last `maxLines` lines, capped at
 // `maxBytes`. Walks back to a char boundary if a byte-slice would split a
 // multibyte sequence.
-function tailUtf8Safe(raw: string, maxLines: number, maxBytes: number): string {
+export function tailUtf8Safe(raw: string, maxLines: number, maxBytes: number): string {
   let lines = raw;
   if (maxLines > 0) {
     const all = raw.split("\n");

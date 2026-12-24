@@ -25,6 +25,12 @@ test "process compact output, capture notice, tail, bounded capture" {
     c2.push(std.bytes.of_str("0123456789"))
     let (t2, cut2) = rt_bounded_capture_test(4, 100, c2)
     assert cut2 && t2 == "6789"
+
+    // The final line trim counts as truncated too.
+    let c3 = Vec.new<Vec<u8>>()
+    c3.push(std.bytes.of_str("a\nb\nc"))
+    let (t3, cut3) = rt_bounded_capture_test(100, 2, c3)
+    assert cut3 && t3 == "b\nc"
 }
 
 test "process signal table and default shell" {

@@ -158,7 +158,9 @@ fn Capture.finalize(c: Capture) -> (str, bool) {
         raw.push_bytes(c.chunks[i].view_of())
     }
     let decoded = decode_utf8_replace(raw.view_of())
-    (tail_utf8_safe(decoded, c.max_lines, c.max_bytes), c.cut)
+    let text = tail_utf8_safe(decoded, c.max_lines, c.max_bytes)
+    let cut = c.cut || text.len() != decoded.len()
+    (text, cut)
 }
 
 fn spawn_error_text(shell: str, kind: std.sys.IoKind) -> str {

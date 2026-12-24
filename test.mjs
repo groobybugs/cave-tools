@@ -2968,6 +2968,20 @@ process.exit(1);
       const small = await bashTool.handler({ command: "echo hi", description: "small" });
       assert.doesNotMatch(small.content[0].text, /\[cave: full output/);
 
+      // The archive holds every line, not a capped tail.
+      const long = (await bashTool.handler({ command: "seq 1 30000", description: "long" })).content[0].text;
+      const longLines = readFileSync(handleRe.exec(long)[2], "utf8").trimEnd().split("\n");
+      assert.equal(longLines.length, 30000);
+      assert.equal(longLines[0], "1");
+      assert.doesNotMatch(long, /capture truncated/);
+      // Verbatim: one huge line is archived whole but shown capped.
+      const wide = (await bashTool.handler({ command: "head -c 300000 /dev/zero | tr '\\0' x | cat ", description: "wide" })).content[0].text;
+      assert.equal(readFileSync(handleRe.exec(wide)[2], "utf8").trimEnd().length, 300000);
+      assert.ok(wide.length < 104000, `shown ${wide.length}`);
+      // Passthrough has no archive, so a dropped start must be announced.
+      const cut = (await bashTool.handler({ command: "git commit --dry-run >/dev/null 2>&1; seq 1 3000", description: "cut" })).content[0].text;
+      assert.match(cut, /stdout capture truncated/);
+
       // Dropped + redaction on: handle present, archive is the redacted full output.
       const red = await bashTool.handler({ command: noisy, description: "noisy redacted" });
       const redHandle = handleRe.exec(red.content[0].text);

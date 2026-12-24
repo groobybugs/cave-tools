@@ -92,8 +92,8 @@ func TestTailUTF8Safe(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := tailUTF8Safe(test.raw, test.maxLines, test.maxBytes); got != test.want {
-				t.Fatalf("tailUTF8Safe(%q, %d, %d) = %q, want %q",
+			if got := TailUTF8Safe(test.raw, test.maxLines, test.maxBytes); got != test.want {
+				t.Fatalf("TailUTF8Safe(%q, %d, %d) = %q, want %q",
 					test.raw, test.maxLines, test.maxBytes, got, test.want)
 			}
 		})
@@ -121,6 +121,15 @@ func TestBoundedCapture(t *testing.T) {
 		text, truncated := capture.finalize()
 		if !truncated || text != "6789" {
 			t.Fatalf("finalize = (%q, %v), want (6789, true)", text, truncated)
+		}
+	})
+
+	t.Run("final line trim counts as truncated", func(t *testing.T) {
+		capture := newBoundedCapture(100, 2)
+		capture.push([]byte("a\nb\nc"))
+		text, truncated := capture.finalize()
+		if !truncated || text != "b\nc" {
+			t.Fatalf("finalize = (%q, %v), want (b\\nc, true)", text, truncated)
 		}
 	})
 

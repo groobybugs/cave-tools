@@ -245,6 +245,40 @@ func TestArchiveHandle(t *testing.T) {
 	}
 }
 
+// TestArchiveKeepsWholeOutput: the archive holds every line, not a capped tail.
+func TestArchiveKeepsWholeOutput(t *testing.T) {
+	archived := func(command string) string {
+		got := text(t, run(t, map[string]any{"command": command, "description": "d"}))
+		if strings.Contains(got, "capture truncated") {
+			t.Fatalf("%s: unexpected truncation notice", command)
+		}
+		handle := regexp.MustCompile(`full output \(\d+ lines\) at (\S+) —`).FindStringSubmatch(got)
+		if handle == nil {
+			t.Fatalf("%s: no handle", command)
+		}
+		if len(got) > shownMaxBytes+1024 {
+			t.Fatalf("%s: showed %d bytes", command, len(got))
+		}
+		data, err := os.ReadFile(handle[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimRight(string(data), "\n")
+	}
+	if lines := strings.Split(archived("seq 1 30000"), "\n"); len(lines) != 30000 || lines[0] != "1" {
+		t.Fatalf("archive has %d lines, first %q", len(lines), lines[0])
+	}
+	// Verbatim (cat): one huge line is archived whole but shown capped.
+	if got := archived("head -c 300000 /dev/zero | tr '\\0' x | cat "); len(got) != 300000 {
+		t.Fatalf("verbatim archive has %d bytes", len(got))
+	}
+	// Passthrough has no archive, so a dropped start must be announced.
+	got := text(t, run(t, map[string]any{"command": "git commit --dry-run >/dev/null 2>&1; seq 1 3000", "description": "d", "allowFailure": true}))
+	if !strings.Contains(got, "stdout capture truncated") {
+		t.Fatalf("passthrough cut not announced: %q", got[max(0, len(got)-200):])
+	}
+}
+
 // TestCliMode ports the escape of stderr/exit code into _meta.caveCli.
 func TestCliMode(t *testing.T) {
 	result := run(t, map[string]any{

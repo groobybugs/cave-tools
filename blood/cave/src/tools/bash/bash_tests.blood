@@ -234,6 +234,14 @@ test "bash handler validation success failure and timeout" {
             let env = bt_env(home, data, claude)
             let ctx = bt_ctx(tmp.path(), env)
 
+            // The archive behind the handle holds every line, not a capped tail.
+            let long = bt_text(handle(ctx, bt_args("{\"command\":\"seq 1 30000\",\"description\":\"d\"}"))?)
+            assert long.contains("full output (3000")
+            assert !long.contains("capture truncated")
+            // Passthrough has no archive, so a dropped start must be announced.
+            let cut = bt_text(handle(ctx, bt_args("{\"command\":\"git commit --dry-run >/dev/null 2>&1; seq 1 3000\",\"description\":\"d\"}"))?)
+            assert cut.contains("[stdout capture truncated at the in-memory safety limit]")
+
             let missing_alias = handle(ctx, bt_args("{\"cmd\":\"echo no\",\"description\":\"d\"}"))?
             assert missing_alias.is_error
             assert bt_text(missing_alias) == "Missing required key \"command\". Use \"command\", not \"cmd\"; aliases are not accepted."
