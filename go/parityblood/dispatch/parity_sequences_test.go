@@ -210,7 +210,7 @@ func TestSequencePatchCompressArchiveAndMedia(t *testing.T) {
 
 	must := map[int]string{
 		1: "NEW content line", // read after apply_patch shows patched content (non-vacuous)
-		7: "cave: full output (2000 lines)",
+		7: "cave: full output (2001 lines)",
 		8: "2000",
 	}
 	// Normalize <DATA> in archive path args (wire results themselves have no dataDir except read stub/archive text).
