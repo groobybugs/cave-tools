@@ -490,19 +490,18 @@ var hostSignalEnvKeys = []string{
 // makeSandboxEnvMap creates an isolated HOME, data, cache, config, claude, runtime socket and tmp dir.
 func makeSandboxEnvMap(root string, extra map[string]string) (map[string]string, error) {
 	m := map[string]string{
-		"PATH":                   basePathEnv,
-		"TMPDIR":                 filepath.Join(root, "tmp"),
-		"TMP":                    filepath.Join(root, "tmp"),
-		"TEMP":                   filepath.Join(root, "tmp"),
-		"HOME":                   filepath.Join(root, "home"),
-		"CAVE_TOOLS_DATA_DIR":    filepath.Join(root, "data"),
-		"XDG_CACHE_HOME":         filepath.Join(root, "cache"),
-		"XDG_CONFIG_HOME":        filepath.Join(root, "config"),
-		"CLAUDE_CONFIG_DIR":      filepath.Join(root, "claude"),
-		"XDG_RUNTIME_DIR":        filepath.Join(root, "run"),
-		"CAVE_TOOLS_DAEMON":      "0",
-		"CAVE_TOOLS_GO_DIST_DIR": filepath.Join(root, "dist"),
-		"CAVE_TOOLS_METRICS":     "",
+		"PATH":                basePathEnv,
+		"TMPDIR":              filepath.Join(root, "tmp"),
+		"TMP":                 filepath.Join(root, "tmp"),
+		"TEMP":                filepath.Join(root, "tmp"),
+		"HOME":                filepath.Join(root, "home"),
+		"CAVE_TOOLS_DATA_DIR": filepath.Join(root, "data"),
+		"XDG_CACHE_HOME":      filepath.Join(root, "cache"),
+		"XDG_CONFIG_HOME":     filepath.Join(root, "config"),
+		"CLAUDE_CONFIG_DIR":   filepath.Join(root, "claude"),
+		"XDG_RUNTIME_DIR":     filepath.Join(root, "run"),
+		"CAVE_TOOLS_DAEMON":   "0",
+		"CAVE_TOOLS_METRICS":  "",
 	}
 	for _, d := range m {
 		if strings.HasPrefix(d, root+string(filepath.Separator)) {

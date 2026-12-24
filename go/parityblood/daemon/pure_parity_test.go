@@ -347,7 +347,7 @@ func TestPureSetEnvParity(t *testing.T) {
 	for i := 0; i < 3000; i++ {
 		n := r.Intn(8)
 		es := make([]string, 0, n)
-		keys := []string{"A", "AB", "PATH", "CAVE_TOOLS_GO_DIST_DIR", "", "A=B", "k"}
+		keys := []string{"A", "AB", "PATH", "CAVE_TOOLS_DAEMON_BUILD_FILE", "", "A=B", "k"}
 		for j := 0; j < n; j++ {
 			k := keys[r.Intn(len(keys))]
 			es = append(es, k+"="+randomText(r))

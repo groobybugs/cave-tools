@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The installer registers the selected native MCP server (Blood by default when
-// built, otherwise Go) and falls back to the launcher when there is none. Runs a copy of the installer
-// against a temporary HOME; no live agent config is read or written.
+// built, otherwise Go) and refuses to install when neither is built. Runs a copy
+// of the installer against a temporary HOME; no live agent config is touched.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -75,7 +75,7 @@ if (process.platform === "win32") {
 }
 
 try {
-  for (const entry of ["scripts", "claude", "rules", "src/plugins", "dist", "package.json"]) {
+  for (const entry of ["scripts", "claude", "rules", "src/plugins", "package.json"]) {
     cpSync(join(ROOT, entry), join(repo, entry), {
       recursive: true,
       filter: (source) => !source.includes("install-snapshots"),
@@ -90,9 +90,11 @@ try {
     mcp: { servers: { other: { command: "other" }, "cave-tools": { command: launcher, args: ["mcp"], env: { KEEP: "1" } } } },
   }));
 
-  install(home);
-  assertAll(home, launcher, "no Go binary");
-  console.log("ok - without a Go binary every agent uses the launcher");
+  const untouched = readFileSync(zcodePath, "utf8");
+  assert.match(install(home, [], 1).stderr, /no working cave-tools binary[^]*build-blood\.sh/);
+  assert.equal(readFileSync(zcodePath, "utf8"), untouched);
+  assert.throws(() => readFileSync(launcher), "a refused install writes nothing");
+  console.log("ok - without a binary the installer stops before writing");
 
   writeExecutable(goBin);
   const before = readFileSync(zcodePath, "utf8");
@@ -117,13 +119,13 @@ try {
   chmodSync(goBin, 0o644);
   const fresh = makeHome("fresh");
   writeFileSync(join(fresh, ".zcode", "cli", "config.json"), "{}\n");
+  install(fresh, [], 1);
+  chmodSync(goBin, 0o755);
   install(fresh);
-  assert.equal(JSON.parse(readFileSync(join(fresh, ".cursor", "mcp.json"), "utf8")).mcpServers["cave-tools"].command, join(fresh, ".local", "bin", "cave-tools"));
   assert.equal(readFileSync(join(fresh, ".zcode", "cli", "config.json"), "utf8"), "{}\n", "ZCode config without cave-tools is left alone");
-  console.log("ok - a non-executable Go binary falls back to the launcher");
+  console.log("ok - a non-executable Go binary does not count");
 
   // Blood: default when it works, and --impl moves every agent both ways.
-  chmodSync(goBin, 0o755);
   const both = makeHome("home $both 'q'");
   const bothLauncher = join(both, ".local", "bin", "cave-tools");
   writeFileSync(join(both, ".zcode", "cli", "config.json"), JSON.stringify({ mcp: { servers: { "cave-tools": { command: "x" } } } }));
@@ -131,7 +133,7 @@ try {
     cwd: both, encoding: "utf8", env: { HOME: both, PATH: "/usr/bin:/bin", NVM_DIR: join(both, "none"), CAVE_TOOLS_DATA_DIR: join(both, "data"), ...extra },
   });
   assert.match(install(both, ["--impl", "blood"], 1).stderr, /build-blood\.sh/);
-  assert.match(install(both, ["--impl", "rust"], 2).stderr, /blood, go or ts/);
+  assert.match(install(both, ["--impl", "rust"], 2).stderr, /blood or go/);
   assert.throws(() => readFileSync(bothLauncher), "a refused --impl writes nothing");
   writeExecutable(bloodBin);
   install(both);
@@ -144,7 +146,7 @@ try {
   for (const argv of [["mcp"], ["webfetch", "u"], ["tool", "websearch", "a b"], ["status"], []]) {
     assert.equal(shim(argv).stdout.trimEnd(), `cave-tools-blood ${argv.join(" ")}`.trimEnd());
   }
-  assert.doesNotMatch(shim(["doctor", "--help"]).stdout, /^cave-tools-blood/, "doctor stays in TypeScript");
+  assert.doesNotMatch(shim(["doctor", "--help"]).stdout, /^cave-tools-blood/, "doctor runs in Node");
   assert.equal(shim(["status"], { CAVE_TOOLS_IMPL: "go" }).stdout, "cave-tools-go status\n", "the environment wins");
   assert.equal(shim(["status"], { CAVE_TOOLS_IMPL: "other" }).stdout, "cave-tools-blood status\n");
   const lost = shim(["status"], { CAVE_TOOLS_BLOOD_BIN: "missing bin" });
@@ -159,8 +161,6 @@ try {
   assert.equal(shim(["status"]).stdout, "cave-tools-go status\n");
   install(both, ["--impl=blood"]);
   assertAll(both, bloodBin, "Go to Blood");
-  install(both, ["--impl", "ts"]);
-  assertAll(both, bothLauncher, "back to TypeScript");
   chmodSync(bloodBin, 0o644);
   install(both);
   assertAll(both, goBin, "a broken Blood binary falls back to Go");

@@ -4,8 +4,6 @@
 
 Cave Tools is a standalone MCP server extracted from [Caveman Code](https://github.com/JuliusBrussee/caveman-code). It gives any MCP-capable agent its token-saving file and shell tools — no TUI or agent runtime required.
 
-Published package: [`@groobybugs/cave-tools`](https://www.npmjs.com/package/@groobybugs/cave-tools)
-
 Keep your favorite agent. Give it better tools.
 
 ## What This Is
@@ -21,22 +19,20 @@ Cave Tools implements the portable token-optimization tool layer from Caveman Co
 
 ## Install
 
+Cave Tools is installed from a checkout; it is not published to npm. Build one native binary, then run the installer:
+
 ```bash
-pnpm add -g @groobybugs/cave-tools
+git clone https://github.com/groobybugs/cave-tools && cd cave-tools
+pnpm install                 # packages for the config audit, usage reports and tests
+scripts/build-blood.sh       # Blood runtime (default), needs the Blood compiler
+(cd go && go build -o bin/cave-tools-go ./cmd/cave-tools-go)   # Go runtime (fallback)
+./install.sh --all
 ```
 
-Run the MCP server:
+One of the two binaries is enough. The installer writes the `cave-tools` launcher to `~/.local/bin`. Run the MCP server by hand with:
 
 ```bash
 cave-tools mcp
-```
-
-For local development from source:
-
-```bash
-pnpm install
-pnpm run build
-node dist/cli.js mcp
 ```
 
 ## MCP Config
@@ -49,19 +45,6 @@ Use this command/args pair in MCP clients:
     "cave-tools": {
       "command": "cave-tools",
       "args": ["mcp"]
-    }
-  }
-}
-```
-
-For a local checkout instead of the published package, use:
-
-```json
-{
-  "mcpServers": {
-    "cave-tools": {
-      "command": "node",
-      "args": ["/path/to/cave-tools/dist/cli.js", "mcp"]
     }
   }
 }
@@ -84,14 +67,11 @@ pnpm run remove:agents -- --all --with-extra-rules
 
 Installer/remover detect installed clients and prompt when run in an interactive terminal. Use `--all` for all detected targets, `--agent <name>` for one or more targets, `--dry-run` to print planned writes/removals without changing files, and `--verbose` to print the modified/planned file paths summary. Missing clients are skipped unless explicitly selected, then their installer still respects the target detect path.
 
-**Runtime.** `--impl blood|go|ts` selects what the `cave-tools` launcher and every MCP entry run. Without the flag:
+**Runtime.** `--impl blood|go` selects the native binary that the `cave-tools` launcher and every MCP entry run. Without the flag the installer picks Blood when `blood/bin/cave-tools-blood` works, otherwise Go (`go/bin/cave-tools-go`, see `docs/go-port.md`). It stops before writing anything when neither is built.
 
-- Blood, when `scripts/build-blood.sh` has built `blood/bin/cave-tools-blood`. Only `doctor` stays in TypeScript.
-- Otherwise the MCP entries use the Go binary (`go/bin/cave-tools-go`, see `docs/go-port.md`) when it exists, and the launcher runs TypeScript.
+`./install.sh --all --impl go` goes back to Go; restart the agents afterwards. `CAVE_TOOLS_IMPL=blood|go` overrides the launcher for one command. If that variable is exported in a shell profile, it also overrides the installer's choice. Blood is not supported on Windows and is untested on macOS; see `docs/blood-port.md`.
 
-`./install.sh --all --impl go` goes back to Go; restart the agents afterwards. `CAVE_TOOLS_IMPL=blood|go|ts` overrides the launcher for one command. If that variable is exported in a shell profile, it also overrides the installer's choice. Blood is not supported on Windows and is untested on macOS.
-
-The npm package ships neither native binary, so it runs TypeScript. Blood and Go need a checkout and a local build; see `docs/blood-port.md`.
+Node.js is still needed for the installer, the agent hooks and plugins, and `cave-tools doctor`.
 
 **`--with-extra-rules`** (opt-in) also writes a second fenced block — `<!-- cave-discipline-begin -->` — into every selected target's rules file, bundling five rules: (1) prefer cave-tools MCP, (2) prefer native shell on filtered hosts and `cave__bash` elsewhere, (3) use codebase-memory-mcp and `index_repository` at init, (4) wait for MCP init before proceeding, (5) subagents must follow these rules too. Off by default — personal/team extras layered on top of the standard cave-tools block. Pass the same flag to `remove:agents` to strip only the discipline block (leaves the cave-tools block intact).
 
@@ -182,7 +162,7 @@ When the exact text is known, no preliminary `cave__read` is needed unless the h
 
 Run `node scripts/test-agent-io.mjs <built-binary>` to check these in any engine.
 
-Run `node scripts/test-smart-io.mjs <built-binary>` for native MCP checks, or omit the binary after `pnpm build` for TypeScript. Append `--bench` to measure 500 warm reads of a 16 KB fixture instead.
+Run `node scripts/test-smart-io.mjs <built-binary>` for native MCP checks. Append `--bench` to measure 500 warm reads of a 16 KB fixture instead.
 
 ### Tool profile
 
@@ -585,8 +565,6 @@ Install:
 
 ```bash
 pnpm run install:agents -- --agent opencode
-# or from a published install:
-# cave-tools install  # if your install path runs install:agents
 ```
 
 What the installer writes into `~/.config/opencode/opencode.json` on OpenCode 2 (detected via `opencode --version` or an existing `mcp.servers`):
@@ -598,7 +576,7 @@ What the installer writes into `~/.config/opencode/opencode.json` on OpenCode 2 
     "servers": {
       "cave-tools": {
         "type": "local",
-        "command": ["node", "/path/to/cave-tools/dist/cli.js", "mcp"],
+        "command": ["/path/to/cave-tools/blood/bin/cave-tools-blood", "mcp"],
         "disabled": false,
         "codemode": false
       }
@@ -759,18 +737,19 @@ Invalidate cache after edits:
 ## Testing
 
 ```bash
-pnpm test                  # build once, then test.mjs + all dedicated regression scripts
-pnpm test:reliability      # build once, then only the dedicated regression scripts
+pnpm test                  # test.mjs + all dedicated regression scripts
+pnpm test:reliability      # only the dedicated regression scripts
+node scripts/run-tests.mjs --bin /path/to/binary   # test another build
 node scripts/run-tests.mjs --list
 ```
 
-Both commands build the project once before the runner. Integration scripts require fresh `dist/`, so standalone runs must build first; they fail on missing or stale output instead of testing old code. Pure helper scripts compile their isolated owned closure instead. `scripts/run-tests.mjs` runs children sequentially and gives every child its own `CAVE_TOOLS_DATA_DIR` and `CLAUDE_CONFIG_DIR` inside one private `mkdtemp` root (`/tmp/opencode` on Linux, system temp elsewhere). It also sets `CAVE_TOOLS_DAEMON=0` and removes only that root on exit, so tests never write to a live cache, logs, jobs, or `~/.claude` read registry. A missing listed script or any child failure stops the run and propagates the exit code.
+Neither command builds anything. Suites that drive the tools run once for each built binary (`blood/bin`, `go/bin`), so rebuild first or name a build with `--bin`. The installer suites always use the binaries in the checkout and need the Go one. The Go and Blood unit tests are separate: `go test ./...` in `go/` and `blood test` in `blood/cave`. `scripts/run-tests.mjs` runs children sequentially and gives every child its own `CAVE_TOOLS_DATA_DIR` and `CLAUDE_CONFIG_DIR` inside one private `mkdtemp` root (`/tmp/opencode` on Linux, system temp elsewhere). It also sets `CAVE_TOOLS_DAEMON=0` and removes only that root on exit, so tests never write to a live cache, logs, jobs, or `~/.claude` read registry. A missing listed script or any child failure stops the run and propagates the exit code.
 
 ## Requirements
 
 - Node.js 20+
 - `pnpm` for development
-- The Blood runtime searches with its own built-in `bgrep` and `bfd` and needs no `rg` or `fd`. `CAVE_TOOLS_SEARCH=external` makes it use the CLIs below, as TypeScript and Go do.
+- The Blood runtime searches with its own built-in `bgrep` and `bfd` and needs no `rg` or `fd`. `CAVE_TOOLS_SEARCH=external` makes it use the CLIs below, as Go does.
 - Search CLIs resolve in order: user `PATH` (`rg`, `fd` / Debian `fdfind`) → downloaded cache (`~/.local/share/cave-tools/bin`) → Node walker for `cave__find`. `cave__grep` needs `rg`.
 - Optional: `rtk` for command rewriting in `cave__bash`
 - `cave-tools bins` (or `pnpm run install:agents`) downloads pinned `rg` 15.1.0 and `fd` 10.3.0 when PATH misses them

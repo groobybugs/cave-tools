@@ -1,5 +1,5 @@
 // Single-source standard-profile guidance for installer instruction blocks.
-// Standard exposes 14 visible tools (see src/profile.ts); hidden helpers are CLI-only.
+// Standard exposes 14 visible tools (see go/internal/server/profile.go); hidden helpers are CLI-only.
 
 const MARKER_BEGIN = '<!-- cave-tools-begin -->';
 const MARKER_END = '<!-- cave-tools-end -->';

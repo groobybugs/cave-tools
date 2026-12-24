@@ -20,7 +20,7 @@ func startFakeDaemon(t *testing.T, reply func(conn net.Conn, id int, method stri
 		t.Skip("unix sockets are not available on Windows")
 	}
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	runtimeDir := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
 	if _, err := EnsureSocketDir(); err != nil {
@@ -65,7 +65,7 @@ func startFakeDaemon(t *testing.T, reply func(conn net.Conn, id int, method stri
 func controlEnv(t *testing.T) {
 	t.Helper()
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	runtimeDir := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
 }

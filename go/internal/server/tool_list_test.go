@@ -2,13 +2,8 @@ package server
 
 import (
 	"encoding/json"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"reflect"
 	"testing"
-
-	"github.com/groobybugs/cave-tools/go/internal/testenv"
 )
 
 // TestToolListOrder pins the exact TS loader/allTools order.
@@ -64,53 +59,6 @@ func TestListedToolsProfiles(t *testing.T) {
 	t.Setenv("CAVE_TOOLS_PROFILE", "full")
 	if got := len(ListedTools()); got != 17 {
 		t.Fatalf("env profile full lists %d tools, want 17", got)
-	}
-}
-
-// TestToolDefinitionDifferential compares every name, description, annotation
-// and input schema with the built TS reference. It skips when dist/ is absent.
-func TestToolDefinitionDifferential(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
-	root, err := filepath.Abs("../../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "dist", "tool-list.js")); err != nil {
-		t.Skip("dist/tool-list.js missing; run pnpm build")
-	}
-	script := `import { allTools } from "./dist/tool-list.js"; process.stdout.write(JSON.stringify(allTools));`
-	cmd := exec.Command(node, "--input-type=module", "-e", script)
-	cmd.Dir = root
-	cmd.Env = testenv.Environ()
-	output, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("node: %v", err)
-	}
-	var wantJSON any
-	if err := json.Unmarshal(output, &wantJSON); err != nil {
-		t.Fatalf("decode TS tool list: %v", err)
-	}
-	gotBytes, err := json.Marshal(AllTools)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var gotJSON any
-	if err := json.Unmarshal(gotBytes, &gotJSON); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(gotJSON, wantJSON) {
-		t.Fatalf("Go tool list differs from TS\n got: %s\nwant: %s", gotBytes, output)
-	}
-
-	var tsNames []string
-	for _, raw := range wantJSON.([]any) {
-		tsNames = append(tsNames, raw.(map[string]any)["name"].(string))
-	}
-	if !reflect.DeepEqual(tsNames, ToolNames) {
-		t.Fatalf("TS tool order %v != ToolNames %v", tsNames, ToolNames)
 	}
 }
 

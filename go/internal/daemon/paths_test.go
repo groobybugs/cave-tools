@@ -11,7 +11,7 @@ import (
 )
 
 // isolate points every path input at a temp dir and pins the clock-independent
-// pieces (build id still comes from the real dist, read-only).
+// pieces (the build id is the test binary's own).
 func isolate(t *testing.T) {
 	t.Helper()
 	t.Setenv("CAVE_TOOLS_DATA_DIR", t.TempDir())
@@ -20,11 +20,11 @@ func isolate(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 }
 
-func requireDist(t *testing.T) string {
+func requireBuild(t *testing.T) string {
 	t.Helper()
 	build, err := BuildID()
 	if err != nil {
-		t.Skipf("dist/ not built: %v (run `pnpm build` first)", err)
+		t.Fatalf("BuildID: %v", err)
 	}
 	if len(build) != 16 {
 		t.Fatalf("BuildID() = %q, want 16 hex chars", build)
@@ -36,7 +36,7 @@ func requireDist(t *testing.T) string {
 // assertions in the daemon block.
 func TestSocketPathsUseRuntimeDir(t *testing.T) {
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	runtimeDir := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
 
@@ -75,7 +75,7 @@ func TestSocketPathsUseRuntimeDir(t *testing.T) {
 
 func TestSocketPathsFallBackToDataDir(t *testing.T) {
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	dataDir := os.Getenv("CAVE_TOOLS_DATA_DIR")
 
 	dir, err := SocketDir()
@@ -102,7 +102,7 @@ func TestSocketPathsFallBackToDataDir(t *testing.T) {
 // port of src/daemon/paths.ts:socketDir fallback branch (>100 char socket).
 func TestSocketDirFallsBackToTmp(t *testing.T) {
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	t.Setenv("XDG_RUNTIME_DIR", strings.Repeat("x", 80))
 	tmp := os.Getenv("TMPDIR")
 	key, err := DaemonKey()
@@ -127,7 +127,7 @@ func TestSocketDirFallsBackToTmp(t *testing.T) {
 
 func TestSocketDirASCIIWhitespaceTrim(t *testing.T) {
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	runtimeDir := t.TempDir()
 	// JS trim removes \t and friends, unlike strings.TrimSpace's wider set.
 	t.Setenv("XDG_RUNTIME_DIR", "\t "+runtimeDir+" \n")
@@ -142,7 +142,7 @@ func TestSocketDirASCIIWhitespaceTrim(t *testing.T) {
 
 func TestSocketDirTrimsECMAScriptWhitespace(t *testing.T) {
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	t.Setenv("XDG_RUNTIME_DIR", "\u00a0")
 	dir, err := SocketDir("k")
 	if err != nil {
@@ -157,7 +157,7 @@ func TestSocketDirTrimsECMAScriptWhitespace(t *testing.T) {
 // port of test.mjs: socket dir 0700.
 func TestEnsureSocketDirCreates0700(t *testing.T) {
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	runtimeDir := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
 
@@ -179,7 +179,7 @@ func TestEnsureSocketDirCreates0700(t *testing.T) {
 
 func TestEnsureSocketDirTightensLooseDir(t *testing.T) {
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	runtimeDir := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
 	dir := filepath.Join(runtimeDir, "cave-tools")
@@ -203,7 +203,7 @@ func TestEnsureSocketDirRefusesSymlink(t *testing.T) {
 		t.Skip("symlink creation needs privileges on Windows")
 	}
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	runtimeDir := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
 	real := filepath.Join(runtimeDir, "real")
@@ -223,26 +223,19 @@ func TestEnsureSocketDirRefusesSymlink(t *testing.T) {
 	}
 }
 
-func TestDaemonLogAndCLIEntry(t *testing.T) {
+func TestDaemonLogPath(t *testing.T) {
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	dataDir := os.Getenv("CAVE_TOOLS_DATA_DIR")
 	if got, want := DaemonLogPath(), filepath.Join(dataDir, "daemon.log"); got != want {
 		t.Fatalf("DaemonLogPath() = %q, want %q", got, want)
-	}
-	entry, err := CLIEntryPath()
-	if err != nil {
-		t.Fatalf("CLIEntryPath: %v", err)
-	}
-	if !strings.HasSuffix(entry, string(filepath.Separator)+"dist"+string(filepath.Separator)+"cli.js") {
-		t.Fatalf("CLIEntryPath() = %q, want .../dist/cli.js", entry)
 	}
 }
 
 // port of src/daemon/paths.ts:daemonKey composition.
 func TestDaemonKeyCoversBuildDataAndConfigDirs(t *testing.T) {
 	isolate(t)
-	build := requireDist(t)
+	build := requireBuild(t)
 	key, err := DaemonKey()
 	if err != nil {
 		t.Fatalf("DaemonKey: %v", err)
@@ -253,15 +246,30 @@ func TestDaemonKeyCoversBuildDataAndConfigDirs(t *testing.T) {
 	}
 }
 
-func TestBuildIDIsStableAndReadsDist(t *testing.T) {
+func TestBuildIDFollowsTheBinary(t *testing.T) {
 	isolate(t)
-	first := requireDist(t)
-	second, err := BuildID()
-	if err != nil {
-		t.Fatalf("BuildID: %v", err)
-	}
-	if first != second {
+	first := requireBuild(t)
+	if second := requireBuild(t); first != second {
 		t.Fatalf("BuildID changed between calls: %q != %q", first, second)
+	}
+	file := filepath.Join(t.TempDir(), "cave-tools")
+	if err := os.WriteFile(file, []byte("one"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(buildFileEnv, file)
+	hinted := requireBuild(t)
+	if hinted == first {
+		t.Fatal("BuildID ignored the build file hint")
+	}
+	if err := os.WriteFile(file, []byte("rebuilt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt := requireBuild(t); rebuilt == hinted {
+		t.Fatal("BuildID did not change after a rebuild")
+	}
+	t.Setenv(buildFileEnv, file+".missing")
+	if missing := requireBuild(t); missing != first {
+		t.Fatal("a missing build file must fall back to the running binary")
 	}
 }
 

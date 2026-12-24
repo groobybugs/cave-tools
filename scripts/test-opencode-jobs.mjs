@@ -159,8 +159,8 @@ function textOf(system) {
 }
 
 function standardHiddenHelpers() {
-  const source = readFileSync(path.join(repo, "src", "profile.ts"), "utf8");
-  const match = /STANDARD_HIDDEN\s*=\s*new Set\(\[([^\]]*)\]\)/.exec(source);
+  const source = readFileSync(path.join(repo, "go", "internal", "server", "profile.go"), "utf8");
+  const match = /standardHidden = map\[string\]struct\{\}\{([^]*?)\n\}/.exec(source);
   assert.ok(match, "standard profile hidden tool list is present");
   const names = [...match[1].matchAll(/["']([^"']+)["']/g)].map((item) => item[1]);
   assert.ok(names.length > 0, "standard profile lists hidden helpers");

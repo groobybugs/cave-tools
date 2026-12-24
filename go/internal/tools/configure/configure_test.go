@@ -1,17 +1,13 @@
 package configure
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/groobybugs/cave-tools/go/internal/compression"
-	"github.com/groobybugs/cave-tools/go/internal/testenv"
 	"github.com/groobybugs/cave-tools/go/internal/tools/status"
 	"github.com/groobybugs/cave-tools/go/internal/types"
 )
@@ -65,146 +61,6 @@ var configureParityApply = []applyCase{
 	{Tool: "infchars", Text: "one\ntwo\nthree"},
 	{Tool: "radix", Text: "a\nb\nc\nd\ne"},
 	{Tool: "2", Text: "a\nb\nc\nd\ne"},
-}
-
-// TestHandlerParity runs the TS handler and the Go handler over the same call
-// sequence in fresh processes, then compares every ToolResult, the status
-// report and applyBudget output. The Go side runs in a test-binary child so
-// budgets and the storage singleton cannot leak from other tests.
-func TestHandlerParity(t *testing.T) {
-	root := repoRoot(t)
-	distConfigure := filepath.Join(root, "dist", "tools", "configure.js")
-	distStatus := filepath.Join(root, "dist", "tools", "status.js")
-	distUtils := filepath.Join(root, "dist", "compression", "utils.js")
-	for _, dist := range []string{distConfigure, distStatus, distUtils} {
-		if _, err := os.Stat(dist); err != nil {
-			t.Skipf("%s is missing: run pnpm build first", dist)
-		}
-	}
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not found on PATH")
-	}
-
-	dir := t.TempDir()
-	goJSON := runGoConfigure(t, dir)
-
-	script := filepath.Join(t.TempDir(), "run-configure.mjs")
-	source := "import { configureTool } from " + jsonString(pathToFileURL(distConfigure)) + ";\n" +
-		"import { statusTool } from " + jsonString(pathToFileURL(distStatus)) + ";\n" +
-		"import { applyBudget } from " + jsonString(pathToFileURL(distUtils)) + ";\n" +
-		"const calls = " + mustJSON(configureParityCalls) + ";\n" +
-		"const applyCases = " + mustJSON(configureParityApply) + ";\n" +
-		"const results = [];\n" +
-		"for (const args of calls) results.push(await configureTool.handler(args));\n" +
-		"const statusResult = await statusTool.handler({});\n" +
-		"const applied = applyCases.map((c) => applyBudget(c.text, c.tool));\n" +
-		"process.stdout.write(JSON.stringify({ results, status: statusResult.content[0].text, applied }));\n"
-	if err := os.WriteFile(script, []byte(source), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(node, script)
-	cmd.Dir = root
-	cmd.Env = append(testenv.Environ(),
-		"CAVE_TOOLS_DATA_DIR="+dir,
-		"CLAUDE_CONFIG_DIR="+filepath.Join(dir, "claude"),
-	)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("node handler: %v (stderr %s)", err, stderr.String())
-	}
-	if stdout.String() != string(goJSON) {
-		t.Errorf("handler mismatch\nTS: %s\nGo: %s", stdout.String(), goJSON)
-	}
-}
-
-// TestConfigureHelperProcess is the child side of TestHandlerParity: a fresh
-// process with the temp data dir and default budgets.
-func TestConfigureHelperProcess(t *testing.T) {
-	callsPath := os.Getenv("CAVE_TOOLS_CONFIGURE_CALLS")
-	resultPath := os.Getenv("CAVE_TOOLS_CONFIGURE_RESULT")
-	if callsPath == "" || resultPath == "" {
-		t.Skip("helper process only")
-	}
-	var calls []map[string]any
-	if err := readJSON(callsPath, &calls); err != nil {
-		t.Fatal(err)
-	}
-	var applyCases []applyCase
-	if err := readJSON(os.Getenv("CAVE_TOOLS_CONFIGURE_APPLY"), &applyCases); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx := context.Background()
-	payload := configureParityPayload{
-		Results: make([]types.ToolResult, 0, len(calls)),
-		Applied: make([]string, 0, len(applyCases)),
-	}
-	for _, call := range calls {
-		result, err := Tool.Handler(ctx, call)
-		if err != nil {
-			t.Fatalf("handler %v: %v", call, err)
-		}
-		payload.Results = append(payload.Results, result)
-	}
-	statusResult, err := status.Tool.Handler(ctx, map[string]any{})
-	if err != nil {
-		t.Fatalf("status: %v", err)
-	}
-	payload.Status = resultText(t, statusResult)
-	for _, apply := range applyCases {
-		payload.Applied = append(payload.Applied, compression.ApplyBudget(ctx, apply.Text, apply.Tool))
-	}
-
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(resultPath, encoded, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func runGoConfigure(t *testing.T, dir string) []byte {
-	t.Helper()
-	scratch := t.TempDir()
-	callsPath := filepath.Join(scratch, "calls.json")
-	applyPath := filepath.Join(scratch, "apply.json")
-	resultPath := filepath.Join(scratch, "result.json")
-	if err := os.WriteFile(callsPath, []byte(mustJSON(configureParityCalls)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(applyPath, []byte(mustJSON(configureParityApply)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestConfigureHelperProcess$")
-	cmd.Env = append(os.Environ(),
-		"CAVE_TOOLS_CONFIGURE_CALLS="+callsPath,
-		"CAVE_TOOLS_CONFIGURE_APPLY="+applyPath,
-		"CAVE_TOOLS_CONFIGURE_RESULT="+resultPath,
-		"CAVE_TOOLS_DATA_DIR="+dir,
-		"CLAUDE_CONFIG_DIR="+filepath.Join(dir, "claude"),
-	)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("go helper: %v (stderr %s)", err, stderr.String())
-	}
-	encoded, err := os.ReadFile(resultPath)
-	if err != nil {
-		t.Fatalf("read helper result: %v (stderr %s)", err, stderr.String())
-	}
-	return encoded
-}
-
-func readJSON(path string, target any) error {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(raw, target)
 }
 
 func TestToolMetadata(t *testing.T) {

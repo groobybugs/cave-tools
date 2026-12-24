@@ -1,21 +1,21 @@
 #!/usr/bin/env node
-// Exercise the actual stdio endpoint, not just handlers. Pass any built native
-// binary as argv[2], or omit it for the built TypeScript reference.
+// Exercise the actual stdio endpoint, not just handlers.
+// Usage: node scripts/test-smart-io.mjs <native binary> [--bench]
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const dir = await mkdtemp(join(tmpdir(), "cave-smart-"));
 const benchmark = process.argv.includes("--bench");
 const binary = process.argv.slice(2).find(arg => arg !== "--bench");
+assert.ok(binary, "usage: test-smart-io.mjs <native binary> [--bench]");
 const transport = new StdioClientTransport({
-  command: binary ? resolve(binary) : process.execPath,
-  args: binary ? ["mcp"] : [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "mcp"],
+  command: resolve(binary),
+  args: ["mcp"],
   env: { ...process.env, HOME: dir, CLAUDE_CONFIG_DIR: dir, CAVE_TOOLS_DATA_DIR: join(dir, "data"),
     CAVE_TOOLS_MODE: "strict", CAVE_TOOLS_DAEMON: "0", CAVE_TOOLS_PROFILE: "full" },
 });
@@ -43,7 +43,7 @@ async function bench() {
     if (i >= 50) samples.push(us);
   }
   samples.sort((a, b) => a - b);
-  console.log(JSON.stringify({ binary: binary ?? "TypeScript", bytes: content.length, calls: samples.length,
+  console.log(JSON.stringify({ binary: binary, bytes: content.length, calls: samples.length,
     p50_us: Math.round(samples[249]), p95_us: Math.round(samples[474]) }));
 }
 
@@ -107,7 +107,7 @@ async function check() {
   assert.ok(proof && numbered.includes("range_checksum:"), "numbered edit proofs must survive force-full");
   await call("edit", { start_line: 1, end_line: 1, content: "version D", expected_hash: proof[1] });
   assert.match(await call("read", {}), /version D/);
-  console.log("PASS smart I/O:", binary ?? "TypeScript");
+  console.log("PASS smart I/O:", binary);
 }
 try {
   await client.connect(transport);

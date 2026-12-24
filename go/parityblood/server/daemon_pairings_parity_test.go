@@ -35,47 +35,32 @@ func daemonPairings() []daemonPairing {
 	}
 }
 
-func prepareDaemonDist(t *testing.T, s *side) string {
+func prepareDaemonBuildFile(t *testing.T, s *side) string {
 	t.Helper()
-	proj := filepath.Join(s.root, "proj")
-	dist := filepath.Join(proj, "dist")
-	if err := os.MkdirAll(filepath.Join(dist, "sub"), 0o700); err != nil {
-		t.Fatalf("mkdir daemon dist: %v", err)
+	file := filepath.Join(s.root, "build-id")
+	if err := os.WriteFile(file, []byte("build fixture\n"), 0o600); err != nil {
+		t.Fatalf("write daemon build file: %v", err)
 	}
-	files := map[string]string{
-		filepath.Join(proj, "package.json"): `{"version":"0.7.0"}` + "\n",
-		filepath.Join(dist, "cli.js"):       "console.log('cli')\n",
-		filepath.Join(dist, "sub", "a.js"):  "console.log(1)\n",
-	}
-	fixed := time.Unix(1700000000, 123456789)
-	for path, content := range files {
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatalf("write daemon fixture %s: %v", path, err)
-		}
-		if err := os.Chtimes(path, fixed, fixed); err != nil {
-			t.Fatalf("chtimes daemon fixture %s: %v", path, err)
-		}
-	}
-	return dist
+	return file
 }
 
-func daemonTestEnv(s *side, dist string, enabled bool) map[string]string {
+func daemonTestEnv(s *side, buildFile string, enabled bool) map[string]string {
 	daemon := "0"
 	if enabled {
 		daemon = "1"
 	}
 	return map[string]string{
-		"CAVE_TOOLS_DAEMON":         daemon,
-		"CAVE_TOOLS_DAEMON_IDLE_MS": "600000",
-		"CAVE_TOOLS_GO_DIST_DIR":    dist,
+		"CAVE_TOOLS_DAEMON":            daemon,
+		"CAVE_TOOLS_DAEMON_IDLE_MS":    "600000",
+		"CAVE_TOOLS_DAEMON_BUILD_FILE": buildFile,
 	}
 }
 
-func daemonControl(t *testing.T, s *side, binary, dist, sub string) (string, error) {
+func daemonControl(t *testing.T, s *side, binary, buildFile, sub string) (string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	env := s.baseEnv(daemonTestEnv(s, dist, false))
+	env := s.baseEnv(daemonTestEnv(s, buildFile, false))
 	cmd := exec.CommandContext(ctx, binary, "daemon", sub)
 	cmd.Dir = s.cwd
 	cmd.Env = flattenEnv(env)
@@ -83,7 +68,7 @@ func daemonControl(t *testing.T, s *side, binary, dist, sub string) (string, err
 	return string(out), err
 }
 
-func waitDaemonReady(t *testing.T, s *side, binary, dist string, cmd *exec.Cmd, done <-chan struct{}, errBuf *syncBuf) {
+func waitDaemonReady(t *testing.T, s *side, binary, buildFile string, cmd *exec.Cmd, done <-chan struct{}, errBuf *syncBuf) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -92,7 +77,7 @@ func waitDaemonReady(t *testing.T, s *side, binary, dist string, cmd *exec.Cmd, 
 			t.Fatalf("daemon exited before ready: %v stderr=%q", cmd.ProcessState, errBuf.String())
 		default:
 		}
-		if out, err := daemonControl(t, s, binary, dist, "status"); err == nil && strings.Contains(out, "running") {
+		if out, err := daemonControl(t, s, binary, buildFile, "status"); err == nil && strings.Contains(out, "running") {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -109,9 +94,9 @@ type daemonProc struct {
 	err  error
 }
 
-func startDaemonProcess(t *testing.T, s *side, binary, dist string) *daemonProc {
+func startDaemonProcess(t *testing.T, s *side, binary, buildFile string) *daemonProc {
 	t.Helper()
-	env := s.baseEnv(daemonTestEnv(s, dist, false))
+	env := s.baseEnv(daemonTestEnv(s, buildFile, false))
 	cmd := exec.Command(binary, "daemon", "start")
 	cmd.Dir = s.cwd
 	cmd.Env = flattenEnv(env)
@@ -130,9 +115,9 @@ func startDaemonProcess(t *testing.T, s *side, binary, dist string) *daemonProc 
 	t.Cleanup(func() {
 		// Stop whichever daemon currently owns this side's socket (including a
 		// replacement auto-spawned after a killed-daemon case).
-		_, _ = daemonControl(t, s, binary, dist, "stop")
-		_, _ = daemonControl(t, s, goBin, dist, "stop")
-		_, _ = daemonControl(t, s, bloodBin, dist, "stop")
+		_, _ = daemonControl(t, s, binary, buildFile, "stop")
+		_, _ = daemonControl(t, s, goBin, buildFile, "stop")
+		_, _ = daemonControl(t, s, bloodBin, buildFile, "stop")
 		select {
 		case <-done:
 		default:
@@ -147,19 +132,19 @@ func startDaemonProcess(t *testing.T, s *side, binary, dist string) *daemonProc 
 		// Wait briefly for the socket owner to finish shutting down.
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			if _, err := daemonControl(t, s, binary, dist, "status"); err != nil {
+			if _, err := daemonControl(t, s, binary, buildFile, "status"); err != nil {
 				return
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
 	})
-	waitDaemonReady(t, s, binary, dist, cmd, done, errBuf)
+	waitDaemonReady(t, s, binary, buildFile, cmd, done, errBuf)
 	return dp
 }
 
-func daemonStatusPid(t *testing.T, s *side, binary, dist string) (int, error) {
+func daemonStatusPid(t *testing.T, s *side, binary, buildFile string) (int, error) {
 	t.Helper()
-	out, err := daemonControl(t, s, binary, dist, "status")
+	out, err := daemonControl(t, s, binary, buildFile, "status")
 	if err != nil {
 		return 0, fmt.Errorf("daemon status: %v output=%q", err, out)
 	}
@@ -357,11 +342,11 @@ func normalizeObserved(s *side, text string) string {
 func runDaemonPairing(t *testing.T, pair daemonPairing) pairingObservation {
 	t.Helper()
 	s := newSide(t, pair.serverLabel, pair.serverBinary)
-	dist := prepareDaemonDist(t, s)
+	buildFile := prepareDaemonBuildFile(t, s)
 	s.writeCWD("note.txt", "alpha\nbeta\n")
 	s.writeCWD("second.txt", "gamma\n")
-	daemon := startDaemonProcess(t, s, pair.daemonBinary, dist)
-	envExtra := daemonTestEnv(s, dist, true)
+	daemon := startDaemonProcess(t, s, pair.daemonBinary, buildFile)
+	envExtra := daemonTestEnv(s, buildFile, true)
 	const envMark = "daemon-env-mark"
 	envExtra["CAVE_PAIR_MARK"] = envMark
 
@@ -572,7 +557,7 @@ func runDaemonPairing(t *testing.T, pair daemonPairing) pairingObservation {
 		if got := resultText(t, after); got != "after-kill" {
 			t.Fatalf("after kill = %q", got)
 		}
-		newPid, err := daemonStatusPid(t, s, pair.daemonBinary, dist)
+		newPid, err := daemonStatusPid(t, s, pair.daemonBinary, buildFile)
 		if err != nil {
 			t.Fatalf("status after reconnect: %v", err)
 		}

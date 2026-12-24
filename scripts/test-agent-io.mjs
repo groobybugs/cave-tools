@@ -1,25 +1,24 @@
 #!/usr/bin/env node
 // Black-box contract for batch reads, editable grep hits, recovery messages,
 // dry runs, rollback and trimmed diagnostics. Every engine must pass it.
-// argv[2]: a built native binary or a dist/cli.js; default: this repo's dist.
+// Usage: node scripts/test-agent-io.mjs <native binary>
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-const target = resolve(process.argv[2] ?? fileURLToPath(new URL("../dist/cli.js", import.meta.url)));
-const script = target.endsWith(".js");
+assert.ok(process.argv[2], "usage: test-agent-io.mjs <native binary>");
+const target = resolve(process.argv[2]);
 const dir = await realpath(await mkdtemp(join(tmpdir(), "cave-agent-")));
 const proj = join(dir, "proj");
 await mkdir(proj);
 const client = new Client({ name: "agent-io", version: "1" });
 const transport = new StdioClientTransport({
-  command: script ? process.execPath : target,
-  args: script ? [target, "mcp"] : ["mcp"],
+  command: target,
+  args: ["mcp"],
   cwd: proj,
   env: { ...process.env, HOME: dir, CLAUDE_CONFIG_DIR: dir, CAVE_TOOLS_DATA_DIR: join(dir, "data"),
     CAVE_TOOLS_MODE: "strict", CAVE_TOOLS_DAEMON: "0", CAVE_TOOLS_PROFILE: "full" },

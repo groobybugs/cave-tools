@@ -1,19 +1,15 @@
 package status
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/groobybugs/cave-tools/go/internal/compression"
-	"github.com/groobybugs/cave-tools/go/internal/testenv"
 	"github.com/groobybugs/cave-tools/go/internal/types"
 )
 
@@ -203,105 +199,4 @@ func TestJsToFixed(t *testing.T) {
 			t.Errorf("jsToFixed(%v, %d) = %q, want %q", test.value, test.digits, got, test.want)
 		}
 	}
-}
-
-// TestHandlerParity runs the TS handler and the Go handler against the same
-// fixture and compares the full ToolResult JSON. The Go handler runs in a
-// fresh test-binary process so a storage singleton opened by another test (or
-// the real ~/.cache database) cannot leak into the comparison.
-func TestHandlerParity(t *testing.T) {
-	root := repoRoot(t)
-	dist := filepath.Join(root, "dist", "tools", "status.js")
-	if _, err := os.Stat(dist); err != nil {
-		t.Skip("dist/tools/status.js is missing: run pnpm build first")
-	}
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not found on PATH")
-	}
-	dir := t.TempDir()
-	goJSON := runGoStatus(t, dir)
-
-	script := filepath.Join(t.TempDir(), "run-status.mjs")
-	source := "import { statusTool } from " + jsonString(pathToFileURL(dist)) + ";\n" +
-		"const result = await statusTool.handler({});\n" +
-		"process.stdout.write(JSON.stringify(result));\n"
-	if err := os.WriteFile(script, []byte(source), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(node, script)
-	cmd.Dir = root
-	cmd.Env = append(testenv.Environ(),
-		"CAVE_TOOLS_DATA_DIR="+dir,
-		"CLAUDE_CONFIG_DIR="+filepath.Join(dir, "claude"),
-	)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("node handler: %v (stderr %s)", err, stderr.String())
-	}
-	if stdout.String() != string(goJSON) {
-		t.Errorf("handler mismatch\nTS: %s\nGo: %s", stdout.String(), goJSON)
-	}
-}
-
-// TestStatusHelperProcess is the child side of TestHandlerParity: it runs the
-// Go handler with the caller-provided temp data dir and writes the ToolResult
-// JSON to CAVE_TOOLS_STATUS_RESULT.
-func TestStatusHelperProcess(t *testing.T) {
-	out := os.Getenv("CAVE_TOOLS_STATUS_RESULT")
-	if out == "" {
-		t.Skip("helper process only")
-	}
-	result, err := Tool.Handler(context.Background(), map[string]any{})
-	if err != nil {
-		t.Fatalf("handler: %v", err)
-	}
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(out, encoded, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func runGoStatus(t *testing.T, dir string) []byte {
-	t.Helper()
-	resultPath := filepath.Join(t.TempDir(), "status.json")
-	cmd := exec.Command(os.Args[0], "-test.run=^TestStatusHelperProcess$")
-	cmd.Env = append(os.Environ(),
-		"CAVE_TOOLS_STATUS_RESULT="+resultPath,
-		"CAVE_TOOLS_DATA_DIR="+dir,
-		"CLAUDE_CONFIG_DIR="+filepath.Join(dir, "claude"),
-	)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("go helper: %v (stderr %s)", err, stderr.String())
-	}
-	encoded, err := os.ReadFile(resultPath)
-	if err != nil {
-		t.Fatalf("read helper result: %v (stderr %s)", err, stderr.String())
-	}
-	return encoded
-}
-
-func jsonString(value string) string {
-	encoded, _ := json.Marshal(value)
-	return string(encoded)
-}
-
-func pathToFileURL(path string) string {
-	return "file://" + filepath.ToSlash(path)
-}
-
-func repoRoot(t *testing.T) string {
-	t.Helper()
-	root, err := filepath.Abs("../../../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return root
 }

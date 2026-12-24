@@ -4,7 +4,7 @@
 //   - SessionStart / SubagentStart ruleset text (as the hooks emit it)
 //   - per-turn UserPromptSubmit reminder text (as the hook emits it)
 // Hooks run in a throwaway CLAUDE_CONFIG_DIR so no real flag file is touched.
-// Usage: node scripts/measure-overhead.mjs  (needs `pnpm run build` first)
+// Usage: node scripts/measure-overhead.mjs  [native binary]  (default: blood/bin)
 
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -18,7 +18,7 @@ const tok = (chars) => Math.round(chars / 4);
 
 function listTools() {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [join(root, "dist", "cli.js"), "mcp"], {
+    const child = spawn(process.argv[2] ?? join(root, "blood", "bin", "cave-tools-blood"), ["mcp"], {
       cwd: root,
       env: process.env,
       stdio: ["pipe", "pipe", "ignore"],

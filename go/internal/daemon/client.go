@@ -640,9 +640,7 @@ func releaseLock(key string) {
 	}
 }
 
-// spawnDaemon starts a detached Go daemon. TS spawns `node dist/cli.js daemon
-// start`; Go re-executes itself so an explicit Go build never starts the TS
-// daemon.
+// spawnDaemon starts a detached daemon by re-executing this binary.
 // port of src/daemon-client.ts:spawnDaemon
 func spawnDaemon() {
 	executable, err := os.Executable()
@@ -653,11 +651,10 @@ func spawnDaemon() {
 	cmd := exec.Command(executable, "daemon", "start")
 	cmd.Dir = home
 	cmd.Env = os.Environ()
-	// The daemon runs in the user's home, where it cannot walk up to the
-	// repository dist/. Hand it the dist the client resolved so buildId() and
-	// the socket key stay identical to TS.
-	if dist, err := tsDistDir(); err == nil {
-		cmd.Env = setEnv(cmd.Env, distDirEnv, dist)
+	// Hand over the build file this client resolved so the daemon derives the
+	// same build id and socket key.
+	if file, err := buildFile(); err == nil {
+		cmd.Env = setEnv(cmd.Env, buildFileEnv, file)
 	}
 	if logFile, err := os.OpenFile(DaemonLogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
 		cmd.Stdout = logFile
@@ -683,10 +680,6 @@ func setEnv(env []string, key, value string) []string {
 	}
 	return append(out, prefix+value)
 }
-
-// distDirEnv lets a re-executed Go daemon find the TS dist when its cwd is the
-// user's home. TS needs no equivalent: it launches dist/cli.js by path.
-const distDirEnv = "CAVE_TOOLS_GO_DIST_DIR"
 
 // writeFull writes the whole buffer, retrying short writes.
 func writeFull(w net.Conn, buf []byte) error {

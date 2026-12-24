@@ -1,40 +1,17 @@
 {
   "name": "@groobybugs/cave-tools",
   "version": "0.9.0",
+  "private": true,
   "description": "A caveman needs their tools. Token-optimized MCP server providing drop-in replacements for any agent.",
   "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "bin": {
-    "cave-tools": "./dist/cli.js"
-  },
-  "files": [
-    "dist/",
-    "claude/",
-    "rules/",
-    "src/plugins/",
-    "scripts/*.mjs",
-    "scripts/impl-routes.d.mts",
-    "scripts/kiro/",
-    "install.sh",
-    "install.ps1",
-    "README.md",
-    "LICENSE"
-  ],
   "scripts": {
-    "build": "tsc",
-    "dev": "tsc --watch",
-    "check": "tsc --noEmit",
-    "test": "pnpm run build && node scripts/run-tests.mjs",
-    "test:reliability": "pnpm run build && node scripts/run-tests.mjs --reliability-only",
-    "start": "node dist/cli.js",
-    "mcp": "node dist/cli.js mcp",
+    "test": "node scripts/run-tests.mjs",
+    "test:reliability": "node scripts/run-tests.mjs --reliability-only",
     "docs:guidance": "node scripts/sync-guidance-docs.mjs",
     "install:agents": "node scripts/install-agent-instructions.mjs",
     "remove:agents": "node scripts/remove-agent-instructions.mjs",
-    "prepack": "pnpm run build",
     "measure": "node scripts/measure-overhead.mjs",
-    "bench:edit-invocation": "pnpm run build && node scripts/bench-edit-invocation.mjs",
+    "bench:edit-invocation": "node scripts/bench-edit-invocation.mjs",
     "usage": "node scripts/analyze-usage.mjs"
   },
   "keywords": [
@@ -59,18 +36,10 @@
   "bugs": {
     "url": "https://github.com/groobybugs/cave-tools/issues"
   },
-  "publishConfig": {
-    "access": "public"
-  },
   "packageManager": "pnpm@10.33.4",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
     "better-sqlite3": "^12.11.1"
-  },
-  "devDependencies": {
-    "@types/better-sqlite3": "^7.6.13",
-    "@types/node": "^22.10.5",
-    "typescript": "^5.9.2"
   },
   "engines": {
     "node": ">=20.0.0"

@@ -354,7 +354,7 @@ function bashFilterSkipReason(command, combined, opts) {
 }
 
 // Returns {stdout, stderr} from the CLI, or null on any failure/timeout so
-// callers keep the original output. Calls the binary, never dist/ directly.
+// callers keep the original output.
 function runCaveFilter(payload, sessionId, env) {
   const { spawnSync } = require('child_process');
   const args = ['filter', '--json'];

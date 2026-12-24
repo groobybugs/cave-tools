@@ -283,16 +283,9 @@ func TestPublicFunctionBenchmarks(t *testing.T) {
 		outPath = "/tmp/opencode/daemon_bench_results.json"
 	}
 
-	// 1. Functions taking key string or reading package.json/dist state.
+	// 1. Functions taking key string or reading the build file.
 	for _, s := range sizes {
 		e := newIsolatedEnv(t, "bench-path")
-		// package.json padded to s.n bytes for build_id/daemon_key/cli_entry_path (via ts_dist_dir).
-		basePkg := `{"version":"0.1.0","pad":"`
-		padLen := s.n - len(basePkg) - len(`"}`)
-		if padLen < 0 {
-			padLen = 0
-		}
-		writeFileT(t, filepath.Join(e.Proj, "package.json"), basePkg+strings.Repeat("p", padLen)+`"}`)
 		env := e.With(map[string]string{
 			"XDG_RUNTIME_DIR": e.Runtime,
 			"TMPDIR":          e.Tmp,
@@ -312,14 +305,13 @@ func TestPublicFunctionBenchmarks(t *testing.T) {
 			iters   int
 			note    string
 		}{
-			{"build_id", "BuildID", "", 200, "package.json padded to target size; hashes version + stats .js files"},
-			{"daemon_key", "DaemonKey", "", 200, "package.json padded to target size (BuildID inside DaemonKey)"},
+			{"build_id", "BuildID", "", 200, "stats and hashes the build file"},
+			{"daemon_key", "DaemonKey", "", 200, "BuildID inside DaemonKey"},
 			{"socket_dir", "SocketDir", payloadKey, 500, "key argument = payload (long key triggers tmp fallback branch)"},
 			{"ensure_socket_dir", "EnsureSocketDir", payloadKey, 100, "key argument = payload; isolated TMPDIR fallback socket dir"},
 			{"socket_path", "SocketPath", payloadKey, 500, "key argument = payload"},
 			{"lock_path", "LockPath", payloadKey, 500, "key argument = payload"},
 			{"daemon_log_path", "DaemonLogPath", strings.Repeat("l", s.n), 2000, "no string arg; payload passed as unused bench payload"},
-			{"cli_entry_path", "CLIEntryPath", strings.Repeat("l", s.n), 500, "no string arg; ts_dist_dir + join"},
 			{"daemon_enabled", "DaemonEnabled", "1", 2000, "env map value \"1\"; payload-independent bool check"},
 			{"new_daemon_client", "NewDaemonClient", strings.Repeat("n", s.n), 1500, "lazy client construction + id; Blood also release()s handle"},
 			{"get_daemon_client", "GetDaemonClient", strings.Repeat("g", s.n), 2000, "singleton accessor (warm after first call)"},

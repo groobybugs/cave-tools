@@ -228,7 +228,7 @@ func startFixtureDaemon(t *testing.T, idleMS int) (string, func()) {
 		t.Skip("unix-socket fixture daemon is not available on Windows")
 	}
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	if idleMS > 0 {
 		t.Setenv("CAVE_TOOLS_DAEMON_IDLE_MS", strconv.Itoa(idleMS))
@@ -399,7 +399,7 @@ func TestServerReplacesStaleSocket(t *testing.T) {
 		t.Skip("unix-socket fixture daemon is not available on Windows")
 	}
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	t.Setenv("CAVE_TOOLS_DAEMON_IDLE_MS", "600000")
 	if _, err := EnsureSocketDir(); err != nil {
@@ -931,7 +931,7 @@ func TestSpawnedDaemonAndConcurrentSpawn(t *testing.T) {
 		t.Skip("unix-socket fixture daemon is not available on Windows")
 	}
 	isolate(t)
-	requireDist(t)
+	requireBuild(t)
 	runtimeDir := t.TempDir()
 	dataDir := t.TempDir()
 	workDir := t.TempDir()
@@ -957,8 +957,6 @@ func TestSpawnedDaemonAndConcurrentSpawn(t *testing.T) {
 		text := fmt.Sprintf("child-%d", i)
 		go func() {
 			cmd := exec.Command(os.Args[0])
-			// Stay inside the repository so the client can resolve dist/ for
-			// the daemon it spawns; the call's cwd travels separately.
 			cmd.Env = append(testenv.Environ(),
 				"CAVE_TOOLS_DAEMON=1",
 				"CAVE_TOOLS_DAEMON_IDLE_MS=60000",

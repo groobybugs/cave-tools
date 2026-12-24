@@ -129,7 +129,7 @@ ok("read-exact", isReadTool("read") && isReadTool("cave__read") && !isReadTool("
     const mixed = profileConfig("mixed", trial);
     const mcp = mixed.mcp.servers["cave-tools"];
     ok("cfg-codemode", mcp.codemode === false && !("enabled" in mcp));
-    ok("cfg-mcp-cmd", mcp.command[0] === process.execPath && mcp.command[2] === "mcp");
+    ok("cfg-mcp-cmd", mcp.command[0].endsWith("cave-tools-blood") && mcp.command[1] === "mcp");
     ok("cfg-cave-env", mcp.environment.CAVE_TOOLS_DAEMON === "0");
     const cave = profileConfig("cave-only", trial);
     ok("cfg-plugin", cave.plugins.length === 1 && cave.mcp.servers["cave-tools"].codemode === false);

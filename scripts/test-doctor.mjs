@@ -20,12 +20,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderGuidance } from "./guidance-profiles.mjs";
-import { TS_ROUTED_COMMANDS } from "./impl-routes.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DOCTOR = join(ROOT, "scripts", "doctor.mjs");
 const INSTALLER = join(ROOT, "scripts", "install-agent-instructions.mjs");
-const CLI = join(ROOT, "dist", "cli.js");
 const SECRET = "SECRET_DOCTOR_SENTINEL_9173";
 const homes = [];
 
@@ -464,24 +462,6 @@ function testHelpArgsReadOnlyAndCli() {
   assert.equal(json.status, 0, json.stderr);
   assert.equal(JSON.parse(json.stdout).readOnly, true);
   assert.deepEqual(snapshot(home), before, "doctor must not write or modify files");
-  assert.ok(TS_ROUTED_COMMANDS.includes("doctor"), "doctor is TS-routed in impl-routes");
-
-  if (existsSync(CLI)) {
-    const cli = spawnSync(process.execPath, [CLI, "doctor", "--json"], {
-      cwd: ROOT,
-      env: envFor(home, { CAVE_TOOLS_IMPL: "go", CAVE_TOOLS_GO_BIN: join(home, "missing-go") }),
-      encoding: "utf8",
-      timeout: 15000,
-    });
-    if (cli.error) throw cli.error;
-    assert.equal(cli.status, 0, cli.stderr);
-    const parsed = JSON.parse(cli.stdout);
-    assert.equal(parsed.summary.healthy, 4);
-    assert.ok(!cli.stdout.includes(SECRET) && !cli.stderr.includes(SECRET));
-    console.log("ok - built CLI doctor stays in TS under CAVE_TOOLS_IMPL=go");
-  } else {
-    console.log("skip - dist/cli.js not built; source script and TS_ROUTED_COMMANDS verified");
-  }
   console.log("ok - --help, no --fix, usage errors, and read-only snapshot");
 }
 
@@ -613,17 +593,6 @@ async function testPerformance() {
     assert.ok(lines.includes("repeated failures: 3"), text.stdout);
     assert.ok(lines.includes("invalidate calls: 2"), text.stdout);
     assert.ok(lines.includes("read cache: 4 of 10 hits (40.0%)"), text.stdout);
-
-    if (existsSync(CLI)) {
-      const cli = spawnSync(process.execPath, [CLI, "doctor", "--performance", "--days", "7", "--json"], {
-        cwd: ROOT,
-        env: envFor(home, { ...extraEnv, CAVE_TOOLS_IMPL: "ts" }),
-        encoding: "utf8",
-        timeout: 15000,
-      });
-      assert.equal(cli.status, 0, cli.stderr || cli.stdout);
-      assert.deepEqual(JSON.parse(cli.stdout), report);
-    }
 
     assert.deepEqual(rawSnapshot(home), before, "performance report must not create or change files");
 

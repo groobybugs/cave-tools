@@ -327,12 +327,6 @@ func goOpsDispatch(fn string, args map[string]any) (bool, json.RawMessage, strin
 			return false, nil, err.Error()
 		}
 		return true, rawStr(s), ""
-	case "ts_dist_dir":
-		s, err := refTsDistDir()
-		if err != nil {
-			return false, nil, err.Error()
-		}
-		return true, rawStr(s), ""
 	case "claude_config_dir":
 		return true, rawStr(refClaudeConfigDir()), ""
 	case "socket_dir":
@@ -385,12 +379,6 @@ func goOpsDispatch(fn string, args map[string]any) (bool, json.RawMessage, strin
 		return true, rawStr(s), ""
 	case "daemon_log_path":
 		return true, rawStr(daemon.DaemonLogPath()), ""
-	case "cli_entry_path":
-		s, err := daemon.CLIEntryPath()
-		if err != nil {
-			return false, nil, err.Error()
-		}
-		return true, rawStr(s), ""
 	case "daemon_status":
 		var b bytes.Buffer
 		code, err := daemon.DaemonStatus(&b)

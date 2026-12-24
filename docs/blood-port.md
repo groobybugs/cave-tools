@@ -8,7 +8,8 @@ fallback, so a behaviour change must be made in both.
 ## Status
 
 Complete since 0.8.0: CLI, MCP server, daemon, background jobs, statistics, hooks'
-commands and all tools. Only `doctor` still runs in TypeScript. Linux x86-64 is the
+commands and all tools. `doctor` is a Node script
+(`scripts/doctor.mjs`) that the launcher runs for both binaries. Linux x86-64 is the
 tested platform; macOS code paths exist but are untested, and Windows stays on Go.
 
 ## Build, install, go back
@@ -26,8 +27,7 @@ running servers keep working on the old file until they restart. If the compiler
 cache, `~/.cache/blood/objs`, can grow to several GB and is safe to delete.
 
 The version is in `package.json`, `blood/cave/src/main.blood`,
-`go/cmd/cave-tools-go/main.go` and the metric fallbacks (`src/call-metrics.ts`,
-`src/plugins/opencode/job-notify.mjs`, and `call_metrics` in Go and Blood).
+`go/cmd/cave-tools-go/main.go` and the metric fallbacks (`src/plugins/opencode/job-notify.mjs` and `call_metrics` in Go and Blood).
 
 ## Accepted differences from Go
 

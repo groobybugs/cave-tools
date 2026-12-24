@@ -787,9 +787,9 @@ fn spawn_daemon_process(h: str) needs { DaemonClients, std.sys.Env, std.os.Libc,
         env_vec.push(pair)
     }
     let mut_env = env_vec
-    match (try ts_dist_dir()) {
-        .Ok(dist) => {
-            mut_env = set_env(mut_env, DIST_DIR_ENV, dist)
+    match (try build_file()) {
+        .Ok(file) => {
+            mut_env = set_env(mut_env, BUILD_FILE_ENV, file)
         },
         .Err(_) => (),
     }

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Sequential test runner for the full suite and the dedicated regression set.
 //
-// `pnpm test` builds once, then runs test.mjs plus every dedicated script.
-// `pnpm test:reliability` builds once, then runs only the dedicated scripts
-// (all of which import dist/). This runner never builds and never repeats a
-// build per child.
+// `pnpm test` runs test.mjs plus every dedicated script; `pnpm test:reliability`
+// runs only the dedicated scripts. Suites marked `engine` drive a native binary and
+// run once per binary: blood/bin and go/bin, or the ones named with --bin. This
+// runner never builds them.
 //
 // Every child gets its own CAVE_TOOLS_DATA_DIR and CLAUDE_CONFIG_DIR under a
 // single private mkdtemp root (`/tmp/opencode` on Linux, system temp
@@ -15,6 +15,7 @@
 // Usage:
 //   node scripts/run-tests.mjs
 //   node scripts/run-tests.mjs --reliability-only
+//   node scripts/run-tests.mjs --bin /path/to/cave-tools-go
 //   node scripts/run-tests.mjs --list [--reliability-only]
 //   node scripts/run-tests.mjs --help
 
@@ -28,28 +29,14 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const DEDICATED_SUITE = [
   { name: "metrics", script: "scripts/test-metrics.mjs" },
-  { name: "call-metrics", script: "scripts/test-call-metrics.mjs" },
-  { name: "cache-reuse", script: "scripts/test-cache-reuse.mjs" },
-  { name: "smart-io", script: "scripts/test-smart-io.mjs" },
-  { name: "agent-io", script: "scripts/test-agent-io.mjs" },
-  { name: "edit-reliability", script: "scripts/test-edit-reliability.mjs" },
-  { name: "edit-schema", script: "scripts/test-edit-schema.mjs" },
+  { name: "smart-io", script: "scripts/test-smart-io.mjs", engine: true },
+  { name: "agent-io", script: "scripts/test-agent-io.mjs", engine: true },
   { name: "opencode-invocation", script: "scripts/test-opencode-invocation.mjs" },
   { name: "edit-benchmark", script: "scripts/test-edit-benchmark.mjs" },
-  { name: "read-registry", script: "scripts/test-read-registry.mjs" },
-  { name: "tool-errors", script: "scripts/test-tool-errors.mjs" },
-  { name: "edit-v2", script: "scripts/test-edit-v2.mjs" },
-  { name: "line-range-reliability", script: "scripts/test-line-range-reliability.mjs" },
-  { name: "edit-handler-v2", script: "scripts/test-edit-handler-v2.mjs" },
-  { name: "file-mutation-locks", script: "scripts/test-file-mutation-locks.mjs" },
-  { name: "port-bugs", script: "scripts/test-port-bugs.mjs" },
-  { name: "impl-switch", script: "scripts/test-impl-switch.mjs" },
-  { name: "statusline-emit", script: "scripts/test-statusline-emit.mjs" },
+  { name: "launcher", script: "scripts/test-launcher.mjs" },
   { name: "usage-analyzer", script: "scripts/test-usage-analyzer.mjs" },
   { name: "job-notify", script: "scripts/test-job-notify.mjs" },
-  { name: "job-piggyback", script: "scripts/test-job-piggyback.mjs" },
-  { name: "orca-notify", script: "scripts/test-orca-notify.mjs" },
-  { name: "job-ownership", script: "scripts/test-job-ownership.mjs" },
+  { name: "job-piggyback", script: "scripts/test-job-piggyback.mjs", engine: true },
   { name: "opencode-jobs", script: "scripts/test-opencode-jobs.mjs" },
   { name: "codex-job-notify", script: "scripts/test-codex-job-notify.mjs" },
   { name: "job-uninstall", script: "scripts/test-job-uninstall.mjs" },
@@ -61,26 +48,32 @@ const DEDICATED_SUITE = [
   { name: "adoption-bench", script: "scripts/test-adoption-bench.mjs" },
 ];
 
-const FULL_SUITE = [{ name: "core", script: "test.mjs" }, ...DEDICATED_SUITE];
+const FULL_SUITE = [{ name: "core", script: "test.mjs", engine: true }, ...DEDICATED_SUITE];
 
 function usage() {
-  console.log(`Usage: node scripts/run-tests.mjs [--reliability-only] [--list] [--help]
+  console.log(`Usage: node scripts/run-tests.mjs [--reliability-only] [--bin <path>]... [--list] [--help]
 
   (no args)            run test.mjs + every dedicated regression script
   --reliability-only   run only the dedicated regression script set
+  --bin <path>         native binary for the engine suites (repeatable);
+                       default: every built blood/bin and go/bin binary
   --list               print the selected scripts without running them
-  --help, -h           show this help
+  --help, -h           show this help`);
+}
 
-Build once before running (pnpm test / pnpm test:reliability do this):
-  pnpm build
-  node scripts/run-tests.mjs`);
+function builtBinaries() {
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  return [join(ROOT, "blood", "bin", "cave-tools-blood"), join(ROOT, "go", "bin", `cave-tools-go${suffix}`)].filter(existsSync);
 }
 
 function parseArgs(argv) {
+  const bins = [];
   let reliabilityOnly = false;
   let list = false;
-  for (const arg of argv) {
-    if (arg === "--reliability-only") reliabilityOnly = true;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--bin" && argv[i + 1]) bins.push(resolve(argv[++i]));
+    else if (arg === "--reliability-only") reliabilityOnly = true;
     else if (arg === "--list") list = true;
     else if (arg === "--help" || arg === "-h") {
       usage();
@@ -91,7 +84,7 @@ function parseArgs(argv) {
       process.exit(2);
     }
   }
-  return { reliabilityOnly, list };
+  return { reliabilityOnly, list, bins: bins.length > 0 ? bins : builtBinaries() };
 }
 
 function createFixtureRoot() {
@@ -127,18 +120,18 @@ function runSuite(suite) {
       mkdirSync(dataDir, { recursive: true, mode: 0o700 });
       mkdirSync(claudeDir, { recursive: true, mode: 0o700 });
 
-      console.log(`\n[tests] ${test.name}: ${test.script}`);
+      console.log(`\n[tests] ${test.name}: ${test.script}${test.bin ? ` (${test.bin})` : ""}`);
       const childEnv = {
         ...process.env,
         CAVE_TOOLS_DATA_DIR: dataDir,
         CLAUDE_CONFIG_DIR: claudeDir,
         CAVE_TOOLS_DAEMON: "0",
       };
-      // The TypeScript reference suite must never re-enter the opt-in Go
-      // implementation because the developer's shell exported the switch.
+      // Launcher tests pick the runtime themselves, whatever the shell exports.
       delete childEnv.CAVE_TOOLS_IMPL;
       delete childEnv.CAVE_TOOLS_GO_BIN;
-      const result = spawnSync(process.execPath, [scriptPath], {
+      delete childEnv.CAVE_TOOLS_BLOOD_BIN;
+      const result = spawnSync(process.execPath, test.bin ? [scriptPath, test.bin] : [scriptPath], {
         cwd: ROOT,
         stdio: "inherit",
         env: childEnv,
@@ -166,13 +159,19 @@ function runSuite(suite) {
   return failureCode;
 }
 
-const { reliabilityOnly, list } = parseArgs(process.argv.slice(2));
-const suite = reliabilityOnly ? DEDICATED_SUITE : FULL_SUITE;
+const { reliabilityOnly, list, bins } = parseArgs(process.argv.slice(2));
+const selected = reliabilityOnly ? DEDICATED_SUITE : FULL_SUITE;
 
 if (list) {
-  for (const test of suite) console.log(`${test.name}\t${test.script}`);
+  for (const test of selected) console.log(`${test.name}\t${test.script}`);
   process.exit(0);
 }
+
+if (bins.length === 0) {
+  console.error("[tests] no native binary: build one (scripts/build-blood.sh, or go build in go/) or pass --bin <path>");
+  process.exit(1);
+}
+const suite = selected.flatMap((test) => (test.engine ? bins.map((bin) => ({ ...test, bin })) : [test]));
 
 const failureCode = runSuite(suite);
 if (failureCode !== null) {

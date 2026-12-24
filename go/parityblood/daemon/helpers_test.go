@@ -247,7 +247,7 @@ type isolatedEnv struct {
 	Tmp     string
 	Runtime string
 	Proj    string
-	Dist    string
+	Build   string
 	Work    string
 	Env     map[string]string
 }
@@ -278,41 +278,35 @@ func newIsolatedEnv(t *testing.T, name string) *isolatedEnv {
 		Tmp:     filepath.Join(root, "tmp"),
 		Runtime: filepath.Join(root, "runtime"),
 		Proj:    filepath.Join(root, "proj"),
-		Dist:    filepath.Join(root, "proj", "dist"),
+		Build:   filepath.Join(root, "proj", "cave-tools"),
 		Work:    filepath.Join(root, "work"),
 	}
-	for _, d := range []string{e.Home, e.Data, e.Claude, e.Cache, e.Config, e.Tmp, e.Runtime, e.Dist, filepath.Join(e.Dist, "sub"), e.Work, filepath.Join(e.Work, "nested", "deep")} {
+	for _, d := range []string{e.Home, e.Data, e.Claude, e.Cache, e.Config, e.Tmp, e.Runtime, e.Proj, e.Work, filepath.Join(e.Work, "nested", "deep")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	writeFileT(t, filepath.Join(e.Proj, "package.json"), `{"version":"0.1.0"}`)
-	writeFileT(t, filepath.Join(e.Dist, "cli.js"), "console.log('cli')\n")
-	writeFileT(t, filepath.Join(e.Dist, "a.js"), "console.log(1)\n")
-	writeFileT(t, filepath.Join(e.Dist, "sub", "b.js"), "console.log(2)\n")
-	writeFileT(t, filepath.Join(e.Dist, "ignored.txt"), "not js\n")
+	writeFileT(t, e.Build, "build fixture\n")
 	fixedTime := time.Unix(1700000000, 123456789)
-	for _, f := range []string{filepath.Join(e.Dist, "cli.js"), filepath.Join(e.Dist, "a.js"), filepath.Join(e.Dist, "sub", "b.js")} {
-		os.Chtimes(f, fixedTime, fixedTime)
-	}
+	os.Chtimes(e.Build, fixedTime, fixedTime)
 	e.Env = map[string]string{
-		"HOME":                      e.Home,
-		"CAVE_TOOLS_DATA_DIR":       e.Data,
-		"CLAUDE_CONFIG_DIR":         e.Claude,
-		"XDG_CACHE_HOME":            e.Cache,
-		"XDG_CONFIG_HOME":           e.Config,
-		"TMPDIR":                    e.Tmp,
-		"TMP":                       e.Tmp,
-		"TEMP":                      e.Tmp,
-		"TEMPDIR":                   e.Tmp,
-		"XDG_RUNTIME_DIR":           e.Runtime,
-		"CAVE_TOOLS_GO_DIST_DIR":    e.Dist,
-		"CAVE_TOOLS_DAEMON":         "0",
-		"CAVE_TOOLS_DAEMON_IDLE_MS": "600000",
-		"PATH":                      os.Getenv("PATH"),
-		"LANG":                      "C",
-		"LC_ALL":                    "C",
-		"TZ":                        "UTC",
+		"HOME":                         e.Home,
+		"CAVE_TOOLS_DATA_DIR":          e.Data,
+		"CLAUDE_CONFIG_DIR":            e.Claude,
+		"XDG_CACHE_HOME":               e.Cache,
+		"XDG_CONFIG_HOME":              e.Config,
+		"TMPDIR":                       e.Tmp,
+		"TMP":                          e.Tmp,
+		"TEMP":                         e.Tmp,
+		"TEMPDIR":                      e.Tmp,
+		"XDG_RUNTIME_DIR":              e.Runtime,
+		"CAVE_TOOLS_DAEMON_BUILD_FILE": e.Build,
+		"CAVE_TOOLS_DAEMON":            "0",
+		"CAVE_TOOLS_DAEMON_IDLE_MS":    "600000",
+		"PATH":                         os.Getenv("PATH"),
+		"LANG":                         "C",
+		"LC_ALL":                       "C",
+		"TZ":                           "UTC",
 	}
 	return e
 }

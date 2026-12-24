@@ -7,13 +7,10 @@ package daemon
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/groobybugs/cave-tools/go/internal/jsre"
@@ -23,69 +20,17 @@ import (
 // maxSocketPath mirrors TS MAX_SOCKET_PATH: unix sun_path is ~107 bytes.
 const maxSocketPath = 100
 
-// collectJS appends every .js file below dir, like TS collectJs.
-// port of src/daemon/paths.ts:collectJs
-func collectJS(dir string, out *[]string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		full := filepath.Join(dir, entry.Name())
-		if entry.IsDir() {
-			if err := collectJS(full, out); err != nil {
-				return err
-			}
-			continue
-		}
-		if strings.HasSuffix(entry.Name(), ".js") {
-			*out = append(*out, full)
-		}
-	}
-	return nil
-}
+// buildFileEnv names the file whose identity is the daemon's build id. The
+// spawning client passes its own to the daemon, so both derive the same key.
+const buildFileEnv = "CAVE_TOOLS_DAEMON_BUILD_FILE"
 
-// tsDistDir locates the compiled TypeScript tree that src/daemon/paths.ts gets
-// from import.meta.url. The Go binary has no module URL, so it honours
-// CAVE_TOOLS_GO_DIST_DIR (set by the spawning Go client) and otherwise walks up
-// from its own directory and then from the working directory to the repository
-// root (a directory with both package.json and dist/).
-//
-// This is what lets the Go client derive the same daemon key as a TS daemon.
-func tsDistDir() (string, error) {
-	if hinted := os.Getenv(distDirEnv); hinted != "" && isDirectory(hinted) {
+// buildFile returns the file that identifies this build: the running binary,
+// unless buildFileEnv names another one.
+func buildFile() (string, error) {
+	if hinted := os.Getenv(buildFileEnv); hinted != "" && isFile(hinted) {
 		return hinted, nil
 	}
-	var starts []string
-	if exe, err := os.Executable(); err == nil {
-		starts = append(starts, filepath.Dir(exe))
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		starts = append(starts, cwd)
-	}
-	seen := make(map[string]struct{}, len(starts))
-	for _, start := range starts {
-		for dir := start; ; dir = filepath.Dir(dir) {
-			if _, ok := seen[dir]; ok {
-				break
-			}
-			seen[dir] = struct{}{}
-			dist := filepath.Join(dir, "dist")
-			if isDirectory(dist) && isFile(filepath.Join(dir, "package.json")) {
-				return dist, nil
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-		}
-	}
-	return "", fmt.Errorf("dist directory not found")
-}
-
-func isDirectory(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
+	return os.Executable()
 }
 
 func isFile(path string) bool {
@@ -93,53 +38,25 @@ func isFile(path string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-// formatMtimeMs mirrors JavaScript's String(stat.mtimeMs), the value TS feeds
-// into the build hash. Node computes tv_sec*1000 + tv_nsec/1e6 as a double.
+// formatMtimeMs renders a modification time in milliseconds.
 func formatMtimeMs(t time.Time) string {
 	ms := float64(t.Unix())*1000 + float64(t.Nanosecond())/1e6
 	return strconv.FormatFloat(ms, 'f', -1, 64)
 }
 
-// BuildID returns the 16-hex-character fingerprint of the package version plus
-// every compiled .js file's name, size and mtime. Not memoized: a long-lived
-// client must see a rebuild, exactly like TS.
-//
-// port of src/daemon/paths.ts:buildId
+// BuildID returns a 16-hex-character fingerprint of the binary's path, size and
+// mtime. Not memoized: a long-lived client must see a rebuild.
 func BuildID() (string, error) {
-	dist, err := tsDistDir()
+	file, err := buildFile()
 	if err != nil {
 		return "", err
 	}
-	hash := sha256.New()
-	// No package.json next to dist is tolerated by TS; the version is skipped.
-	if raw, err := os.ReadFile(filepath.Join(filepath.Dir(dist), "package.json")); err == nil {
-		var pkg struct {
-			Version any `json:"version"`
-		}
-		if json.Unmarshal(raw, &pkg) == nil {
-			if version, ok := pkg.Version.(string); ok {
-				hash.Write([]byte(version))
-			}
-		}
-	}
-	var files []string
-	if err := collectJS(dist, &files); err != nil {
+	info, err := os.Stat(file)
+	if err != nil {
 		return "", err
 	}
-	sort.Strings(files)
-	for _, file := range files {
-		info, err := os.Stat(file)
-		if err != nil {
-			return "", err
-		}
-		hash.Write([]byte(file))
-		hash.Write([]byte{0})
-		hash.Write([]byte(strconv.FormatInt(info.Size(), 10)))
-		hash.Write([]byte{0})
-		hash.Write([]byte(formatMtimeMs(info.ModTime())))
-		hash.Write([]byte{'\n'})
-	}
-	return hex.EncodeToString(hash.Sum(nil))[:16], nil
+	sum := sha256.Sum256([]byte(file + "\x00" + strconv.FormatInt(info.Size(), 10) + "\x00" + formatMtimeMs(info.ModTime())))
+	return hex.EncodeToString(sum[:])[:16], nil
 }
 
 // claudeConfigDir mirrors TS claudeConfigDir: raw env value or ~/.claude.
@@ -273,17 +190,6 @@ func LockPath(key ...string) (string, error) {
 // port of src/daemon/paths.ts:daemonLogPath
 func DaemonLogPath() string {
 	return filepath.Join(storage.CaveToolsDataDir(), "daemon.log")
-}
-
-// CLIEntryPath returns the compiled TS CLI entry point the daemon spawns.
-//
-// port of src/daemon/paths.ts:cliEntryPath
-func CLIEntryPath() (string, error) {
-	dist, err := tsDistDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dist, "cli.js"), nil
 }
 
 // jsLen mirrors JavaScript String.prototype.length (UTF-16 code units).

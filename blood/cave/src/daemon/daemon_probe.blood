@@ -415,9 +415,6 @@ fn probe_dispatch(fn_name: str, args: std.json.Value) -> str needs { cave.web.We
     if fn_name == "daemon_key" {
         return probe_wrap_str_res(try daemon_key())
     }
-    if fn_name == "ts_dist_dir" {
-        return probe_wrap_str_res(try ts_dist_dir())
-    }
     if fn_name == "claude_config_dir" {
         return pr_ok_str(claude_config_dir())
     }
@@ -439,9 +436,6 @@ fn probe_dispatch(fn_name: str, args: std.json.Value) -> str needs { cave.web.We
     }
     if fn_name == "daemon_log_path" {
         return pr_ok_str(daemon_log_path())
-    }
-    if fn_name == "cli_entry_path" {
-        return probe_wrap_str_res(try cli_entry_path())
     }
     if fn_name == "daemon_status" {
         return match (try daemon_status()) {
@@ -1350,11 +1344,6 @@ fn run_bench_loop(op: str, payload: str, iters: i64) -> (i64, i64, u64) needs { 
     } else if op == "daemon_log_path" {
         for i in 0..n {
             let s = daemon_log_path()
-            checksum += s.len()
-        }
-    } else if op == "cli_entry_path" {
-        for i in 0..n {
-            let s = cli_entry_path() ?? ""
             checksum += s.len()
         }
     } else if op == "daemon_enabled" {

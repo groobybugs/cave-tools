@@ -26,6 +26,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "..");
+const caveBin = process.env.CAVE_TOOLS_BLOOD_BIN || join(repo, "blood", "bin", "cave-tools-blood");
 
 export const DEFAULTS = {
   models: ["opencode-go/mimo-v2.6-pro", "opencode-go/deepseek-v4.1-flash#max",
@@ -151,7 +152,7 @@ export function profileConfig(profile, trial) {
     // Native V2 shape: codemode false exposes real Cave schemas (Code Mode
     // would hide edit attempts behind execute). No deprecated `enabled` key.
     cfg.mcp.servers["cave-tools"] = { type: "local", codemode: false,
-      command: [process.execPath, join(repo, "dist", "cli.js"), "mcp"],
+      command: [caveBin, "mcp"],
       environment: { CAVE_TOOLS_DAEMON: "0", CLAUDE_CONFIG_DIR: trial.claudeDir,
         CAVE_TOOLS_DATA_DIR: join(trial.root, "data") } };
   }
@@ -289,7 +290,7 @@ async function main() {
     console.error("defaults: models=" + DEFAULTS.models.join(",") + " profiles=" + DEFAULTS.profiles.join(","));
     process.exit(opts.help ? 0 : 2);
   }
-  if (!existsSync(join(repo, "dist", "cli.js"))) { console.error("missing dist/cli.js"); process.exit(2); }
+  if (!existsSync(caveBin)) { console.error("missing " + caveBin); process.exit(2); }
   const base = join(tmpdir(), "opencode");
   mkdirSync(base, { recursive: true, mode: 0o700 });
   const scratch = mkdtempSync(join(base, "bench-edit-"));

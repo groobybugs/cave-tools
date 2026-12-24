@@ -56,13 +56,13 @@ func (h *sharedStateHarness) side() *side {
 
 func (h *sharedStateHarness) env(extra map[string]string) map[string]string {
 	env := map[string]string{
-		"CAVE_TOOLS_DATA_DIR":    h.data,
-		"CLAUDE_CONFIG_DIR":      h.claude,
-		"XDG_RUNTIME_DIR":        h.run,
-		"HOME":                   h.home,
-		"CAVE_TOOLS_DAEMON":      "0",
-		"CAVE_TOOLS_GO_DIST_DIR": fakeDistDir,
-		"CAVE_TOOLS_STATUS_RTK":  "0",
+		"CAVE_TOOLS_DATA_DIR":          h.data,
+		"CLAUDE_CONFIG_DIR":            h.claude,
+		"XDG_RUNTIME_DIR":              h.run,
+		"HOME":                         h.home,
+		"CAVE_TOOLS_DAEMON":            "0",
+		"CAVE_TOOLS_DAEMON_BUILD_FILE": fakeBuildFile,
+		"CAVE_TOOLS_STATUS_RTK":        "0",
 	}
 	for key, value := range extra {
 		env[key] = value

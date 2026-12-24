@@ -71,7 +71,7 @@ exit 1
 // cliCases is the durable CLI acceptance table, ported from go/parity plus
 // commands go/parity missed.
 func cliCases(t *testing.T) []cliCase {
-	distDir := fakeDistDir
+	buildFile := fakeBuildFile
 	fakeRtk := fakeRtkFixture()
 	fakeBins := fixtureWith(map[string]fixtureFile{
 		"bin/rg": {Content: "#!/bin/sh\nexit 0\n", Mode: 0o755},
@@ -136,9 +136,9 @@ func cliCases(t *testing.T) []cliCase {
 				env:  map[string]string{"PATH": "bin" + string(os.PathListSeparator) + os.Getenv("PATH")},
 			}},
 		},
-		{name: "cli.daemon-status-not-running", normalize: normalizeDaemonKey, steps: []cliStep{{args: []string{"daemon", "status"}, env: map[string]string{"CAVE_TOOLS_GO_DIST_DIR": distDir}}}},
-		{name: "cli.daemon-default-status", normalize: normalizeDaemonKey, steps: []cliStep{{args: []string{"daemon"}, env: map[string]string{"CAVE_TOOLS_GO_DIST_DIR": distDir}}}},
-		{name: "cli.daemon-stop-not-running", normalize: normalizeDaemonKey, steps: []cliStep{{args: []string{"daemon", "stop"}, env: map[string]string{"CAVE_TOOLS_GO_DIST_DIR": distDir}}}},
+		{name: "cli.daemon-status-not-running", normalize: normalizeDaemonKey, steps: []cliStep{{args: []string{"daemon", "status"}, env: map[string]string{"CAVE_TOOLS_DAEMON_BUILD_FILE": buildFile}}}},
+		{name: "cli.daemon-default-status", normalize: normalizeDaemonKey, steps: []cliStep{{args: []string{"daemon"}, env: map[string]string{"CAVE_TOOLS_DAEMON_BUILD_FILE": buildFile}}}},
+		{name: "cli.daemon-stop-not-running", normalize: normalizeDaemonKey, steps: []cliStep{{args: []string{"daemon", "stop"}, env: map[string]string{"CAVE_TOOLS_DAEMON_BUILD_FILE": buildFile}}}},
 		{name: "cli.daemon-usage", steps: []cliStep{{args: []string{"daemon", "bogus"}}}},
 
 		// jobs (seeded deterministic rows)

@@ -114,7 +114,7 @@ async function markerCheck(label, upFile, { must = [], mustNot = [], caveFile = 
 const FS = "packages/core/src/filesystem.ts";
 const RFS = "packages/core/src/tool/read-filesystem.ts";
 
-await valueCheck("grep default limit", FS, /DEFAULT_SEARCH_LIMIT\s*=\s*([\d_]+)/, "src/tools/grep.ts", /DEFAULT_LIMIT\s*=\s*(\d+)/);
+await valueCheck("grep default limit", FS, /DEFAULT_SEARCH_LIMIT\s*=\s*([\d_]+)/, "go/internal/tools/grep/grep.go", /defaultLimit\s*=\s*(\d+)/);
 await valueCheck(
   "search timeout",
   FS,
@@ -122,60 +122,60 @@ await valueCheck(
   null,
   null,
 );
-await valueCheck("read max lines", RFS, /MAX_READ_LINES\s*=\s*([\d_]+)/, "src/tools/read.ts", /Number\(args\.limit\)\s*\|\|\s*(\d+)/, {
+await valueCheck("read max lines", RFS, /MAX_READ_LINES\s*=\s*([\d_]+)/, "go/internal/tools/read/read.go", /Number\(args\.limit\)\s*\|\|\s*(\d+)/, {
   allow: (up, cave) => Number(cave) < Number(up), // cave default 200 < upstream 2000 by design
 });
-await valueCheck("read max bytes", RFS, /MAX_READ_BYTES\s*=\s*([\d_\s*]+)/, "src/tools/read.ts", /const MAX_BYTES\s*=\s*([\d_\s*]+);/);
-await valueCheck("media ingest bytes", RFS, /MAX_MEDIA_INGEST_BYTES\s*=\s*([\d_\s*]+)/, "src/tools/read.ts", /const MAX_IMAGE_BYTES\s*=\s*([\d_\s*]+);/);
+await valueCheck("read max bytes", RFS, /MAX_READ_BYTES\s*=\s*([\d_\s*]+)/, "go/internal/tools/read/read.go", /\bmaxBytes\s*=\s*([\d_ *]+)\n/);
+await valueCheck("media ingest bytes", RFS, /MAX_MEDIA_INGEST_BYTES\s*=\s*([\d_\s*]+)/, "go/internal/tools/read/read.go", /maxImageBytes\s*=\s*([\d_ *]+)\n/);
 // Upstream replaced MAX_LINE_LENGTH with EXCERPT_CHARS + oversized-line
 // metadata; cave's 2,000-char line clip is the intentional equivalent.
 await valueCheck(
   "read excerpt chars / line clip",
   RFS,
   /EXCERPT_CHARS\s*=\s*([\d_]+)/,
-  "src/tools/read.ts",
-  /const MAX_LINE_LENGTH\s*=\s*(\d+);/,
+  "go/internal/tools/read/read.go",
+  /maxLineLength\s*=\s*(\d+)/,
 );
 await markerCheck("read oversized-line metadata", RFS, {
   must: [/OversizedLine/],
 });
-await valueCheck("shell default timeout ms", "packages/core/src/tool/plugin/shell.ts", /DEFAULT_TIMEOUT_MS\s*=\s*([\d_\s*]+)/, "src/tools/bash.ts", /const DEFAULT_TIMEOUT\s*=\s*([\d_\s*]+);/);
+await valueCheck("shell default timeout ms", "packages/core/src/tool/plugin/shell.ts", /DEFAULT_TIMEOUT_MS\s*=\s*([\d_\s*]+)/, "go/internal/tools/bash/bash.go", /const defaultTimeout\s*=\s*([\d_ *]+)\n/);
 await valueCheck(
   "webfetch user agent",
   "packages/core/src/tool/plugin/webfetch.ts",
   /"(Mozilla\/5\.0[^"]*OpenCode-User[^"]*)"/,
-  "src/tools/webfetch.ts",
+  "go/internal/tools/webfetch/webfetch.go",
   /"(Mozilla\/5\.0[^"]*OpenCode-User[^"]*)"/,
   { raw: true },
 );
-await valueCheck("webfetch max response bytes", "packages/core/src/tool/html-markdown.ts", /MAX_MARKDOWN_BYTES\s*=\s*([\d_\s*]+)/, "src/tools/webfetch.ts", /const MAX_RESPONSE_BYTES\s*=\s*([\d_\s*]+);/);
-await valueCheck("webfetch default timeout s", "packages/core/src/tool/plugin/webfetch.ts", /DEFAULT_TIMEOUT_SECONDS\s*=\s*(\d+)/, "src/tools/webfetch.ts", /const DEFAULT_TIMEOUT_SECONDS\s*=\s*(\d+);/);
-await valueCheck("webfetch max timeout s", "packages/core/src/tool/plugin/webfetch.ts", /MAX_TIMEOUT_SECONDS\s*=\s*(\d+)/, "src/tools/webfetch.ts", /const MAX_TIMEOUT_SECONDS\s*=\s*(\d+);/);
+await valueCheck("webfetch max response bytes", "packages/core/src/tool/html-markdown.ts", /MAX_MARKDOWN_BYTES\s*=\s*([\d_\s*]+)/, "go/internal/tools/webfetch/webfetch.go", /const maxResponseBytes\s*=\s*([\d_ *]+)/);
+await valueCheck("webfetch default timeout s", "packages/core/src/tool/plugin/webfetch.ts", /DEFAULT_TIMEOUT_SECONDS\s*=\s*(\d+)/, "go/internal/tools/webfetch/webfetch.go", /const defaultTimeoutSeconds\s*=\s*(\d+)/);
+await valueCheck("webfetch max timeout s", "packages/core/src/tool/plugin/webfetch.ts", /MAX_TIMEOUT_SECONDS\s*=\s*(\d+)/, "go/internal/tools/webfetch/webfetch.go", /const maxTimeoutSeconds\s*=\s*(\d+)/);
 
 await markerCheck("edit matching tiers", "packages/core/src/tool/plugin/edit.ts", {
   must: [/findOccurrences/, /normalizeForMatch/, /findLineOccurrences/],
   mustNot: [/BlockAnchorReplacer/, /WhitespaceNormalizedReplacer/],
-  caveFile: "src/tools/edit-match.ts",
-  caveMust: [/findOccurrences/, /normalizeForMatch/, /findLineOccurrences/],
+  caveFile: "go/internal/tools/edit_match.go",
+  caveMust: [/findOccurrences/i, /normalizeForMatch/i, /findLineOccurrences/i],
 });
 await markerCheck("glob hidden param", "packages/core/src/tool/plugin/glob.ts", {
   must: [/hidden/],
-  caveFile: "src/tools/find.ts",
+  caveFile: "go/internal/tools/find/find.go",
   caveMust: [/hidden/],
 });
 await markerCheck("grep literal+caseSensitive", "packages/core/src/ripgrep.ts", {
   must: [/literal\?/, /caseSensitive\?/],
-  caveFile: "src/runtime/ripgrep.ts",
+  caveFile: "go/internal/runtime/ripgrep.go",
   caveMust: [/--fixed-strings/, /--ignore-case/],
 });
 await markerCheck("webfetch rejects images", "packages/core/src/tool/plugin/webfetch.ts", {
   must: [/Unsupported fetched image content type/],
-  caveFile: "src/tools/webfetch.ts",
+  caveFile: "go/internal/tools/webfetch/webfetch.go",
   caveMust: [/Unsupported fetched image content type/],
 });
 await markerCheck("patch move support", "packages/core/src/tool/plugin/patch.ts", {
   must: [/moveTarget/],
-  caveFile: "src/tools/apply-patch.ts",
+  caveFile: "go/internal/tools/applypatch/apply_patch.go",
   caveMust: [/move/],
 });
 await markerCheck("mcp session id meta key", "packages/core/src/mcp/client.ts", {

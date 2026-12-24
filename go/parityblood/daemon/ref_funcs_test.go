@@ -27,8 +27,6 @@ import (
 	"github.com/groobybugs/cave-tools/go/internal/types"
 )
 
-const refDistDirEnv = "CAVE_TOOLS_GO_DIST_DIR"
-
 // go/internal/daemon/server.go idleMs
 func refIdleMs() time.Duration {
 	const defaultIdleMS = 10 * 60 * 1000
@@ -171,48 +169,6 @@ func refNodeTmpDir() string {
 		return path
 	}
 	return "/tmp"
-}
-
-// go/internal/daemon/paths.go tsDistDir + helpers
-func refTsDistDir() (string, error) {
-	if hinted := os.Getenv(refDistDirEnv); hinted != "" && refIsDirectory(hinted) {
-		return hinted, nil
-	}
-	var starts []string
-	if exe, err := os.Executable(); err == nil {
-		starts = append(starts, filepath.Dir(exe))
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		starts = append(starts, cwd)
-	}
-	seen := make(map[string]struct{}, len(starts))
-	for _, start := range starts {
-		for dir := start; ; dir = filepath.Dir(dir) {
-			if _, ok := seen[dir]; ok {
-				break
-			}
-			seen[dir] = struct{}{}
-			dist := filepath.Join(dir, "dist")
-			if refIsDirectory(dist) && refIsFile(filepath.Join(dir, "package.json")) {
-				return dist, nil
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-		}
-	}
-	return "", fmt.Errorf("dist directory not found")
-}
-
-func refIsDirectory(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
-}
-
-func refIsFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
 }
 
 // go/internal/daemon/client.go setEnv, errorResult, decodeToolResult

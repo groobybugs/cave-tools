@@ -6,8 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { BLOOD_TS_ROUTED_COMMANDS, TS_ROUTED_COMMANDS, TS_ROUTED_TOOLS } from './impl-routes.mjs';
+import { fileURLToPath } from 'node:url';
 import {
   CURSOR_DISCIPLINE_MARKER,
   CURSOR_RULES_MARKER,
@@ -18,7 +17,7 @@ import {
 
 const HOME = os.homedir();
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CAVE_TOOLS_CLI = path.join(REPO_ROOT, 'dist', 'cli.js');
+const DOCTOR_SCRIPT = path.join(REPO_ROOT, 'scripts', 'doctor.mjs');
 const GLOBAL_RULES_BACKUP_DIR = path.join(REPO_ROOT, 'scripts', 'global-rules-backup');
 const CLAUDE_BUNDLE_DIR = path.join(REPO_ROOT, 'claude');
 
@@ -791,26 +790,6 @@ function genericAgentsMcpPath() {
   return path.join(HOME, '.agents', 'mcp.json');
 }
 
-function findExecutable(name) {
-  const pathEnv = process.env.PATH || '';
-  const exts = process.platform === 'win32'
-    ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';')
-    : [''];
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (!dir) continue;
-    for (const ext of exts) {
-      const candidate = path.join(dir, process.platform === 'win32' && ext ? `${name}${ext.toLowerCase()}` : name);
-      try {
-        fs.accessSync(candidate, fs.constants.X_OK);
-        return candidate;
-      } catch (_) {
-        // Try next PATH entry.
-      }
-    }
-  }
-  return null;
-}
-
 // Launcher shims. Agents inherit whatever PATH their launcher had, so a bare
 // `node` can resolve to an ancient toolchain node (an SDK bundle, a system
 // package) that starts the MCP server but never answers `initialize`. Pinning
@@ -821,11 +800,11 @@ const LAUNCHER_DIR = path.join(HOME, '.local', 'bin');
 const CAVE_NODE_LAUNCHER = path.join(LAUNCHER_DIR, 'cave-node');
 const CAVE_TOOLS_LAUNCHER = path.join(LAUNCHER_DIR, 'cave-tools');
 const LAUNCHER_MARKER = '# cave-tools launcher shim';
-const GO_BIN_DEFAULT = path.join(REPO_ROOT, 'go', 'bin', 'cave-tools-go');
+const GO_BIN_DEFAULT = path.join(REPO_ROOT, 'go', 'bin', process.platform === 'win32' ? 'cave-tools-go.exe' : 'cave-tools-go');
 const BLOOD_BIN_DEFAULT = path.join(REPO_ROOT, 'blood', 'bin', 'cave-tools-blood');
 
 function runsVersion(binary) {
-  if (process.platform === 'win32' || !isExecutableFile(binary)) return false;
+  if (!isExecutableFile(binary)) return false;
   try {
     execFileSync(binary, ['--version'], { stdio: 'ignore', timeout: 5000 });
     return true;
@@ -834,49 +813,39 @@ function runsVersion(binary) {
   }
 }
 
-// Runtime for the launcher and every MCP entry: --impl blood|go|ts. Without
-// the flag a working Blood binary wins; otherwise "auto" keeps the launcher on
-// TypeScript and the MCP server on Go when that binary exists.
+const NATIVE_BINS = { blood: BLOOD_BIN_DEFAULT, go: GO_BIN_DEFAULT };
+const BUILD_COMMANDS = {
+  blood: 'scripts/build-blood.sh',
+  go: 'cd go && go build -o bin/cave-tools-go ./cmd/cave-tools-go',
+};
+
+// Runtime for the launcher and every MCP entry: --impl blood|go. Without the
+// flag a working Blood binary wins, then a working Go binary. null means that
+// neither is built; the install then stops before it writes anything.
 function selectImpl(argv) {
   let requested = null;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--impl') requested = argv[++i] ?? '';
     else if (argv[i].startsWith('--impl=')) requested = argv[i].slice('--impl='.length);
   }
-  if (requested === null) return runsVersion(BLOOD_BIN_DEFAULT) ? 'blood' : 'auto';
-  if (!['blood', 'go', 'ts'].includes(requested)) {
-    console.error(`error: --impl must be blood, go or ts (got "${requested}")`);
+  if (requested === null) return ['blood', 'go'].find((impl) => runsVersion(NATIVE_BINS[impl])) ?? null;
+  if (!Object.hasOwn(NATIVE_BINS, requested)) {
+    console.error(`error: --impl must be blood or go (got "${requested}")`);
     process.exit(2);
   }
-  const binary = { blood: BLOOD_BIN_DEFAULT, go: GO_BIN_DEFAULT }[requested];
-  if (binary && !runsVersion(binary)) {
-    const build = requested === 'blood' ? 'scripts/build-blood.sh' : 'cd go && go build -o bin/cave-tools-go ./cmd/cave-tools-go';
-    console.error(`error: --impl ${requested} needs a working ${binary}. Build it with: ${build}`);
+  if (!runsVersion(NATIVE_BINS[requested])) {
+    console.error(`error: --impl ${requested} needs a working ${NATIVE_BINS[requested]}. Build it with: ${BUILD_COMMANDS[requested]}`);
     process.exit(1);
   }
   return requested;
 }
 const INSTALL_IMPL = selectImpl(process.argv.slice(2));
-const LAUNCHER_IMPL = INSTALL_IMPL === 'auto' ? 'ts' : INSTALL_IMPL;
 
 // Quote a value for POSIX sh single-quoted context, so paths with spaces,
 // quotes or other shell metacharacters are never reinterpreted.
 function posixShellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
-
-// `case` patterns for the TS-routed arguments. The canonical lists live in
-// ./impl-routes.mjs (shared with src/impl-switch.ts); reject anything that
-// would change shell pattern semantics instead of emitting it. Tools are
-// matched both directly (`webfetch`) and after the `tool` dispatcher token
-// (`tool webfetch`), mirroring routesToTypeScript.
-for (const command of [...TS_ROUTED_COMMANDS, ...TS_ROUTED_TOOLS, ...BLOOD_TS_ROUTED_COMMANDS]) {
-  if (!/^[A-Za-z0-9_-]+$/.test(command)) {
-    throw new Error(`unsafe TS-routed command for the launcher shim: ${command}`);
-  }
-}
-const TS_ROUTED_PATTERN = TS_ROUTED_COMMANDS.join('|');
-const TS_ROUTED_TOOL_PATTERN = TS_ROUTED_TOOLS.join('|');
 
 const CAVE_NODE_SHIM = `#!/bin/sh
 ${LAUNCHER_MARKER} — resolve a node >=20 regardless of PATH order or nvm churn.
@@ -952,69 +921,37 @@ exit 1
 
 const CAVE_TOOLS_SHIM = `#!/bin/sh
 ${LAUNCHER_MARKER} — single entry point for every agent and hook.
-# CAVE_TOOLS_IMPL=blood|go|ts selects the runtime; any other value uses the one
-# chosen by the installer (./install.sh --impl blood|go|ts).
+# CAVE_TOOLS_IMPL=blood|go selects the runtime; any other value uses the one
+# chosen by the installer (./install.sh --impl blood|go).
 case "\${CAVE_TOOLS_IMPL:-}" in
-  blood|go|ts) ;;
-  *) CAVE_TOOLS_IMPL=${LAUNCHER_IMPL} ;;
+  blood|go) ;;
+  *) CAVE_TOOLS_IMPL=${INSTALL_IMPL} ;;
 esac
-# Blood serves everything except the TS-routed commands.
-if [ "\$CAVE_TOOLS_IMPL" = "blood" ]; then
-  case "\${1:-}" in
-    ${BLOOD_TS_ROUTED_COMMANDS.join('|')}) ;;
-    *)
-      cave_blood_bin="\${CAVE_TOOLS_BLOOD_BIN:-}"
-      [ -n "$cave_blood_bin" ] || cave_blood_bin=${posixShellQuote(BLOOD_BIN_DEFAULT)}
-      case "$cave_blood_bin" in
-        /*) ;;
-        *) cave_blood_bin="\${PWD:-.}/$cave_blood_bin" ;;
-      esac
-      if [ -f "$cave_blood_bin" ] && [ -x "$cave_blood_bin" ]; then
-        exec "$cave_blood_bin" "$@"
-      fi
-      printf '%s\\n' "cave-tools: the Blood binary $cave_blood_bin is missing or not executable; build it with scripts/build-blood.sh or go back with ./install.sh --impl go" >&2
-      exit 127
-      ;;
-  esac
+# The config audit is a Node script, not part of the binaries.
+if [ "\${1:-}" = "doctor" ]; then
+  shift
+  exec ${posixShellQuote(CAVE_NODE_LAUNCHER)} ${posixShellQuote(DOCTOR_SCRIPT)} "$@"
 fi
-# Go implementation: select it before starting Node. A missing or
-# non-executable Go binary fails here instead of silently running TypeScript.
-# The stdio MCP server (bare or "mcp") and the Node-fetch-backed web tools stay
-# in TypeScript even under Go, including the explicit
-# "tool webfetch|websearch" dispatcher form; everything else may exec Go.
-cave_tools_use_go=1
-if [ "$#" -eq 0 ]; then
-  cave_tools_use_go=0
+if [ "$CAVE_TOOLS_IMPL" = "blood" ]; then
+  cave_bin="\${CAVE_TOOLS_BLOOD_BIN:-}"
+  [ -n "$cave_bin" ] || cave_bin=${posixShellQuote(BLOOD_BIN_DEFAULT)}
+  cave_hint=${posixShellQuote(`build it with ${BUILD_COMMANDS.blood} or switch with ./install.sh --impl go`)}
 else
-  case "$1" in
-    ${TS_ROUTED_PATTERN}) cave_tools_use_go=0 ;;
-    tool)
-      case "\${2:-}" in
-        ${TS_ROUTED_TOOL_PATTERN}) cave_tools_use_go=0 ;;
-      esac
-      ;;
-  esac
+  cave_bin="\${CAVE_TOOLS_GO_BIN:-}"
+  [ -n "$cave_bin" ] || cave_bin=${posixShellQuote(GO_BIN_DEFAULT)}
+  cave_hint=${posixShellQuote(`build it with ${BUILD_COMMANDS.go} or switch with ./install.sh --impl blood`)}
 fi
-if [ "$cave_tools_use_go" = "1" ] && [ "\${CAVE_TOOLS_IMPL:-}" = "go" ]; then
-  if [ -n "\${CAVE_TOOLS_GO_BIN:-}" ]; then
-    cave_go_bin="$CAVE_TOOLS_GO_BIN"
-  else
-    cave_go_bin=${posixShellQuote(GO_BIN_DEFAULT)}
-  fi
-  # A bare relative name validates against the caller cwd above, but a
-  # slashless exec would search PATH instead. Prefix the cwd so the binary
-  # that passed the check is exactly the one executed.
-  case "$cave_go_bin" in
-    /*) ;;
-    *) cave_go_bin="\${PWD:-.}/$cave_go_bin" ;;
-  esac
-  if [ -f "$cave_go_bin" ] && [ -x "$cave_go_bin" ]; then
-    exec "$cave_go_bin" "$@"
-  fi
-  printf '%s\\n' "cave-tools: CAVE_TOOLS_IMPL=go but $cave_go_bin is missing or not executable" >&2
-  exit 127
+# A bare relative name is checked against the caller's cwd, but a slashless
+# exec would search PATH. Prefix the cwd so the checked file is the one run.
+case "$cave_bin" in
+  /*) ;;
+  *) cave_bin="\${PWD:-.}/$cave_bin" ;;
+esac
+if [ -f "$cave_bin" ] && [ -x "$cave_bin" ]; then
+  exec "$cave_bin" "$@"
 fi
-exec ${posixShellQuote(CAVE_NODE_LAUNCHER)} ${posixShellQuote(CAVE_TOOLS_CLI)} "$@"
+printf '%s\\n' "cave-tools: the $CAVE_TOOLS_IMPL binary $cave_bin is missing or not executable; $cave_hint" >&2
+exit 127
 `;
 
 let launchersReady = null;
@@ -1022,10 +959,7 @@ let launchersReady = null;
 function ensureLaunchers() {
   if (launchersReady !== null) return launchersReady;
   if (process.platform === 'win32') {
-    // Windows keeps using the package-manager launcher (a .cmd that runs
-    // Node); dist/cli.js still honors CAVE_TOOLS_IMPL before any command
-    // work. Generating a pre-Node .cmd shim here would need cmd.exe spawn
-    // semantics plus removal wiring, which this switch does not attempt.
+    // The launchers are POSIX shell scripts; Windows entries name the binary.
     launchersReady = false;
     return false;
   }
@@ -1069,20 +1003,12 @@ function isExecutableFile(filePath) {
 // Binary for `cave-tools <subcommand>` hook commands.
 function caveToolsBin() {
   if (ensureLaunchers()) return CAVE_TOOLS_LAUNCHER;
-  return findExecutable('cave-tools') || 'cave-tools';
+  return NATIVE_BINS[INSTALL_IMPL];
 }
 
-// MCP server registration. The selected native binary is used directly. The
-// launcher keeps `mcp` on TypeScript under Go, so it is only the fallback (for
-// example the published package, which ships no native binary).
+// MCP server registration: the selected native binary, without the launcher.
 function resolveCaveToolsMcpCommand() {
-  if (INSTALL_IMPL === 'blood') return { command: BLOOD_BIN_DEFAULT, args: ['mcp'] };
-  if (INSTALL_IMPL !== 'ts' && isExecutableFile(GO_BIN_DEFAULT)) return { command: GO_BIN_DEFAULT, args: ['mcp'] };
-  if (ensureLaunchers()) return { command: CAVE_TOOLS_LAUNCHER, args: ['mcp'] };
-  const onPath = findExecutable('cave-tools');
-  if (onPath) return { command: onPath, args: ['mcp'] };
-  if (fs.existsSync(CAVE_TOOLS_CLI)) return { command: process.execPath, args: [CAVE_TOOLS_CLI, 'mcp'] };
-  throw new Error('cannot configure MCP: no launcher, `cave-tools` is not on PATH, and dist/cli.js does not exist. Run `pnpm run build` or install cave-tools first.');
+  return { command: NATIVE_BINS[INSTALL_IMPL], args: ['mcp'] };
 }
 
 function tomlString(value) {
@@ -1448,11 +1374,11 @@ async function selectTargets(targets) {
     const arg = args[i];
     if (arg === '--') continue;
     if (arg === '--help' || arg === '-h') {
-      log('Usage: pnpm run install:agents -- [--all|--agent <name>|--impl <blood|go|ts>|--with-extra-rules|--list|--dry-run|--verbose]');
+      log('Usage: pnpm run install:agents -- [--all|--agent <name>|--impl <blood|go>|--with-extra-rules|--list|--dry-run|--verbose]');
       log('Targets: ' + targets.map((target) => target.key).join(', '));
       log('Flags:');
-      log('  --impl <name>       Runtime for the launcher and MCP entries: blood, go or ts.');
-      log('                      Default: blood when blood/bin/cave-tools-blood works.');
+      log('  --impl <name>       Runtime for the launcher and MCP entries: blood or go.');
+      log('                      Default: blood when blood/bin/cave-tools-blood works, else go.');
       log('  --with-extra-rules  Also write the cave-discipline block (cave-tools + RTK-proxy +');
       log('                      codebase-memory-mcp + mcp-init-wait + subagent rules). Off by default.');
       process.exit(0);
@@ -1499,15 +1425,13 @@ async function selectTargets(targets) {
   return targets.filter((target) => keys.includes(target.key));
 }
 
-async function ensureSearchBins() {
-  const binsJs = path.join(REPO_ROOT, 'dist', 'runtime', 'bins.js');
-  if (!fs.existsSync(binsJs)) {
-    log('skip bins: dist/runtime/bins.js missing — run pnpm build');
-    return;
-  }
+function ensureSearchBins() {
   section('Search CLIs');
-  const { ensureBins } = await import(pathToFileURL(binsJs).href);
-  await ensureBins({ log });
+  try {
+    execFileSync(NATIVE_BINS[INSTALL_IMPL], ['bins'], { stdio: 'inherit' });
+  } catch (_) {
+    log('rg is missing and could not be downloaded; run `cave-tools bins` later');
+  }
 }
 
 function installSelectedTargets(targets) {
@@ -2341,9 +2265,12 @@ try {
     log('cancelled: no targets selected');
     process.exit(0);
   }
+  if (INSTALL_IMPL === null) {
+    throw new Error(`no working cave-tools binary. Build one first:\n  ${BUILD_COMMANDS.blood}\n  ${BUILD_COMMANDS.go}`);
+  }
   printSelectedTargets(selected);
   installSelectedTargets(selected);
-  await ensureSearchBins();
+  ensureSearchBins();
   printTouchedPaths();
   log(`${DRY_RUN ? 'dry-run done' : 'done'}: cave-tools MCP, hooks, skill, and instruction blocks installed`);
 } catch (error) {

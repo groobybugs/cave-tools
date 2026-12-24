@@ -3,7 +3,7 @@ namespace cave.daemon
 // Port of go/internal/daemon/paths.go and paths_unix.go (Linux and macOS).
 
 const MAX_SOCKET_PATH: i64 = 100
-const DIST_DIR_ENV: str = "CAVE_TOOLS_GO_DIST_DIR"
+const BUILD_FILE_ENV: str = "CAVE_TOOLS_DAEMON_BUILD_FILE"
 const PATHS_PLATFORM: str = "unix"
 
 fn stat_is_dir(st: std.sys.CStat) -> bool {
@@ -18,93 +18,10 @@ fn stat_is_symlink(st: std.sys.CStat) -> bool {
     (std.sys.stat_mode(st) & 0o170000u16) == 0o120000u16
 }
 
-fn is_directory(path: str) -> bool needs { std.os.Libc } {
-    match (try std.os.stat_bytes(path)) {
-        .Ok(st) => stat_is_dir(st),
-        .Err(_) => false,
-    }
-}
-
 fn is_file(path: str) -> bool needs { std.os.Libc } {
     match (try std.os.stat_bytes(path)) {
         .Ok(st) => stat_is_regular(st),
         .Err(_) => false,
-    }
-}
-
-fn bytes_ends_with_js(b: [u8]) -> bool {
-    b.len() >= 3u64 && b[b.len() - 3u64] == 46u8 && b[b.len() - 2u64] == 106u8 && b[b.len() - 1u64] == 115u8
-}
-
-fn io_kind_go_errno_text(kind: std.sys.IoKind) -> str {
-    match kind {
-        std.sys.IoKind.NotFound => "no such file or directory",
-        std.sys.IoKind.Denied => "permission denied",
-        std.sys.IoKind.NotDir => "not a directory",
-        std.sys.IoKind.IsDir => "is a directory",
-        std.sys.IoKind.Exists => "file exists",
-        std.sys.IoKind.BrokenPipe => "broken pipe",
-        std.sys.IoKind.TimedOut => "i/o timeout",
-        std.sys.IoKind.WouldBlock => "resource temporarily unavailable",
-        std.sys.IoKind.NotEmpty => "directory not empty",
-        std.sys.IoKind.Invalid => "invalid argument",
-        std.sys.IoKind.UnexpectedEof => "unexpected EOF",
-        std.sys.IoKind.Other { code } => errno_lower(std.os.Errno { code: code }),
-    }
-}
-
-// collect_js appends raw full-path bytes of every .js file below dir (like Go collectJS:
-// DirEntry.IsDir() false for symlinks, .js files appended whether symlink or regular file).
-// Uses lossless listing so non-UTF-8 filenames keep exact raw bytes for BuildID hashing and sorting.
-fn collect_js(dir: str, mut out: Vec<std.bytes.Bytes>) needs { std.sys.Fs, std.os.Libc } fails { DaemonError } {
-    let stack: Vec<str> = Vec.new()
-    stack.push(dir.clone())
-    while !stack.is_empty() {
-        let cur = stack.pop() ?? ""
-        let l_res = try std.sys.Fs.list_lossless(cur)
-        let listing = match l_res {
-            .Ok(l) => l,
-            .Err(e) => fail DaemonError { message: "open ${cur}: ${io_kind_go_errno_text(e.kind)}" },
-        }
-        for i in 0..listing.entries.len() {
-            let ent = listing.entries[i]
-            let full = posix_join2(cur, ent.name)
-            let is_d = ent.kind is .Dir
-            let entry_is_dir = if is_d {
-                match (try std.os.lstat(full)) {
-                    .Ok(st) => stat_is_dir(st),
-                    .Err(_) => false,
-                }
-            } else {
-                false
-            }
-            if entry_is_dir {
-                stack.push(full)
-                continue
-            }
-            if ends_with_js(ent.name) {
-                let b = std.bytes.Bytes.new()
-                b.push_str(full)
-                out.push(b)
-            }
-        }
-        // Non-UTF-8 names come in listing.invalid as raw bytes; preserve exact bytes for .js files.
-        for i in 0..listing.invalid.len() {
-            let raw_name = listing.invalid[i].clone()
-            let b = std.bytes.Bytes.new()
-            b.push_str(cur)
-            b.push_byte(47u8)
-            b.push_bytes(raw_name.view_of())
-            if bytes_ends_with_js(b.view_of()) {
-                let is_dir = match (try std.os.lstat_bytes(b.view_of())) {
-                    .Ok(st) => stat_is_dir(st),
-                    .Err(_) => false,
-                }
-                if !is_dir {
-                    out.push(b)
-                }
-            }
-        }
     }
 }
 
@@ -129,71 +46,17 @@ fn current_uid_int() -> i64 needs { cave.runtime.Posix } {
     cave.runtime.current_uid().to_i64()
 }
 
-// go_logical_cwd mirrors Go os.Getwd() on Unix: returns $PWD when it is an absolute path
-// whose stat(2) device+inode match "." (statNolog), otherwise physical getcwd via std.sys.cwd().
-fn go_logical_cwd() -> Option<str> needs { std.sys.Env, std.os.Libc } {
-    let pwd = std.sys.Env.var("PWD") ?? ""
-    if pwd.starts_with("/") {
-        let dot_r = try std.os.stat_bytes(".")
-        let pwd_r = try std.os.stat_bytes(pwd)
-        match dot_r {
-            .Ok(dot) => {
-                match pwd_r {
-                    .Ok(d) => {
-                        if std.sys.stat_dev(dot) == std.sys.stat_dev(d) && std.sys.stat_ino(dot) == std.sys.stat_ino(d) {
-                            return .Some(pwd)
-                        }
-                    },
-                    .Err(_) => (),
-                }
-            },
-            .Err(_) => (),
-        }
-    }
-    .None
-}
-
-// ts_dist_dir mirrors Go tsDistDir().
-fn ts_dist_dir() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Fs } fails { DaemonError } {
-    let hinted = std.sys.Env.var(DIST_DIR_ENV) ?? ""
-    if hinted != "" && is_directory(hinted) {
+// build_file mirrors Go buildFile(): the running binary, unless BUILD_FILE_ENV
+// names another file.
+fn build_file() -> str needs { std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Fs } fails { DaemonError } {
+    let hinted = std.sys.Env.var(BUILD_FILE_ENV) ?? ""
+    if hinted != "" && is_file(hinted) {
         return hinted
     }
-    let starts: Vec<str> = Vec.new()
     match cave.runtime.self_exe_path(cave.runtime.SelfExeMode.Original) {
-        .Ok(exe) => starts.push(posix_dir(exe)),
-        .Err(_) => (),
+        .Ok(exe) => exe,
+        .Err(_) => fail DaemonError { message: "cannot locate the running binary" },
     }
-    match go_logical_cwd() {
-        .Some(cwd) => starts.push(cwd),
-        .None => {
-            match (try std.sys.cwd()) {
-                .Ok(cwd) => starts.push(cwd),
-                .Err(_) => (),
-            }
-        },
-    }
-    let seen: Map<str, bool> = Map.new<str, bool>()
-    for s in 0..starts.len() {
-        let mut_dir = starts[s].clone()
-        while true {
-            if seen.contains(mut_dir) {
-                break
-            }
-            seen.insert(mut_dir.clone(), true)
-            let dist = posix_join2(mut_dir, "dist")
-            let pkg = posix_join2(mut_dir, "package.json")
-            if is_directory(dist) && is_file(pkg) {
-                return dist
-            }
-            let parent = posix_dir(mut_dir)
-            if parent == mut_dir {
-                break
-            }
-            mut_dir = parent
-        }
-    }
-    fail DaemonError { message: "dist directory not found" }
 }
 
 // format_mtime_ms mirrors formatMtimeMs in Go paths.go.
@@ -202,72 +65,17 @@ fn format_mtime_ms(ts: std.os.Timespec) -> str {
     format_fixed_f64(ms)
 }
 
-// BuildID returns the 16-hex-character fingerprint of package version and .js files.
+// BuildID returns a 16-hex-character fingerprint of the binary's path, size and mtime.
 pub fn build_id() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Fs, std.sys.Process, cave.runtime.Posix } fails { DaemonError } {
-    let dist = ts_dist_dir()?
+    let file = build_file()?
+    let st = match (try std.os.stat_bytes(file)) {
+        .Ok(s) => s,
+        .Err(e) => fail DaemonError { message: path_err_msg("stat", file, e) },
+    }
+    let input = "${file}\u{0}${std.sys.stat_size(st)}\u{0}${format_mtime_ms(std.sys.stat_mtime(st))}"
+    let bytes: [u8] = input
     let h = std.crypto.Sha256.new()
-    let pkg_path = posix_join2(posix_dir(dist), "package.json")
-    let pkg_bytes = std.bytes.Bytes.new()
-    let pkg_ok = try {
-        std.os.read_file(pkg_path, mut pkg_bytes)?
-        true
-    } catch {
-        std.os.Errno { .. } => false,
-    }
-    if pkg_ok {
-        let text = std.text.from_utf8_lossy(pkg_bytes.view_of())
-        match (try std.json.Value.parse(text)) {
-            .Ok(v) => {
-                match v {
-                    .Object { keys, values } => {
-                        let have_ver = false
-                        let ver_str = ""
-                        let m = std.num.min<u64>(keys.len(), values.len())
-                        for i in 0..m {
-                            if keys[i] == "version" || ascii_lower_str(keys[i]) == "version" {
-                                match values[i] {
-                                    .Str { value } => {
-                                        ver_str = value.clone()
-                                        have_ver = true
-                                    },
-                                    _ => {
-                                        have_ver = false
-                                        ver_str = ""
-                                    },
-                                }
-                            }
-                        }
-                        if have_ver {
-                            let vb: [u8] = ver_str
-                            h.update(vb)
-                        }
-                    },
-                    _ => (),
-                }
-            },
-            .Err(_) => (),
-        }
-    }
-    let files: Vec<std.bytes.Bytes> = Vec.new()
-    collect_js(dist, mut files)?
-    files.sort_by({ (a: std.bytes.Bytes, b: std.bytes.Bytes) -> std.Ordering => std.bytes.cmp(a.view_of(), b.view_of()) })
-    for i in 0..files.len() {
-        let file = files[i]
-        let st = match (try std.os.stat_bytes(file.view_of())) {
-            .Ok(s) => s,
-            .Err(e) => fail DaemonError { message: path_err_msg("stat", std.text.from_utf8_lossy(file.view_of()), e) },
-        }
-        h.update(file.view_of())
-        h.update(b"\x00")
-        let sz = "${std.sys.stat_size(st)}"
-        let szb: [u8] = sz
-        h.update(szb)
-        h.update(b"\x00")
-        let mt = format_mtime_ms(std.sys.stat_mtime(st))
-        let mtb: [u8] = mt
-        h.update(mtb)
-        h.update(b"\n")
-    }
+    h.update(bytes)
     let hex = std.enc.hex_32(h.finish())
     hex[0..16].clone()
 }
@@ -423,10 +231,4 @@ pub fn lock_path(key: Option<str> = .None) -> str needs { std.sys.Env, std.os.Li
 // DaemonLogPath returns the shared daemon log file.
 pub fn daemon_log_path() -> str needs { std.sys.Env } {
     posix_join2(cave.storage.cave_tools_data_dir(), "daemon.log")
-}
-
-// CLIEntryPath returns the compiled TS CLI entry point path.
-pub fn cli_entry_path() -> str needs { std.sys.Env, std.os.Libc, std.sys.FsSys, std.sys.Process, std.sys.Fs } fails { DaemonError } {
-    let dist = ts_dist_dir()?
-    posix_join2(dist, "cli.js")
 }

@@ -140,8 +140,6 @@ func runGoBenchOp(args map[string]any) (bool, json.RawMessage, string) {
 		nsDur = measure(func(int) { s, _ := daemon.LockPath(payload); checksum += uint64(len(s)) })
 	case "daemon_log_path":
 		nsDur = measure(func(int) { s := daemon.DaemonLogPath(); checksum += uint64(len(s)) })
-	case "cli_entry_path":
-		nsDur = measure(func(int) { s, _ := daemon.CLIEntryPath(); checksum += uint64(len(s)) })
 	case "daemon_enabled":
 		m := map[string]string{"CAVE_TOOLS_DAEMON": payload}
 		nsDur = measure(func(int) {

@@ -32,7 +32,6 @@ func TestPathsAndBuildIDParity(t *testing.T) {
 	baseReqs := []map[string]any{
 		{"fn": "build_id", "args": map[string]any{}},
 		{"fn": "daemon_key", "args": map[string]any{}},
-		{"fn": "ts_dist_dir", "args": map[string]any{}},
 		{"fn": "claude_config_dir", "args": map[string]any{}},
 		{"fn": "socket_dir", "args": map[string]any{}},
 		{"fn": "socket_dir", "args": map[string]any{"has_key": true, "key": "k1"}},
@@ -42,7 +41,6 @@ func TestPathsAndBuildIDParity(t *testing.T) {
 		{"fn": "lock_path", "args": map[string]any{}},
 		{"fn": "lock_path", "args": map[string]any{"has_key": true, "key": "customkey"}},
 		{"fn": "daemon_log_path", "args": map[string]any{}},
-		{"fn": "cli_entry_path", "args": map[string]any{}},
 	}
 
 	cases := []struct {
@@ -94,27 +92,12 @@ func TestPathsAndBuildIDParity(t *testing.T) {
 				"XDG_RUNTIME_DIR": strings.Repeat("x", 80), "TMPDIR": "\x00unset", "TMP": "\x00unset", "TEMP": e.Tmp, "TEMPDIR": "/other/td",
 			})
 		}},
-		{"dist-hint-not-dir", func(e *isolatedEnv) map[string]string {
-			bad := filepath.Join(e.Root, "plainfile")
-			writeFileT(t, bad, "x")
-			return e.With(map[string]string{"CAVE_TOOLS_GO_DIST_DIR": bad})
-		}},
-		{"dist-hint-missing", func(e *isolatedEnv) map[string]string {
-			return e.With(map[string]string{"CAVE_TOOLS_GO_DIST_DIR": filepath.Join(e.Root, "no-such-dir")})
-		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newIsolatedEnv(t, tc.name)
 			env := tc.env(e)
 			dir := e.Work
-			if tc.name == "dist-hint-not-dir" || tc.name == "dist-hint-missing" {
-				// Run from work dir (no dist above work), ts_dist_dir should fail identically.
-				runBothBatchDir(t, env, e.Work, baseReqs, func(i int, g, b probeResp) {
-					cmpExact(t, fmt.Sprintf("%s req %d (%v)", tc.name, i, baseReqs[i]["fn"]), g, b)
-				})
-				return
-			}
 			runBothBatchDir(t, env, dir, baseReqs, func(i int, g, b probeResp) {
 				cmpExact(t, fmt.Sprintf("%s req %d (%v)", tc.name, i, baseReqs[i]["fn"]), g, b)
 			})
@@ -160,95 +143,30 @@ func TestPathsAndBuildIDParity(t *testing.T) {
 	})
 }
 
-func TestBuildIDDistTreeVariations(t *testing.T) {
-	runWith := func(t *testing.T, e *isolatedEnv, extraEnv map[string]string, extraFiles map[string]string) {
-		t.Helper()
-		for rel, content := range extraFiles {
-			p := filepath.Join(e.Proj, rel)
-			os.MkdirAll(filepath.Dir(p), 0o700)
-			writeFileT(t, p, content)
-		}
-		env := e.With(extraEnv)
-		reqs := []map[string]any{
-			{"fn": "build_id", "args": map[string]any{}},
-			{"fn": "daemon_key", "args": map[string]any{}},
-		}
-		runBothBatch(t, env, reqs, func(i int, g, b probeResp) {
-			cmpExact(t, fmt.Sprintf("buildid var req %d", i), g, b)
+func TestBuildIDFileVariations(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		mtime         time.Time
+	}{
+		{"empty", "", time.Unix(1700000000, 0)},
+		{"nanoseconds", "some longer content 12345", time.Unix(1699999999, 987654321)},
+		{"negative-mtime", "x", time.Unix(-5, 123456789)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newIsolatedEnv(t, "build-"+tc.name)
+			writeFileT(t, e.Build, tc.content)
+			if err := os.Chtimes(e.Build, tc.mtime, tc.mtime); err != nil {
+				t.Fatal(err)
+			}
+			reqs := []map[string]any{
+				{"fn": "build_id", "args": map[string]any{}},
+				{"fn": "daemon_key", "args": map[string]any{}},
+			}
+			runBothBatch(t, e.Env, reqs, func(i int, g, b probeResp) {
+				cmpExact(t, fmt.Sprintf("%s req %d", tc.name, i), g, b)
+			})
 		})
 	}
-
-	t.Run("normal-version", func(t *testing.T) {
-		e := newIsolatedEnv(t, "b1")
-		writeFileT(t, filepath.Join(e.Proj, "package.json"), `{"version":"9.8.7"}`)
-		runWith(t, e, nil, map[string]string{"dist/deep/dir/c.js": "abc", "dist/.hidden.js": "h"})
-	})
-	t.Run("package-json-missing", func(t *testing.T) {
-		e := newIsolatedEnv(t, "b2")
-		os.Remove(filepath.Join(e.Proj, "package.json"))
-		runWith(t, e, nil, nil)
-	})
-	t.Run("package-json-invalid", func(t *testing.T) {
-		e := newIsolatedEnv(t, "b3")
-		writeFileT(t, filepath.Join(e.Proj, "package.json"), `{"version":`)
-		runWith(t, e, nil, nil)
-	})
-	t.Run("version-non-string", func(t *testing.T) {
-		for _, pkg := range []string{`{"version":123}`, `{"version":null}`, `{"version":true}`, `{"version":["x"]}`, `null`, `[]`, `"str"`} {
-			e := newIsolatedEnv(t, "b4")
-			writeFileT(t, filepath.Join(e.Proj, "package.json"), pkg)
-			runWith(t, e, nil, nil)
-		}
-	})
-	t.Run("version-case-fold-duplicates", func(t *testing.T) {
-		for _, pkg := range []string{`{"version":"1.0","Version":"2.0"}`, `{"Version":"1.0","version":"2.0"}`, `{"VERSION":"9.9"}`} {
-			e := newIsolatedEnv(t, "b5")
-			writeFileT(t, filepath.Join(e.Proj, "package.json"), pkg)
-			runWith(t, e, nil, nil)
-		}
-	})
-	t.Run("mtimes-and-sizes-varied", func(t *testing.T) {
-		e := newIsolatedEnv(t, "b6")
-		runWith(t, e, nil, map[string]string{"dist/m.js": "some longer content 12345"})
-		for _, f := range []string{filepath.Join(e.Dist, "m.js"), filepath.Join(e.Dist, "a.js")} {
-			ts := time.Unix(1699999999, 987654321)
-			os.Chtimes(f, ts, ts)
-		}
-	})
-	t.Run("case-sensitive-js-suffix", func(t *testing.T) {
-		e := newIsolatedEnv(t, "b7")
-		runWith(t, e, nil, map[string]string{"dist/upper.JS": "no", "dist/nojs": "no", "dist/endjs.js": "yes"})
-	})
-	t.Run("symlink-js-and-symlink-dir", func(t *testing.T) {
-		e := newIsolatedEnv(t, "b8")
-		outside := filepath.Join(e.Root, "outside")
-		os.MkdirAll(outside, 0o700)
-		writeFileT(t, filepath.Join(outside, "target.js"), "target content")
-		writeFileT(t, filepath.Join(outside, "other.js"), "other target content")
-		os.Symlink(filepath.Join(outside, "target.js"), filepath.Join(e.Dist, "link.js"))
-		os.Symlink(outside, filepath.Join(e.Dist, "dirlink"))
-		runWith(t, e, nil, nil)
-	})
-	t.Run("broken-symlink-js-stat-error", func(t *testing.T) {
-		e := newIsolatedEnv(t, "b9")
-		os.Symlink(filepath.Join(e.Root, "missing-target"), filepath.Join(e.Dist, "broken.js"))
-		env := e.Env
-		gp := newGoOps(t, env)
-		bp := newBloodProbe(t, env)
-		g := gp.call("build_id", map[string]any{})
-		b := bp.call("build_id", map[string]any{})
-		gp.close()
-		bp.close()
-		cmpExact(t, "broken symlink stat error", g, b)
-	})
-	t.Run("negative-mtime", func(t *testing.T) {
-		e := newIsolatedEnv(t, "b10")
-		for _, f := range []string{filepath.Join(e.Dist, "cli.js"), filepath.Join(e.Dist, "a.js"), filepath.Join(e.Dist, "sub", "b.js")} {
-			ts := time.Unix(-5, 123456789)
-			os.Chtimes(f, ts, ts)
-		}
-		runWith(t, e, nil, nil)
-	})
 }
 
 func TestEnsureSocketDirParity(t *testing.T) {
@@ -575,28 +493,6 @@ func TestControlNotRunningAndTimeoutParity(t *testing.T) {
 		cmpExact(t, "status not running", g1, b1)
 		g2, b2 := gp.call("daemon_stop", map[string]any{}), bp.call("daemon_stop", map[string]any{})
 		cmpExact(t, "stop not running", g2, b2)
-	})
-
-	t.Run("missing-dist-error-text", func(t *testing.T) {
-		e := newIsolatedEnv(t, "ctrldist")
-		// Point hint to nonexistent dir and cwd to isolated work dir with no dist anywhere above.
-		env := e.With(map[string]string{"CAVE_TOOLS_GO_DIST_DIR": filepath.Join(e.Root, "missing-dist")})
-		gp := newGoOpsInDir(t, env, e.Work)
-		bp := newBloodProbeInDir(t, env, e.Work)
-		defer gp.close()
-		defer bp.close()
-		for _, fn := range []string{"daemon_status", "daemon_stop", "rpc", "build_id", "daemon_key"} {
-			args := map[string]any{}
-			if fn == "rpc" {
-				args["method"] = "hello"
-			}
-			g := gp.call(fn, args)
-			b := bp.call(fn, args)
-			cmpExact(t, "missing dist "+fn, g, b)
-			if g.OK {
-				t.Fatalf("expected error for %s with missing dist", fn)
-			}
-		}
 	})
 
 	t.Run("silent-server-2s-timeout", func(t *testing.T) {

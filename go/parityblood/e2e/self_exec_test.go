@@ -44,9 +44,9 @@ func newSelfSide(t *testing.T, label, binary string, daemon bool) *selfSide {
 
 func selfEnv(s *side, daemon bool, extra map[string]string) map[string]string {
 	merged := map[string]string{
-		"CAVE_TOOLS_PROFILE":        "full",
-		"CAVE_TOOLS_DAEMON_IDLE_MS": "60000",
-		"CAVE_TOOLS_GO_DIST_DIR":    fakeDistDir,
+		"CAVE_TOOLS_PROFILE":           "full",
+		"CAVE_TOOLS_DAEMON_IDLE_MS":    "60000",
+		"CAVE_TOOLS_DAEMON_BUILD_FILE": fakeBuildFile,
 	}
 	if daemon {
 		merged["CAVE_TOOLS_DAEMON"] = "1"

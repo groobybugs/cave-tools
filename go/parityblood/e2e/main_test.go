@@ -20,10 +20,10 @@ import (
 )
 
 var (
-	repoRootDir string
-	goBin       string
-	bloodBin    string
-	fakeDistDir string
+	repoRootDir   string
+	goBin         string
+	bloodBin      string
+	fakeBuildFile string
 
 	matrixMu sync.Mutex
 	matrix   []matrixRow
@@ -95,17 +95,11 @@ func TestMain(m *testing.M) {
 		}
 	}
 
-	// Daemon build-id hashing needs a dist directory with .js files. The
-	// worktree has no pnpm build output and this suite never uses node, so
-	// give both binaries one deterministic synthetic dist tree.
-	fakeDistDir = filepath.Join(tmp, "dist")
-	if err := os.MkdirAll(fakeDistDir, 0o755); err != nil {
-		fmt.Fprintln(os.Stderr, "e2e setup: fake dist:", err)
-		cleanup()
-		os.Exit(1)
-	}
-	if err := os.WriteFile(filepath.Join(fakeDistDir, "cli.js"), []byte("// synthetic build id fixture\n"), 0o644); err != nil {
-		fmt.Fprintln(os.Stderr, "e2e setup: fake dist file:", err)
+	// Both binaries share one daemon build id, so either can drive the other's
+	// daemon.
+	fakeBuildFile = filepath.Join(tmp, "build-id")
+	if err := os.WriteFile(fakeBuildFile, []byte("synthetic build id fixture\n"), 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, "e2e setup: build file:", err)
 		cleanup()
 		os.Exit(1)
 	}

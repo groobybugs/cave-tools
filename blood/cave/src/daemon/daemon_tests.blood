@@ -52,7 +52,7 @@ fn dt_build_env_map(base: str, move path_env: str) -> Map<str, str> {
     m.insert("TEMP", "${base}/tmp")
     m.insert("TEMPDIR", "${base}/tmp")
     m.insert("XDG_RUNTIME_DIR", "${base}/runtime")
-    m.insert("CAVE_TOOLS_GO_DIST_DIR", "${base}/dist")
+    m.insert("CAVE_TOOLS_DAEMON_BUILD_FILE", "${base}/cave-tools")
     m.insert("CAVE_TOOLS_DAEMON", "0")
     m.insert("CAVE_TOOLS_DAEMON_IDLE_MS", "600000")
     m.insert("PATH", move path_env)
@@ -67,11 +67,7 @@ fn dt_make_dirs(base: str) -> () needs { std.os.Libc } {
     std.os.mkdir_all("${base}/config") ?? ()
     std.os.mkdir_all("${base}/tmp") ?? ()
     std.os.mkdir_all("${base}/runtime") ?? ()
-    std.os.mkdir_all("${base}/dist/sub") ?? ()
-    dt_write_file("${base}/package.json", "{\"version\":\"1.2.3\"}")
-    dt_write_file("${base}/dist/cli.js", "console.log('cli')\n")
-    dt_write_file("${base}/dist/a.js", "console.log(1)\n")
-    dt_write_file("${base}/dist/sub/b.js", "console.log(2)\n")
+    dt_write_file("${base}/cave-tools", "one build")
 }
 
 fn dt_base_dir(tag: str) -> str needs { std.os.Libc } {
@@ -223,7 +219,9 @@ fn dt_paths_and_build_run() -> bool needs { std.sys.Env, std.os.Libc, std.sys.Fs
     if daemon_log_path() != "${std.sys.Env.var("CAVE_TOOLS_DATA_DIR") ?? ""}/daemon.log" {
         return false
     }
-    (cli_entry_path() ?? "") == "${std.sys.Env.var("CAVE_TOOLS_GO_DIST_DIR") ?? ""}/cli.js"
+    // A rebuilt binary gets a new id.
+    dt_write_file(std.sys.Env.var("CAVE_TOOLS_DAEMON_BUILD_FILE") ?? "", "another, longer build")
+    (build_id() ?? bid) != bid
 }
 
 test "daemon paths build id and socket naming" {

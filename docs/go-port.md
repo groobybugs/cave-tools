@@ -1,12 +1,17 @@
 # cave-tools Go port — porting contract
 
-The TypeScript implementation in `src/` is the reference and keeps working.
-The Go port lives in `go/` and is ported function by function, file by file.
-Both implementations are designed to be interchangeable: same output bytes,
-same error texts, same exit codes, same files on disk, same SQLite schema and
-data dir. Interchangeability is a per-behaviour claim backed by tests, not a
-blanket statement about every function; see "Verification status" and "Known
-deviations and limitations".
+> **The TypeScript implementation was removed after 0.9.0.** Go is now the
+> reference for the Blood port (`docs/blood-port.md`) and the fallback runtime.
+> This file stays as the record of how Go was ported. Paths such as
+> `src/tools/bash.ts`, `dist/`, `go/parity/`, `scripts/bench-ts-go.md` and
+> `CAVE_TOOLS_IMPL=ts` exist only in the git history up to tag `v0.9.0`.
+> The commands under "Layout" are current.
+
+The Go port lives in `go/` and was ported function by function, file by file,
+to give the same output bytes, error texts, exit codes, files on disk, SQLite
+schema and data dir as the TypeScript implementation. That is a per-behaviour
+claim backed by tests, not a blanket statement about every function; see
+"Verification status" and "Known deviations and limitations".
 
 ## Status
 
@@ -60,7 +65,7 @@ go/
   internal/server/              MCP stdio server, dispatch, tool list, profile
   internal/daemon/              daemon server, client, control, socket paths
   internal/cli/                 CLI dispatch, CLI-only tools, status UI
-  parity/                       TS <-> Go parity harness (build tag `parity`)
+  parityblood/                  Go <-> Blood parity harness (build tag `parityblood`)
 ```
 
 The 17 tool packages are `applypatch`, `bash`, `bashstart`, `bashstatus`,
@@ -74,11 +79,11 @@ Build and check:
 ```sh
 cd go && go build ./... && go vet ./... && go test -count=1 ./...
 GOOS=windows go vet ./... && GOOS=darwin go vet ./...
-pnpm build && cd go && go test -tags parity ./parity/
-pnpm build && pnpm test        # TS reference must stay green
+cd go && go test -count=1 -tags parityblood ./parityblood/...
+pnpm test                      # hooks, plugins, installer and MCP checks on both binaries
 ```
 
-Build the local binary next to the TS tree, never named `cave-tools`:
+Build the local binary, never named `cave-tools`:
 
 ```sh
 cd go && go build -o bin/cave-tools-go ./cmd/cave-tools-go
@@ -92,12 +97,13 @@ VERSION=$(node -p "require('./package.json').version")
 go build -ldflags "-X main.version=$VERSION" -o bin/cave-tools-go ./cmd/cave-tools-go
 ```
 
-Plain `go build` uses the constant. The parity harness rebuilds the Go binary
-with the `package.json` version stamped in, so it compares against that value;
-it does not fail merely because the plain-build constant drifts. `--version` is
-an intentional Go-only probe (TS has no `--version` branch) and is the single
-`knownDivergence` in the parity table. The binary is **never** named
-`cave-tools`: it is `cave-tools-go` so it cannot shadow the TS launcher.
+Plain `go build` uses the constant. The binary is **never** named `cave-tools`: it is
+`cave-tools-go` so it cannot shadow the launcher.
+
+The daemon key contains a fingerprint (path, size, modification time) of the
+running binary, so a rebuilt binary starts its own daemon.
+`CAVE_TOOLS_DAEMON_BUILD_FILE` names another file to fingerprint; the client passes
+it to the daemon it starts, and the parity tests use it to share one daemon.
 
 ## TS → Go file map
 
