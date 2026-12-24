@@ -1,6 +1,6 @@
 namespace host
 
-pub const VERSION: str = "0.7.0"
+pub const VERSION: str = "0.9.0"
 pub const DEFAULT_MAX_BYTES: u64 = 102400
 pub const DEFAULT_MAX_LINES: u64 = 2000
 pub const DEFAULT_FORCE_KILL_MS: u64 = 3000
