@@ -673,6 +673,10 @@ priv fn is_busy_err(e: bsqlite.Error) -> bool {
 
 /// Opens `path` read-write with WAL, synchronous=NORMAL, busy_timeout=5000 and the
 /// cave-tools schema. Retries immediate SQLITE_BUSY from open/setup with a 5s bound.
+///
+/// The open is `_trusted`: plain `open_rw` walks every page of the file on open and
+/// again after any other process commits, so each write cost grew with the database.
+/// SQLite (Go) never does that walk. The file is ours, 0600 in a 0700 directory.
 pub fn open_db_at(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let dir = std.path.parent(path) ?? ""
     if dir.len() > 0u64 {
@@ -682,7 +686,7 @@ pub fn open_db_at(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clo
     tighten_sidecars(path)
     let timer = std.time.Timer.start()
     loop {
-        let opened = try { bsqlite.Database.open_rw(path)? }
+        let opened = try { bsqlite.Database.open_rw_trusted(path)? }
         let db = match opened {
             .Ok(d) => d,
             .Err(e) => {

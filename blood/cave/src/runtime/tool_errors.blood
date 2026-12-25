@@ -1145,7 +1145,8 @@ priv fn te_open_logging_db(dir: str) -> bsqlite.Database needs { std.sys.Fs } fa
         }
     }
     let opened = try {
-        bsqlite.Database.open_rw(path)?
+        // Same shared database and same reason as cave.storage.open_db_at.
+        bsqlite.Database.open_rw_trusted(path)?
     } catch {
         bsqlite.Error.Busy => fail TeOpenError.Busy,
         _ => fail TeOpenError.Failed,

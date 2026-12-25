@@ -199,6 +199,36 @@ test "archives jobs three-state updates and filters" {
     }
 }
 
+// Go's SQLite reads only the pages a statement needs. Checking the whole file on
+// open, or after another process commits, made each write cost grow with the
+// database. A damaged page of an unused table shows whether anything reads it.
+test "job writes read no pages of other tables" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-storage-pages")?
+        defer tmp.close_quiet()
+        let path = filepath_join(tmp.path(), "cave-tools.db")
+        let root = {
+            let seed = open_db_at(path)?
+            defer bsqlite.Database.close(move seed)
+            let found = pragma_i64(mut seed, "SELECT rootpage FROM sqlite_schema WHERE name = 'archive_meta'")?
+            let _ = pragma_i64(mut seed, "PRAGMA wal_checkpoint(TRUNCATE)")?
+            found
+        }
+        let bytes = std.sys.Fs.read(path)?
+        bytes[((root - 1) * 4096).to_u64()] = 0xffu8
+        std.sys.Fs.write(path, bytes)?
+
+        let first = open_db_at(path)?
+        defer bsqlite.Database.close(move first)
+        let second = open_db_at(path)?
+        defer bsqlite.Database.close(move second)
+        insert_job_with_db(mut first, JobRecord { job_id: "j1", session_id: "s", command: "c", started_at: 1, state: JobRunning, log_path: "" })?
+        insert_job_with_db(mut second, JobRecord { job_id: "j2", session_id: "s", command: "c", started_at: 2, state: JobRunning, log_path: "" })?
+        insert_job_with_db(mut first, JobRecord { job_id: "j3", session_id: "s", command: "c", started_at: 3, state: JobRunning, log_path: "" })?
+        assert list_jobs_with_db(mut second, .None)?.len() == 3u64
+    }
+}
+
 test "legacy migration normalize JS trim and marker idempotency" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("cave-storage-mig")?
