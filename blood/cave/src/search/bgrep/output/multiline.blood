@@ -63,13 +63,35 @@ priv fn shown_prefix_path(path: [u8], opts: Options, fmt: Format) -> std.bytes.B
     if fmt.show_path { shown_path_bytes(path, opts.path_separator) } else { std.bytes.Bytes.new() }
 }
 
-/// Renders one physical line of a matched or context range (without `-o` / `--vimgrep` / `-r`).
+/// Renders one physical line of a matched or context range.
 priv fn emit_multi_physical_line(
     mut out: std.bytes.Bytes, shown: [u8], ln: u64, col: Option<u64>, offset: u64, text: [u8],
-    subs: [Submatch], kind: LineKind, opts: Options, fmt: Format, e: Engine,
+    subs: [Submatch], kind: LineKind, opts: Options, fmt: Format, e: Engine, block_has_spans: bool,
 ) {
-    push_prefix_at(mut out, shown, ln, col, offset, kind, opts.field_sep, opts.field_context_sep, fmt)
-    push_line_body(mut out, text, subs, kind, fmt, .None, e)
+    push_prefix_at(mut out, shown, ln, col, offset, kind, field_sep_bytes(opts), field_context_sep_bytes(opts), fmt)
+    // With submatches on a multiline match block, `rg` writes its own `--crlf` terminator;
+    // zero-span blocks (such as after-`-m` tail fallbacks and `-v`) keep an existing terminator.
+    let end: u64 = if fmt.crlf && (kind is .Match) && block_has_spans && needs_spans(opts, fmt.color) { line_body_len_opt(text, fmt) } else { text.len }
+    push_line_body(mut out, text[..end], subs, kind, fmt, .None, e)
+}
+
+/// Emits a zero-span multiline match block one physical line at a time without rewriting existing
+/// LF terminators under `--crlf`, matching `rg -o` and `rg --vimgrep`.
+priv fn emit_multi_whole_fallback_lines(
+    mut out: std.bytes.Bytes, shown: [u8], chunk: [u8], start_off: u64, first_line: u64,
+    opts: Options, fmt: Format, e: Engine,
+) {
+    let pos: u64 = 0
+    let ln: u64 = first_line
+    while pos < chunk.len {
+        let nl: u64 = std.bytes.find_byte(chunk, pos, chunk.len, NL)
+        let full_end: u64 = if nl < chunk.len { nl + 1 } else { chunk.len }
+        let no_subs: [Submatch] = []
+        emit_multi_physical_line(mut out, shown, ln, .None, start_off + pos, chunk[pos..full_end], no_subs, LineKind.Match, opts, fmt, e, false)
+        if full_end == nl && nl == chunk.len { break }
+        pos = full_end
+        ln += 1
+    }
 }
 
 /// Emits `-o` output for a multiline block: each submatch (or replaced text) split on `\n` with
@@ -85,17 +107,7 @@ priv fn emit_multi_only_block(
         // A file whose only match has no submatch (e.g. terminal `\Z` on an unterminated last
         // line) prints its whole matched line, matching `rg -o`; blocks trailing an earlier real
         // match stay silent so `printf 'x\n!' | bgrep -U -o '\w*\s*$'` prints only `x`.
-        let pos: u64 = 0
-        let ln: u64 = blk.first_line
-        while pos < chunk.len {
-            let nl: u64 = std.bytes.find_byte(chunk, pos, chunk.len, NL)
-            let full_end: u64 = if nl < chunk.len { nl + 1 } else { chunk.len }
-            let no_subs: [Submatch] = []
-            emit_multi_physical_line(mut out, shown.view_of(), ln, .None, blk.start + pos, chunk[pos..full_end], no_subs, LineKind.Match, opts, fmt, e)
-            if full_end == nl && nl == chunk.len { break }
-            pos = full_end
-            ln += 1
-        }
+        emit_multi_whole_fallback_lines(mut out, shown.view_of(), chunk, blk.start, blk.first_line, opts, fmt, e)
         return
     }
     let caps: buf<regex.Captures> = match opts.replace {
@@ -140,7 +152,7 @@ priv fn emit_multi_only_block(
                 seg_idx += 1
                 continue
             }
-            push_match_prefix(mut out, shown.view_of(), base_ln + seg_idx, .Some(first_col_val), match_off, opts.field_sep, fmt)
+            push_match_prefix(mut out, shown.view_of(), base_ln + seg_idx, .Some(first_col_val), match_off, field_sep_bytes(opts), fmt)
             if fmt.max_columns is Option.Some(max_col) {
                 if seg.len > max_col {
                     if fmt.max_columns_preview {
@@ -174,10 +186,16 @@ priv fn emit_multi_only_block(
 /// Emits `--vimgrep` output for a multiline block: one `path:line:col:first_line_text` row per submatch.
 priv fn emit_multi_vimgrep_block(
     mut out: std.bytes.Bytes, path: [u8], data: [u8], blk: MultiBlock,
-    opts: Options, fmt: Format, e: Engine,
+    opts: Options, fmt: Format, e: Engine, allow_whole_fallback: bool,
 ) {
     let chunk: [u8] = data[blk.start..blk.full_end]
     let shown: std.bytes.Bytes = shown_prefix_path(path, opts, fmt)
+    if blk.subs.len() == 0 {
+        if allow_whole_fallback {
+            emit_multi_whole_fallback_lines(mut out, shown.view_of(), chunk, blk.start, blk.first_line, opts, fmt, e)
+        }
+        return
+    }
     let prev_off: u64 = 0
     let cur_ln: u64 = blk.first_line
     for k in 0..blk.subs.len() {
@@ -193,26 +211,31 @@ priv fn emit_multi_vimgrep_block(
         let nl: u64 = std.bytes.find_byte(chunk, ls, chunk.len, NL)
         let full_le: u64 = if nl < chunk.len { nl + 1 } else { chunk.len }
         let line_slice: [u8] = chunk[ls..full_le]
+        let te: u64 = crlf_text_end(chunk, ls, nl, fmt.crlf)
         let rel_lo: u64 = sm.start - ls
-        let rel_hi: u64 = if sm.end < nl { sm.end - ls } else { nl - ls }
+        let raw_hi: u64 = if sm.end < te { sm.end - ls } else { te - ls }
+        let rel_hi: u64 = if raw_hi > rel_lo { raw_hi } else { rel_lo }
         let row_sub: Vec<Submatch> = [Submatch { start: rel_lo, end: rel_hi }]
-        push_match_prefix(mut out, shown.view_of(), ln, .Some(rel_lo + 1), blk.start + sm.start, opts.field_sep, fmt)
-        push_line_body(mut out, line_slice, row_sub.view_of(), LineKind.Match, fmt, .None, e)
+        emit_multi_physical_line(mut out, shown.view_of(), ln, .Some(rel_lo + 1), blk.start + sm.start, line_slice, row_sub.view_of(), .Match, opts, fmt, e, true)
     }
 }
 
 /// Emits one physical line of a `-r` block, optionally without its prefix (when it continues a
 /// line an earlier replacement left open) and without its terminator (when a replacement consumed
-/// the block's final newline; the caller flushes it before the next line).
+/// the block's final newline; the caller flushes it before the next line). Under `--crlf`,
+/// terminated lines only rewrite their terminator when `block_has_spans` is true (matching
+/// `emit_multi_physical_line`).
 priv fn emit_multi_replace_line(
     mut out: std.bytes.Bytes, shown: [u8], ln: u64, col: Option<u64>, offset: u64, text: [u8],
     subs: [Submatch], opts: Options, fmt: Format, e: Engine, prefix: bool, term: bool,
+    block_has_spans: bool,
 ) {
     let mark: u64 = out.len()
     if prefix {
-        push_prefix_at(mut out, shown, ln, col, offset, LineKind.Match, opts.field_sep, opts.field_context_sep, fmt)
+        push_prefix_at(mut out, shown, ln, col, offset, LineKind.Match, field_sep_bytes(opts), field_context_sep_bytes(opts), fmt)
     }
-    push_line_body(mut out, text, subs, LineKind.Match, fmt, .None, e)
+    let end: u64 = if fmt.crlf && term && block_has_spans { line_body_len_opt(text, fmt) } else { text.len }
+    push_line_body(mut out, text[..end], subs, LineKind.Match, fmt, .None, e)
     if !term && out.len() > mark {
         let n: u64 = out.len()
         if out.view_of()[n - 1] == fmt.term { n -= 1 }
@@ -258,7 +281,7 @@ priv fn emit_multi_replace_block(
         let te: u64 = crlf_text_end(rv, pos, nl, fmt.crlf)
         let lsubs: Vec<Submatch> = clip_subs_to_line(rep_subs.view_of(), pos, te)
         let tail_open: bool = full_end == rv.len && rv[rv.len - 1] != fmt.term
-        emit_multi_replace_line(mut out, shown.view_of(), ln, rep_col, blk.start + pos, rv[pos..full_end], lsubs.view_of(), opts, fmt, e, !(first && open_line), !tail_open)
+        emit_multi_replace_line(mut out, shown.view_of(), ln, rep_col, blk.start + pos, rv[pos..full_end], lsubs.view_of(), opts, fmt, e, !(first && open_line), !tail_open, blk.subs.len() > 0)
         first = false
         if full_end == nl && nl == rv.len { break }
         pos = full_end
@@ -318,7 +341,7 @@ priv fn emit_multi_block_human(
     }
     if opts.vimgrep {
         if open_line { push_line_term(mut out, fmt) }
-        emit_multi_vimgrep_block(mut out, path, data, blk, opts, fmt, e)
+        emit_multi_vimgrep_block(mut out, path, data, blk, opts, fmt, e, allow_whole_fallback)
         return false
     }
     if opts.replace is Option.Some(tpl) {
@@ -335,7 +358,7 @@ priv fn emit_multi_block_human(
         let full_end: u64 = if nl < chunk.len { nl + 1 } else { chunk.len }
         let te: u64 = crlf_text_end(chunk, pos, nl, fmt.crlf)
         let lsubs: Vec<Submatch> = if fmt.color { clip_subs_to_line(blk.subs.view_of(), pos, te) } else { Vec.new() }
-        emit_multi_physical_line(mut out, shown.view_of(), ln, blk_col, blk.start + pos, chunk[pos..full_end], lsubs.view_of(), LineKind.Match, opts, fmt, e)
+        emit_multi_physical_line(mut out, shown.view_of(), ln, blk_col, blk.start + pos, chunk[pos..full_end], lsubs.view_of(), LineKind.Match, opts, fmt, e, blk.subs.len() > 0)
         if full_end == nl && nl == chunk.len { break }
         pos = full_end
         ln += 1
@@ -373,12 +396,50 @@ priv fn emit_multi_context_range(
         if opts.json {
             json_line_record(mut out, jpath.view_of(), opts.line_number, ln, pos, data[pos..full_end], empty_subs, LineKind.Context, .None, e)
         } else {
-            emit_multi_physical_line(mut out, shown.view_of(), ln, .None, pos, data[pos..full_end], empty_subs, LineKind.Context, opts, fmt, e)
+            emit_multi_physical_line(mut out, shown.view_of(), ln, .None, pos, data[pos..full_end], empty_subs, LineKind.Context, opts, fmt, e, false)
         }
         if full_end == nl && nl == hi { break }
         pos = full_end
         ln += 1
     }
+}
+
+/// Count and render paths both re-test the fixed tail one line at a time. If
+/// none match, the multiline search reports searching through EOF.
+priv fn scan_multi_after_tail(
+    data: [u8], lo: u64, hi: u64, opts: Options, e: Engine,
+    mut matched_lines: u64, mut matches: u64, mut searched: u64,
+) -> Scan fails { std.os.Errno } {
+    let tail: Scan = scan_after_tail(data, lo, hi, opts, e, true)?
+    let n: u64 = tail.lines.len()
+    matched_lines += n
+    matches += submatch_total_for(tail, suppress_zero_span_floor(opts))
+    searched = if n > 0 { lo + tail.lines[n - 1].full_end } else { data.len }
+    tail
+}
+
+/// After the last budgeted block, each line is a separate haystack. A match here
+/// changes its label and counts, but cannot start another context window.
+priv fn emit_multi_after_tail(
+    mut out: std.bytes.Bytes, path: [u8], data: [u8], lo: u64, hi: u64, first_ln: u64,
+    opts: Options, fmt: Format, e: Engine, mut tail: Scan,
+) {
+    let pos: u64 = lo
+    let ln: u64 = first_ln
+    for line in mut tail.lines {
+        let start: u64 = lo + line.start
+        let first_line: u64 = first_ln + line.number - 1
+        emit_multi_context_range(mut out, path, data, pos, start, ln, opts, fmt, e)
+        pos = lo + line.full_end
+        ln = first_line + 1
+        let blk: MultiBlock = MultiBlock { start, full_end: pos, first_line, line_count: 1, subs: std.mem.take(mut line.matches) }
+        if opts.json {
+            emit_multi_json_block(mut out, path, data, blk, opts, e)
+        } else if emit_multi_block_human(mut out, path, data, blk, opts, fmt, e, true, false) {
+            push_line_term(mut out, fmt)
+        }
+    }
+    emit_multi_context_range(mut out, path, data, pos, hi, ln, opts, fmt, e)
 }
 
 /// Expands `ms.blocks` into one physical [[LineMatch]] per covered line (with empty submatches)
@@ -453,6 +514,11 @@ priv fn search_multiline_slice_with(
         let matched_lines: u64 = sum.total_lines
         let matches: u64 = sum.total_matches
         let searched: u64 = if sum.budget_hit && sum.blocks > 0 { sum.last_full_end } else { data.len }
+        if is_count_mode(opts) && !opts.passthru && opts.after > 0 && sum.blocks > 0
+            && reached_limit(sum.hits, limit) && sum.last_full_end < data.len {
+            let end: u64 = skip_n_lines(data, sum.last_full_end, opts.after)
+            let _ = scan_multi_after_tail(data, sum.last_full_end, end, opts, e, mut matched_lines, mut matches, mut searched)?
+        }
         let elapsed_ns: u64 = if track_stats { elapsed_since(start_ns) } else { 0 }
         if shape is Shape.Quiet {
             let m_q: bool = if opts.mode is Mode.FilesWithoutMatch {
@@ -695,7 +761,13 @@ priv fn search_multiline_slice_with(
             let lim_end: u64 = if after_stop < next_blk_start { after_stop } else { next_blk_start }
             if lim_end > emitted_end {
                 if open_line { push_line_term(mut sink, fmt); open_line = false }
-                emit_multi_context_range(mut sink, path, data, emitted_end, lim_end, emitted_ln, opts, fmt, e)
+                if bi + 1 == ms.blocks.len() && (ms.budget_hit || reached_limit(ms.total_matches, limit)) {
+                    let tail: Scan = scan_multi_after_tail(data, emitted_end, lim_end, opts, e, mut matched_lines, mut matches, mut searched)?
+                    if bin_off is .Some(at) && opts.json && at < searched { searched = at }
+                    emit_multi_after_tail(mut sink, path, data, emitted_end, lim_end, emitted_ln, opts, fmt, e, mut tail)
+                } else {
+                    emit_multi_context_range(mut sink, path, data, emitted_end, lim_end, emitted_ln, opts, fmt, e)
+                }
                 emitted_ln += count_lines(data[emitted_end..lim_end])
                 emitted_end = lim_end
             }

@@ -1,9 +1,6 @@
 namespace statusline_probe
 
 pub fn main() -> u8 needs {
-    cave.compression.StatsState,
-    cave.statusline.EmitterState,
-    cave.runtime.Posix,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,

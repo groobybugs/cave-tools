@@ -1,6 +1,6 @@
 namespace cave.probes.mutate
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, cave.runtime.FileMutation, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.Snapshots, cave.runtime.ReadRegistry } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     provide {
         std.sys.SystemFs,
         std.sys.FsSys,

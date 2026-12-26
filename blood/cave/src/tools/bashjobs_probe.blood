@@ -178,7 +178,7 @@ priv fn run_handle(
     req: view std.json.Value,
     args: std.json.Value,
 ) -> std.Result<str, str>
-    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { cave.runtime.PosixFfi, cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
     let ctx = build_ctx(req)
     if tool == "start" {
@@ -239,7 +239,7 @@ priv fn result_text_len(r: cave.types.ToolResult) -> u64 {
 }
 
 priv fn run_bench(args: view std.json.Value) -> std.Result<str, str>
-    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { cave.runtime.PosixFfi, cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
     let target = as_str_or(args, "target", "handle_status")
     let iters = as_i64_or(args, "iters", 1)
@@ -330,7 +330,7 @@ priv fn spin_f64(args: view std.json.Value, key: str, fallback: f64) -> f64 {
 }
 
 priv fn fixture_start_sigterm_job(args: view std.json.Value) -> std.Result<str, str>
-    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process }
+    needs { cave.runtime.PosixFfi, cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process }
 {
     let job_id = as_str_or(args, "jobId", "j-sigterm")
     let session_id = as_str_or(args, "sessionId", "stubborn")
@@ -517,7 +517,7 @@ priv fn progress_summary_status(args: std.json.Value, req: view std.json.Value) 
 }
 
 priv fn dispatch(fn_name: str, args: std.json.Value, req: view std.json.Value) -> std.Result<str, str>
-    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { cave.runtime.PosixFfi, cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
     if fn_name == "definition_start" { return .Ok(definition_json("start")) }
     if fn_name == "definition_status" { return .Ok(definition_json("status")) }
@@ -595,7 +595,7 @@ priv fn dispatch(fn_name: str, args: std.json.Value, req: view std.json.Value) -
 }
 
 priv fn handle_request(line: str) -> str
-    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { cave.runtime.PosixFfi, cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 {
     let req = std.json.Value.parse_bytes(std.bytes.of_str(line)) ?? std.json.Value.Null
     if !req.is_object() { return probe_err("invalid JSON request") }
@@ -632,7 +632,7 @@ priv fn write_all_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoE
 }
 
 priv fn run_json_loop()
-    needs { cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    needs { cave.runtime.PosixFfi, cave.storage.StorageState, cave.runtime.CancelState, cave.runtime.ProgressState, cave.runtime.JobPids, cave.compression.State, cave.compression.StatsState, cave.compression.StatsRegex, cave.tools.bashstatus.Regexes, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let inbuf = std.bytes.Bytes.new()

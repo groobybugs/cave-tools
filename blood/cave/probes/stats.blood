@@ -1,18 +1,12 @@
 namespace stats_probe
 
 pub fn main() -> u8 needs {
-    cave.compression.StatsState,
-    cave.compression.StatsRegex,
-    cave.compression.State,
-    cave.compression.Snapshots,
-    cave.runtime.ReadRegistry,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
     std.sys.Stdio,
     std.sys.Process,
     std.sys.ProcSys,
-    cave.runtime.PosixFfi,
     std.os.Libc,
 } {
     provide {

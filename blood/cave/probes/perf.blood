@@ -1,15 +1,6 @@
 namespace perf_probe
 
 pub fn main() -> u8 needs {
-    cave.compression.State,
-    cave.compression.StatsState,
-    cave.compression.StatsRegex,
-    cave.compression.StructuredState,
-    cave.compression.Snapshots,
-    cave.storage.StorageState,
-    cave.runtime.ReadRegistry,
-    cave.runtime.FileMutation,
-    cave.tools.bash.BashRegex,
     std.sys.Fs,
     std.sys.FsSys,
     std.sys.Env,

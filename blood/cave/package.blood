@@ -7,5 +7,5 @@ Package {
         Dep { name: "regex", source: .Blood, caps: [] }
         Dep { name: "brotli", source: .Blood, caps: [] }
     ]
-    ffi: Ffi { symbols: ["kill", "getuid", "access", "stat", "lstat", "fstat", "chmod", "poll", "pipe", "pidfd_open"] }
+    ffi: Ffi { symbols: ["kill", "getuid", "access", "stat", "lstat", "fstat", "chmod", "poll", "pipe", "pidfd_open", "posix_spawn_file_actions_addchdir_np"] }
 }

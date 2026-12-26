@@ -1,10 +1,6 @@
 namespace admin_probe
 
 pub fn main() -> u8 needs {
-    cave.compression.StatsState,
-    cave.compression.StatsRegex,
-    cave.compression.State,
-    cave.compression.Snapshots,
     std.sys.Fs,
     std.sys.FsSys,
     std.sys.Env,
@@ -12,7 +8,6 @@ pub fn main() -> u8 needs {
     std.sys.Process,
     std.sys.Stdio,
     std.sys.ProcSys,
-    cave.runtime.PosixFfi,
     std.os.Libc,
 } {
     provide {

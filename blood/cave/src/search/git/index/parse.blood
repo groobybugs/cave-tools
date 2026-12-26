@@ -100,6 +100,8 @@ priv fn auto_layout(bytes: [u8], opts: Options, version: u32) -> Index fails { E
 /// huge extension or entry count cannot force a multi-hundred-megabyte preallocation up front.
 priv const MAX_INIT_ENTRIES: u64 = 65_536
 priv const MAX_INIT_PATH_BYTES: u64 = 1_048_576
+/// Upper bound on reconstructed path bytes, matching [[MAX_INDEX_BYTES]].
+priv const MAX_PATH_SLAB_BYTES: u64 = MAX_INDEX_BYTES
 priv const SCAN_SLOW: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 @derive(Copy) priv struct ParseState { priv pos: u64, priv sorted: bool, priv sparse: Option<u64>, priv split: Option<u64> }
@@ -162,17 +164,16 @@ priv fn parse_layout(bytes: [u8], opts: Options, fmt: git.ObjectFormat, version:
     let has_conflicts: bool = false
     let has_ita: bool = false
     let has_gitlinks: bool = false
+    for e in entries {
+        if e.stage != 0u8 { has_conflicts = true }
+        if e.intent_to_add() { has_ita = true }
+        if (e.mode & MODE_KIND_MASK) == MODE_GITLINK { has_gitlinks = true }
+        if has_conflicts && has_ita && has_gitlinks { break }
+    }
     let tree_ext: Vec<u8> = []
-    if opts.include_oids {
-        for e in entries {
-            if e.stage != 0u8 { has_conflicts = true }
-            if e.intent_to_add() { has_ita = true }
-            if (e.mode & MODE_KIND_MASK) == MODE_GITLINK { has_gitlinks = true }
-        }
-        if ext.tree_len > 0u64 {
-            tree_ext = Vec.with_capacity_u8(ext.tree_len)
-            tree_ext.push_bytes(bytes[ext.tree_off..ext.tree_off + ext.tree_len])
-        }
+    if opts.include_oids && ext.tree_len > 0u64 {
+        tree_ext = Vec.with_capacity_u8(ext.tree_len)
+        tree_ext.push_bytes(bytes[ext.tree_off..ext.tree_off + ext.tree_len])
     }
     Index {
         version: version, declared: count, object: fmt, sorted: st.sorted,
@@ -192,7 +193,9 @@ priv fn grow_paths(mut paths: Vec<u8>, cap: u64, used: u64, need: u64, done: u64
         let est: u64 = if rem > cap4 / avg { cap4 } else { used + rem * avg + 128u64 }
         if est > new_cap { new_cap = if est > cap4 { cap4 } else { est } }
     }
-    if new_cap < want || new_cap > 0xFFFF_FFFFu64 + 96u64 { new_cap = want }
+    let max_cap: u64 = MAX_PATH_SLAB_BYTES + 128u64
+    if new_cap > max_cap { new_cap = max_cap }
+    if new_cap < want { new_cap = want }
     paths.reserve_u8(new_cap - used)
     new_cap
 }
@@ -287,7 +290,7 @@ priv fn parse_v23_run_h(
     let safe_lim: u64 = limit - win
     if pos0 > safe_lim { return (idx0, pos0, used0, pa0, pl0, sorted0) }
     let cap_lim: u64 = if cap - 64u64 < 0xFFFF_FFFFu64 - 64u64 { cap - 64u64 } else { 0xFFFF_FFFFu64 - 64u64 }
-    let max_slab: u64 = if cap < 0xFFFF_FFFFu64 { cap } else { 0xFFFF_FFFFu64 }
+    let max_slab: u64 = if cap < MAX_PATH_SLAB_BYTES { cap } else { MAX_PATH_SLAB_BYTES }
     let idx: u64 = idx0; let pos: u64 = pos0; let used: u64 = used0
     let pa: u64 = pa0; let pl: u64 = pl0; let sorted: bool = sorted0
     let prev_w: [u8] = bytes[pa..pa + 64u64]
@@ -304,11 +307,12 @@ priv fn parse_v23_run_h(
             p_off = header + 2u64
         }
         let keep_entry: bool = (flags & stage_mask) == 0u16 && (ext & reject_ext) == 0u16
+        if keep_entry && (used > max_slab || hint > max_slab - used) { break }
         if hint > 64u64 {
             let at: u64 = pos + p_off
             if hint >= NAME_SATURATED || hint >= limit - at || bytes[at + hint] != 0u8 { break }
             let padded: u64 = (p_off + hint + 8u64) & 0xFFFF_FFFF_FFFF_FFF8u64
-            if padded > limit - pos || (keep_entry && hint > max_slab - used) { break }
+            if padded > limit - pos { break }
             let mode: u32 = std.bytes.load_u32_be(rec, 24u64)
             if (mode & MODE_KIND_MASK) == MODE_DIR || (rec[p_off + 1u64] == 58u8 && ((rec[p_off] | 32u8) - 97u8) <= 25u8) { break }
             if scan_plain_rest(bytes, at, hint, 1u32, 0u64, 0u64) == SCAN_SLOW { break }
@@ -498,7 +502,7 @@ priv fn parse_v4_run_h(
     let win: u64 = header + 34u64
     if limit < win || cap < 96u64 { return (idx0, pos0, used0, pv_off0, pv_len0, pv_sa0, pv_dot0, sorted0) }
     let safe_lim: u64 = limit - win
-    let max_slab: u64 = if cap < 0xFFFF_FFFFu64 { cap } else { 0xFFFF_FFFFu64 }
+    let max_slab: u64 = if cap < MAX_PATH_SLAB_BYTES { cap } else { MAX_PATH_SLAB_BYTES }
     let idx: u64 = idx0; let pos: u64 = pos0; let used: u64 = used0
     let pv_off: u64 = pv_off0; let pv_len: u64 = pv_len0; let pv_sa: u64 = pv_sa0
     let pv_dot: bool = pv_dot0; let sorted: bool = sorted0
@@ -576,7 +580,7 @@ priv fn parse_v4_other(
     let keep_entry: bool = !(reject_stage && stage != 0u8) && (ext & reject_ext) == 0u16
     let hint: u64 = (flags & FLAG_NAME_MASK).to_u64()
     if keep >= 2u64 && hint >= keep && hint < NAME_SATURATED && (mode & MODE_KIND_MASK) != MODE_DIR
-        && (!keep_entry || used0 <= 0xFFFF_FFFFu64 - hint)
+        && (!keep_entry || used0 <= MAX_PATH_SLAB_BYTES - hint)
     {
         let suffix: u64 = hint - keep
         if suffix < limit - after && bytes[after + suffix] == 0u8 {
@@ -848,13 +852,15 @@ priv fn deferred_bad_path(sparse: Option<u64>, split: Option<u64>, ext: ExtScan)
     if at < prev { .Some(at) } else { .Some(prev) }
 }
 
-/// Refuses a path length no index entry may carry: one past [[MAX_PATH]], one that would overflow
-/// the slab's 32-bit offsets, or one that contradicts its 12-bit length hint. An empty path must
+/// Refuses a path length no index entry may carry: one past [[MAX_PATH]], one that would exceed
+/// [[MAX_PATH_SLAB_BYTES]], or one that contradicts its 12-bit length hint. An empty path must
 /// still carry a zero hint and is classified by [[check_path_kind]] so split-index replacements can
 /// wait for `link` verification. Version 4 checks the reconstructed path as versions 2 and 3 do.
 priv fn check_path(slab_len: u64, plen: u64, flags: u16, at: u64) fails { Error } {
     if plen > MAX_PATH { fail Error.BadPath { at: at } }
-    if slab_len + plen > 0xFFFF_FFFF { fail Error.BadPath { at: at } }
+    if slab_len > MAX_PATH_SLAB_BYTES || plen > MAX_PATH_SLAB_BYTES - slab_len {
+        fail Error.BadPath { at: at }
+    }
     let hint: u64 = (flags & FLAG_NAME_MASK).to_u64()
     let want_hint: u64 = if plen >= NAME_SATURATED { NAME_SATURATED } else { plen }
     if hint != want_hint { fail Error.BadPath { at: at } }
@@ -983,8 +989,9 @@ priv fn parse_ct_u32(buf: [u8], lo: u64, hi: u64) -> Option<u32> {
 }
 
 /// Recursively decodes one `TREE` cache-tree node and its subtrees from `data[pos..]`.
-/// Returns `false` on any framing or bound violation so malformed optional extensions safely
-/// fall back to an empty cache-tree.
+/// Returns `false` on any framing or bound violation, a `"."` or `".."` segment, or a segment
+/// that is not valid UTF-8, so malformed optional extensions safely fall back to an empty
+/// cache-tree.
 priv fn parse_cache_tree_node(
     data: [u8], fmt: git.ObjectFormat, hash_len: u64, parent: str, depth: u64,
     budget: u64, mut used_bytes: u64, mut pos: u64, mut out: Vec<CacheTreeEntry>,
@@ -1002,9 +1009,11 @@ priv fn parse_cache_tree_node(
         if seg.len == 0u64 || seg.len > MAX_PATH || (parent.len() > 0u64 && seg.len >= MAX_PATH - parent.len()) || std.bytes.find_byte(seg, 0u64, seg.len, '/') < seg.len {
             return false
         }
-        let seg_str: str = std.text.from_utf8_lossy(seg)
-        let need_len: u64 = if parent.len() == 0u64 { seg_str.len() } else { parent.len() + 1u64 + seg_str.len() }
+        if (seg.len == 1u64 && seg[0u64] == '.') || (seg.len == 2u64 && seg[0u64] == '.' && seg[1u64] == '.') { return false }
+        let need_len: u64 = if parent.len() == 0u64 { seg.len } else { parent.len() + 1u64 + seg.len }
         if need_len > MAX_PATH || need_len > budget - used_bytes { return false }
+        if !std.bytes.is_valid_utf8(seg) { return false }
+        let seg_str: str = try { std.text.from_utf8_slice(seg)? } catch { std.Malformed { .. } => return false }
         used_bytes += need_len
         full_path = if parent.len() == 0u64 { seg_str } else { "${parent}/${seg_str}" }
     }
@@ -1034,8 +1043,9 @@ priv fn parse_cache_tree_node(
 }
 
 /// Decodes Git's optional `TREE` cache-tree extension into a path-sorted list of entries.
-/// Any malformed or truncated payload, overlong path, exceeded cumulative path-byte budget, or
-/// duplicate path returns `[]` safely (falling back to full tree comparison).
+/// Any malformed or truncated payload, overlong path, exceeded cumulative path-byte budget,
+/// `"."` or `".."` segment, invalid UTF-8 segment, or duplicate path returns `[]` safely
+/// (falling back to full tree comparison).
 priv fn parse_cache_tree(data: [u8], fmt: git.ObjectFormat) -> Vec<CacheTreeEntry> {
     let est: u64 = if data.len > 64u64 { data.len / 36u64 } else { 4u64 }
     let cap: u64 = if est > 65_536u64 { 65_536u64 } else { est }

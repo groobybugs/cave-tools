@@ -1,6 +1,6 @@
 namespace search_probe
 
-pub fn main() -> u8 needs { cave.runtime.Posix, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, cave.compression.StatsState, cave.compression.StatsRegex, cave.compression.State, cave.compression.Snapshots, cave.runtime.ReadRegistry } {
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     provide {
         cave.runtime.Posix,
         std.sys.SystemFs,

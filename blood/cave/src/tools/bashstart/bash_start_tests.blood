@@ -57,7 +57,7 @@ priv fn bs_write_result(job_id: str, exit_code: i64, ended_at: i64) -> () needs 
 }
 
 test "bashstart metadata and argument validation" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { cave.runtime.PosixFfi, std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
         let tmp = std.r#test.TempDir.with_prefix("cave-bashstart-meta")?
         defer tmp.close_quiet()
         let home = cave.storage.filepath_join(tmp.path(), "home")
@@ -91,7 +91,7 @@ test "bashstart metadata and argument validation" {
 }
 
 test "bashstart starts jobs and redacts fallback description" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { cave.runtime.PosixFfi, std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
         let tmp = std.r#test.TempDir.with_prefix("cave-bashstart-start")?
         defer tmp.close_quiet()
         let home = cave.storage.filepath_join(tmp.path(), "home")

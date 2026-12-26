@@ -81,26 +81,23 @@ priv fn try_search_huge_mapped(path: [u8], opts: Options, e: Engine, _raw_fd: i3
     .Some(hit)
 }
 
-/// Maximum regular-file size (512 MiB) mapped read-only on Linux explicit-file runs when
-/// `opts.mmap is MmapMode.Always` (matching ripgrep's default `mmap` choice; disabled by
-/// `--no-mmap`, on macOS, on directory walks, and when `> 10` paths are passed).
-const MMAP_STREAM_MAX: u64 = 536_870_912u64
-
 /// Maximum regular-file size (128 MiB) mapped read-only for one serial walked `-a` file on Linux
 /// when `--no-mmap` was not passed. Each mapping closes before the next file opens, keeping peak
 /// file-backed RSS bounded to at most one mapped file.
 const WALK_MMAP_MAX: u64 = 134_217_728u64
 
 /// Zero-copy `std.os.mmap_ro_fd` line-chunked scanner for serial explicit regular files
-/// (`HUGE..=MMAP_STREAM_MAX`) under `MmapMode.Always`. Walks `CHUNK` whole-line slices so NUL,
-/// match, and line-number passes stay L2-resident; delegates to [[search_mapped_rest]] on any
-/// late NUL past `checked` so `rg`'s mapped-file binary semantics hold identically.
+/// (`>= HUGE`) under `MmapMode.Always`. Walks `CHUNK` whole-line slices so NUL, match, and
+/// line-number passes stay L2-resident; delegates to [[search_mapped_rest]] on any late NUL past
+/// `checked` so `rg`'s mapped-file binary semantics hold identically. Mapping failures (such as
+/// `ENOMEM` or sizes past `i64::MAX`) return `.None` to fall back to streaming, matching
+/// [[finish_late_nul]] and [[search_multiline_fd]].
 fn try_search_huge_mapped_lines(
     path: [u8], opts: Options, e: Engine, fd: std.os.Fd, size: u64, origin: PathOrigin,
     mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint,
     shape: Shape, sink_mode: SinkMode,
 ) -> Option<FileHit> needs { std.os.Libc } fails { std.os.Errno, NotFound } {
-    if size < HUGE || size > MMAP_STREAM_MAX || opts.binary || opts.multiline || opts.null_data || opts.json || opts.stats || (sink_mode is SinkMode.LineFlush) {
+    if size < HUGE || opts.binary || opts.multiline || opts.null_data || opts.json || opts.stats || (sink_mode is .LineFlush) {
         return .None
     }
     if !(opts.mmap is MmapMode.Always) || !(origin is PathOrigin.Explicit) { return .None }
@@ -160,7 +157,7 @@ priv fn search_mapped_lines_core(
     mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint,
     shape: Shape, sink_mode: SinkMode,
 ) -> Option<FileHit> needs { std.os.Libc } fails { std.os.Errno, NotFound } {
-    if size < HUGE || size > MMAP_STREAM_MAX || opts.binary || opts.multiline || opts.null_data || opts.json || opts.stats || (sink_mode is SinkMode.LineFlush) {
+    if size < HUGE || opts.binary || opts.multiline || opts.null_data || opts.json || opts.stats || (sink_mode is .LineFlush) {
         return .None
     }
     if !((opts.encoding is Encoding.Auto) || (opts.encoding is Encoding.None)) { return .None }
@@ -528,9 +525,12 @@ priv fn stream_transcoded_raw_prefix(
             if st.done { break }
         }
         let hi: u64 = if rpos + step_tc < rv.len { rpos + step_tc } else { rv.len }
-        let lo: u64 = if rpos == 0 && bskip <= hi { bskip } else { rpos }
         let prev_d: u64 = carry.len()
-        if hi > lo { tc.decode_chunk(rv[lo..hi], false, mut carry) }
+        if rpos == 0 {
+            decode_head(mut tc, rv[0..hi], bskip, false, mut carry)
+        } else {
+            tc.decode_chunk(rv[rpos..hi], false, mut carry)
+        }
         rpos = hi
         if !opts.text && carry.len() > prev_d {
             let nul_rel0: u64 = find_nul_range(carry.view_of(), prev_d, carry.len())
@@ -565,6 +565,7 @@ priv fn huge_search_serial_from_core(path: [u8], opts: Options, e: Engine, init_
     let from: u64 = 0
     let term: u8 = record_term(opts)
     let check_first_bom: bool = !(opts.encoding is Encoding.None) && st.base == 0 && carry.len() == 0
+    let utf8_bom: bool = false
     let nul_skip: NulSkip = if read_step > READ_BLOCK { huge_nul_skip(opts, origin, e) } else { .Scan }
     let skip_nul: bool = opts.text || !(nul_skip is NulSkip.Scan)
     // A named regular file holds back its last searched 64 KiB from printing, so a NUL past it
@@ -735,6 +736,7 @@ priv fn huge_search_serial_from_core(path: [u8], opts: Options, e: Engine, init_
             let tc: Transcoder = tc0
             if tc.bom is BomKind.Utf8 {
                 carry.consume(bskip)
+                utf8_bom = true
             } else if tc.needs_decode() {
                 let raw_init: std.bytes.Bytes = move carry
                 carry = std.bytes.Bytes.with_capacity(READ_BLOCK)
@@ -760,7 +762,7 @@ priv fn huge_search_serial_from_core(path: [u8], opts: Options, e: Engine, init_
                     return (finish_huge_nul(path, opts, e, origin, nul_abs, from, mut st, mut carry, mut sink, mut ctx, paint, shape, fd, size, sink_mode)?, false)
                 } else {
                     st.binary_offset = .Some(nul_abs)
-                    let raw_tc: Transcoder = Transcoder.passthrough()
+                    let raw_tc: Transcoder = if utf8_bom { Transcoder.from_bom(BomKind.Utf8) } else { Transcoder.passthrough() }
                     return (finish_stream_binary(path, opts, e, origin, nul_abs, mut raw_tc, mut st, mut carry, mut sink, mut ctx, paint, shape, fd, sink_mode)?, false)
                 }
             }

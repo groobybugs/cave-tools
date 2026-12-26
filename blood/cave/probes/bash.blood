@@ -8,14 +8,6 @@ pub fn main() -> u8 needs {
     std.sys.FsSys,
     std.sys.Env,
     std.sys.Stdio,
-    std.tasks.Tasks,
-    cave.runtime.CancelState,
-    cave.compression.State,
-    cave.compression.StatsState,
-    cave.compression.StatsRegex,
-    cave.compression.StructuredState,
-    cave.tools.bash.BashRegex,
-    cave.runtime.PosixFfi,
     std.os.Libc,
 } {
     provide {

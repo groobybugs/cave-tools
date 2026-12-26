@@ -1,6 +1,6 @@
 namespace structured_probe
 
-pub fn main() -> u8 needs { cave.compression.StructuredState, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     provide { cave.compression.StructuredState.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
         cave.compression.structured_probe_main()
     }

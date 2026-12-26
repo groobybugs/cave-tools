@@ -226,7 +226,7 @@ pub fn write_if_missing(file: str, content: str) -> str needs { std.sys.Fs } fai
 }
 
 // run_jobs_command implements `jobs [kill <id> [signal]|log <id> [lines]]`.
-pub fn run_jobs_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, cave.storage.StorageState, cave.runtime.JobPids, CliHost, CliRx, cave.compression.State } {
+pub fn run_jobs_command(ctx: cave.runtime.CallContext, argv: Vec<str>) -> i64 needs { cave.runtime.PosixFfi, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, cave.storage.StorageState, cave.runtime.JobPids, CliHost, CliRx, cave.compression.State } {
     let sub = if argv.len() > 0u64 { argv[0].clone() } else { "" }
     if sub == "kill" {
         if argv.len() < 2u64 || argv[1] == "" {

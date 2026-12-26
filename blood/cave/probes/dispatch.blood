@@ -1,32 +1,17 @@
 namespace dispatch_probe
 
 pub fn main() -> u8
-    needs { cave.runtime.ProgressState, cave.runtime.Posix,
-        std.tasks.Tasks,
-        cave.tools.bash.BashRegex,
-        cave.tools.bashstatus.Regexes,
-        cave.compression.StatsState,
-        cave.compression.StatsRegex,
-        cave.compression.State,
-        cave.compression.StructuredState,
-        cave.compression.Snapshots,
-        cave.runtime.CancelState,
-        cave.runtime.FileMutation,
-        cave.runtime.ReadRegistry,
-        cave.runtime.JobPids,
-        cave.runtime.ToolErrorsState,
-        cave.storage.StorageState,
-        cave.web.WebRx,
-        std.sys.Env,
-        std.sys.Clock,
-        std.sys.Fs,
-        std.sys.FsSys,
-        std.sys.Process,
-        std.sys.ProcSys,
-        std.sys.Stdio,
-        std.sys.Random,
-        std.os.Libc,
-    }
+    needs {
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.os.Libc,
+}
 {
     provide {
         cave.runtime.Posix,

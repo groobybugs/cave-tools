@@ -141,7 +141,7 @@ test "init writes instructions once" {
 }
 
 test "jobs usage and empty list" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+    provide { cave.runtime.PosixFfi, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             let _ = sandbox_env("cli-jobs")?
             let ctx = cave.runtime.background_context()
@@ -161,7 +161,7 @@ test "jobs usage and empty list" {
 }
 
 test "jobs list formatting" {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+    provide { cave.runtime.PosixFfi, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, CliRx.Live, CliFixtures.Live, CliHost.Probe, cave.compression.StatsState.Live, cave.compression.State.Live, cave.runtime.ToolErrorsState.Live, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             let _ = sandbox_env("cli-jobs-list")?
             let dir = std.r#test.TempDir.with_prefix("cli-jobs-log")?

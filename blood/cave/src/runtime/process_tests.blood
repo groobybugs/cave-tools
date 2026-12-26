@@ -104,7 +104,7 @@ test "process run_command capture, caps, env, timeout, errors" {
 }
 
 test "process background handle on_close replay and kill process group" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { PosixFfi, std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
         let dir = std.r#test.TempDir.with_prefix("rt-bg")?
         defer std.r#test.TempDir.close(move dir)?
         let base = dir.path()

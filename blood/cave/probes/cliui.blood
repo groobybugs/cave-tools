@@ -1,6 +1,6 @@
 namespace cliui_probe
 
-pub fn main() -> u8 needs { cave.runtime.Posix, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
     provide {
         std.sys.SystemFs,
         std.sys.FsSys,

@@ -976,7 +976,37 @@ func TestFileModesParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Blood tree modes: %v", err)
 			}
-			compareModeTrees(t, fmt.Sprintf("new umask %04o", mask), wantNew, goTree, bloodTree)
+			// Blood's last close checkpoints and removes -wal/-shm; Go keeps them.
+			compareModeTrees(t, fmt.Sprintf("new umask %04o Go", mask), wantNew, goTree, goTree)
+			assertExitedBloodModes(t, bloodTree)
+		})
+		t.Run(fmt.Sprintf("live_umask_%04o", mask), func(t *testing.T) {
+			old := syscall.Umask(mask)
+			defer syscall.Umask(old)
+			stBlood := newState(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			p := startReady(t, bloodCommand(ctx, stBlood, "wal-hold"))
+			p.waitLine(t, "READY", 20*time.Second)
+			bloodTree, err := treeModes(stBlood.data)
+			if err != nil {
+				t.Fatalf("Blood live tree modes: %v", err)
+			}
+			wantLive := map[string]string{
+				"":                  "d:0700",
+				"cave-tools.db":     "f:0600",
+				"cave-tools.db-wal": "f:0600",
+				"cave-tools.db-shm": "f:0600",
+			}
+			for path, want := range wantLive {
+				if bloodTree[path] != want {
+					t.Fatalf("live umask %04o Blood path %q mode=%q want=%q (bloodTree=%v)", mask, path, bloodTree[path], want, bloodTree)
+				}
+			}
+			_ = p.stdin.Close()
+			if err := p.waitExit(t, 15*time.Second); err != nil {
+				t.Fatalf("blood wal-hold exit: %v; stderr: %s", err, p.stderr.String())
+			}
 		})
 		t.Run(fmt.Sprintf("existing_umask_%04o", mask), func(t *testing.T) {
 			old := syscall.Umask(mask)
@@ -1005,8 +1035,21 @@ func TestFileModesParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Blood tree modes: %v", err)
 			}
-			compareModeTrees(t, fmt.Sprintf("existing umask %04o", mask), want, goTree, bloodTree)
+			compareModeTrees(t, fmt.Sprintf("existing umask %04o Go", mask), want, goTree, goTree)
+			assertExitedBloodModes(t, bloodTree)
 		})
+	}
+}
+
+func assertExitedBloodModes(t *testing.T, tree map[string]string) {
+	t.Helper()
+	if tree["cave-tools.db"] != "f:0600" {
+		t.Fatalf("Blood after exit: cave-tools.db missing or wrong mode (tree=%v)", tree)
+	}
+	for rel, mode := range tree {
+		if mode != "f:0600" && mode != "d:0700" {
+			t.Fatalf("Blood after exit: path %q mode=%q want f:0600 or d:0700 (tree=%v)", rel, mode, tree)
+		}
 	}
 }
 

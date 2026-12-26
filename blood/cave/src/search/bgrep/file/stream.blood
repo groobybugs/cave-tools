@@ -55,9 +55,36 @@ priv fn positive_spans(opts: Options, color: bool) -> bool {
         || (opts.mode is Mode.CountMatches)
 }
 
+/// Classify each line on its own, but find printable spans at its real file offset.
+/// A tail starting at chunk offset zero follows the previous chunk's terminator.
+priv fn scan_after_tail(data: [u8], lo: u64, hi: u64, opts: Options, e: Engine, spans: bool) -> Scan fails { std.os.Errno } {
+    // Without -U, ordinary ^ and $ are record boundaries; only explicit text
+    // anchors need the surrounding file. Literals already have exact local spans.
+    let locate: bool = spans && !opts.invert && ((e is .Regex) || (e is .Pcre))
+        && (opts.multiline || opts.multiline_requested || (opts.null_data && has_text_anchor(opts)))
+    let tail: Scan = scan_part(data[lo..hi], opts, e, .None, spans && !locate)?
+    if !locate || tail.lines.len() == 0 { return tail }
+    let prefix: std.bytes.Bytes = std.bytes.Bytes.new()
+    if lo == 0 {
+        prefix.push_byte(record_term(opts))
+        prefix.push_bytes(data)
+    }
+    let hay: [u8] = if lo == 0 { prefix.view_of() } else { data }
+    let base: u64 = if lo == 0 { 1 } else { lo }
+    // The default engine sees the NUL record's end but keeps the file prefix
+    // for start anchors. PCRE2 and newline searches see the full buffer.
+    let record_end: bool = opts.null_data && line_extends_after_matches(opts)
+    for line in mut tail.lines {
+        let te: u64 = base + line.text_end
+        let subject: [u8] = if record_end { hay[0..te] } else { hay }
+        line.matches = tail_line_spans(subject, base + line.start, te, hay.len, e)?
+    }
+    tail
+}
+
 /// Scans the trailing `after` lines inside `data` after a `-m` budget was reached so subsequent
 /// matches inside the after-context window are labelled `:` (match) rather than `-` (context),
-/// matching `rg 15.2.0`. Does not extend the after-context window itself.
+/// without extending the after-context window itself.
 priv fn extend_after_matches(data: [u8], mut found: Scan, opts: Options, e: Engine, spans: bool, after: u64) fails { std.os.Errno } {
     let n: u64 = found.lines.len()
     if n == 0 || after == 0 { return }
@@ -67,7 +94,7 @@ priv fn extend_after_matches(data: [u8], mut found: Scan, opts: Options, e: Engi
     if tail_start >= data.len { return }
     let tail_end: u64 = skip_n_terms(data, tail_start, after, term)
     if tail_end <= tail_start { return }
-    let extra: Scan = scan_part(data[tail_start..tail_end], opts, e, Option.None, spans)?
+    let extra: Scan = scan_after_tail(data, tail_start, tail_end, opts, e, spans)?
     for i in 0..extra.lines.len() {
         let em: LineMatch = extra.lines[i]
         let subs: Vec<Submatch> = Vec.with_capacity(extra.lines[i].matches.len())
@@ -116,10 +143,14 @@ priv fn emit_scanned_slice(
 ) -> FileHit fails { std.os.Errno, NotFound } {
     let budget_hit: bool = found.lines.len() > 0 && reached_limit(found.lines.len(), limit)
     let win_end: u64 = if shape is Shape.Context { window_end(found, limit, opts.after) } else { 0 }
-    // A match inside the `-A`/`-C` window past a spent `-m` budget is printed (and counted) by `rg`.
     let has_after_ctx: bool = (shape is Shape.Context) || (is_count_mode(opts) && !opts.passthru)
+    let context_end: u64 = 0
     if has_after_ctx && budget_hit && opts.after > 0 {
-        extend_after_matches(data, mut found, opts, e, spans, opts.after)?
+        if opts_extends_after_matches(opts) {
+            extend_after_matches(data, mut found, opts, e, spans, opts.after)?
+        } else if track_stats {
+            context_end = skip_n_terms(data, found.lines[found.lines.len() - 1].full_end, opts.after, record_term(opts))
+        }
     }
     let lines: u64 = found.lines.len()
     let matches: u64 = if spans { submatch_total_for(found, suppress_zero_span_floor(opts)) } else { 0 }
@@ -131,7 +162,9 @@ priv fn emit_scanned_slice(
         }
         matches = 0
     }
-    let searched: u64 = if !passthru_on && !opts.invert && lines > 0 && budget_hit { found.lines[lines - 1].full_end } else { data.len }
+    let searched: u64 = if context_end > 0 { context_end }
+        else if !passthru_on && !opts.invert && lines > 0 && budget_hit { found.lines[lines - 1].full_end }
+        else { data.len }
     let matched: bool = lines > 0
     let bytes_printed: u64 = 0
     let elapsed_ns: u64 = 0
@@ -377,6 +410,12 @@ pub struct StreamState {
     bytes_printed: u64 = 0,
     /// Monotonic start timestamp in nanoseconds when `opts.json` is enabled (else 0).
     start_ns: u64 = 0,
+    /// File offset right after the last matching line seen by [[stream_part]] (for mapped
+    /// context-NUL `bytes_searched` in [[mapped_quit_searched]]; 0 when none matched yet).
+    priv last_match_end: u64 = 0,
+    /// Latched [[summary_keeps_after_context]] from the original `opts` before [[step_mapped_chunk]]
+    /// passes its `text.text = true` copy into [[stream_part]].
+    priv keep_summary_after: bool = false,
 }
 
 /// Decrements `st.remaining` by `n`, recording `stopped` offset and `stop_line`/`done` when the
@@ -401,7 +440,8 @@ priv fn spend_budget(mut st: StreamState, n: u64, record_stop: bool, stop_off: u
 /// `--null-data`), `st.base` their first byte and `st.line_no` their first line number.
 pub fn stream_part(path: [u8], opts: Options, e: Engine, mut st: StreamState, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, part: [u8]) fails { std.os.Errno, NotFound } {
     let term: u8 = record_term(opts)
-    if is_count_only(opts) {
+    let keep_summary_after: bool = st.keep_summary_after || summary_keeps_after_context(opts, shape)
+    if is_count_only(opts) && !keep_summary_after {
         let n: u64 = count_part(part, opts, e, st.remaining)?
         st.matched_lines = st.matched_lines + n
         spend_budget(mut st, n, false, 0, 0)
@@ -424,15 +464,23 @@ pub fn stream_part(path: [u8], opts: Options, e: Engine, mut st: StreamState, mu
     // `--passthru -v` scans for the pattern's own matches so each line keeps its `-o`/`-r` spans.
     let pos: bool = passthru_on && opts.invert
     let spans: bool = if pos { positive_spans(opts, paint.fmt.color) } else { needs_spans(opts, paint.fmt.color) }
-    // A count under `-A`/`-C` with `-m` still walks the context window: `rg` counts a match there.
-    let has_after_ctx: bool = (shape is Shape.Context) || (is_count_mode(opts) && !opts.passthru)
+    let track_stats: bool = opts.json || opts.stats
+    let extend_after: bool = opts.after > 0 && !opts.passthru && (opts.limit is .Some) && opts_extends_after_matches(opts)
+    // Even context-only rows contribute to bytes searched under `--stats`.
+    let has_after_ctx: bool = (shape is Shape.Context)
+        || ((extend_after || track_stats) && is_count_mode(opts) && !opts.passthru)
+        || keep_summary_after
     let in_after_tail: bool = has_after_ctx && st.stop_line > 0
     if in_after_tail {
         if st.line_no <= st.stop_line {
-            let owed: u64 = st.stop_line - st.line_no + 1
-            let tail_end: u64 = skip_n_terms(part, 0, owed, term)
+            let tail_end: u64 = if st.stop_line == std.u64.MAX {
+                part.len()
+            } else {
+                skip_n_terms(part, 0, st.stop_line - st.line_no + 1, term)
+            }
             let sub: [u8] = part[0..tail_end]
-            let found: Scan = scan_part(sub, opts, e, Option.None, spans)?
+            let found: Scan = if extend_after { scan_after_tail(part, 0, tail_end, opts, e, spans)? }
+                else { Scan { lines: [], binary: false } }
             let n: u64 = found.lines.len()
             let matches: u64 = if spans { submatch_total_for(found, suppress_zero_span_floor(opts)) } else { 0 }
             if shape is Shape.Context {
@@ -446,7 +494,9 @@ pub fn stream_part(path: [u8], opts: Options, e: Engine, mut st: StreamState, mu
             }
             st.matched_lines = st.matched_lines + n
             st.matches = st.matches + matches
-            if n > 0 { st.stopped = Option.Some(st.base + found.lines[n - 1].full_end) }
+            if n > 0 { st.last_match_end = st.base + found.lines[n - 1].full_end }
+            if !extend_after { st.stopped = .Some(st.base + tail_end) }
+            else if n > 0 { st.stopped = .Some(st.base + found.lines[n - 1].full_end) }
         }
         st.base = st.base + part.len
         st.line_no = st.line_no + count_byte_avx2(part, term)
@@ -461,15 +511,20 @@ pub fn stream_part(path: [u8], opts: Options, e: Engine, mut st: StreamState, mu
     let raw_n: u64 = found.lines.len()
     let stop: u64 = st.stop_line
     let hit_now: bool = false
-    if has_after_ctx && opts.after > 0 {
-        if st.remaining is Option.Some(left) {
+    let keep_passthru: bool = keep_summary_after && opts.passthru
+    if has_after_ctx && (opts.after > 0 || keep_passthru) {
+        if st.remaining is .Some(left) {
             if left > 0 && left <= raw_n {
-                stop = sat_add(st.line_no - 1, window_end(found, Option.Some(left), opts.after))
+                stop = if keep_passthru {
+                    std.u64.MAX
+                } else {
+                    sat_add(st.line_no - 1, window_end(found, .Some(left), opts.after))
+                }
                 hit_now = true
             }
         }
     }
-    if hit_now {
+    if hit_now && extend_after {
         extend_after_matches(part, mut found, opts, e, spans, opts.after)?
     }
     let n: u64 = found.lines.len()
@@ -485,7 +540,6 @@ pub fn stream_part(path: [u8], opts: Options, e: Engine, mut st: StreamState, mu
         }
         matches = 0
     }
-    let track_stats: bool = opts.json || opts.stats
     let line_no_done: bool = false
     if !(shape is Shape.Quiet) {
         if passthru_on {
@@ -556,7 +610,12 @@ pub fn stream_part(path: [u8], opts: Options, e: Engine, mut st: StreamState, mu
                 }
             }
         } else {
-            spend_budget(mut st, raw_n, true, st.base + found.lines[n - 1].full_end, stop)
+            let end: u64 = found.lines[n - 1].full_end
+            st.last_match_end = st.base + end
+            if hit_now && !extend_after && track_stats {
+                end = if keep_passthru { part.len() } else { skip_n_terms(part, end, opts.after, term) }
+            }
+            spend_budget(mut st, raw_n, true, st.base + end, stop)
         }
     }
     st.base = st.base + part.len
@@ -656,25 +715,19 @@ pub fn finish_stream_ok(path: [u8], opts: Options, e: Engine, st: StreamState, s
 /// Finalizes streaming output when a NUL byte stopped the scan at `nul_abs`.
 pub fn finish_stream_binary(path: [u8], opts: Options, e: Engine, origin: PathOrigin, nul_abs: u64, mut tc: Transcoder, mut st: StreamState, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
     let explicit: bool = treat_as_binary(opts, origin)
-    if !explicit && (opts.mode is Mode.FilesWithoutMatch) {
+    if !explicit && ((opts.mode is .FilesWithoutMatch) || ((opts.mode is .List) && opts.invert)) {
         carry.clear()
-        return skipped_binary_hit(opts)
+        return walked_binary_quit_hit(opts, st, st.base)
     }
-    if !explicit && (opts.mode is Mode.List) && opts.invert {
-        carry.clear()
-        return no_hit()
-    }
-    // The complete lines that sit before the NUL are searched as text before binary stops the scan:
-    // every pre-NUL line for a walked file (ripgrep's `BinaryDetection::quit(0)` contract), and the
-    // already-streamed 64 KiB blocks of an explicit file (whose earlier `-a`-style scan covered them).
-    let drain_prefix: bool = if origin is PathOrigin.Explicit {
-        nul_abs >= READ_BLOCK
-    } else {
-        reports_walked_binary_prefix(opts, nul_abs)
-    }
-    if drain_prefix && !tc.needs_decode() && nul_abs > st.base && !st.done {
+    // Earlier clean 64 KiB blocks were already drained by the streaming loop (or [[finish_huge_nul]]),
+    // so `carry` holds the buffer that received the NUL. Only a walked file's complete lines inside
+    // its unstripped `BOM_PEEK` read precede that buffer and still print as text; an explicit stream
+    // treats the entire NUL-bearing buffer as binary and emits only the notice on a match.
+    let drain_prefix: bool = !(origin is .Explicit) && reports_walked_binary_prefix(opts, nul_abs, tc.peek_len)
+    if drain_prefix && nul_abs > st.base && !st.done {
         let nul_rel: u64 = nul_abs - st.base
-        let lim: u64 = if nul_rel <= carry.len() { nul_rel } else { carry.len() }
+        let stop: u64 = std.num.min(nul_rel, std.u64.saturating_sub(tc.peek_len, st.base))
+        let lim: u64 = if stop <= carry.len() { stop } else { carry.len() }
         let pre_cut: u64 = last_line_end(carry.view_of()[0..lim], 0)
         if pre_cut > 0 {
             {
@@ -699,6 +752,12 @@ pub fn finish_stream_binary(path: [u8], opts: Options, e: Engine, origin: PathOr
             carry.clear()
             return FileHit { matched: false, matched_lines: st.matched_lines, matches: st.matches, searched: st.base }
         }
+        // On a walked binary quit, count modes (and `-l`/`-q` when `--stats` disables early exit)
+        // suppress summary output and clear `matched` while retaining collected `--stats` counts.
+        if !explicit && walked_summary_quits(opts, shape) {
+            carry.clear()
+            return walked_binary_quit_hit(opts, st, st.base)
+        }
         carry.clear()
         let bp: u64 = st.bytes_printed
         let elapsed_ns: u64 = 0
@@ -721,7 +780,6 @@ pub fn finish_stream_binary(path: [u8], opts: Options, e: Engine, origin: PathOr
                     json_end_stats(mut sink, jpath_16.view_of(), st.base, st.matched_lines, st.matches, st.binary_offset, bp, elapsed_ns)
                 }
             } else if is_count_mode(opts) {
-                if !explicit { return no_hit() }
                 push_count(mut sink, path, count_value_for(opts, st.matched_lines, st.matches), opts, paint.fmt.color)
             } else if opts.mode is Mode.List {
                 push_path(mut sink, path, opts, paint.fmt.color)
@@ -760,8 +818,7 @@ pub fn finish_stream_binary(path: [u8], opts: Options, e: Engine, origin: PathOr
         } else {
             carry.len()
         }
-        let one: Option<u64> = Option.Some(1)
-        let hit: bool = lim > 0 && count_block(carry.view_of()[0..lim], opts, e, one)? > 0
+        let hit: bool = binary_first_line_matches(carry.view_of(), st.base, .Buffered { nul_lim: lim }, opts, e)?
         let searched: u64 = st.base + lim
         carry.clear()
         let out_hit: FileHit = if hit {
@@ -841,14 +898,15 @@ priv fn stream_human_mapped(path: [u8], opts: Options, e: Engine, data: [u8], li
             while start < body_end && is_trim_ws(line[start]) { start += 1 }
             line = line[start..line.len]
         }
+        let fsep: [u8] = field_sep_bytes(opts)
         if line.len >= OUT_CHUNK {
             if fmt.show_path {
                 std.bytes.Bytes.push_bytes(mut sink, path)
-                std.bytes.Bytes.push_str(mut sink, opts.field_sep)
+                std.bytes.Bytes.push_bytes(mut sink, fsep)
             }
             if fmt.show_line {
                 std.bytes.Bytes.push_u64(mut sink, lm.number)
-                std.bytes.Bytes.push_str(mut sink, opts.field_sep)
+                std.bytes.Bytes.push_bytes(mut sink, fsep)
             }
             flush(mut sink)?
             std.os.write_raw_all(1, line)?
@@ -856,7 +914,7 @@ priv fn stream_human_mapped(path: [u8], opts: Options, e: Engine, data: [u8], li
                 std.bytes.Bytes.push_byte(mut sink, NL)
             }
         } else {
-            emit_human_line(mut sink, path, opts.field_sep, fmt.show_path, fmt.show_line, lm.number, line, fmt.trim)
+            emit_human_line(mut sink, path, fsep, fmt.show_path, fmt.show_line, lm.number, line, fmt.trim)
             if sink.len() >= OUT_CHUNK { flush(mut sink)? }
         }
     }

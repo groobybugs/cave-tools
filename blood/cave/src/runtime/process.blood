@@ -1287,7 +1287,7 @@ priv fn rt_proc_posix_spawn(
     cwd: str,
     envp: Vec<str>,
     log_fd: Option<i32>,
-) -> Option<i32> needs { std.sys.ProcSys } {
+) -> Option<i32> needs { PosixFfi, std.sys.ProcSys } {
     let outcome: std.Result<i32, i32> = {
         let actions = std.sys.SpawnActions { words: [0u64; 12] }
         std.sys.ProcSys.actions_init(mut actions)
@@ -1312,15 +1312,7 @@ priv fn rt_proc_posix_spawn(
         }
         let dir_err: i32 = 0
         if cwd != "" {
-            let dr = try {
-                std.Result<i32, std.os.Errno>.Ok(std.sys.ProcSys.actions_dir(mut actions, cwd)?)
-            } catch {
-                std.os.Errno { code } => std.Result<i32, std.os.Errno>.Err(std.os.Errno { code }),
-            }
-            match dr {
-                .Ok(v) => { if v != 0 { dir_err = v } },
-                .Err(e) => { dir_err = e.code },
-            }
+            dir_err = add_child_cwd(mut actions, cwd)
         }
 
         let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
@@ -1368,7 +1360,7 @@ priv fn rt_proc_start_background_inner(
     argv: Vec<str>,
     cwd: str,
     log_fd: Option<i32>,
-) -> BackgroundHandle needs { std.sys.ProcSys, std.sys.Env } {
+) -> BackgroundHandle needs { PosixFfi, std.sys.ProcSys, std.sys.Env } {
     let envp = env_slice(rt_proc_effective_env(ctx))
     let spawned = rt_proc_posix_spawn(argv, program, cwd, envp, log_fd)
     match spawned {
@@ -1382,7 +1374,7 @@ priv fn rt_start_background_impl(
     ctx: CallContext,
     command: str,
     options: StartBackgroundOptions,
-) -> BackgroundHandle needs { std.sys.ProcSys, std.sys.Env } {
+) -> BackgroundHandle needs { PosixFfi, std.sys.ProcSys, std.sys.Env } {
     if command == "" {
         return BackgroundHandle { pid: 0, child_pid: 0, settled: true, result_code: .None, result_signal: .None }
     }
@@ -1398,7 +1390,7 @@ pub fn start_background_command(
     ctx: CallContext,
     command: str,
     options: StartBackgroundOptions,
-) -> BackgroundHandle needs { std.sys.ProcSys, std.sys.Env } {
+) -> BackgroundHandle needs { PosixFfi, std.sys.ProcSys, std.sys.Env } {
     rt_start_background_impl(ctx, command, options)
 }
 
@@ -1406,7 +1398,7 @@ priv fn rt_start_durable_impl(
     ctx: CallContext,
     command: str,
     options: StartDurableBackgroundOptions,
-) -> BackgroundHandle needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs } {
+) -> BackgroundHandle needs { PosixFfi, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs } {
     let executable = if options.executable != "" {
         options.executable.clone()
     } else {
@@ -1430,6 +1422,6 @@ pub fn start_durable_background_command(
     ctx: CallContext,
     command: str,
     options: StartDurableBackgroundOptions,
-) -> BackgroundHandle needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs } {
+) -> BackgroundHandle needs { PosixFfi, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs } {
     rt_start_durable_impl(ctx, command, options)
 }

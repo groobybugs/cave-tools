@@ -14,7 +14,7 @@ tested platform; macOS code paths exist but are untested, and Windows stays on G
 
 ## Build, install, go back
 
-Needs the Blood 0.0.19 compiler (https://github.com/anomalyco/blood) in `BLOOD_BIN`,
+Needs the Blood 0.0.23 compiler (https://github.com/anomalyco/blood) in `BLOOD_BIN`,
 on `PATH` or at `~/.local/blood/blood`. HTTPS requests need `curl` at run time.
 
     scripts/build-blood.sh              # writes blood/bin/cave-tools-blood

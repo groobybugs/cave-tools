@@ -11,7 +11,7 @@ pub fn definition() -> cave.types.ToolDefinition {
 }
 
 pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
-    needs { cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
+    needs { cave.runtime.PosixFfi, cave.storage.StorageState, cave.runtime.JobPids, cave.compression.State, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random }
     fails { cave.runtime.RuntimeError }
 {
     if !bs_start_object_has(args, "command") {

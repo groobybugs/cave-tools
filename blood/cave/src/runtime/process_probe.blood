@@ -340,7 +340,7 @@ priv fn rt_pp_rg_input(root: std.json.DocNode) -> RgGrepInput {
 
 // Handlers return full result JSON value, or fail RuntimeError (caught in dispatch).
 
-priv fn rt_pp_handle_background(root: std.json.DocNode) -> str needs { std.sys.ProcSys, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+priv fn rt_pp_handle_background(root: std.json.DocNode) -> str needs { PosixFfi, std.sys.ProcSys, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
     let ctx = rt_pp_arg_ctx(root, "ctx")
     let command = rt_pp_arg_str(root, "command")
     let cwd = rt_pp_arg_str(root, "cwd")
@@ -414,7 +414,7 @@ priv fn rt_pp_handle_background(root: std.json.DocNode) -> str needs { std.sys.P
     rt_pp_bstr(b)
 }
 
-priv fn rt_pp_handle_durable(root: std.json.DocNode) -> str needs { std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Env } {
+priv fn rt_pp_handle_durable(root: std.json.DocNode) -> str needs { PosixFfi, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Env } {
     let ctx = rt_pp_arg_ctx(root, "ctx")
     let command = rt_pp_arg_str(root, "command")
     let opts = StartDurableBackgroundOptions {

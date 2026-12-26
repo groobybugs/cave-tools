@@ -22,7 +22,7 @@ pub fn definition() -> cave.types.ToolDefinition {
 }
 
 pub fn handle(ctx: cave.runtime.CallContext, args: std.json.Value) -> cave.types.ToolResult
-    needs { cave.storage.StorageState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
+    needs { cave.runtime.PosixFfi, cave.storage.StorageState, cave.runtime.JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys }
     fails { cave.runtime.RuntimeError }
 {
     let job_id = bs_stop_js_arg_string(args, "jobId")

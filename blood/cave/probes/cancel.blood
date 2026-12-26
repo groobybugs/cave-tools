@@ -1,6 +1,6 @@
 namespace cancel_probe
 
-pub fn main() -> u8 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, cave.runtime.CancelState, cave.runtime.PosixFfi, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.os.Libc } {
     provide {
         std.sys.SystemProcess,
         std.sys.ProcSys,

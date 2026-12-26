@@ -1,6 +1,6 @@
 namespace posix_probe
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, cave.runtime.Posix } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio } {
     provide {
         std.sys.SystemFs,
         std.sys.FsSys,

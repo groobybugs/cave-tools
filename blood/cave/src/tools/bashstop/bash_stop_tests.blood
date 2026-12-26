@@ -34,7 +34,7 @@ priv fn stp_wait_reaped(pid: i64) needs { cave.runtime.JobPids, std.sys.ProcSys,
 
 priv fn stp_start_fake(job_id: str, command: str, log_path: str)
     -> cave.runtime.BackgroundHandle
-    needs { cave.storage.StorageState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process }
+    needs { cave.runtime.PosixFfi, cave.storage.StorageState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process }
     fails { bsqlite.Error, std.sys.IoError }
 {
     std.sys.write_text(log_path, "")?
@@ -71,7 +71,7 @@ priv fn stp_start_fake(job_id: str, command: str, log_path: str)
 }
 
 test "bashstop validates arguments and synthetic job states" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { cave.runtime.PosixFfi, std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
         let tmp = std.r#test.TempDir.with_prefix("cave-bashstop-meta")?
         defer tmp.close_quiet()
         let home = cave.storage.filepath_join(tmp.path(), "home")
@@ -159,7 +159,7 @@ test "bashstop validates arguments and synthetic job states" {
 }
 
 test "bashstop kills jobs twice and force-kills a SIGTERM-ignoring worker" {
-    provide { std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
+    provide { cave.runtime.PosixFfi, std.sys.Host, std.sys.ProcSys, std.sys.FsSys } {
         let tmp = std.r#test.TempDir.with_prefix("cave-bashstop-kill")?
         defer tmp.close_quiet()
         let home = cave.storage.filepath_join(tmp.path(), "home")

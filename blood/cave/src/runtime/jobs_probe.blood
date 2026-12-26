@@ -163,7 +163,7 @@ priv fn with_probe_db(f: (mut bsqlite.Database) -> std.Result<(), bsqlite.Error>
 }
 
 // run_probe_op runs one probe request. Ok(raw JSON) or Err(message).
-priv fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, str> needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
+priv fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str, str> needs { PosixFfi, cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
     if fn_name == "new_job_id" {
         let made = try { std.Result<str, std.os.Errno>.Ok(new_job_id()?) } catch { e => std.Result<str, std.os.Errno>.Err(e) }
         return match made {
@@ -492,7 +492,7 @@ priv fn run_probe_op(fn_name: str, args: view std.json.Value) -> std.Result<str,
     .Err("unknown fn")
 }
 
-priv fn handle_request(line: str) -> str needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
+priv fn handle_request(line: str) -> str needs { PosixFfi, cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } {
     let req = std.json.Value.parse_bytes(std.bytes.of_str(line)) ?? std.json.Value.Null
     if !req.is_object() { return probe_err("invalid JSON request") }
     let fn_name = arg_str(req, "fn", "")
@@ -543,7 +543,7 @@ priv fn write_all_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoE
     let _ = std.sys.Stdio.write_out(bytes)?
 }
 
-priv fn run_json_loop() needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run_json_loop() needs { PosixFfi, cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let inbuf = std.bytes.Bytes.new()
     let pos: u64 = 0
     let scanned: u64 = 0
@@ -582,7 +582,7 @@ priv fn run_json_loop() needs { cave.storage.StorageState, JobPids, std.sys.Fs, 
 
 // start_job_hang starts a long job, prints its id and pid, then stays alive so
 // a test can SIGKILL the starter and prove the job survives.
-priv fn start_job_hang() -> u8 needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+priv fn start_job_hang() -> u8 needs { PosixFfi, cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let ctx = background_context()
     let started = try {
         std.Result<cave.storage.JobRecord, bsqlite.Error>.Ok(start_job(ctx, StartJobInput {

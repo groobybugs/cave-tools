@@ -55,6 +55,8 @@ pub shareable extern service PosixFfi {
     fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
     /// Changes permission bits of `path` (`chmod(2)` on path, not fchmod on fd).
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    /// Makes `path` the working directory of the spawned child; returns an errno, not -1.
+    fn addchdir(mut actions: std.sys.SpawnActions, path: std.ffi.CStr) -> i32 = "posix_spawn_file_actions_addchdir_np";
     /// Opens a pollable descriptor for child `pid` (`pidfd_open(2)`, Linux 5.3+).
     @target(os: "linux")
     fn pidfd_open(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open";
@@ -328,6 +330,15 @@ pub fn pidfd_open_child(pid: u32) -> Option<i32> needs { PosixFfi } {
     }
 }
 
+// add_child_cwd makes `cwd` the spawned child's working directory and returns
+// 0 or an errno. libc copies the string, so it need not outlive the call.
+pub fn add_child_cwd(mut actions: std.sys.SpawnActions, cwd: str) -> i32 needs { PosixFfi } {
+    provide { std.mem.Arena } {
+        let c = posix_cstr(std.path.OsPath.from_str(cwd)) ?? return std.os.EINVAL
+        PosixFfi.addchdir(mut actions, c)
+    }
+}
+
 // spawn_pipes starts `program` with `args`, stdout/stderr capture pipes and
 // (when stdin_pipe is true) a stdin pipe, in its own process group with SIGPIPE
 // reset to default. The returned descriptors are non-blocking and owned by the
@@ -338,7 +349,7 @@ pub fn spawn_pipes(
     cwd: str,
     envp: Vec<str>,
     stdin_pipe: bool,
-) -> SpawnPipes needs { std.sys.ProcSys, std.os.Libc } fails { std.sys.IoError } {
+) -> SpawnPipes needs { PosixFfi, std.sys.ProcSys, std.os.Libc } fails { std.sys.IoError } {
     if posix_str_has_nul(program) || posix_str_has_nul(cwd) {
         fail std.sys.io(std.sys.IoKind.Invalid, program)
     }
@@ -399,11 +410,7 @@ pub fn spawn_pipes(
             fail std.sys.io_of(err_rc, program)
         }
         if cwd != "" {
-            let cd: i32 = try {
-                std.sys.ProcSys.actions_dir(mut actions, cwd)?
-            } catch {
-                std.os.Errno { code } => fail std.sys.io_of(code, program),
-            }
+            let cd = add_child_cwd(mut actions, cwd)
             if cd != 0 {
                 fail std.sys.io_of(cd, program)
             }

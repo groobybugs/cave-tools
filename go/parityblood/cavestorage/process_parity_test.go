@@ -726,13 +726,15 @@ func TestFileModesParity(t *testing.T) {
 				t.Fatal(err)
 			}
 			for k, want := range wantNew {
-				if gTree[k] != want || bTree[k] != want {
-					t.Fatalf("new umask %04o path %q Go=%q Blood=%q want=%q (gTree=%v bTree=%v)", mask, k, gTree[k], bTree[k], want, gTree, bTree)
+				if gTree[k] != want {
+					t.Fatalf("new umask %04o Go path %q mode=%q want=%q (gTree=%v)", mask, k, gTree[k], want, gTree)
 				}
 			}
-			if len(gTree) != len(bTree) {
-				t.Fatalf("new umask %04o tree size mismatch Go=%v Blood=%v", mask, gTree, bTree)
+			if len(gTree) != len(wantNew) {
+				t.Fatalf("new umask %04o Go tree size=%d want=%d (gTree=%v)", mask, len(gTree), len(wantNew), gTree)
 			}
+			// Blood's last close checkpoints and removes -wal/-shm; Go keeps them.
+			assertExitedBloodModes(t, bTree)
 		})
 		t.Run(fmt.Sprintf("live_wal_umask_%04o", mask), func(t *testing.T) {
 			old := syscall.Umask(mask)
@@ -815,10 +817,11 @@ func TestFileModesParity(t *testing.T) {
 				}
 			}
 			for _, common := range []string{"cave-tools.db", "cave-tools.db-wal"} {
-				if gTree[common] != "f:0600" || bTree[common] != "f:0600" {
-					t.Fatalf("existing umask %04o file %q Go=%q Blood=%q want f:0600", mask, common, gTree[common], bTree[common])
+				if gTree[common] != "f:0600" {
+					t.Fatalf("existing umask %04o Go file %q mode=%q want f:0600 (gTree=%v)", mask, common, gTree[common], gTree)
 				}
 			}
+			assertExitedBloodModes(t, bTree)
 			for k, gm := range gTree {
 				if bm, ok := bTree[k]; ok && bm != gm {
 					t.Fatalf("common path %q mode mismatch Go=%q Blood=%q", k, gm, bm)
@@ -827,6 +830,18 @@ func TestFileModesParity(t *testing.T) {
 		})
 	}
 	t.Log("file modes parity passed under umask 0002 and 0022 (live WAL/SHM 0600, dirs 0700, loosened paths re-tightened)")
+}
+
+func assertExitedBloodModes(t *testing.T, tree map[string]string) {
+	t.Helper()
+	if tree["cave-tools.db"] != "f:0600" {
+		t.Fatalf("Blood after exit: cave-tools.db missing or wrong mode (tree=%v)", tree)
+	}
+	for rel, mode := range tree {
+		if mode != "f:0600" && mode != "d:0700" {
+			t.Fatalf("Blood after exit: path %q mode=%q want f:0600 or d:0700 (tree=%v)", rel, mode, tree)
+		}
+	}
 }
 
 func TestJobUpdateDeleteParity(t *testing.T) {

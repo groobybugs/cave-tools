@@ -105,6 +105,7 @@ pub fn job_task_snapshot(
 // succeeds without changing them. Returns (ok, errMsg).
 pub fn cancel_job_task(jobs_dir: str, task_id: str, session_id: str) -> (bool, str)
     needs {
+        cave.runtime.PosixFfi,
         std.sys.Fs,
         cave.storage.StorageState,
         cave.runtime.JobPids,
@@ -251,7 +252,7 @@ pub fn call_bash_start_as_task(
 // cave__bash_status for Go's jobStatusResult invocation:
 // {"jobId": job.JobID, "tail_lines": 50}.
 pub fn job_status_result(ctx: cave.runtime.CallContext, job: cave.storage.JobRecord) -> cave.types.ToolResult
-    needs { cave.runtime.ProgressState,
+    needs { cave.runtime.PosixFfi, cave.runtime.ProgressState,
         cave.storage.StorageState,
         cave.runtime.CancelState,
         cave.runtime.JobPids,
@@ -272,6 +273,7 @@ pub fn job_status_result(ctx: cave.runtime.CallContext, job: cave.storage.JobRec
 }
 
 pub layer cave.mcp.JobTaskHost.Live: cave.mcp.JobTaskHost needs {
+    cave.runtime.PosixFfi,
     DeliveryEnv,
     cave.storage.StorageState,
     cave.runtime.CancelState,

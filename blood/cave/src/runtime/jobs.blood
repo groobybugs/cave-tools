@@ -139,7 +139,7 @@ priv fn opt_str_field(value: Option<str>) -> cave.storage.OptionalStr {
 // ---------------------------------------------------------------------------
 // Shared-connection wrappers.
 
-pub fn start_job(ctx: CallContext, input: StartJobInput) -> cave.storage.JobRecord needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno } {
+pub fn start_job(ctx: CallContext, input: StartJobInput) -> cave.storage.JobRecord needs { PosixFfi, cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno } {
     JobPids.reap()
     let record = prepare_job(ctx, input)?
     JobPids.register(record.pid.to_i32())
@@ -189,7 +189,7 @@ pub fn list_session_jobs(session_id: str) -> Vec<cave.storage.JobRecord> needs {
     out
 }
 
-pub fn stop_job(job_id: str, signal: Option<str>) -> Option<cave.storage.JobRecord> needs { cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { bsqlite.Error } {
+pub fn stop_job(job_id: str, signal: Option<str>) -> Option<cave.storage.JobRecord> needs { PosixFfi, cave.storage.StorageState, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { bsqlite.Error } {
     JobPids.reap()
     let out: Option<cave.storage.JobRecord> = .None
     cave.storage.with_shared_db { mut db =>
@@ -236,7 +236,7 @@ pub fn prune_jobs(max_age_ms: Option<i64>) -> i64 needs { cave.storage.StorageSt
 // Database-parameter forms.
 
 /// StartJob launches a detached worker for command and records the job row.
-pub fn start_job_with_db(mut db: bsqlite.Database, ctx: CallContext, input: StartJobInput) -> cave.storage.JobRecord needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno } {
+pub fn start_job_with_db(mut db: bsqlite.Database, ctx: CallContext, input: StartJobInput) -> cave.storage.JobRecord needs { PosixFfi, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno } {
     let record = prepare_job(ctx, input)?
     let _ = try { insert_job_with_retry(mut db, record.clone())?; true } catch {
         e => {
@@ -250,7 +250,7 @@ pub fn start_job_with_db(mut db: bsqlite.Database, ctx: CallContext, input: Star
 
 // prepare_job starts the detached worker, writes the log header and identity,
 // and builds (but does not insert) the job row.
-pub fn prepare_job(ctx: CallContext, input: StartJobInput) -> cave.storage.JobRecord needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+pub fn prepare_job(ctx: CallContext, input: StartJobInput) -> cave.storage.JobRecord needs { PosixFfi, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     cave.runtime.mkdir_all_mode(cave.storage.jobs_dir(), 0o700u32)?
     let job_id = new_job_id()?
     let log_path = log_path_for(job_id)
@@ -533,7 +533,7 @@ pub fn list_session_jobs_with_db(mut db: bsqlite.Database, session_id: str) -> V
 /// Known difference from Go: the escalation runs inline instead of in a
 /// goroutine, so stop_job can block up to FORCE_KILL_GRACE_MS when the target
 /// ignores the requested signal. The identity recheck and grace are the same.
-pub fn stop_job_with_db(mut db: bsqlite.Database, job_id: str, signal: Option<str>) -> Option<cave.storage.JobRecord> needs { JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { bsqlite.Error } {
+pub fn stop_job_with_db(mut db: bsqlite.Database, job_id: str, signal: Option<str>) -> Option<cave.storage.JobRecord> needs { PosixFfi, JobPids, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { bsqlite.Error } {
     let requested = (signal ?? "SIGTERM").clone()
     let job = match get_job_info_with_db(mut db, job_id)? {
         .Some(j) => j,
@@ -933,7 +933,7 @@ priv fn parse_digits_i64(digits: str) -> Option<i64> {
 /// Helper argv, for main: `/bin/sh -c <script>` where the script sleeps the
 /// grace, reads startTime from the identity sidecar, compares it with field 22
 /// of /proc/<pid>/stat and runs `kill -KILL -<pid>` only when they match.
-pub fn spawn_force_kill_helper(job_id: str, pid: i64, grace_ms: i64) needs { JobPids, std.sys.Fs, std.sys.Env, std.sys.ProcSys } {
+pub fn spawn_force_kill_helper(job_id: str, pid: i64, grace_ms: i64) needs { PosixFfi, JobPids, std.sys.Fs, std.sys.Env, std.sys.ProcSys } {
     if pid <= 0 || !process_identity_supported() { return }
     let identity = identity_path_for(job_id)
     let script = force_kill_script(identity, pid, grace_ms)

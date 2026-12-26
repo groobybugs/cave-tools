@@ -3,8 +3,8 @@
 These sources are copied from the Blood repository:
 
 - Origin: https://github.com/anomalyco/blood.git
-- Version: 0.0.19 (tag `v0.0.19`)
-- Commit: `2d107f137191b2c89b36998034017627a48fbf34`
+- Version: 0.0.23 (tag `v0.0.23`)
+- Commit: `f3fc22cb0beab5bef698feaf274a7d472deb61af`
 - License: MIT (see `LICENSE` in this directory; copyright (c) 2026 Anomaly)
 
 The copied source directories are:

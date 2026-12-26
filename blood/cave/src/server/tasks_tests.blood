@@ -137,7 +137,7 @@ test "tasks env switches meta and ids" {
 }
 
 test "mem task store lifecycle expiry prune cancel unknown" {
-    provide { cave.runtime.CancelState.Live, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
+    provide { cave.runtime.PosixFfi, cave.runtime.CancelState.Live, std.sys.Host, std.sys.FsSys, std.sys.ProcSys, cave.storage.StorageState.Live, cave.runtime.JobPids.Live } {
     provide { std.sys.Env.Test } {
     std.sys.Env.Test.set("HOME", "/tmp/opencode/delivery-mem-home")
     std.sys.Env.Test.set("CAVE_TOOLS_DATA_DIR", "/tmp/opencode/delivery-mem-data")
@@ -217,6 +217,7 @@ test "mem task store lifecycle expiry prune cancel unknown" {
 
 test "job task capability host snapshot status cancel and call start" {
     provide {
+        cave.runtime.PosixFfi,
         std.sys.Host,
         std.sys.FsSys,
         std.sys.ProcSys,

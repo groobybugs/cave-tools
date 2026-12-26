@@ -164,7 +164,7 @@ test "worker finish clamps and is idempotent" {
 }
 
 test "job recovery reconciles running rows" {
-    provide { std.sys.Host, std.sys.ProcSys, JobPids.Live } {
+    provide { PosixFfi, std.sys.Host, std.sys.ProcSys, JobPids.Live } {
         let tmp = std.r#test.TempDir.with_prefix("cave-jobs-recover")?
         defer tmp.close_quiet()
         let home = cave.storage.filepath_join(tmp.path(), "home")
@@ -219,7 +219,7 @@ priv fn jobs_test_fake_supervisor(dir: str) -> str needs { std.sys.Fs } fails { 
 }
 
 test "reap waits only exact worker pids" {
-    provide { std.sys.Host, std.sys.ProcSys } {
+    provide { PosixFfi, std.sys.Host, std.sys.ProcSys } {
         let tmp = std.r#test.TempDir.with_prefix("cave-jobs-reap")?
         defer tmp.close_quiet()
         let home = cave.storage.filepath_join(tmp.path(), "home")
@@ -323,7 +323,7 @@ test "wait for job does not hold the shared mutex" {
 
 test "stop job escalates in the background" {
     if !process_identity_supported() { return }
-    provide { std.sys.Host, std.sys.ProcSys } {
+    provide { PosixFfi, std.sys.Host, std.sys.ProcSys } {
         let tmp = std.r#test.TempDir.with_prefix("cave-jobs-force")?
         defer tmp.close_quiet()
         let home = cave.storage.filepath_join(tmp.path(), "home")

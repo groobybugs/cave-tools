@@ -58,18 +58,13 @@ func TestMain(m *testing.M) {
 	cleanup := func() { _ = os.RemoveAll(buildRoot) }
 
 	pkgDir := filepath.Join(buildRoot, "pkg")
-	if err := os.MkdirAll(filepath.Join(pkgDir, ".blood"), 0o755); err != nil {
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
 		fmt.Fprintln(os.Stderr, "mkdir pkg:", err)
 		cleanup()
 		os.Exit(1)
 	}
 	if err := copyDir(filepath.Join(pkgDir, "src"), filepath.Join(caveDir, "src")); err != nil {
 		fmt.Fprintln(os.Stderr, "copy src:", err)
-		cleanup()
-		os.Exit(1)
-	}
-	if err := copyDir(filepath.Join(pkgDir, ".blood", "pkgs"), filepath.Join(caveDir, ".blood", "pkgs")); err != nil {
-		fmt.Fprintln(os.Stderr, "copy .blood/pkgs:", err)
 		cleanup()
 		os.Exit(1)
 	}
@@ -110,6 +105,14 @@ func TestMain(m *testing.M) {
 
 	probeBin = filepath.Join(buildRoot, "probe-bin")
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
+	fetch := exec.CommandContext(ctx, bloodTool, "pkg", "fetch")
+	fetch.Dir = pkgDir
+	if fetchOut, fetchErr := fetch.CombinedOutput(); fetchErr != nil {
+		cancel()
+		fmt.Fprintf(os.Stderr, "blood pkg fetch failed: %v\n%s\n", fetchErr, fetchOut)
+		cleanup()
+		os.Exit(1)
+	}
 	cmd := exec.CommandContext(ctx, bloodTool, "build", "jsprobe.main", "-o", probeBin)
 	cmd.Dir = pkgDir
 	out, buildErr := cmd.CombinedOutput()

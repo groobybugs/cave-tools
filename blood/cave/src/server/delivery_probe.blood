@@ -829,7 +829,7 @@ priv fn dp_finish_tool_result(ctx: cave.mcp.CallContext, args: std.json.Value, r
 
 pub fn delivery_tool_handler(ctx: cave.mcp.CallContext, args: std.json.Value)
     -> std.Result<cave.types.ToolResult, cave.mcp.ToolError>
-    needs { cave.runtime.ProgressState,
+    needs { cave.runtime.PosixFfi, cave.runtime.ProgressState,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         DeliveryEnv,
@@ -854,7 +854,7 @@ pub fn delivery_tool_handler(ctx: cave.mcp.CallContext, args: std.json.Value)
 
 priv fn delivery_tool_handler_inner(ctx: cave.mcp.CallContext, args: std.json.Value)
     -> std.Result<cave.types.ToolResult, cave.mcp.ToolError>
-    needs { cave.runtime.ProgressState,
+    needs { cave.runtime.PosixFfi, cave.runtime.ProgressState,
         JobPiggybackTracker,
         cave.runtime.CancelState,
         cave.storage.StorageState,
@@ -966,6 +966,7 @@ priv fn delivery_tool_handler_inner(ctx: cave.mcp.CallContext, args: std.json.Va
 }
 
 pub layer cave.mcp.ToolDispatch.Delivery: cave.mcp.ToolDispatch needs {
+    cave.runtime.PosixFfi,
     JobPiggybackTracker,
     DeliveryEnv,
     cave.storage.StorageState,

@@ -56,7 +56,7 @@ func withEnv(base []string, kv ...string) []string {
 }
 
 func findBlood() (string, error) {
-	if v := os.Getenv("BLOOD"); v != "" {
+	if v := os.Getenv("BLOOD_BIN"); v != "" {
 		return v, nil
 	}
 	if v, err := exec.LookPath("blood"); err == nil {

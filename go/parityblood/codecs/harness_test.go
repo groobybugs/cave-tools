@@ -153,17 +153,10 @@ func prepareProbePackage(tempDir string) error {
 	if err := copyTree(filepath.Join(packageDir, "probes"), filepath.Join(tempDir, "probes")); err != nil {
 		return err
 	}
-	pkgs := filepath.Join(packageDir, ".blood", "pkgs")
-	if _, err := os.Stat(pkgs); err != nil {
-		// Populate the dependency store through the repository package first.
-		cmd := exec.Command(bloodTool, "check")
-		cmd.Dir = packageDir
-		if out, checkErr := cmd.CombinedOutput(); checkErr != nil {
-			return fmt.Errorf("blood check for dependency fetch failed: %v\n%s", checkErr, out)
-		}
-	}
-	if err := copyTree(pkgs, filepath.Join(tempDir, ".blood", "pkgs")); err != nil {
-		return err
+	fetch := exec.Command(bloodTool, "pkg", "fetch")
+	fetch.Dir = tempDir
+	if out, err := fetch.CombinedOutput(); err != nil {
+		return fmt.Errorf("blood pkg fetch failed: %v\n%s", err, out)
 	}
 	probePath = filepath.Join(tempDir, "codecs_probe")
 	cmd := exec.Command(bloodTool, "build", "probes/codecs.blood", "-o", probePath)

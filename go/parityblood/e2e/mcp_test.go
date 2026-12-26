@@ -514,11 +514,10 @@ func TestMCPPrivacyDisable(t *testing.T) {
 		runCase(t, "mcp/privacy.log="+enabled, func(t *testing.T) {
 			pair := startMCPPair(t, baseFixture(), "full", map[string]string{"CAVE_TOOLS_ERROR_LOG": enabled})
 			handshake(t, pair)
-			// Let server-start housekeeping settle before measuring the error
-			// logger's DB growth, and never open SQLite while the server's
-			// flush (busy_timeout 0) is running: only stat files.
-			refBase := waitDBSizesStable(t, pair.refSide.data, 5*time.Second)
-			candBase := waitDBSizesStable(t, pair.candSide.data, 5*time.Second)
+			// Let server-start housekeeping settle (checkpointed zero-byte WALs
+			// are stable) before counting persisted error rows.
+			waitDBSizesStable(t, pair.refSide.data, 5*time.Second)
+			waitDBSizesStable(t, pair.candSide.data, 5*time.Second)
 			frame := callFrame(40, "cave__nope", map[string]any{}, nil)
 			exchangeBoth(t, pair, frame, nil)
 			want := int64(1)
@@ -526,11 +525,11 @@ func TestMCPPrivacyDisable(t *testing.T) {
 				want = 0
 			}
 			if want > 0 {
-				if !waitDBSizesChangedStable(t, pair.refSide.data, refBase, 5*time.Second) {
-					t.Fatal("go error log DB never grew after unknown tool")
+				if got := waitToolErrorRows(t, pair.refSide.data, want); got != want {
+					t.Fatalf("go error log recorded %d tool errors, want %d", got, want)
 				}
-				if !waitDBSizesChangedStable(t, pair.candSide.data, candBase, 5*time.Second) {
-					t.Fatal("blood error log DB never grew after unknown tool")
+				if got := waitToolErrorRows(t, pair.candSide.data, want); got != want {
+					t.Fatalf("blood error log recorded %d tool errors, want %d", got, want)
 				}
 			} else {
 				// Give a wrongly-enabled candidate logger time to persist.
@@ -560,8 +559,9 @@ func dbSizes(dataDir string) [2]int64 {
 	return sizes
 }
 
-// waitDBSizesStable waits for the housekeeping-created main DB/WAL to exist
-// and stop changing for three consecutive checks.
+// waitDBSizesStable waits for the housekeeping-created main DB and WAL to exist
+// (a checkpointed zero-byte WAL counts as present) and stop changing for three
+// consecutive checks.
 func waitDBSizesStable(t *testing.T, dataDir string, timeout time.Duration) [2]int64 {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -569,7 +569,7 @@ func waitDBSizesStable(t *testing.T, dataDir string, timeout time.Duration) [2]i
 	stable := 0
 	for {
 		sizes := dbSizes(dataDir)
-		if sizes[0] >= 0 && sizes[1] > 0 && sizes == prev {
+		if sizes[0] >= 0 && sizes[1] >= 0 && sizes == prev {
 			stable++
 		} else {
 			stable = 0
@@ -579,31 +579,6 @@ func waitDBSizesStable(t *testing.T, dataDir string, timeout time.Duration) [2]i
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("DB files never stabilized in %s (sizes %v)", dataDir, sizes)
-		}
-		prev = sizes
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-// waitDBSizesChangedStable waits until sizes differ from baseline and then
-// stop changing for three consecutive checks.
-func waitDBSizesChangedStable(t *testing.T, dataDir string, baseline [2]int64, timeout time.Duration) bool {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	prev := [2]int64{-2, -2}
-	stable := 0
-	for {
-		sizes := dbSizes(dataDir)
-		if sizes != baseline && sizes[0] >= 0 && sizes[1] > 0 && sizes == prev {
-			stable++
-		} else {
-			stable = 0
-		}
-		if stable >= 3 {
-			return true
-		}
-		if time.Now().After(deadline) {
-			return false
 		}
 		prev = sizes
 		time.Sleep(20 * time.Millisecond)

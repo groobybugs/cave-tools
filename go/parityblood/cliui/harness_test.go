@@ -181,6 +181,11 @@ func runTestMain(m *testing.M) int {
 			return 1
 		}
 	}
+	bloodRunCacheDir = filepath.Join(root, "blood-cache")
+	if err := os.MkdirAll(bloodRunCacheDir, 0o700); err != nil {
+		fmt.Fprintln(os.Stderr, "mkdir blood run cache:", err)
+		return 1
+	}
 
 	// The real Go CLI binary, version pinned to what the Blood process entry uses.
 	goCLIBin = filepath.Join(binDir, "cave-tools-go")

@@ -1,6 +1,7 @@
 namespace daemon_probe
 
-pub fn main() -> u8 needs { cave.web.WebRx, cave.runtime.ProgressState, cave.runtime.ToolErrorsState, std.sys.Random, cave.runtime.FileMutation, cave.tools.bashstatus.Regexes,
+pub fn main() -> u8 needs {
+    std.sys.Random,
     std.os.Libc,
     std.os.Argv,
     std.sys.ProcSys,
@@ -11,21 +12,6 @@ pub fn main() -> u8 needs { cave.web.WebRx, cave.runtime.ProgressState, cave.run
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Signals,
-    std.tasks.Tasks,
-    cave.runtime.Posix,
-    cave.runtime.CancelState,
-    cave.runtime.JobPids,
-    cave.storage.StorageState,
-    cave.compression.StatsState,
-    cave.compression.StatsRegex,
-    cave.compression.State,
-    cave.compression.StructuredState,
-    cave.compression.Snapshots,
-    cave.runtime.ReadRegistry,
-    cave.tools.bash.BashRegex,
-    cave.daemon.DaemonClients,
-    cave.daemon.DaemonState,
-    cave.daemon.ScenarioJobs,
 } {
     provide {
         std.sys.Env.Snapshot,

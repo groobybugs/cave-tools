@@ -63,15 +63,25 @@ func toolchainCache() string {
 	return filepath.Join(home, ".cache")
 }
 
+// bloodRunCacheDir is a private 0700 cache root for `blood run` compiler caches,
+// so group-writable user cache dirs never emit fallback warnings on stderr.
+var bloodRunCacheDir string
+
 // environ is the complete environment for one side.
 func (s *processSandbox) environ(extra map[string]string) []string {
+	pkgCache := os.Getenv("BLOOD_PKG_CACHE")
+	if pkgCache == "" {
+		pkgCache = filepath.Join(toolchainCache(), "blood", "v1", "pkgs")
+	}
 	values := map[string]string{
 		"PATH":   s.bin + ":" + basePathEnv,
 		"HOME":   s.home,
 		"TMPDIR": s.tmp,
-		// The Blood compiler's package/object store lives in the user's
-		// cache (toolchain, like GOMODCACHE); the CLI's own dirs are sandboxed.
+		// Package store stays in the user's cache; object/toolchain cache uses
+		// the private 0700 bloodRunCacheDir. The CLI's own dirs are sandboxed.
 		"XDG_CACHE_HOME":        toolchainCache(),
+		"BLOOD_CACHE_DIR":       bloodRunCacheDir,
+		"BLOOD_PKG_CACHE":       pkgCache,
 		"XDG_RUNTIME_DIR":       s.run,
 		"CAVE_TOOLS_DATA_DIR":   s.data,
 		"CLAUDE_CONFIG_DIR":     s.claude,

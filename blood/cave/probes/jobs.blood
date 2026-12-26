@@ -1,6 +1,6 @@
 namespace jobs_probe
 
-pub fn main() -> u8 needs { cave.storage.StorageState, cave.runtime.JobPids, cave.runtime.Posix, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Random } {
     provide { cave.storage.StorageState.Live, cave.runtime.JobPids.Live, cave.runtime.Posix, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.FsSys, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live } {
         return cave.runtime.jobs_probe_main()
     }
