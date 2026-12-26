@@ -100,6 +100,17 @@ pub const SCHEMA_SQL: str = r#"
     CREATE INDEX IF NOT EXISTS idx_jobs_started_at ON jobs(started_at);
   "#
 
+// Non-internal tables and named indexes created by SCHEMA_SQL. Tested against sqlite_master.
+pub const SCHEMA_TABLES: [str; 8] = [
+    "meta", "lifetime_baseline", "sessions", "tool_stats",
+    "bounce_stats", "read_registry", "archive_meta", "jobs",
+]
+pub const SCHEMA_INDEXES: [str; 3] = [
+    "idx_sessions_ended_at", "idx_archive_created_at", "idx_jobs_started_at",
+]
+
+priv const SCHEMA_PRESENT_SQL: str = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('meta', 'lifetime_baseline', 'sessions', 'tool_stats', 'bounce_stats', 'read_registry', 'archive_meta', 'jobs') OR type = 'index' AND name IN ('idx_sessions_ended_at', 'idx_archive_created_at', 'idx_jobs_started_at')"
+
 pub const SESSION_COLUMNS: str = "pid, session_start, updated_at, ended_at, cache_hits, cache_misses, files_tracked, total_calls, raw_chars, compressed_chars, compression_saved_chars, dedup_saved_chars, saved_chars, rtk_rewrites, rtk_already_wrapped, rtk_passthrough, total_bounces, total_wasted_chars, budgets_json"
 
 pub const JOB_COLUMNS: str = "job_id, pid, session_id, command, workdir, started_at, ended_at, exit_code, signal, state, log_path"
@@ -671,6 +682,19 @@ priv fn is_busy_err(e: bsqlite.Error) -> bool {
     e == bsqlite.Error.Busy
 }
 
+// True when every SCHEMA_SQL object already exists with its type. Busy fails to the caller's
+// retry loop; other query errors return false so the caller runs SCHEMA_SQL as before.
+priv fn schema_objects_complete(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let q = try { row_i64(db.query(SCHEMA_PRESENT_SQL)?, 0u64, 0u64)? }
+    match q {
+        .Ok(n) => n == (SCHEMA_TABLES.len() + SCHEMA_INDEXES.len()).to_i64(),
+        .Err(e) => {
+            if is_busy_err(e) { fail e }
+            false
+        }
+    }
+}
+
 /// Opens `path` read-write with WAL, synchronous=NORMAL, busy_timeout=5000 and the
 /// cave-tools schema. Retries immediate SQLITE_BUSY from open/setup with a 5s bound.
 ///
@@ -700,7 +724,9 @@ pub fn open_db_at(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clo
         bsqlite.Database.set_busy_timeout(mut db, std.time.millis(5000))
         let setup = try {
             let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000")?
-            let _ = db.exec(SCHEMA_SQL)?
+            if !schema_objects_complete(mut db)? {
+                let _ = db.exec(SCHEMA_SQL)?
+            }
             true
         }
         match setup {

@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -1102,5 +1103,310 @@ func TestLegacyMigrationSessionsPathNotDir(t *testing.T) {
 	}
 	if _, err := openDB(); err == nil {
 		t.Fatal("openDB succeeded with sessions as a regular file; TS fails with ENOTDIR")
+	}
+}
+
+func insertLifetimeBaselineRow(t *testing.T, conn *sql.DB, lt LifetimeStats) {
+	t.Helper()
+	_, err := conn.Exec("INSERT INTO lifetime_baseline (id, "+lifetimeColumns+") VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		lt.BankedSessions, lt.Calls, lt.RawChars, lt.CompressedChars, lt.CompressionSavedChars,
+		lt.DedupSavedChars, lt.SavedChars, lt.Hits, lt.Misses, lt.RtkRewrites,
+		lt.RtkAlreadyWrapped, lt.RtkPassthrough, lt.UpdatedAt, lt.TotalBounces, lt.TotalWastedChars)
+	if err != nil {
+		t.Fatalf("insert baseline: %v", err)
+	}
+}
+
+func rowSumLifetime(t *testing.T, conn *sql.DB) LifetimeStats {
+	t.Helper()
+	var b LifetimeStats
+	err := conn.QueryRow("SELECT "+lifetimeColumns+" FROM lifetime_baseline WHERE id = 1").Scan(
+		&b.BankedSessions, &b.Calls, &b.RawChars, &b.CompressedChars, &b.CompressionSavedChars,
+		&b.DedupSavedChars, &b.SavedChars, &b.Hits, &b.Misses, &b.RtkRewrites,
+		&b.RtkAlreadyWrapped, &b.RtkPassthrough, &b.UpdatedAt, &b.TotalBounces, &b.TotalWastedChars,
+	)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("query baseline: %v", err)
+	}
+	rows, err := conn.Query("SELECT " + sessionColumns + " FROM sessions WHERE ended_at IS NOT NULL")
+	if err != nil {
+		t.Fatalf("query ended sessions: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		row, err := scanSessionRow(rows)
+		if err != nil {
+			t.Fatalf("scan ended session: %v", err)
+		}
+		b.BankedSessions++
+		b.Calls += row.totalCalls
+		b.RawChars += row.rawChars
+		b.CompressedChars += row.compressedChars
+		b.CompressionSavedChars += row.compressionSavedChars
+		b.DedupSavedChars += row.dedupSavedChars
+		b.SavedChars += row.savedChars
+		b.Hits += row.cacheHits
+		b.Misses += row.cacheMisses
+		b.RtkRewrites += row.rtkRewrites
+		b.RtkAlreadyWrapped += row.rtkAlreadyWrapped
+		b.RtkPassthrough += row.rtkPassthrough
+		b.TotalBounces += row.totalBounces
+		b.TotalWastedChars += row.totalWastedChars
+		if row.updatedAt > b.UpdatedAt {
+			b.UpdatedAt = row.updatedAt
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	return b
+}
+
+func lifetimeTestStats(pid, updatedAt, k, readCalls int64) PersistedStats {
+	return PersistedStats{
+		Pid:          pid,
+		SessionStart: updatedAt - 500,
+		UpdatedAt:    updatedAt,
+		Cache:        CacheStats{Hits: 11 * k, Misses: 7 * k, FilesTracked: 3 * k},
+		Savings: SavingsStats{
+			TotalCalls:            19 * k,
+			RawChars:              1000 * k,
+			CompressedChars:       400 * k,
+			CompressionSavedChars: 600 * k,
+			DedupSavedChars:       50 * k,
+			SavedChars:            650 * k,
+			ByTool: map[string]ToolSavings{
+				"read":                    {Calls: readCalls, RawChars: readCalls * 10, CompressedChars: readCalls * 4, SavedChars: readCalls * 6},
+				fmt.Sprintf("tool-%d", k): {Calls: k * 2, RawChars: k * 20},
+			},
+		},
+		Rtk:     RtkStats{Rewrites: 5 * k, AlreadyWrapped: 2 * k, Passthrough: k},
+		Budgets: map[string]BudgetConfig{"read": {MaxLines: 100, HeadLines: 40, TailLines: 60}},
+		Bounces: BounceSummary{
+			TotalBounces:     4 * k,
+			TotalWastedChars: 90 * k,
+			ByExtension:      map[string]BounceStats{".go": {TotalReads: k * 3, Bounces: k, WastedChars: k * 100}},
+		},
+	}
+}
+
+func TestGetLifetimeStatsAggregateMatchesRowSum(t *testing.T) {
+	mustInsertEnded := func(t *testing.T, stats PersistedStats, endedAt int64) {
+		t.Helper()
+		if err := UpsertSessionStats(stats); err != nil {
+			t.Fatalf("UpsertSessionStats: %v", err)
+		}
+		if _, err := MarkSessionEnded(stats.Pid, endedAt); err != nil {
+			t.Fatalf("MarkSessionEnded: %v", err)
+		}
+	}
+
+	t.Run("no ended sessions", func(t *testing.T) {
+		newDataDir(t)
+		conn := mustOpen(t)
+		if _, err := conn.Exec("DELETE FROM lifetime_baseline WHERE id = 1"); err != nil {
+			t.Fatalf("clear default baseline: %v", err)
+		}
+		got, err := GetLifetimeStats()
+		if err != nil {
+			t.Fatalf("GetLifetimeStats: %v", err)
+		}
+		if want := rowSumLifetime(t, conn); got != want || got != (LifetimeStats{}) {
+			t.Fatalf("empty lifetime = %+v, row sum = %+v", got, want)
+		}
+
+		insertLifetimeBaselineRow(t, conn, LifetimeStats{BankedSessions: 4, Calls: 40, SavedChars: 900, UpdatedAt: 7777, TotalBounces: 3})
+		if err := UpsertSessionStats(lifetimeTestStats(11, 8000, 1, 5)); err != nil {
+			t.Fatalf("UpsertSessionStats live 1: %v", err)
+		}
+		if err := UpsertSessionStats(lifetimeTestStats(12, 9000, 2, 6)); err != nil {
+			t.Fatalf("UpsertSessionStats live 2: %v", err)
+		}
+		got, err = GetLifetimeStats()
+		if err != nil {
+			t.Fatalf("GetLifetimeStats: %v", err)
+		}
+		if want := rowSumLifetime(t, conn); got != want {
+			t.Fatalf("lifetime = %+v, row sum = %+v", got, want)
+		}
+		if got.BankedSessions != 4 || got.UpdatedAt != 7777 {
+			t.Fatalf("lifetime banked/updated = %d/%d, want 4/7777", got.BankedSessions, got.UpdatedAt)
+		}
+	})
+
+	t.Run("no baseline row", func(t *testing.T) {
+		newDataDir(t)
+		conn := mustOpen(t)
+		if _, err := conn.Exec("DELETE FROM lifetime_baseline WHERE id = 1"); err != nil {
+			t.Fatalf("clear default baseline: %v", err)
+		}
+		mustInsertEnded(t, lifetimeTestStats(21, 1000, 1, 5), 1500)
+		mustInsertEnded(t, lifetimeTestStats(22, 3000, 2, 6), 3500)
+		mustInsertEnded(t, lifetimeTestStats(23, 2000, 3, 7), 2500)
+		if err := UpsertSessionStats(lifetimeTestStats(24, 9999, 4, 8)); err != nil {
+			t.Fatalf("UpsertSessionStats live: %v", err)
+		}
+
+		got, err := GetLifetimeStats()
+		if err != nil {
+			t.Fatalf("GetLifetimeStats: %v", err)
+		}
+		if want := rowSumLifetime(t, conn); got != want {
+			t.Fatalf("lifetime = %+v, row sum = %+v", got, want)
+		}
+		if got.BankedSessions != 3 || got.UpdatedAt != 3000 {
+			t.Fatalf("lifetime banked/updated = %d/%d, want 3/3000", got.BankedSessions, got.UpdatedAt)
+		}
+	})
+
+	t.Run("baseline plus several ended sessions", func(t *testing.T) {
+		newDataDir(t)
+		conn := mustOpen(t)
+		if _, err := conn.Exec("DELETE FROM lifetime_baseline WHERE id = 1"); err != nil {
+			t.Fatalf("clear default baseline: %v", err)
+		}
+		insertLifetimeBaselineRow(t, conn, LifetimeStats{
+			BankedSessions: 5, Calls: 500, RawChars: 9000, CompressedChars: 3000,
+			CompressionSavedChars: 4000, DedupSavedChars: 700, SavedChars: 4700,
+			Hits: 60, Misses: 20, RtkRewrites: 8, RtkAlreadyWrapped: 3,
+			RtkPassthrough: 2, UpdatedAt: 5000, TotalBounces: 7, TotalWastedChars: 123,
+		})
+		mustInsertEnded(t, lifetimeTestStats(31, 1000, 1, 5), 1500)
+		mustInsertEnded(t, lifetimeTestStats(32, 6000, 2, 6), 6500)
+		mustInsertEnded(t, lifetimeTestStats(33, 3000, 3, 7), 3500)
+		if err := UpsertSessionStats(lifetimeTestStats(34, 8000, 4, 8)); err != nil {
+			t.Fatalf("UpsertSessionStats live: %v", err)
+		}
+
+		got, err := GetLifetimeStats()
+		if err != nil {
+			t.Fatalf("GetLifetimeStats: %v", err)
+		}
+		if want := rowSumLifetime(t, conn); got != want {
+			t.Fatalf("lifetime = %+v, row sum = %+v", got, want)
+		}
+		if got.BankedSessions != 8 || got.UpdatedAt != 6000 {
+			t.Fatalf("lifetime banked/updated = %d/%d, want 8/6000", got.BankedSessions, got.UpdatedAt)
+		}
+
+		if _, err := conn.Exec("UPDATE lifetime_baseline SET updated_at = 10000 WHERE id = 1"); err != nil {
+			t.Fatalf("update baseline: %v", err)
+		}
+		got2, err := GetLifetimeStats()
+		if err != nil {
+			t.Fatalf("GetLifetimeStats after update: %v", err)
+		}
+		if want := rowSumLifetime(t, conn); got2 != want || got2.UpdatedAt != 10000 {
+			t.Fatalf("lifetime after update = %+v, row sum = %+v", got2, want)
+		}
+	})
+
+	t.Run("wrapping overflow values", func(t *testing.T) {
+		newDataDir(t)
+		conn := mustOpen(t)
+		if _, err := conn.Exec("DELETE FROM lifetime_baseline WHERE id = 1"); err != nil {
+			t.Fatalf("clear default baseline: %v", err)
+		}
+		mk := func(pid, updatedAt, calls, hits, raw int64) PersistedStats {
+			st := lifetimeTestStats(pid, updatedAt, 1, 5)
+			st.Savings.TotalCalls = calls
+			st.Cache.Hits = hits
+			st.Savings.RawChars = raw
+			return st
+		}
+		mustInsertEnded(t, mk(41, 1000, math.MaxInt64, math.MaxInt64, math.MinInt64), 1500)
+		mustInsertEnded(t, mk(42, 2000, math.MaxInt64, 5, math.MinInt64), 2500)
+		mustInsertEnded(t, mk(43, 3000, 4, math.MaxInt64, 7), 3500)
+
+		got, err := GetLifetimeStats()
+		if err != nil {
+			t.Fatalf("GetLifetimeStats: %v", err)
+		}
+		if want := rowSumLifetime(t, conn); got != want {
+			t.Fatalf("lifetime = %+v, row sum = %+v", got, want)
+		}
+		if got.Calls != 2 || got.Hits != 3 || got.RawChars != 7 {
+			t.Fatalf("wrapped calls/hits/raw = %d/%d/%d, want 2/3/7", got.Calls, got.Hits, got.RawChars)
+		}
+	})
+}
+
+func TestListSessionStatsLiveChildRowsOnly(t *testing.T) {
+	newDataDir(t)
+
+	if err := UpsertSessionStats(lifetimeTestStats(101, 3000, 11, 3)); err != nil {
+		t.Fatalf("upsert 101: %v", err)
+	}
+	if err := UpsertSessionStats(lifetimeTestStats(102, 2000, 12, 7)); err != nil {
+		t.Fatalf("upsert 102: %v", err)
+	}
+	if err := UpsertSessionStats(PersistedStats{Pid: 103, UpdatedAt: 1000}); err != nil {
+		t.Fatalf("upsert 103: %v", err)
+	}
+	ended := lifetimeTestStats(201, 4000, 13, 99)
+	ended.Bounces.ByExtension[".ts"] = BounceStats{TotalReads: 9, Bounces: 5, WastedChars: 500}
+	ended.Savings.ByTool["ended_tool"] = ToolSavings{Calls: 77, SavedChars: 770}
+	if err := UpsertSessionStats(ended); err != nil {
+		t.Fatalf("upsert 201: %v", err)
+	}
+	if _, err := MarkSessionEnded(201, 4500); err != nil {
+		t.Fatalf("MarkSessionEnded: %v", err)
+	}
+
+	live, err := ListSessionStats(false)
+	if err != nil {
+		t.Fatalf("ListSessionStats(false): %v", err)
+	}
+	if len(live) != 3 || live[0].Pid != 101 || live[1].Pid != 102 || live[2].Pid != 103 {
+		t.Fatalf("live sessions = %+v, want pids [101 102 103]", live)
+	}
+	for _, row := range live {
+		if row.EndedAt != nil {
+			t.Fatalf("live session %d has EndedAt %v", row.Pid, *row.EndedAt)
+		}
+	}
+
+	r0 := live[0].Savings.ByTool
+	if len(r0) != 2 || r0["read"].Calls != 3 || r0["tool-11"].Calls != 22 {
+		t.Fatalf("live[0].ByTool = %+v", r0)
+	}
+	if _, ok := r0["ended_tool"]; ok {
+		t.Fatalf("live[0].ByTool leaked ended_tool: %+v", r0)
+	}
+	b0 := live[0].Bounces.ByExtension
+	if len(b0) != 1 || b0[".go"].Bounces != 11 {
+		t.Fatalf("live[0].ByExtension = %+v", b0)
+	}
+	if _, ok := b0[".ts"]; ok {
+		t.Fatalf("live[0].ByExtension leaked .ts: %+v", b0)
+	}
+
+	r1 := live[1].Savings.ByTool
+	if len(r1) != 2 || r1["read"].Calls != 7 {
+		t.Fatalf("live[1].ByTool = %+v", r1)
+	}
+	if _, ok := r1["tool-13"]; ok {
+		t.Fatalf("live[1].ByTool leaked tool-13: %+v", r1)
+	}
+	if len(live[1].Bounces.ByExtension) != 1 || live[1].Bounces.ByExtension[".go"].Bounces != 12 {
+		t.Fatalf("live[1].ByExtension = %+v", live[1].Bounces.ByExtension)
+	}
+
+	if len(live[2].Savings.ByTool) != 0 || len(live[2].Bounces.ByExtension) != 0 {
+		t.Fatalf("live[2] child maps not empty: %+v %+v", live[2].Savings.ByTool, live[2].Bounces.ByExtension)
+	}
+
+	all, err := ListSessionStats(true)
+	if err != nil {
+		t.Fatalf("ListSessionStats(true): %v", err)
+	}
+	if len(all) != 4 || all[0].Pid != 201 {
+		t.Fatalf("all sessions = %+v, want first pid 201", all)
+	}
+	if all[0].Savings.ByTool["read"].Calls != 99 || all[0].Savings.ByTool["ended_tool"].Calls != 77 {
+		t.Fatalf("ended ByTool = %+v", all[0].Savings.ByTool)
+	}
+	if _, ok := all[0].Bounces.ByExtension[".ts"]; !ok {
+		t.Fatalf("ended ByExtension missing .ts: %+v", all[0].Bounces.ByExtension)
 	}
 }

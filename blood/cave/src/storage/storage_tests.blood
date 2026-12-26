@@ -328,3 +328,407 @@ test "list_session_stats groups child maps without cross-pid leakage" {
         }
     }
 }
+
+priv fn stest_cell_i64(r: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { bsqlite.Error } {
+    match r.cell(row, col) {
+        .Some(v) => match v {
+            bsqlite.OwnedVal.Int(x) => x,
+            _ => fail bsqlite.Error.Mismatch,
+        },
+        .None => fail bsqlite.Error.Mismatch,
+    }
+}
+
+priv fn stest_insert_baseline(mut db: bsqlite.Database, lt: LifetimeStats) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT INTO lifetime_baseline (id, ${LIFETIME_COLUMNS}) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            .Int(lt.banked_sessions), .Int(lt.calls), .Int(lt.raw_chars),
+            .Int(lt.compressed_chars), .Int(lt.compression_saved_chars), .Int(lt.dedup_saved_chars),
+            .Int(lt.saved_chars), .Int(lt.hits), .Int(lt.misses),
+            .Int(lt.rtk_rewrites), .Int(lt.rtk_already_wrapped), .Int(lt.rtk_passthrough),
+            .Int(lt.updated_at), .Int(lt.total_bounces), .Int(lt.total_wasted_chars),
+        ],
+    )?
+}
+
+@overflow(wrap)
+priv fn stest_row_sum_lifetime(mut db: bsqlite.Database) -> LifetimeStats needs { std.sys.Fs } fails { bsqlite.Error } {
+    let total = LifetimeStats {}
+    let b = db.query_params("SELECT ${LIFETIME_COLUMNS} FROM lifetime_baseline WHERE id = 1", [])?
+    if b.len() > 0u64 {
+        total = LifetimeStats {
+            banked_sessions: stest_cell_i64(b, 0u64, 0u64)?,
+            calls: stest_cell_i64(b, 0u64, 1u64)?,
+            raw_chars: stest_cell_i64(b, 0u64, 2u64)?,
+            compressed_chars: stest_cell_i64(b, 0u64, 3u64)?,
+            compression_saved_chars: stest_cell_i64(b, 0u64, 4u64)?,
+            dedup_saved_chars: stest_cell_i64(b, 0u64, 5u64)?,
+            saved_chars: stest_cell_i64(b, 0u64, 6u64)?,
+            hits: stest_cell_i64(b, 0u64, 7u64)?,
+            misses: stest_cell_i64(b, 0u64, 8u64)?,
+            rtk_rewrites: stest_cell_i64(b, 0u64, 9u64)?,
+            rtk_already_wrapped: stest_cell_i64(b, 0u64, 10u64)?,
+            rtk_passthrough: stest_cell_i64(b, 0u64, 11u64)?,
+            updated_at: stest_cell_i64(b, 0u64, 12u64)?,
+            total_bounces: stest_cell_i64(b, 0u64, 13u64)?,
+            total_wasted_chars: stest_cell_i64(b, 0u64, 14u64)?,
+        }
+    }
+    let rows = db.query_params("SELECT ${SESSION_COLUMNS} FROM sessions WHERE ended_at IS NOT NULL", [])?
+    for i in 0..rows.len() {
+        total.banked_sessions += 1
+        total.calls += stest_cell_i64(rows, i, 7u64)?
+        total.raw_chars += stest_cell_i64(rows, i, 8u64)?
+        total.compressed_chars += stest_cell_i64(rows, i, 9u64)?
+        total.compression_saved_chars += stest_cell_i64(rows, i, 10u64)?
+        total.dedup_saved_chars += stest_cell_i64(rows, i, 11u64)?
+        total.saved_chars += stest_cell_i64(rows, i, 12u64)?
+        total.hits += stest_cell_i64(rows, i, 4u64)?
+        total.misses += stest_cell_i64(rows, i, 5u64)?
+        total.rtk_rewrites += stest_cell_i64(rows, i, 13u64)?
+        total.rtk_already_wrapped += stest_cell_i64(rows, i, 14u64)?
+        total.rtk_passthrough += stest_cell_i64(rows, i, 15u64)?
+        total.total_bounces += stest_cell_i64(rows, i, 16u64)?
+        total.total_wasted_chars += stest_cell_i64(rows, i, 17u64)?
+        let u = stest_cell_i64(rows, i, 2u64)?
+        if u > total.updated_at { total.updated_at = u }
+    }
+    total
+}
+
+priv fn stest_stats_with_children(pid: i64, updated_at: i64, k: i64, read_calls: i64) -> PersistedStats {
+    let bt = Map.new<str, ToolSavings>()
+    bt.insert("read", ToolSavings { calls: read_calls, raw_chars: read_calls * 10, compressed_chars: read_calls * 4, saved_chars: read_calls * 6 })
+    bt.insert("tool-${k}", ToolSavings { calls: k * 2, raw_chars: k * 20 })
+    let be = Map.new<str, BounceStats>()
+    be.insert(".go", BounceStats { total_reads: k * 3, bounces: k, wasted_chars: k * 100 })
+    let budgets = Map.new<str, BudgetConfig>()
+    budgets.insert("read", BudgetConfig { max_lines: 100.0, head_lines: 40.0, tail_lines: 60.0 })
+    PersistedStats {
+        pid: pid,
+        session_start: updated_at - 500,
+        updated_at: updated_at,
+        cache: CacheStats { hits: 11 * k, misses: 7 * k, files_tracked: 3 * k },
+        savings: SavingsStats {
+            total_calls: 19 * k,
+            raw_chars: 1000 * k,
+            compressed_chars: 400 * k,
+            compression_saved_chars: 600 * k,
+            dedup_saved_chars: 50 * k,
+            saved_chars: 650 * k,
+            by_tool: bt,
+        },
+        rtk: RtkStats { rewrites: 5 * k, already_wrapped: 2 * k, passthrough: k },
+        budgets: budgets,
+        bounces: BounceSummary { total_bounces: 4 * k, total_wasted_chars: 90 * k, by_extension: be },
+    }
+}
+
+test "lifetime aggregate matches row sum with no ended sessions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-lt-noend")?
+        defer tmp.close_quiet()
+        let db = open_db_at(filepath_join(tmp.path(), "t.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let empty_got = get_lifetime_stats_with_db(mut db)?
+        assert empty_got == stest_row_sum_lifetime(mut db)?
+        assert empty_got == LifetimeStats {}
+
+        stest_insert_baseline(mut db, LifetimeStats { banked_sessions: 4, calls: 40, saved_chars: 900, updated_at: 7777, total_bounces: 3 })?
+        let _ = upsert_session_with_db(mut db, stest_stats_with_children(11, 8000, 1, 5), .None)?
+        let _ = upsert_session_with_db(mut db, stest_stats_with_children(12, 9000, 2, 6), .None)?
+
+        let got = get_lifetime_stats_with_db(mut db)?
+        assert got == stest_row_sum_lifetime(mut db)?
+        assert got.banked_sessions == 4
+        assert got.updated_at == 7777
+    }
+}
+
+test "lifetime aggregate matches row sum with no baseline row" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-lt-nobase")?
+        defer tmp.close_quiet()
+        let db = open_db_at(filepath_join(tmp.path(), "t.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let _ = upsert_session_with_db(mut db, stest_stats_with_children(21, 1000, 1, 5), .Some(1500))?
+        let _ = upsert_session_with_db(mut db, stest_stats_with_children(22, 3000, 2, 6), .Some(3500))?
+        let _ = upsert_session_with_db(mut db, stest_stats_with_children(23, 2000, 3, 7), .Some(2500))?
+        let _ = upsert_session_with_db(mut db, stest_stats_with_children(24, 9999, 4, 8), .None)?
+
+        let got = get_lifetime_stats_with_db(mut db)?
+        assert got == stest_row_sum_lifetime(mut db)?
+        assert got.banked_sessions == 3
+        assert got.updated_at == 3000
+    }
+}
+
+test "lifetime aggregate matches row sum with baseline and ended sessions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-lt-both")?
+        defer tmp.close_quiet()
+        let db = open_db_at(filepath_join(tmp.path(), "t.db"))?
+        defer bsqlite.Database.close(move db)
+
+        stest_insert_baseline(mut db, LifetimeStats {
+            banked_sessions: 5, calls: 500, raw_chars: 9000, compressed_chars: 3000,
+            compression_saved_chars: 4000, dedup_saved_chars: 700, saved_chars: 4700,
+            hits: 60, misses: 20, rtk_rewrites: 8, rtk_already_wrapped: 3,
+            rtk_passthrough: 2, updated_at: 5000, total_bounces: 7, total_wasted_chars: 123,
+        })?
+        let _ = upsert_session_with_db(mut db, stest_stats_with_children(31, 1000, 1, 5), .Some(1500))?
+        let _ = upsert_session_with_db(mut db, stest_stats_with_children(32, 6000, 2, 6), .Some(6500))?
+        let _ = upsert_session_with_db(mut db, stest_stats_with_children(33, 3000, 3, 7), .Some(3500))?
+        let _ = upsert_session_with_db(mut db, stest_stats_with_children(34, 8000, 4, 8), .None)?
+
+        let got = get_lifetime_stats_with_db(mut db)?
+        assert got == stest_row_sum_lifetime(mut db)?
+        assert got.banked_sessions == 8 // 5 baseline + 3 ended; pid 34 stays live
+        assert got.updated_at == 6000
+
+        let _ = db.exec("UPDATE lifetime_baseline SET updated_at = 10000 WHERE id = 1")?
+        let got2 = get_lifetime_stats_with_db(mut db)?
+        assert got2 == stest_row_sum_lifetime(mut db)?
+        assert got2.updated_at == 10000
+    }
+}
+
+test "list_session_stats live child rows exclude ended child rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-live-child")?
+        defer tmp.close_quiet()
+        let db = open_db_at(filepath_join(tmp.path(), "t.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let _ = upsert_session_with_db(mut db, stest_stats_with_children(101, 3000, 11, 3), .None)?
+        let s102 = stest_stats_with_children(102, 2000, 12, 7)
+        let _ = upsert_session_with_db(mut db, s102, .None)?
+        let s103 = PersistedStats { pid: 103, updated_at: 1000 }
+        let _ = upsert_session_with_db(mut db, s103, .None)?
+
+        let ended = stest_stats_with_children(201, 4000, 13, 99)
+        ended.bounces.by_extension.insert(".ts", BounceStats { total_reads: 9, bounces: 5, wasted_chars: 500 })
+        ended.savings.by_tool.insert("ended_tool", ToolSavings { calls: 77, saved_chars: 770 })
+        let _ = upsert_session_with_db(mut db, ended, .Some(4500))?
+
+        let live = list_session_stats_with_db(mut db, false)?
+        assert live.len() == 3u64
+        assert live[0].stats.pid == 101 && live[0].ended_at is .None
+        assert live[0].stats.savings.by_tool.len() == 2u64
+        let .Some(t101) = live[0].stats.savings.by_tool.lookup("read") else { fail bsqlite.Error.Mismatch }
+        assert t101.calls == 3
+        assert live[0].stats.savings.by_tool.lookup("ended_tool") is .None
+        assert live[0].stats.bounces.by_extension.len() == 1u64
+        let .Some(b101) = live[0].stats.bounces.by_extension.lookup(".go") else { fail bsqlite.Error.Mismatch }
+        assert b101.bounces == 11
+        assert live[0].stats.bounces.by_extension.lookup(".ts") is .None
+
+        assert live[1].stats.pid == 102
+        assert live[1].stats.savings.by_tool.len() == 2u64
+        let .Some(t102) = live[1].stats.savings.by_tool.lookup("read") else { fail bsqlite.Error.Mismatch }
+        assert t102.calls == 7
+        assert live[1].stats.savings.by_tool.lookup("tool-13") is .None
+
+        assert live[2].stats.pid == 103
+        assert live[2].stats.savings.by_tool.len() == 0u64
+        assert live[2].stats.bounces.by_extension.len() == 0u64
+
+        let all = list_session_stats_with_db(mut db, true)?
+        assert all.len() == 4u64
+        assert all[0].stats.pid == 201
+        let .Some(t201) = all[0].stats.savings.by_tool.lookup("read") else { fail bsqlite.Error.Mismatch }
+        assert t201.calls == 99
+        let .Some(t201e) = all[0].stats.savings.by_tool.lookup("ended_tool") else { fail bsqlite.Error.Mismatch }
+        assert t201e.calls == 77
+        assert all[0].stats.bounces.by_extension.lookup(".ts") is .Some(_)
+    }
+}
+
+test "lifetime aggregate wraps i64 overflow like row sum" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-lt-wrap")?
+        defer tmp.close_quiet()
+        let db = open_db_at(filepath_join(tmp.path(), "t.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let a = stest_stats_with_children(41, 1000, 1, 5)
+        a.savings.total_calls = std.i64.MAX
+        a.cache.hits = std.i64.MAX
+        a.savings.raw_chars = std.i64.MIN
+        let b = stest_stats_with_children(42, 2000, 2, 6)
+        b.savings.total_calls = std.i64.MAX
+        b.cache.hits = 5
+        b.savings.raw_chars = std.i64.MIN
+        let c = stest_stats_with_children(43, 3000, 3, 7)
+        c.savings.total_calls = 4
+        c.cache.hits = std.i64.MAX
+        c.savings.raw_chars = 7
+        let _ = upsert_session_with_db(mut db, a, .Some(1500))?
+        let _ = upsert_session_with_db(mut db, b, .Some(2500))?
+        let _ = upsert_session_with_db(mut db, c, .Some(3500))?
+
+        let got = get_lifetime_stats_with_db(mut db)?
+        assert got == stest_row_sum_lifetime(mut db)?
+        assert got.calls == 2
+        assert got.hits == 3
+        assert got.raw_chars == 7
+    }
+}
+
+priv fn stest_noninternal_map(mut db: bsqlite.Database) -> Map<str, bool> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = Map.new<str, bool>()
+    let rows = db.query_params("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'", [])?
+    for i in 0..rows.len() {
+        let t = row_str(rows, i, 0u64)?
+        let n = row_str(rows, i, 1u64)?
+        out.insert("${t}:${n}", true)
+    }
+    out
+}
+
+priv fn stest_expected_map() -> Map<str, bool> {
+    let out = Map.new<str, bool>()
+    for i in 0..SCHEMA_TABLES.len() {
+        out.insert("table:${SCHEMA_TABLES[i]}", true)
+    }
+    for i in 0..SCHEMA_INDEXES.len() {
+        out.insert("index:${SCHEMA_INDEXES[i]}", true)
+    }
+    out
+}
+
+// Asserts the non-internal (type, name) set in sqlite_master equals the check's expected set exactly.
+priv fn stest_assert_exact_expected(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let exp = stest_expected_map()
+    assert exp.len() == SCHEMA_TABLES.len() + SCHEMA_INDEXES.len()
+    let got = stest_noninternal_map(mut db)?
+    assert got.len() == exp.len()
+    for i in 0..SCHEMA_TABLES.len() {
+        assert got.lookup("table:${SCHEMA_TABLES[i]}") is .Some
+    }
+    for i in 0..SCHEMA_INDEXES.len() {
+        assert got.lookup("index:${SCHEMA_INDEXES[i]}") is .Some
+    }
+}
+
+test "schema completeness check matches SCHEMA_SQL non-internal objects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-schema-check")?
+        defer tmp.close_quiet()
+        let path = filepath_join(tmp.path(), "fresh-schema.db")
+        {
+            let raw = bsqlite.Database.open_rw_trusted(path)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec(SCHEMA_SQL)?
+        }
+
+        let db = open_db_at(path)?
+        defer bsqlite.Database.close(move db)
+        stest_assert_exact_expected(mut db)?
+        assert schema_objects_complete(mut db)?
+
+        // A brand-new file opened through open_db_at also builds exactly that schema.
+        let path2 = filepath_join(tmp.path(), "open-db-at.db")
+        let d2 = open_db_at(path2)?
+        defer bsqlite.Database.close(move d2)
+        stest_assert_exact_expected(mut d2)?
+        assert schema_objects_complete(mut d2)?
+    }
+}
+
+test "schema completeness recreates each dropped table and index" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-schema-drop")?
+        defer tmp.close_quiet()
+        for i in 0..SCHEMA_TABLES.len() {
+            let name = SCHEMA_TABLES[i]
+            let path = filepath_join(tmp.path(), "drop-table-${i}.db")
+            {
+                let c = open_db_at(path)?
+                defer bsqlite.Database.close(move c)
+                let _ = c.exec("DROP TABLE ${name}")?
+                assert !schema_objects_complete(mut c)?
+            }
+            let r = open_db_at(path)?
+            defer bsqlite.Database.close(move r)
+            assert schema_objects_complete(mut r)?
+            stest_assert_exact_expected(mut r)?
+        }
+        for i in 0..SCHEMA_INDEXES.len() {
+            let name = SCHEMA_INDEXES[i]
+            let path = filepath_join(tmp.path(), "drop-index-${i}.db")
+            {
+                let c = open_db_at(path)?
+                defer bsqlite.Database.close(move c)
+                let _ = c.exec("DROP INDEX ${name}")?
+                assert !schema_objects_complete(mut c)?
+            }
+            let r = open_db_at(path)?
+            defer bsqlite.Database.close(move r)
+            assert schema_objects_complete(mut r)?
+            stest_assert_exact_expected(mut r)?
+        }
+    }
+}
+
+test "schema completeness reopen keeps existing rows intact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-schema-rows")?
+        defer tmp.close_quiet()
+        let path = filepath_join(tmp.path(), "rows.db")
+        {
+            let d1 = open_db_at(path)?
+            defer bsqlite.Database.close(move d1)
+            let _ = d1.exec_params("INSERT INTO meta (key, value) VALUES (?, ?)", [.Text(std.bytes.of_str("k1")), .Text(std.bytes.of_str("v1"))])?
+            let _ = d1.exec_params("INSERT INTO jobs (job_id, pid, command, started_at, log_path) VALUES (?, ?, ?, ?, ?)", [.Text(std.bytes.of_str("keep1")), .Int(77), .Text(std.bytes.of_str("true")), .Int(1234), .Text(std.bytes.of_str("/tmp/keep1.log"))])?
+        }
+
+        let d2 = open_db_at(path)?
+        defer bsqlite.Database.close(move d2)
+        assert schema_objects_complete(mut d2)?
+        stest_assert_exact_expected(mut d2)?
+        let mrows = d2.query_params("SELECT value FROM meta WHERE key = 'k1'", [])?
+        assert mrows.len() == 1u64
+        assert row_str(mrows, 0u64, 0u64)? == "v1"
+        let jrows = d2.query_params("SELECT pid, started_at FROM jobs WHERE job_id = 'keep1'", [])?
+        assert jrows.len() == 1u64
+        assert row_i64(jrows, 0u64, 0u64)? == 77
+        assert row_i64(jrows, 0u64, 1u64)? == 1234
+    }
+}
+
+test "schema completeness allows unrelated extra table" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cave-schema-extra")?
+        defer tmp.close_quiet()
+        let path = filepath_join(tmp.path(), "extra.db")
+        {
+            let d1 = open_db_at(path)?
+            defer bsqlite.Database.close(move d1)
+            let _ = d1.exec("CREATE TABLE extra_unrelated (id INTEGER PRIMARY KEY, note TEXT)")?
+            let _ = d1.exec_params("INSERT INTO extra_unrelated (note) VALUES (?)", [.Text(std.bytes.of_str("hello"))])?
+            let _ = d1.exec_params("INSERT INTO meta (key, value) VALUES (?, ?)", [.Text(std.bytes.of_str("keep")), .Text(std.bytes.of_str("yes"))])?
+        }
+
+        let d2 = open_db_at(path)?
+        defer bsqlite.Database.close(move d2)
+        assert schema_objects_complete(mut d2)?
+        let exp = stest_expected_map()
+        let got = stest_noninternal_map(mut d2)?
+        assert got.len() == exp.len() + 1u64
+        for i in 0..SCHEMA_TABLES.len() {
+            assert got.lookup("table:${SCHEMA_TABLES[i]}") is .Some
+        }
+        for i in 0..SCHEMA_INDEXES.len() {
+            assert got.lookup("index:${SCHEMA_INDEXES[i]}") is .Some
+        }
+        assert got.lookup("table:extra_unrelated") is .Some
+        let erows = d2.query_params("SELECT note FROM extra_unrelated", [])?
+        assert erows.len() == 1u64 && row_str(erows, 0u64, 0u64)? == "hello"
+        let mrows = d2.query_params("SELECT value FROM meta WHERE key = 'keep'", [])?
+        assert mrows.len() == 1u64 && row_str(mrows, 0u64, 0u64)? == "yes"
+    }
+}

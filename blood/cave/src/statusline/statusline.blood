@@ -440,11 +440,20 @@ pub fn build_core_from_data(sessions: Vec<cave.storage.SessionStatsRow>, lifetim
 // st_build_core is Go's unexported buildCore(prune).
 priv fn st_build_core(prune: bool) -> Summary
     needs { cave.compression.StatsState, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
-    if prune {
-        cave.compression.prune_dead_sessions()
+    cave.compression.save_pending_stats()
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try {
+        cave.storage.open_db()?
     }
-    let lifetime = cave.compression.get_lifetime_stats()
-    let sessions = cave.compression.list_session_stats(false)
+    let db = match opened {
+        .Ok(opened_db) => opened_db,
+        .Err(_) => return build_core_from_data(Vec.new<cave.storage.SessionStatsRow>(), cave.storage.LifetimeStats {}),
+    }
+    defer bsqlite.Database.close(move db)
+    if prune {
+        let _ = cave.compression.prune_dead_sessions_with_db(mut db)
+    }
+    let lifetime = cave.storage.get_lifetime_stats_with_db(mut db) ?? cave.storage.LifetimeStats {}
+    let sessions = cave.storage.list_session_stats_with_db(mut db, false) ?? Vec.new<cave.storage.SessionStatsRow>()
     build_core_from_data(sessions, lifetime)
 }
 

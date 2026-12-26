@@ -140,6 +140,10 @@ pub fn prune_dead_sessions() -> i64 needs { StatsState, std.sys.Fs, std.sys.Env,
         .Err(_) => return 0i64,
     }
     defer bsqlite.Database.close(move db)
+    prune_dead_sessions_with_db(mut db)
+}
+
+pub fn prune_dead_sessions_with_db(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
     let listed: Result<Vec<cave.storage.SessionStatsRow>, bsqlite.Error> = try {
         cave.storage.list_session_stats_with_db(mut db, false)?
     }

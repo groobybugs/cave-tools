@@ -180,33 +180,50 @@ pub fn list_session_stats_with_db(mut db: bsqlite.Database, include_ended: bool)
         rows.push(scan_session_row(srows, i)?)
     }
 
-    // Bulk-fetch child tables and group by pid in O(rows) via map buckets,
-    // never a per-session scan of all child rows.
-    let tool_rows = db.query_params("SELECT pid, tool_name, calls, raw_chars, compressed_chars, saved_chars FROM tool_stats", [])?
-    let tools_by_pid = Map.new<i64, Vec<(str, ToolSavings)>>()
-    for i in 0..tool_rows.len() {
-        let pid = row_i64(tool_rows, i, 0u64)?
-        let name = row_str(tool_rows, i, 1u64)?
-        let tool = ToolSavings {
-            calls: row_i64(tool_rows, i, 2u64)?,
-            raw_chars: row_i64(tool_rows, i, 3u64)?,
-            compressed_chars: row_i64(tool_rows, i, 4u64)?,
-            saved_chars: row_i64(tool_rows, i, 5u64)?,
+    // With include_ended, bulk-fetch child tables. For live-only listings, seek
+    // each live pid via the (pid, ...) primary key so ended child rows are never read.
+    let tool_sets: Vec<bsqlite.RowSet> = []
+    let bounce_sets: Vec<bsqlite.RowSet> = []
+    if include_ended {
+        tool_sets.push(db.query_params("SELECT pid, tool_name, calls, raw_chars, compressed_chars, saved_chars FROM tool_stats", [])?)
+        bounce_sets.push(db.query_params("SELECT pid, extension, total_reads, bounces, wasted_chars FROM bounce_stats", [])?)
+    } else {
+        for i in 0..rows.len() {
+            let pid = rows[i].pid
+            tool_sets.push(db.query_params("SELECT pid, tool_name, calls, raw_chars, compressed_chars, saved_chars FROM tool_stats WHERE pid = ?", [.Int(pid)])?)
+            bounce_sets.push(db.query_params("SELECT pid, extension, total_reads, bounces, wasted_chars FROM bounce_stats WHERE pid = ?", [.Int(pid)])?)
         }
-        tools_by_pid.push_entry(pid, (name, tool))
     }
 
-    let bounce_rows = db.query_params("SELECT pid, extension, total_reads, bounces, wasted_chars FROM bounce_stats", [])?
-    let bounces_by_pid = Map.new<i64, Vec<(str, BounceStats)>>()
-    for i in 0..bounce_rows.len() {
-        let pid = row_i64(bounce_rows, i, 0u64)?
-        let ext = row_str(bounce_rows, i, 1u64)?
-        let bounce = BounceStats {
-            total_reads: row_i64(bounce_rows, i, 2u64)?,
-            bounces: row_i64(bounce_rows, i, 3u64)?,
-            wasted_chars: row_i64(bounce_rows, i, 4u64)?,
+    let tools_by_pid = Map.new<i64, Vec<(str, ToolSavings)>>()
+    for ti in 0..tool_sets.len() {
+        let tool_rows = tool_sets[ti]
+        for i in 0..tool_rows.len() {
+            let pid = row_i64(tool_rows, i, 0u64)?
+            let name = row_str(tool_rows, i, 1u64)?
+            let tool = ToolSavings {
+                calls: row_i64(tool_rows, i, 2u64)?,
+                raw_chars: row_i64(tool_rows, i, 3u64)?,
+                compressed_chars: row_i64(tool_rows, i, 4u64)?,
+                saved_chars: row_i64(tool_rows, i, 5u64)?,
+            }
+            tools_by_pid.push_entry(pid, (name, tool))
         }
-        bounces_by_pid.push_entry(pid, (ext, bounce))
+    }
+
+    let bounces_by_pid = Map.new<i64, Vec<(str, BounceStats)>>()
+    for bi in 0..bounce_sets.len() {
+        let bounce_rows = bounce_sets[bi]
+        for i in 0..bounce_rows.len() {
+            let pid = row_i64(bounce_rows, i, 0u64)?
+            let ext = row_str(bounce_rows, i, 1u64)?
+            let bounce = BounceStats {
+                total_reads: row_i64(bounce_rows, i, 2u64)?,
+                bounces: row_i64(bounce_rows, i, 3u64)?,
+                wasted_chars: row_i64(bounce_rows, i, 4u64)?,
+            }
+            bounces_by_pid.push_entry(pid, (ext, bounce))
+        }
     }
 
     let result: Vec<SessionStatsRow> = []
@@ -300,6 +317,29 @@ pub fn mark_session_ended(pid: i64, ended_at_millis: Option<i64>) -> bool needs 
     }
 }
 
+priv fn lifetime_sum_rows_with_db(mut db: bsqlite.Database, mut total: LifetimeStats) -> LifetimeStats needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT ${SESSION_COLUMNS} FROM sessions WHERE ended_at IS NOT NULL", [])?
+    for i in 0..rows.len() {
+        let row = scan_session_row(rows, i)?
+        total.banked_sessions = add_i64_wrap(total.banked_sessions, 1)
+        total.calls = add_i64_wrap(total.calls, row.total_calls)
+        total.raw_chars = add_i64_wrap(total.raw_chars, row.raw_chars)
+        total.compressed_chars = add_i64_wrap(total.compressed_chars, row.compressed_chars)
+        total.compression_saved_chars = add_i64_wrap(total.compression_saved_chars, row.compression_saved_chars)
+        total.dedup_saved_chars = add_i64_wrap(total.dedup_saved_chars, row.dedup_saved_chars)
+        total.saved_chars = add_i64_wrap(total.saved_chars, row.saved_chars)
+        total.hits = add_i64_wrap(total.hits, row.cache_hits)
+        total.misses = add_i64_wrap(total.misses, row.cache_misses)
+        total.rtk_rewrites = add_i64_wrap(total.rtk_rewrites, row.rtk_rewrites)
+        total.rtk_already_wrapped = add_i64_wrap(total.rtk_already_wrapped, row.rtk_already_wrapped)
+        total.rtk_passthrough = add_i64_wrap(total.rtk_passthrough, row.rtk_passthrough)
+        total.total_bounces = add_i64_wrap(total.total_bounces, row.total_bounces)
+        total.total_wasted_chars = add_i64_wrap(total.total_wasted_chars, row.total_wasted_chars)
+        if row.updated_at > total.updated_at { total.updated_at = row.updated_at }
+    }
+    total
+}
+
 pub fn get_lifetime_stats_with_db(mut db: bsqlite.Database) -> LifetimeStats needs { std.sys.Fs } fails { bsqlite.Error } {
     let total = LifetimeStats {}
     let b = db.query_params("SELECT ${LIFETIME_COLUMNS} FROM lifetime_baseline WHERE id = 1", [])?
@@ -322,25 +362,35 @@ pub fn get_lifetime_stats_with_db(mut db: bsqlite.Database) -> LifetimeStats nee
             total_wasted_chars: row_i64(b, 0u64, 14u64)?,
         }
     }
-    let rows = db.query_params("SELECT ${SESSION_COLUMNS} FROM sessions WHERE ended_at IS NOT NULL", [])?
-    for i in 0..rows.len() {
-        let row = scan_session_row(rows, i)?
-        total.banked_sessions = add_i64_wrap(total.banked_sessions, 1)
-        total.calls = add_i64_wrap(total.calls, row.total_calls)
-        total.raw_chars = add_i64_wrap(total.raw_chars, row.raw_chars)
-        total.compressed_chars = add_i64_wrap(total.compressed_chars, row.compressed_chars)
-        total.compression_saved_chars = add_i64_wrap(total.compression_saved_chars, row.compression_saved_chars)
-        total.dedup_saved_chars = add_i64_wrap(total.dedup_saved_chars, row.dedup_saved_chars)
-        total.saved_chars = add_i64_wrap(total.saved_chars, row.saved_chars)
-        total.hits = add_i64_wrap(total.hits, row.cache_hits)
-        total.misses = add_i64_wrap(total.misses, row.cache_misses)
-        total.rtk_rewrites = add_i64_wrap(total.rtk_rewrites, row.rtk_rewrites)
-        total.rtk_already_wrapped = add_i64_wrap(total.rtk_already_wrapped, row.rtk_already_wrapped)
-        total.rtk_passthrough = add_i64_wrap(total.rtk_passthrough, row.rtk_passthrough)
-        total.total_bounces = add_i64_wrap(total.total_bounces, row.total_bounces)
-        total.total_wasted_chars = add_i64_wrap(total.total_wasted_chars, row.total_wasted_chars)
-        if row.updated_at > total.updated_at { total.updated_at = row.updated_at }
+    let agg_res: Result<bsqlite.RowSet, bsqlite.Error> = try {
+        db.query_params("SELECT COUNT(*), COALESCE(SUM(total_calls), 0), COALESCE(SUM(raw_chars), 0), COALESCE(SUM(compressed_chars), 0), COALESCE(SUM(compression_saved_chars), 0), COALESCE(SUM(dedup_saved_chars), 0), COALESCE(SUM(saved_chars), 0), COALESCE(SUM(cache_hits), 0), COALESCE(SUM(cache_misses), 0), COALESCE(SUM(rtk_rewrites), 0), COALESCE(SUM(rtk_already_wrapped), 0), COALESCE(SUM(rtk_passthrough), 0), COALESCE(MAX(updated_at), 0), COALESCE(SUM(total_bounces), 0), COALESCE(SUM(total_wasted_chars), 0) FROM sessions WHERE ended_at IS NOT NULL", [])?
     }
+    let agg = match agg_res {
+        .Ok(rows) => rows,
+        .Err(e) => {
+            // SQL SUM overflows i64 on extreme values; keep row-by-row wrap sums.
+            if e == bsqlite.Error.IntegerOverflow { return lifetime_sum_rows_with_db(mut db, mut total)? }
+            fail e
+        }
+    }
+    if agg.len() == 0u64 { return total }
+    let banked = row_i64(agg, 0u64, 0u64)?
+    total.banked_sessions = add_i64_wrap(total.banked_sessions, banked)
+    total.calls = add_i64_wrap(total.calls, row_i64(agg, 0u64, 1u64)?)
+    total.raw_chars = add_i64_wrap(total.raw_chars, row_i64(agg, 0u64, 2u64)?)
+    total.compressed_chars = add_i64_wrap(total.compressed_chars, row_i64(agg, 0u64, 3u64)?)
+    total.compression_saved_chars = add_i64_wrap(total.compression_saved_chars, row_i64(agg, 0u64, 4u64)?)
+    total.dedup_saved_chars = add_i64_wrap(total.dedup_saved_chars, row_i64(agg, 0u64, 5u64)?)
+    total.saved_chars = add_i64_wrap(total.saved_chars, row_i64(agg, 0u64, 6u64)?)
+    total.hits = add_i64_wrap(total.hits, row_i64(agg, 0u64, 7u64)?)
+    total.misses = add_i64_wrap(total.misses, row_i64(agg, 0u64, 8u64)?)
+    total.rtk_rewrites = add_i64_wrap(total.rtk_rewrites, row_i64(agg, 0u64, 9u64)?)
+    total.rtk_already_wrapped = add_i64_wrap(total.rtk_already_wrapped, row_i64(agg, 0u64, 10u64)?)
+    total.rtk_passthrough = add_i64_wrap(total.rtk_passthrough, row_i64(agg, 0u64, 11u64)?)
+    let max_updated = row_i64(agg, 0u64, 12u64)?
+    if banked > 0 && max_updated > total.updated_at { total.updated_at = max_updated }
+    total.total_bounces = add_i64_wrap(total.total_bounces, row_i64(agg, 0u64, 13u64)?)
+    total.total_wasted_chars = add_i64_wrap(total.total_wasted_chars, row_i64(agg, 0u64, 14u64)?)
     total
 }
 

@@ -1037,10 +1037,27 @@ func ListSessionStats(includeEnded bool) ([]SessionStatsRow, error) {
 		return nil, err
 	}
 
-	// Bulk-fetch both child tables so N sessions cost 3 queries total (not
-	// 1 + 2N), and close each result set before the next query because the
-	// pool is intentionally limited to one connection.
-	toolRows, err := conn.Query("SELECT pid, tool_name, calls, raw_chars, compressed_chars, saved_chars FROM tool_stats")
+	// Bulk-fetch child tables for the listed sessions (filtered to their pids when
+	// !includeEnded via the (pid, ...) primary keys), and close each result set
+	// before the next query because the pool is limited to one connection.
+	toolQuery := "SELECT pid, tool_name, calls, raw_chars, compressed_chars, saved_chars FROM tool_stats"
+	bounceQuery := "SELECT pid, extension, total_reads, bounces, wasted_chars FROM bounce_stats"
+	var args []any
+	if !includeEnded {
+		if len(sessionRows) == 0 {
+			return []SessionStatsRow{}, nil
+		}
+		marks := make([]string, len(sessionRows))
+		args = make([]any, len(sessionRows))
+		for i, row := range sessionRows {
+			marks[i] = "?"
+			args[i] = row.pid
+		}
+		inClause := " WHERE pid IN (" + strings.Join(marks, ", ") + ")"
+		toolQuery += inClause
+		bounceQuery += inClause
+	}
+	toolRows, err := conn.Query(toolQuery, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1066,7 +1083,7 @@ func ListSessionStats(includeEnded bool) ([]SessionStatsRow, error) {
 		return nil, err
 	}
 
-	bounceRows, err := conn.Query("SELECT pid, extension, total_reads, bounces, wasted_chars FROM bounce_stats")
+	bounceRows, err := conn.Query(bounceQuery, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1168,6 +1185,55 @@ func GetLifetimeStats() (LifetimeStats, error) {
 		baseline = lifetimeFromRow(nil)
 	}
 
+	// One aggregate query replaces scanning every ended session row. SQL SUM errors
+	// on i64 overflow, so extreme values fall back to the wrapping row-by-row sum.
+	var v [15]int64
+	err = conn.QueryRow(`SELECT COUNT(*),
+		COALESCE(SUM(total_calls), 0),
+		COALESCE(SUM(raw_chars), 0),
+		COALESCE(SUM(compressed_chars), 0),
+		COALESCE(SUM(compression_saved_chars), 0),
+		COALESCE(SUM(dedup_saved_chars), 0),
+		COALESCE(SUM(saved_chars), 0),
+		COALESCE(SUM(cache_hits), 0),
+		COALESCE(SUM(cache_misses), 0),
+		COALESCE(SUM(rtk_rewrites), 0),
+		COALESCE(SUM(rtk_already_wrapped), 0),
+		COALESCE(SUM(rtk_passthrough), 0),
+		COALESCE(MAX(updated_at), 0),
+		COALESCE(SUM(total_bounces), 0),
+		COALESCE(SUM(total_wasted_chars), 0)
+		FROM sessions WHERE ended_at IS NOT NULL`).Scan(
+		&v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7],
+		&v[8], &v[9], &v[10], &v[11], &v[12], &v[13], &v[14],
+	)
+	if err != nil {
+		if strings.Contains(err.Error(), "integer overflow") {
+			return sumEndedSessionRows(conn, baseline)
+		}
+		return LifetimeStats{}, err
+	}
+	baseline.BankedSessions += v[0]
+	baseline.Calls += v[1]
+	baseline.RawChars += v[2]
+	baseline.CompressedChars += v[3]
+	baseline.CompressionSavedChars += v[4]
+	baseline.DedupSavedChars += v[5]
+	baseline.SavedChars += v[6]
+	baseline.Hits += v[7]
+	baseline.Misses += v[8]
+	baseline.RtkRewrites += v[9]
+	baseline.RtkAlreadyWrapped += v[10]
+	baseline.RtkPassthrough += v[11]
+	if v[0] > 0 && v[12] > baseline.UpdatedAt {
+		baseline.UpdatedAt = v[12]
+	}
+	baseline.TotalBounces += v[13]
+	baseline.TotalWastedChars += v[14]
+	return baseline, nil
+}
+
+func sumEndedSessionRows(conn *sql.DB, baseline LifetimeStats) (LifetimeStats, error) {
 	rows, err := conn.Query("SELECT " + sessionColumns + " FROM sessions WHERE ended_at IS NOT NULL")
 	if err != nil {
 		return LifetimeStats{}, err
